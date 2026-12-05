@@ -397,10 +397,10 @@ def _balanced_greedy_partition_from_normalized(
     capacity: int,
     seed: int | None,
     alpha_balance: float,
-) -> PartitionResult:
+) -> tuple[list[int], list[int]]:
     """Balanced greedy partitioning core with pre-normalized weights."""
     if n == 0:
-        return PartitionResult(part=[], cut=0.0, loads=[0] * n_qpus)
+        return [], [0] * n_qpus
 
     nbrs = _build_weighted_adjacency(n, normalized_weights)
     deg = degree(normalized_weights, n)
@@ -440,17 +440,13 @@ def _balanced_greedy_partition_from_normalized(
         part[v] = best_q
         loads[best_q] += 1
 
-    part, loads = refine_local_moves(
+    return refine_local_moves(
         part=part,
         loads=loads,
         nbrs=nbrs,
         capacity=capacity,
         max_passes=8,
         seed=seed,
-    )
-
-    return PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
     )
 
 
@@ -484,7 +480,7 @@ def balanced_greedy_partition(
         capacity=capacity,
     )
     alpha = _validate_alpha_balance(alpha_balance)
-    return _balanced_greedy_partition_from_normalized(
+    part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
@@ -492,6 +488,7 @@ def balanced_greedy_partition(
         seed=_validate_seed(seed),
         alpha_balance=alpha,
     )
+    return PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
 
 
 def refine_local_moves(
@@ -736,9 +733,10 @@ def _objective_tpccap(
     if packets is not None:
         if congestion_source == "ebits":
             ebit_traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
-        ebits, weighted_ebits = _ebit_objective_fast(
+        ebits, hop_count = _ebit_objective_fast(
             packets, part, n_qpus, sp.dist, ebit_traffic
         )
+        weighted_ebits = float(hop_count)
 
     # Congestion (route traffic along shortest paths).  Disconnected topologies
     # can make some candidate cuts unroutable; remove that traffic before
@@ -832,6 +830,11 @@ def _validate_sp_dimensions(
                 if not consistent:
                     raise ValueError("shortest-path next_hop must agree with distances")
 
+    if check_routes:
+        # A next hop can agree with its declared distance while the matrix
+        # still hides a shorter path or falsely disconnects part of the graph.
+        prepare_routing_tables(sp, n_qpus, "ecmp")
+
 
 def _tpccap_partition_from_normalized(
     n: int,
@@ -850,11 +853,11 @@ def _tpccap_partition_from_normalized(
     packets: PacketDecomposition | None = None,
     w_ebit: float = 0.0,
     congestion_source: CongestionSource = "gates",
-) -> tuple[PartitionResult, PartitionDiagnostics]:
+) -> tuple[list[int], list[int], PartitionDiagnostics]:
     """TPCCAP search core operating on validated, normalized weights."""
     rng = _seeded_rng(seed)
 
-    base = _balanced_greedy_partition_from_normalized(
+    part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
@@ -862,8 +865,6 @@ def _tpccap_partition_from_normalized(
         seed=seed,
         alpha_balance=0.25,
     )
-    part = base.part[:]
-    loads = base.loads[:]
 
     nbrs = _build_weighted_adjacency(n, normalized_weights)
     prepared = _prepare_objective_inputs(
@@ -959,10 +960,7 @@ def _tpccap_partition_from_normalized(
         if not improved:
             break
 
-    res = PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
-    )
-    return res, best_diag
+    return part, loads, best_diag
 
 
 def tpccap_partition(
@@ -1075,7 +1073,7 @@ def tpccap_partition(
     if n == 0:
         return _empty_partition_result(n_qpus), _zero_partition_diagnostics()
 
-    return _tpccap_partition_from_normalized(
+    part, loads, diagnostics = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
@@ -1092,6 +1090,10 @@ def tpccap_partition(
         packets=packets_value,
         w_ebit=w_ebit_value,
         congestion_source=congestion_source,
+    )
+    return (
+        PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads),
+        diagnostics,
     )
 
 
@@ -1226,7 +1228,7 @@ def tpccap_sa_partition(
             AnnealDiagnostics(steps=steps, accepted=0, improved=0, best_objective=0.0),
         )
 
-    pres, _ = _tpccap_partition_from_normalized(
+    part, loads, _ = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
@@ -1244,9 +1246,6 @@ def tpccap_sa_partition(
         w_ebit=w_ebit,
         congestion_source=congestion_source,
     )
-
-    part = list(pres.part)
-    loads = list(pres.loads)
 
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
     prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
@@ -1467,9 +1466,7 @@ def tpccap_sa_partition(
     loads = [0] * n_qpus
     for x in part:
         loads[x] += 1
-    res = PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
-    )
+    res = PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
     return (
         res,
         best_diag,

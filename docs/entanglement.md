@@ -277,14 +277,10 @@ three qubits each -- saved as `small.json`:
 quport ebits --n-logical 4 --depth 4 --config small.json --verify --emit-qasm telegate.qasm
 ```
 
-Verification is a state-vector simulation and is refused above 24 qubits.
-
-Because it compares state vectors it speaks about the state a circuit prepares.
-Terminating measurements are dropped -- they read that state out without changing
-it -- while a measurement or reset that later operations depend on changes what
-the circuit computes, and is refused rather than quietly ignored. So is classical
-control (an `if` block or other control-flow operation), which has no state-vector
-evolution to compare.
+The state-vector simulation can include up to 24 active data qubits and
+protocol ancillas in total. It compares the state before terminating
+measurements. Mid-circuit measurement, reset, and classical control are outside
+the verifier's state-vector model.
 
 ## Letting qubits move
 

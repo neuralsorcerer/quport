@@ -73,7 +73,12 @@ from quport.partition import (
     tpccap_partition,
     tpccap_sa_partition,
 )
-from quport.pipeline import _refuse_classical_register_named_q, _translate_to_basis
+from quport.pipeline import (
+    _refuse_classical_register_named_q,
+    _require_circuit_capacity,
+    _translate_to_basis,
+    _transpiler_seed,
+)
 from quport.schedule import (
     EntanglementScheduleSummary,
     TopologySchedulePlan,
@@ -178,10 +183,7 @@ def compile_distributed(
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
+    _require_circuit_capacity(qc.num_qubits, arch)
 
     supported_strategies = {"balanced", "cluster", "tpccap", "tpccap_sa", "ebit"}
     if strategy not in supported_strategies:
@@ -303,12 +305,13 @@ def compile_distributed(
     mapping_time = time.perf_counter() - t0
 
     # 3) Apply the layout WITHOUT global routing (keeps inter-QPU ops as remote events).
+    transpiler_seed = _transpiler_seed(seed)
     physical = transpile(
         qc_basis,
         initial_layout=hints.initial_layout,
         basis_gates=list(cfg.basis_gates),
         optimization_level=0,
-        seed_transpiler=seed,
+        seed_transpiler=transpiler_seed,
     )
 
     # 4) Split into per-QPU local circuits + remote ops list
@@ -322,20 +325,21 @@ def compile_distributed(
     # Routing must not reorder the points where a program meets the others,
     # which the mapped circuit orders; see `_hold_cross_qpu_order`.
     held = _hold_cross_qpu_order(program, physical, arch)
-    for qpu_id, local_qc in held.items():
+    for qpu_id, (local_qc, order_label) in held.items():
         block = arch.block_of_qpu(qpu_id)
         cm_intra = arch.build_intra_coupling_map(qpu_id)
         routed = _route_local_program(
             local_qc,
             cm_intra,
             block.compute + block.comm,
+            order_label=order_label,
             basis_gates=list(cfg.basis_gates),
             optimization_level=cfg.optimization_level,
             layout_method="trivial",
             routing_method=cfg.routing_method,
-            seed_transpiler=seed,
+            seed_transpiler=transpiler_seed,
         )
-        routed = _release_order_barriers(routed)
+        routed = _release_order_barriers(routed, order_label)
         local_routed[qpu_id] = routed
         local_counts[qpu_id] = dict(count_ops(routed))
 

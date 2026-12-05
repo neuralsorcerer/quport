@@ -383,6 +383,20 @@ def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:
         route_link_loads([[0.0, 1e-13], [0.0, 0.0]], sp)
 
 
+def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:
+    # Every shortest path uses 0-1 before splitting evenly through 2 or 3.
+    sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1, 4], [1, 4], [2, 3]])
+    smallest_float = math.ulp(0.0)
+    traffic = compute_traffic_matrix({(0, 1): smallest_float}, [0, 4], n_qpus=5)
+    tables = prepare_routing_tables(sp, 5, "ecmp")
+
+    # Each branch's share is too small for a float. On 0-1 the full weight
+    # is representable and must survive, even when both branch shares round away.
+    expected = {(0, 1): smallest_float}
+    assert route_link_loads(traffic, sp, "ecmp") == expected
+    assert route_prepared_link_loads(traffic, tables) == expected
+
+
 def test_prepared_next_hops_are_independent_of_the_original_table() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     tables = prepare_routing_tables(sp, 2)

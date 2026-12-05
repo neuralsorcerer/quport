@@ -61,7 +61,7 @@ from typing import Literal
 
 from qiskit import QuantumCircuit
 
-from quport._validation import float_count, validate_finite_result
+from quport._validation import float_count
 from quport.entanglement import diagonal_positions, is_directive
 
 __all__ = [
@@ -412,12 +412,12 @@ def ebit_objective(
     ebits, weighted = _ebit_objective_fast(
         decomposition, assignments, n_qpus_value, distances
     )
-    return ebits, validate_finite_result(weighted, label="hop-weighted e-bit cost")
+    return ebits, float_count(weighted, label="hop-weighted e-bit cost")
 
 
 def _validate_distances(
     dist: Sequence[Sequence[int]] | None, n_qpus: int
-) -> list[list[float]] | None:
+) -> list[list[int]] | None:
     """Validate an all-pairs distance table used for hop weighting."""
     if dist is None:
         return None
@@ -425,20 +425,21 @@ def _validate_distances(
         raise ValueError("dist must be a sequence of rows")
     if len(dist) != n_qpus:
         raise ValueError("dist dimensions do not match n_qpus")
-    out: list[list[float]] = []
+    out: list[list[int]] = []
     for row in dist:
         if isinstance(row, str | bytes | bytearray) or not isinstance(row, Sequence):
             raise ValueError("dist rows must be sequences")
         if len(row) != n_qpus:
             raise ValueError("dist dimensions do not match n_qpus")
-        values: list[float] = []
+        values: list[int] = []
         for entry in row:
             if type(entry) is bool or not isinstance(entry, Integral):
                 raise ValueError("dist must contain integer distances")
             value = int(entry)
             if value < 0:
                 raise ValueError("dist must contain non-negative distances")
-            values.append(float_count(value, label="dist entry"))
+            float_count(value, label="dist entry")
+            values.append(value)
         out.append(values)
     return out
 
@@ -447,9 +448,9 @@ def _ebit_objective_fast(
     decomposition: PacketDecomposition,
     part: Sequence[int],
     n_qpus: int,
-    dist: Sequence[Sequence[float]] | None,
+    dist: Sequence[Sequence[int]] | None,
     traffic: list[list[float]] | None = None,
-) -> tuple[int, float]:
+) -> tuple[int, int]:
     """Unvalidated e-bit count and hop-weighted cost for hot loops.
 
     When ``traffic`` is given -- a pre-zeroed ``n_qpus`` square matrix -- the
@@ -461,7 +462,7 @@ def _ebit_objective_fast(
     seen_stamp = [-1] * n_qpus
     stamp = 0
     count = 0
-    weighted = 0.0
+    weighted = 0
 
     for packet in decomposition.packets:
         stamp += 1
@@ -472,7 +473,7 @@ def _ebit_objective_fast(
             if qpu != root_qpu and seen_stamp[qpu] != stamp:
                 seen_stamp[qpu] = stamp
                 count += 1
-                weighted += 1.0 if row is None else row[qpu]
+                weighted += 1 if row is None else row[qpu]
                 if traffic is not None:
                     traffic[root_qpu][qpu] += 1.0
                     traffic[qpu][root_qpu] += 1.0
@@ -486,7 +487,7 @@ def _ebit_objective_fast(
             qpu = part[qubit]
             if qpu != host:
                 count += 2
-                weighted += 2.0 * (1.0 if row is None else row[qpu])
+                weighted += 2 * (1 if row is None else row[qpu])
                 if traffic is not None:
                     traffic[host][qpu] += 2.0
                     traffic[qpu][host] += 2.0

@@ -534,8 +534,9 @@ def route_link_loads(
 ) -> dict[QpuEdge, float]:
     """Route traffic along shortest paths and accumulate per-link loads.
 
-    For each QPU pair (a,b), we route traffic[a][b] along one shortest path.
-    Loads are accumulated on undirected edges.
+    For each QPU pair ``(a, b)``, ``single_path`` follows one shortest path
+    and ``ecmp`` splits traffic equally among all shortest paths. Loads are
+    accumulated on undirected edges.
 
     Returns
     -------
@@ -634,14 +635,12 @@ class RoutingTables:
     dist: list[list[int]]
     neighbors: list[tuple[int, ...]]
     next_hop: list[Sequence[object]]
-    #: Shortest-path DAGs, filled in as pairs are first routed. The DAG of a
-    #: pair depends on the interconnect alone, so the search that these tables
-    #: exist to serve builds each one once instead of once per evaluation.
+    #: Per-edge shares of each pair's shortest-path DAG, filled in as pairs
+    #: are first routed. The shares depend on the interconnect alone, so the
+    #: search builds each one once instead of once per evaluation.
     #:
-    #: One DAG per multi-hop pair, each sized by the QPU count, so the cache
-    #: grows as the cube of it: about 5 MiB at 50 QPUs and 45 MiB at 100, the
-    #: top of the range this module is written for. It lives and dies with the
-    #: tables, so a sweep over topologies pays for one at a time.
+    #: One entry per multi-hop pair, sized by the number of edges on its
+    #: shortest paths. A topology sweep pays for one network's cache at a time.
     ecmp_dags: dict[QpuEdge, "EcmpDag | None"] = field(default_factory=dict)
 
 
@@ -861,9 +860,9 @@ def _neighbors_from_distance_matrix(
     ]
 
 
-#: The shortest-path DAG of one QPU pair: layers, predecessors, and the number
-#: of shortest paths reaching each node. Built from the interconnect alone.
-EcmpDag = tuple[list[list[int]], list[list[int]], list[int]]
+#: One entry per edge of a QPU pair's shortest-path DAG, with the fraction of
+#: shortest paths carrying that edge.
+EcmpDag = tuple[tuple[int, int, float], ...]
 
 
 def _build_ecmp_dag(
@@ -873,7 +872,7 @@ def _build_ecmp_dag(
     dist_to_dst: Sequence[int],
     neighbors: list[tuple[int, ...]],
 ) -> EcmpDag | None:
-    """Build the shortest-path DAG from ``src`` to ``dst``, or None if trivial.
+    """Build shortest-path edge shares from ``src`` to ``dst``.
 
     Nothing here depends on how much traffic the pair carries, which is what
     lets a search that routes one interconnect thousands of times build it once
@@ -887,11 +886,12 @@ def _build_ecmp_dag(
         return None
 
     layers: list[list[int]] = [[] for _ in range(d + 1)]
-    succ: list[list[int]] = [[] for _ in range(n)]
     pred: list[list[int]] = [[] for _ in range(n)]
     seen = [False] * n
+    prefixes = [0] * n
     layers[0].append(src)
     seen[src] = True
+    prefixes[src] = 1
     for depth in range(d):
         for u in layers[depth]:
             dist_src_u = dist_src[u]
@@ -900,24 +900,30 @@ def _build_ecmp_dag(
                     continue
                 if dist_to_dst[v] + dist_src_u + 1 != d:
                     continue
-                succ[u].append(v)
                 pred[v].append(u)
+                prefixes[v] += prefixes[u]
                 if not seen[v]:
                     seen[v] = True
                     layers[depth + 1].append(v)
 
-    # Count number of shortest paths from src to each node in the DAG.
-    sigma = [0] * n
-    sigma[src] = 1
-    for depth in range(d):
-        for u in layers[depth]:
-            su = sigma[u]
-            if su == 0:
-                continue
-            for v in succ[u]:
-                sigma[v] += su
+    total = prefixes[dst]
+    if total == 0:
+        raise ValueError(f"no shortest path between QPU {src} and {dst}")
 
-    return layers, pred, sigma
+    # Every prefix reaching u combines with every suffix leaving v to form a
+    # shortest path using (u, v). Count paths before scaling by traffic weight,
+    # so rounding on branch edges cannot erase traffic along a shared edge.
+    suffixes = [0] * n
+    suffixes[dst] = 1
+    shares: list[tuple[int, int, float]] = []
+    for depth in range(d, 0, -1):
+        for v in layers[depth]:
+            for u in pred[v]:
+                suffixes[u] += suffixes[v]
+                shares.append((u, v, prefixes[u] * suffixes[v] / total))
+    if suffixes[src] != total:
+        raise ValueError("ecmp path-count check failed")
+    return tuple(shares)
 
 
 def _route_ecmp_pair(
@@ -934,12 +940,10 @@ def _route_ecmp_pair(
 
     ``dag_cache`` keeps the pair's shortest-path DAG between calls. The DAG is a
     property of the interconnect, so a partition search that routes the same
-    fabric thousands of times need only build it once; the flow accumulation
-    below still runs per call, on the same values in the same order, so cached
-    and uncached routing agree bit for bit.
+    fabric thousands of times need only calculate its edge fractions once.
+    Cached and uncached routing then scale the same fractions in the same order.
     """
     dist_src = dist[src]
-    n = len(dist)
     d = dist_src[dst]
     if d >= UNREACHABLE_DISTANCE:
         raise ValueError(
@@ -963,32 +967,10 @@ def _route_ecmp_pair(
         raise ValueError(
             f"no path between QPU {src} and {dst} for traffic load {weight}"
         )
-    layers, pred, sigma = built
-
-    if sigma[dst] <= 0:
-        raise ValueError(
-            f"no path between QPU {src} and {dst} for traffic load {weight}"
-        )
-
-    # Backward flow accumulation. flow[v] is traffic entering v from src via shortest DAG.
-    flow = [0.0] * n
-    flow[dst] = weight
-    for depth in range(d, 0, -1):
-        for v in layers[depth]:
-            fv = flow[v]
-            if fv == 0.0:
-                continue
-            sv = sigma[v]
-            if sv == 0:
-                continue
-            for u in pred[v]:
-                share = fv * (sigma[u] / sv)
-                if share:
-                    add_load(u, v, share)
-                    flow[u] += share
-
-    if not math.isclose(flow[src], weight, rel_tol=1e-12, abs_tol=1e-12):
-        raise ValueError("ecmp flow conservation check failed")
+    for u, v, fraction in built:
+        share = weight * fraction
+        if share:
+            add_load(u, v, share)
 
 
 @dataclass(frozen=True)

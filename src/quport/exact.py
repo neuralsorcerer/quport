@@ -462,44 +462,48 @@ def optimal_partition(
     nodes = 0
     exhausted = False
 
-    def descend(depth: int, running: int, blocks_used: int) -> None:
-        nonlocal best_part, best_cost, nodes, exhausted
+    # Each frame holds the next QPU candidates and the cost of arriving at
+    # that depth. An explicit stack lets the node budget bound deep searches
+    # without also depending on Python's recursion limit.
+    stack = [(iter(range(1)), 0, 0)]
+    while stack:
+        depth = len(stack) - 1
+        candidates, running, blocks_used = stack[-1]
+        qpu = next(candidates, None)
+        if qpu is None:
+            stack.pop()
+            if depth:
+                previous = order[depth - 1]
+                previous_qpu = assignment[previous]
+                loads[previous_qpu] -= 1
+                cost.undo(previous, previous_qpu)
+            continue
+        if loads[qpu] >= capacity_value:
+            continue
 
-        if depth == n_value:
-            if running < best_cost:
-                best_cost = running
-                best_part = list(assignment)
-            return
-
+        # A search needing exactly the budget can still close its proof.
+        if nodes >= max_nodes_value:
+            exhausted = True
+            break
+        nodes += 1
         qubit = order[depth]
-        # Canonical form: an existing block, or the first unused one. Both
-        # objectives are label-invariant, so the rest are relabellings.
-        limit = min(blocks_used + 1, n_qpus_value)
-        for qpu in range(limit):
-            if loads[qpu] >= capacity_value:
-                continue
-
-            # The budget counts nodes explored, so the one that would exceed
-            # it is not counted, and a search needing exactly the budget is
-            # still a proof.
-            if nodes >= max_nodes_value:
-                exhausted = True
-                return
-            nodes += 1
-
-            delta = cost.assign(qubit, qpu)
-            total = running + delta
-            if total < best_cost:
-                assignment[qubit] = qpu
-                loads[qpu] += 1
-                descend(depth + 1, total, max(blocks_used, qpu + 1))
-                loads[qpu] -= 1
+        total = running + cost.assign(qubit, qpu)
+        if total >= best_cost:
             cost.undo(qubit, qpu)
+            continue
 
-            if exhausted:
-                return
+        assignment[qubit] = qpu
+        if depth == n_value - 1:
+            best_cost = total
+            best_part = list(assignment)
+            cost.undo(qubit, qpu)
+            continue
 
-    descend(0, 0, 0)
+        loads[qpu] += 1
+        next_blocks_used = max(blocks_used, qpu + 1)
+        # Existing blocks and the first unused one cover every relabelling.
+        limit = min(next_blocks_used + 1, n_qpus_value)
+        stack.append((iter(range(limit)), total, next_blocks_used))
 
     if objective == "cut":
         assert weights is not None

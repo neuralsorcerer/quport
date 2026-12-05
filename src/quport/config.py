@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import json
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from decimal import Decimal
@@ -17,6 +18,7 @@ from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Literal
 
+from quport._artifacts import open_text_output
 from quport._validation import (
     float_count,
     validate_finite_result,
@@ -156,6 +158,7 @@ class MultiQPUConfig:
         )
         if async_overlap > 1.0:
             raise ValueError("async_overlap must be in [0, 1]")
+        object.__setattr__(self, "async_overlap", async_overlap)
 
         object.__setattr__(
             self, "basis_gates", _normalize_basis_gates(self.basis_gates)
@@ -298,7 +301,7 @@ def _validate_config_data(data: Any, path: str) -> dict[str, Any]:
     return out
 
 
-def _is_yaml_path(path: str) -> bool:
+def _is_yaml_path(path: str | os.PathLike[str]) -> bool:
     """Return whether ``path`` names a YAML file rather than a JSON one.
 
     The suffix is matched without regard to case: ``config.YAML`` is an ordinary
@@ -306,10 +309,10 @@ def _is_yaml_path(path: str) -> bool:
     sniffing it as JSON would report a decode error about a file that is valid.
     Loading and saving share this so a round trip cannot pick two formats.
     """
-    return path.lower().endswith((".yaml", ".yml"))
+    return os.fspath(path).lower().endswith((".yaml", ".yml"))
 
 
-def load_config(path: str) -> MultiQPUConfig:
+def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
     """Load MultiQPUConfig from JSON or YAML.
 
     Files are decoded as ``utf-8-sig`` so a leading byte-order mark is dropped
@@ -324,7 +327,7 @@ def load_config(path: str) -> MultiQPUConfig:
     else:
         with open(path, encoding="utf-8-sig") as handle:
             data = json.load(handle)
-    return MultiQPUConfig(**_validate_config_data(data, path))
+    return MultiQPUConfig(**_validate_config_data(data, os.fspath(path)))
 
 
 def _plain_value(value: object) -> object:
@@ -351,7 +354,7 @@ def _plain_value(value: object) -> object:
     return value
 
 
-def dump_config(cfg: MultiQPUConfig, path: str) -> None:
+def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     """Save MultiQPUConfig to JSON or YAML.
 
     Output is plain UTF-8 with no byte-order mark, which both parsers read back.
@@ -375,8 +378,5 @@ def dump_config(cfg: MultiQPUConfig, path: str) -> None:
                     "config as YAML or give the field a finite value"
                 )
         text = json.dumps(data, indent=2, allow_nan=False)
-    parent = Path(path).parent
-    if parent != Path(""):
-        parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+    with open_text_output(Path(path)) as output:
+        output.write(text)

@@ -22,6 +22,7 @@ from quport._validation import is_boolean, validate_finite_result
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _require_cat_copy_semantics,
     _require_plan_for,
     aggregate_remote_operations,
 )
@@ -211,24 +212,29 @@ def _classical_wires(instruction: Any) -> list[Any]:
     """
     wires: list[Any] = list(instruction.clbits)
     operation = instruction.operation
-    expressions: list[Any] = []
+    references: list[Any] = []
     if isinstance(operation, Store):
-        expressions += [operation.lvalue, operation.rvalue]
+        references.extend((operation.lvalue, operation.rvalue))
     if isinstance(operation, ControlFlowOp):
-        for attribute in ("condition", "target"):
-            value = getattr(operation, attribute, None)
-            if isinstance(value, expr.Expr):
-                expressions.append(value)
+        condition = getattr(operation, "condition", None)
+        if isinstance(condition, tuple):
+            condition = condition[0]
+        references.extend((condition, getattr(operation, "target", None)))
         for block in operation.blocks:
             wires.extend(block.iter_captured_vars())
-    for expression in expressions:
-        for var in expr.iter_vars(expression):
-            if isinstance(var.var, Clbit):
-                wires.append(var.var)
-            elif isinstance(var.var, ClassicalRegister):
-                wires.extend(var.var)
-            else:
-                wires.append(var)
+    for reference in references:
+        if isinstance(reference, Clbit):
+            wires.append(reference)
+        elif isinstance(reference, ClassicalRegister):
+            wires.extend(reference)
+        elif isinstance(reference, expr.Expr):
+            for var in expr.iter_vars(reference):
+                if isinstance(var.var, Clbit):
+                    wires.append(var.var)
+                elif isinstance(var.var, ClassicalRegister):
+                    wires.extend(var.var)
+                else:
+                    wires.append(var)
     return list(dict.fromkeys(wires))
 
 
@@ -1103,12 +1109,15 @@ def audit_topology_schedule_plan(
     problems: list[str] = []
 
     def close(left: float, right: float) -> bool:
-        return (
-            math.isfinite(left)
-            and math.isfinite(right)
-            and left >= 0.0
-            and right >= 0.0
-            and math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
+        if not math.isfinite(left) or not math.isfinite(right) or min(left, right) < 0:
+            return False
+        if left == right:
+            return True
+        # These figures add nonnegative durations, so a few representable
+        # steps of slack cover float rounding without hiding small durations
+        # or appreciably moving an event late on a long timeline.
+        return min(left, right) > 0 and abs(left - right) <= 4 * math.ulp(
+            max(left, right)
         )
 
     summary = plan.summary
@@ -1936,9 +1945,9 @@ def audit_entanglement_schedule(
     What can still be checked from the outside is what the aggregates must
     satisfy whatever the timing:
 
-    - a QPU with ``P`` ports cannot hold more than ``P`` cat copies at once, nor
-      accrue more than ``P * makespan`` of port-busy time; a link with ``C``
-      channels cannot accrue more than ``C * makespan``;
+    - a QPU cannot hold more ports at once than its budget or accrue more than
+      its peak port count times the makespan in port-busy time; a link with
+      ``C`` channels cannot accrue more than ``C * makespan``;
     - ``entanglement_time`` is by definition the total link occupancy, so it
       equals the sum of ``link_busy_time``;
     - every gate on a qubit occupies that qubit's timeline, so the busiest
@@ -2009,11 +2018,15 @@ def audit_entanglement_schedule(
     # rounding at the makespan's magnitude.
     steps = 4 * len(mapped.data)
     for qpu, busy in enumerate(summary.port_busy_time[:n_qpus]):
-        allowed = _budget_over(ports[qpu], makespan)
+        simultaneous = ports[qpu]
+        if qpu < len(summary.peak_ports_in_use):
+            simultaneous = min(simultaneous, summary.peak_ports_in_use[qpu])
+        allowed = _budget_over(simultaneous, makespan)
         if busy > allowed + _rounding_slack(max(allowed, busy), steps):
             problems.append(
-                f"QPU {qpu} accrues {busy} port-busy time, but {ports[qpu]} ports "
-                f"over a {makespan} makespan allow at most {allowed}"
+                f"QPU {qpu} accrues {busy} port-busy time, but {simultaneous} "
+                f"simultaneously occupied ports over a {makespan} makespan "
+                f"allow at most {allowed}"
             )
     for edge, busy in summary.link_busy_time:
         allowed = _budget_over(link_cap, makespan)
@@ -2207,8 +2220,9 @@ def _plan_derived_problems(
     ends before that hold does. A gate is unschedulable when the plan leaves
     it unserved or a block it needs cannot run, and is then charged the
     penalty on every operand; otherwise it runs on its first block's host,
-    where it occupies every operand but the roots its copies stand in for. A
-    root itself waits for each of its blocks' entanglers.
+    where it occupies every operand but the roots whose cat copies stand in
+    for them. A root waits for each of its blocks' entanglers and the complete
+    round trip when its state is physically absent during a teleport.
     """
     load, local_work, remote = serialised
     n_qpus = arch.cfg.n_qpus
@@ -2230,8 +2244,8 @@ def _plan_derived_problems(
     links: dict[QpuEdge, float] = {}
     port_floor = [0.0] * n_qpus
     port_steps = [0] * n_qpus
-    # A root waits for each of its blocks' entanglers in turn.
-    entangling = [0.0] * len(load)
+    port_acquisitions = [0] * n_qpus
+    root_work = [0.0] * len(load)
     longest_hold = (0.0, 0)
     for block in plan.blocks:
         hops = sp.dist[block.root_qpu][block.remote_qpu]
@@ -2246,10 +2260,13 @@ def _plan_derived_problems(
             UNSCHEDULABLE_PENALTY if gate in failed else gate_duration(gate)
             for gate in block.gate_indices
         )
-        hold = entangler + served + classical + (distribute if teleport else 0.0)
+        return_time = classical + (distribute if teleport else 0.0)
+        hold = entangler + served + return_time
         steps = len(block.gate_indices) + 6
+        port_acquisitions[block.root_qpu] += 1
+        port_acquisitions[block.remote_qpu] += 1
         port_floor[block.root_qpu] += entangler
-        entangling[block.root_phys] += entangler
+        root_work[block.root_phys] += entangler + (return_time if teleport else 0.0)
         port_steps[block.root_qpu] += 4
         port_floor[block.remote_qpu] += hold
         port_steps[block.remote_qpu] += steps
@@ -2289,6 +2306,14 @@ def _plan_derived_problems(
             )
 
     makespan = summary.makespan
+    for qpu, (peak, acquisitions) in enumerate(
+        zip(summary.peak_ports_in_use, port_acquisitions)
+    ):
+        if peak > acquisitions:
+            problems.append(
+                f"QPU {qpu} reports a peak of {peak} ports, but its plan has "
+                f"only {acquisitions} port acquisitions"
+            )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):
         scale = max(makespan, busy, held)
         if busy < held - _rounding_slack(scale, port_steps[qpu]):
@@ -2303,27 +2328,28 @@ def _plan_derived_problems(
             "host's port for"
         )
 
-    roots_of: dict[int, set[int]] = {}
+    cat_roots_of: dict[int, set[int]] = {}
     for block in plan.blocks:
-        for gate_index in block.gate_indices:
-            roots_of.setdefault(gate_index, set()).add(block.root_phys)
-    chain = [work + held for work, held in zip(load, entangling)]
+        if block.protocol == "cat":
+            for gate_index in block.gate_indices:
+                cat_roots_of.setdefault(gate_index, set()).add(block.root_phys)
+    chain = [work + held for work, held in zip(load, root_work)]
     for gate_index, qubits in remote:
-        roots = roots_of.get(gate_index)
-        if roots is None or gate_index in failed:
+        if gate_index not in host_of or gate_index in failed:
             for qubit in qubits:
                 chain[qubit] += UNSCHEDULABLE_PENALTY
             continue
         duration = gate_duration(gate_index)
+        cat_roots = cat_roots_of.get(gate_index, ())
         for qubit in qubits:
-            if qubit not in roots:
+            if qubit not in cat_roots:
                 chain[qubit] += duration
     busiest = max(chain, default=0.0)
-    steps = len(mapped.data) + 4 * len(plan.blocks)
+    steps = len(mapped.data) + 8 * len(plan.blocks)
     if makespan < busiest - _rounding_slack(max(makespan, busiest), steps):
         problems.append(
-            f"makespan is {makespan}, below the {busiest} of gates, entanglers "
-            "and penalties the plan serialises on one qubit"
+            f"makespan is {makespan}, below the {busiest} of gates, entanglers, "
+            "teleport returns and penalties the plan serialises on one qubit"
         )
     return problems
 
@@ -2365,6 +2391,7 @@ def _require_schedule_plan_for(
     if not isinstance(plan, AggregationPlan):
         raise ValueError("plan must be an AggregationPlan")
     _require_plan_for(plan, mapped, arch)
+    _require_cat_copy_semantics(plan, mapped)
     if not isinstance(plan.peak_cat_copies, Sequence) or len(
         plan.peak_cat_copies
     ) != len(ports):

@@ -622,6 +622,38 @@ def test_sweep_reports_missing_viz_extra_as_a_cli_error(
     assert not (tmp_path / "sweep.png").exists()
 
 
+def test_sweep_preserves_csv_when_plot_format_is_unsupported(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    csv = tmp_path / "sweep.csv"
+    csv.write_text("previous summary", encoding="utf-8")
+    figures = plt.get_fignums()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--out",
+            str(csv),
+            "--plot",
+            str(tmp_path / "sweep.unsupported"),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert csv.read_text(encoding="utf-8") == "previous summary"
+    assert plt.get_fignums() == figures
+
+
 def test_module_entry_point_runs_the_cli() -> None:
     """`python -m quport` is a shipped entry point that nothing exercised.
 
@@ -1619,6 +1651,33 @@ def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
     assert Operator(loaded).equiv(Operator(expected))
 
 
+def test_qasm2_reader_preserves_legacy_math_functions(tmp_path: Path) -> None:
+    source = tmp_path / "functions.qasm"
+    program = (
+        'OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; '
+        "rx(asin(0.4) + acos(0.2) + atan(0.1)) q[0];"
+    )
+    source.write_text(program, encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    assert loaded == QuantumCircuit.from_qasm_str(program)
+
+
+def test_qasm2_reader_does_not_reserve_legacy_function_names(tmp_path: Path) -> None:
+    source = tmp_path / "source.qasm"
+    program = "OPENQASM 2.0; gate asin a { U(0,0,0) a; } qreg q[1]; asin q[0];"
+    source.write_text(program, encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    assert loaded == qasm2.loads(program)
+
+
 def test_an_opaque_legacy_gate_with_another_signature_stays_custom(
     tmp_path: Path,
 ) -> None:
@@ -1963,6 +2022,23 @@ def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:
     assert raised.value.exit_code == 1
 
 
+def test_a_circuit_with_a_qiskit_export_error_exits_with_a_message(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from qiskit.circuit import Instruction
+
+    from quport.cli import _qasm3_or_exit
+
+    circuit = QuantumCircuit(1)
+    circuit.append(Instruction("custom_instruction", 1, 0, []), [0])
+
+    with pytest.raises(typer.Exit) as raised:
+        _qasm3_or_exit(circuit)
+
+    assert raised.value.exit_code == 1
+    assert "Cannot write OpenQASM 3" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("case", ["no-ports", "creg-q"])
 def test_what_the_library_refuses_ends_with_a_message_not_a_traceback(
     tmp_path: Path, case: str
@@ -2103,6 +2179,68 @@ def test_a_bundle_file_linked_to_the_input_is_refused(
 
     assert result.exit_code == 2, result.output
     assert source.read_text(encoding="utf-8") == qasm2.dumps(circuit)
+
+
+@pytest.mark.parametrize(
+    ("command", "output_option", "include_name"),
+    [
+        ("map", "--out", "library.inc"),
+        ("ebits", "--emit-qasm", "library.inc"),
+        ("split", "--out-dir", "qpu_0.qasm"),
+        ("compile-dist", "--out-dir", "qpu_0_routed.qasm"),
+    ],
+)
+def test_cli_writers_protect_nested_qasm2_includes(
+    tmp_path: Path, command: str, output_option: str, include_name: str
+) -> None:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    gate = bundle / include_name
+    original = "gate mine a { U(0,0,0) a; }\n"
+    gate.write_text(original, encoding="utf-8")
+    (tmp_path / "gateway.inc").write_text(
+        f'include "bundle/{include_name}";\n', encoding="utf-8"
+    )
+    source = tmp_path / "main.qasm"
+    source.write_text(
+        'OPENQASM 2.0; include "gateway.inc"; qreg q[1]; mine q[0];\n',
+        encoding="utf-8",
+    )
+    if output_option == "--out-dir":
+        output = bundle
+    else:
+        output = tmp_path / "alias"
+        output.hardlink_to(gate)
+
+    result = CliRunner().invoke(
+        app, [command, "--input-qasm", str(source), output_option, str(output)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert gate.read_text(encoding="utf-8") == original
+    assert list(bundle.iterdir()) == [gate]
+
+
+def test_a_bundle_protects_an_input_reached_through_an_artifact_link(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    source = data / "input.qasm"
+    _write_qasm(source)
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    link = out_dir / "qpu_0.qasm"
+    link.symlink_to(data, target_is_directory=True)
+
+    result = CliRunner().invoke(
+        app,
+        ["split", "--input-qasm", str(link / source.name), "--out-dir", str(out_dir)],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert link.is_symlink()
+    assert (link / source.name).read_bytes() == source.read_bytes()
 
 
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
@@ -2339,7 +2477,19 @@ def test_an_output_path_through_a_broken_link_is_refused_up_front(
 
 
 @pytest.mark.parametrize(
-    "target", ["missing/x.qasm", "out.qasm", "new/", "new/.", "chain", "long-chain"]
+    "target",
+    [
+        "missing/x.qasm",
+        "out.qasm",
+        "new/",
+        "new/.",
+        "chain",
+        "long-chain",
+        pytest.param(
+            "missing/../new.qasm",
+            marks=pytest.mark.skipif(os.name == "nt", reason="POSIX symlink traversal"),
+        ),
+    ],
 )
 def test_an_output_file_that_is_a_broken_link_is_refused_up_front(
     tmp_path: Path, target: str

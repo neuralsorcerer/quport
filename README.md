@@ -648,7 +648,8 @@ right before a measurement, or re-target the classical bit of a measurement that
 follows a `swap`; neither changes an outcome, and neither now fails verification.
 Comparing per classical bit also checks which bit each measurement writes, and
 each measured bit and each active qubit count toward the 24-qubit simulation
-limit. The comparison leaves each measured qubit in a fixed generic state.
+limit. For each seed, the comparison leaves measured qubits in one shared
+sampled state.
 Routing swaps can move that state, and later operations that change it affect
 the comparison. Both verifiers allow barriers and delays after a terminating
 measurement. They reject mid-circuit measurements, resets, and classical
@@ -1510,9 +1511,7 @@ from quport import (
 )
 from quport.pipeline import random_benchmark_circuit
 
-# Small on purpose: verification simulates the mapped circuit's qubits *and*
-# the protocol ancillas, and a wide circuit on the 24-qubit architecture above
-# would not fit.
+# The simulator counts active data qubits and protocol ancillas toward its limit.
 cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2)
 qc = random_benchmark_circuit(n_logical=6, depth=6, seed=0)
 result = compile_distributed(qc, cfg, seed=0, strategy="ebit")
@@ -1530,10 +1529,8 @@ runnable = build_telegate_circuit(
 qasm3.dumps(runnable.circuit)
 ```
 
-Verification is a state-vector simulation, so keep the circuit small — it is
-refused above 24 qubits, counting the protocol ancillas as well as the mapped
-circuit's qubits (as wide as the highest physical qubit it uses, not
-necessarily the whole architecture).
+State-vector verification supports up to 24 active data qubits and protocol
+ancillas combined. Idle physical positions are omitted from the simulation.
 
 ### Custom architecture inspection
 

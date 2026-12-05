@@ -251,6 +251,68 @@ def test_dump_config_preserves_string_enum_values(tmp_path: Path, suffix: str) -
     assert load_config(str(path)).inter_topology == "ring"
 
 
+@pytest.mark.parametrize("suffix", [".json", ".YAML"])
+def test_config_round_trips_path_objects_and_coercible_overlap(
+    tmp_path: Path, suffix: str
+) -> None:
+    from quport.config import dump_config, load_config
+
+    if suffix == ".YAML":
+        pytest.importorskip("yaml")
+
+    config = MultiQPUConfig(async_overlap=b"0.25")  # type: ignore[arg-type]
+    path = tmp_path / f"config{suffix}"
+    dump_config(config, path)
+    assert load_config(path).async_overlap == config.async_overlap == 0.25
+
+
+def test_config_keeps_previous_file_if_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.config import dump_config, load_config
+
+    path = tmp_path / "config.json"
+    dump_config(MultiQPUConfig(n_qpus=2), path)
+
+    def fail_replace(source: Path, target: Path) -> Path:
+        assert source.parent.parent == tmp_path
+        assert target == path
+        raise PermissionError("config is busy")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+
+    with pytest.raises(PermissionError, match="config is busy"):
+        dump_config(MultiQPUConfig(n_qpus=3), path)
+
+    assert load_config(path).n_qpus == 2
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_dump_config_updates_an_explicit_link_target(
+    tmp_path: Path, link_kind: str
+) -> None:
+    import os
+
+    from quport.config import dump_config, load_config
+
+    config = tmp_path / "config.json"
+    alias = tmp_path / "alias.json"
+    dump_config(MultiQPUConfig(n_qpus=2), config)
+    try:
+        if link_kind == "symlink":
+            alias.symlink_to(config)
+        else:
+            os.link(config, alias)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    dump_config(MultiQPUConfig(n_qpus=3), alias)
+
+    assert alias.samefile(config)
+    assert load_config(config).n_qpus == 3
+
+
 @pytest.mark.parametrize(
     "call",
     [

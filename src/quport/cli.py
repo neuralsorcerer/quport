@@ -13,6 +13,7 @@ import math
 import os
 import re
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, TypeVar, cast
@@ -20,12 +21,14 @@ from typing import Any, Callable, TypeVar, cast
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
 from qiskit.exceptions import MissingOptionalLibraryError
+from qiskit.qasm3.exceptions import QASM3ExporterError
 from qiskit.transpiler.exceptions import TranspilerError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from quport._artifacts import is_windows_null, open_text_output
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
 from quport.config import (
@@ -36,8 +39,6 @@ from quport.config import (
     optional_module_available,
 )
 from quport.distributed import (
-    _COMPILE_SUMMARIES,
-    _remove_stale_programs,
     _render_remote_ops_json,
     _write_bundle_files,
     is_bundle_file,
@@ -48,7 +49,8 @@ from quport.exact import DEFAULT_MAX_NODES, Objective, partition_gap
 from quport.interaction import extract_twoq_weights, validate_temporal_decay
 from quport.network import build_qpu_graph, topology_metrics
 from quport.pipeline import (
-    _link_names_a_directory,
+    _link_target_unwritable,
+    _lstat_if_present,
     _names_a_directory,
     _validate_strategy_sequence,
     benchmark_method_labels,
@@ -85,11 +87,16 @@ def _output_path(out: str) -> Path:
     The ``--out-dir`` commands and the bundle writers already create theirs.
     """
     path = Path(out)
-    if not _is_windows_null(out) and path.is_dir():
+    if not is_windows_null(out) and path.is_dir():
         raise typer.BadParameter(f"{out} is a directory; name a file to write")
     if path.parent != Path(""):
         path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _write_output_text(out: str, text: str) -> None:
+    with open_text_output(Path(out)) as stream:
+        stream.write(text)
 
 
 def _print_path(message: str) -> None:
@@ -139,15 +146,15 @@ _QASM2_DECLARATION_RE = re.compile(
 
 
 def _qasm2_declarations(
-    source: str, include_path: tuple[str, ...], seen: set[str]
+    source: str, include_path: tuple[str, ...], includes: dict[str, Path]
 ) -> tuple[set[str], dict[str, tuple[int, int]]]:
     """Names an OpenQASM 2 program defines with ``gate``, and its ``opaque`` ones.
 
     The opaque declarations come with their signatures, as ``(parameters,
     qubits)``. Declarations in the files the program includes count too, found
     on ``include_path`` as the parser finds them; ``qelib1.inc`` is the parser's
-    own and is skipped. A file that cannot be read is left for the parser to
-    report.
+    own and is skipped. Record the files found so an output cannot overwrite
+    one of them. A file that cannot be read is left for the parser to report.
     """
     code = _QASM2_COMMENT_OR_STRING_RE.sub(
         lambda match: match[0] if match[0].startswith('"') else " ", source
@@ -165,17 +172,19 @@ def _qasm2_declarations(
         included = declaration["include"]
         if included is None:
             continue
-        if included == "qelib1.inc" or included in seen:
+        if included == "qelib1.inc" or included in includes:
             continue
-        seen.add(included)
         for directory in include_path:
             candidate = Path(directory) / included
             if candidate.is_file():
+                includes[included] = candidate
                 try:
                     text = candidate.read_text(encoding="utf-8-sig")
                 except (OSError, UnicodeDecodeError):
                     break
-                more_names, more_opaque = _qasm2_declarations(text, include_path, seen)
+                more_names, more_opaque = _qasm2_declarations(
+                    text, include_path, includes
+                )
                 names |= more_names
                 opaque.update(more_opaque)
                 break
@@ -232,7 +241,9 @@ def _qasm2_custom_instructions(
     return instructions
 
 
-def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
+def _load_qasm_circuit(
+    input_qasm: str, *, include_files: list[Path] | None = None
+) -> QuantumCircuit:
     """Load an OpenQASM 2/3 circuit with clear errors for optional dependencies."""
     input_path = Path(input_qasm)
     try:
@@ -250,13 +261,24 @@ def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
         # `qasm2.load` appends the input file's own directory to the include
         # path; keep that, so a program including a sibling file still resolves.
         include_path = (".", str(input_path.parent))
-        defined, opaque = _qasm2_declarations(source, include_path, set())
+        includes: dict[str, Path] = {}
+        defined, opaque = _qasm2_declarations(source, include_path, includes)
+        read = functools.partial(
+            qasm2.loads,
+            source,
+            include_path=include_path,
+            custom_instructions=_qasm2_custom_instructions(defined, opaque),
+        )
         try:
-            return qasm2.loads(
-                source,
-                include_path=include_path,
-                custom_instructions=_qasm2_custom_instructions(defined, opaque),
-            )
+            try:
+                circuit = read()
+            except qasm2.QASM2ParseError as without_legacy_math:
+                # Legacy functions reserve additional names. Retry only when
+                # needed so ordinary programs can still define those names.
+                try:
+                    circuit = read(custom_classical=qasm2.LEGACY_CUSTOM_CLASSICAL)
+                except qasm2.QASM2ParseError:
+                    raise without_legacy_math from None
         except IndexError as exc:
             if "store" in defined or "store" in opaque:
                 raise ValueError(
@@ -264,6 +286,9 @@ def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
                     "gate and its uses in the OpenQASM 2 input"
                 ) from exc
             raise
+        if include_files is not None:
+            include_files.extend(includes.values())
+        return circuit
 
     def parse_qasm3() -> QuantumCircuit:
         return qasm3.loads(source)
@@ -317,14 +342,25 @@ def _load_or_random_circuit(
     depth: int,
     seed: int,
     cfg: MultiQPUConfig | None = None,
+    output_files: tuple[tuple[str, str | None], ...] = (),
+    out_dir: str | None = None,
 ) -> QuantumCircuit:
     """Load an OpenQASM 2/3 circuit or generate the configured random benchmark.
 
     With ``cfg``, either is refused, as a usage error, when it is wider than the
-    configured machine.
+    configured machine. With destinations, an OpenQASM include is protected
+    from replacement or bundle cleanup alongside the main input.
     """
     if input_qasm:
-        circuit = _load_qasm_circuit(input_qasm)
+        include_files: list[Path] = []
+        circuit = _load_qasm_circuit(input_qasm, include_files=include_files)
+        for include in include_files:
+            if out_dir is not None:
+                _refuse_input_in_bundle("--input-qasm include", str(include), out_dir)
+            for output_option, output_file in output_files:
+                _refuse_input_output_alias(
+                    output_option, output_file, included_qasm=str(include)
+                )
         if cfg is not None:
             _require_room(circuit.num_qubits, cfg)
         return circuit
@@ -397,8 +433,10 @@ def _routed_final_layout(
 def _qasm3_or_exit(circuit: QuantumCircuit) -> str:
     """Render ``circuit`` as OpenQASM 3, or say why it cannot be and exit."""
     try:
-        return qasm3_text(circuit)
-    except ValueError as exc:
+        text = qasm3_text(circuit)
+        text.encode("utf-8")
+        return text
+    except (ValueError, QASM3ExporterError) as exc:
         console.print(
             f"[bold red]Cannot write OpenQASM 3:[/bold red] {escape(str(exc))}"
         )
@@ -415,10 +453,15 @@ def _checked_temporal_decay(value: float) -> float:
 
 def _names_bundle_file(path: Path) -> bool:
     """Whether a path names a bundle entry on this filesystem."""
+    if is_bundle_file(path.name):
+        return True
     name = path.name.lower()
-    return is_bundle_file(path.name) or (
-        is_bundle_file(name) and _one_file(str(path), str(path.with_name(name)))
-    )
+    if is_bundle_file(name):
+        try:
+            return path.samefile(path.with_name(name))
+        except OSError:
+            pass
+    return False
 
 
 def _refuse_input_in_bundle(
@@ -434,17 +477,21 @@ def _refuse_input_in_bundle(
         return
     source = Path(input_path)
     target = Path(os.path.realpath(out_dir))
-    # Both the name it was given and, through a symlink, the file it is.
+    # Check the given name, the files and directories it passes through, and
+    # the resolved input. One of the directory components may be a bundle
+    # entry that currently happens to be a symlink to a directory.
+    candidates = [Path(os.path.realpath(source))]
+    candidates.extend(
+        Path(os.path.realpath(part.parent)) / part.name
+        for part in (source, *source.parents)
+    )
     named_like = any(
         candidate.parent == target and _names_bundle_file(candidate)
-        for candidate in (
-            Path(os.path.realpath(source.parent)) / source.name,
-            Path(os.path.realpath(source)),
-        )
+        for candidate in candidates
     )
     # A bundle file already there that is the input, through a symlink or a
     # hard link, would be written over it.
-    linked = (
+    if named_like or (
         source.exists()
         and target.is_dir()
         and any(
@@ -452,8 +499,7 @@ def _refuse_input_in_bundle(
             for entry in target.iterdir()
             if _names_bundle_file(entry)
         )
-    )
-    if named_like or linked:
+    ):
         raise typer.BadParameter(
             f"{input_option} {input_path} is, or is named like, a file of the bundle "
             f"written to {out_dir}; move it or choose another --out-dir"
@@ -498,29 +544,17 @@ def _blocking_ancestor(path: Path) -> Path | None:
 def _check_output_path(path: Path) -> None:
     """Report filesystem errors encountered by option callbacks as usage errors."""
     try:
-        path.lstat()
+        _lstat_if_present(path)
+    except NotADirectoryError:
+        # Callers report the parent entry that obstructs this path.
+        pass
     except (OSError, ValueError) as exc:
-        # The output and its parents do not have to exist yet. Callers check
-        # separately for an existing parent where a directory cannot be made.
-        if isinstance(exc, NotADirectoryError) or (
-            isinstance(exc, FileNotFoundError)
-            and getattr(exc, "winerror", None) in (None, 2, 3)
-        ):
-            return
         raise typer.BadParameter(f"{path} cannot be used: {exc}") from exc
-
-
-def _is_windows_null(path: str) -> bool:
-    """Recognize Windows' null device even when file predicates hide it."""
-    return os.name == "nt" and os.path.normcase(os.path.normpath(path)) in (
-        os.devnull,
-        r"\\.\nul",
-    )
 
 
 def _is_existing_non_file(path: str) -> bool:
     """Whether a path is a device, pipe, directory or other non-file entry."""
-    return _is_windows_null(path) or (os.path.exists(path) and not os.path.isfile(path))
+    return is_windows_null(path) or (os.path.exists(path) and not os.path.isfile(path))
 
 
 def _checked_output_file(value: str | None) -> str | None:
@@ -528,27 +562,21 @@ def _checked_output_file(value: str | None) -> str | None:
 
     An empty value means the option was not given, as the commands read it.
     """
-    if not value or _is_windows_null(value):
+    if not value or is_windows_null(value):
         return value
     path = Path(value)
     _check_output_path(path)
-    _refuse_a_directory(value)
-    blocker = _blocking_ancestor(path)
-    if blocker is not None:
-        raise typer.BadParameter(
-            f"{blocker} is not a directory, so {value} cannot be written"
-        )
-    if path.is_symlink() and not path.exists():
-        # Writing follows the link and creates the file it names, which needs
-        # a directory to go in; a link that loops, or that names a directory,
-        # names no file at all.
-        target = Path(os.path.realpath(path))
-        if (
-            target.is_symlink()
-            or not target.parent.is_dir()
-            or _link_names_a_directory(path)
-        ):
+    try:
+        _refuse_a_directory(value)
+        blocker = _blocking_ancestor(path)
+        if blocker is not None:
+            raise typer.BadParameter(
+                f"{blocker} is not a directory, so {value} cannot be written"
+            )
+        if path.is_symlink() and not path.exists() and _link_target_unwritable(path):
             raise typer.BadParameter(f"{value} is a broken link that cannot be written")
+    except OSError as exc:
+        raise typer.BadParameter(f"{value} cannot be used: {exc}") from exc
     return value
 
 
@@ -654,16 +682,21 @@ def _refuse_input_output_alias(
     output_option: str,
     output: str | None,
     *,
-    config: str | None,
+    config: str | None = None,
     input_qasm: str | None = None,
+    included_qasm: str | None = None,
 ) -> None:
     """Refuse a file output that would replace a command input."""
     if not output:
         return
-    for option, source in (("--config", config), ("--input-qasm", input_qasm)):
+    for option, source in (
+        ("--config", config),
+        ("--input-qasm", input_qasm),
+        ("--input-qasm include", included_qasm),
+    ):
         if source and _one_file(source, output):
             raise typer.BadParameter(
-                f"{output} is the {option} input file; name another",
+                f"{output} would replace {option} file {source}; name another",
                 param_hint=output_option,
             )
 
@@ -685,15 +718,18 @@ def _checked_output_dir(value: str) -> str:
         raise typer.BadParameter("name a directory to write")
     path = Path(value)
     _check_output_path(path)
-    if _is_windows_null(value) or (
-        (path.exists() or path.is_symlink()) and not path.is_dir()
-    ):
-        raise typer.BadParameter(f"{value} is not a directory")
-    blocker = _blocking_ancestor(path)
-    if blocker is not None:
-        raise typer.BadParameter(
-            f"{blocker} is not a directory, so {value} cannot be created"
-        )
+    try:
+        if is_windows_null(value) or (
+            (path.exists() or path.is_symlink()) and not path.is_dir()
+        ):
+            raise typer.BadParameter(f"{value} is not a directory")
+        blocker = _blocking_ancestor(path)
+        if blocker is not None:
+            raise typer.BadParameter(
+                f"{blocker} is not a directory, so {value} cannot be created"
+            )
+    except OSError as exc:
+        raise typer.BadParameter(f"{value} cannot be used: {exc}") from exc
     return value
 
 
@@ -880,6 +916,7 @@ def map(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
@@ -897,7 +934,7 @@ def map(
 
     if out:
         text = _qasm3_or_exit(res.mapped_circuit)
-        _output_path(out).write_text(text, encoding="utf-8")
+        _write_output_text(out, text)
         _print_path(f"Wrote mapped circuit to {out}")
 
 
@@ -971,24 +1008,33 @@ def sweep(
             "file to read it from",
             param_hint="--plot",
         )
-    plot_modules = _load_plot_modules() if plot else None
-    sweep_topologies(
-        n_logical=n_logical,
-        depth=depth,
-        trials=trials,
-        seed=seed,
-        out_csv=out,
-        strategies=[s.strip() for s in strategies.split(",") if s.strip()],
-    )
-    _print_path(f"Wrote sweep summary to {out}")
+    with ExitStack() as resources:
+        if plot:
+            plt, pd = _load_plot_modules()
+            fig = plt.figure()
+            resources.callback(plt.close, fig)
+            plot_format = _plot_format(plot)
+            formats = fig.canvas.get_supported_filetypes()
+            if plot_format not in formats:
+                raise typer.BadParameter(
+                    f"unsupported plot format {plot_format!r}; choose one of "
+                    f"{', '.join(sorted(formats))}",
+                    param_hint="--plot",
+                )
 
-    if plot and plot_modules is not None:
-        _refuse_replacing("--out", out, plot)
-        plt, pd = plot_modules
+        sweep_topologies(
+            n_logical=n_logical,
+            depth=depth,
+            trials=trials,
+            seed=seed,
+            out_csv=out,
+            strategies=[s.strip() for s in strategies.split(",") if s.strip()],
+        )
+        _print_path(f"Wrote sweep summary to {out}")
 
-        df = pd.read_csv(out)
-        fig = plt.figure()
-        try:
+        if plot:
+            _refuse_replacing("--out", out, plot)
+            df = pd.read_csv(out)
             method_labels = benchmark_method_labels()
             for method, rows in df.groupby("method"):
                 plt.scatter(
@@ -1002,13 +1048,11 @@ def sweep(
                 plt.legend()
             fig.savefig(
                 _output_path(plot),
-                format=_plot_format(plot),
+                format=plot_format,
                 dpi=180,
                 bbox_inches="tight",
             )
-        finally:
-            plt.close(fig)
-        _print_path(f"Wrote plot to {plot}")
+            _print_path(f"Wrote plot to {plot}")
 
 
 @app.command()
@@ -1093,6 +1137,7 @@ def split(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        out_dir=out_dir,
     )
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
     arch = MultiQPUArchitecture(cfg)
@@ -1102,14 +1147,9 @@ def split(
         f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit)
         for qpu, circuit in prog.local_circuits.items()
     }
-    programs = tuple(files)
     files["remote_ops.json"] = _render_remote_ops_json(prog.remote_ops)
     files["layout.json"] = _layout_text(*_mapped_layouts(res.mapped_circuit))
-    outp = Path(out_dir)
-    _write_bundle_files(outp, files)
-    # A compile-dist bundle's summaries describe its own manifest, which this
-    # one has replaced.
-    _remove_stale_programs(outp, programs, stale=_COMPILE_SUMMARIES)
+    _write_bundle_files(out_dir, files)
 
     _print_path(
         f"Wrote {len(prog.local_circuits)} local circuits and {len(prog.remote_ops)} remote ops to {out_dir}"
@@ -1177,6 +1217,7 @@ def ebits(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        output_files=(("--out", out), ("--emit-qasm", emit_qasm)),
     )
 
     res = compile_distributed(qc, cfg, latency=latency, seed=seed, strategy=strategy)
@@ -1243,11 +1284,11 @@ def ebits(
             raise typer.Exit(code=1)
 
     if out:
-        _output_path(out).write_text(plan_text, encoding="utf-8")
+        _write_output_text(out, plan_text)
         _print_path(f"Wrote entanglement plan to {out}")
     if emit_qasm:
         _refuse_replacing("--out", out, emit_qasm)
-        _output_path(emit_qasm).write_text(text, encoding="utf-8")
+        _write_output_text(emit_qasm, text)
         _print_path(
             f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
             f"to {emit_qasm}"
@@ -1300,6 +1341,7 @@ def optimal(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = compile_distributed(qc, cfg, seed=seed, strategy=strategy)
@@ -1371,9 +1413,7 @@ def optimal(
         )
 
     if out:
-        _output_path(out).write_text(
-            json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8"
-        )
+        _write_output_text(out, json.dumps(payload, indent=2, allow_nan=False))
         _print_path(f"Wrote gap report to {out}")
 
 
@@ -1426,6 +1466,7 @@ def migrate(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = compile_distributed(qc, cfg, seed=seed, strategy=strategy)
@@ -1463,7 +1504,8 @@ def migrate(
         )
 
     if out:
-        _output_path(out).write_text(
+        _write_output_text(
+            out,
             json.dumps(
                 {
                     "strategy": strategy,
@@ -1484,7 +1526,6 @@ def migrate(
                 indent=2,
                 allow_nan=False,
             ),
-            encoding="utf-8",
         )
         _print_path(f"Wrote placement plan to {out}")
 
@@ -1542,6 +1583,7 @@ def compile_dist(
         depth=depth,
         seed=seed,
         cfg=cfg,
+        out_dir=out_dir,
     )
 
     res = compile_distributed(
@@ -1586,7 +1628,6 @@ def compile_dist(
         f"qpu_{qpu}_routed.qasm": _qasm3_or_exit(circuit)
         for qpu, circuit in res.local_routed.items()
     }
-    programs = tuple(files)
     # The manifest uses the physical positions in the routed programs. Local
     # routing can permute qubits within a QPU.
     files["remote_ops.json"] = _render_remote_ops_json(res.routed_remote_ops)
@@ -1610,7 +1651,6 @@ def compile_dist(
         allow_nan=False,
     )
     _write_bundle_files(out_dir, files)
-    _remove_stale_programs(out_dir, programs)
 
     swaps_total = sum(m.get("swap", 0) for m in res.local_metrics.values())
     console.print(

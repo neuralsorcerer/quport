@@ -85,14 +85,14 @@ def test_benchmark_writes_header_for_zero_trials(tmp_path: Path) -> None:
     assert out.read_text(encoding="utf-8").startswith("trial,seed,method,strategy")
 
 
-def test_benchmark_records_large_seeds_exactly(tmp_path: Path) -> None:
+@pytest.mark.parametrize("seed", [2**53, 2**64])
+def test_benchmark_records_large_seeds_exactly(tmp_path: Path, seed: int) -> None:
     import csv
 
     from quport.pipeline import benchmark_random_circuits
 
     cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
     out = tmp_path / "large-seeds.csv"
-    seed = 2**53
     rows = benchmark_random_circuits(
         cfg,
         n_logical=2,
@@ -106,6 +106,70 @@ def test_benchmark_records_large_seeds_exactly(tmp_path: Path) -> None:
     assert [row["seed"] for row in rows] == [seed, seed + 1]
     with out.open(encoding="utf-8", newline="") as csvfile:
         assert [int(row["seed"]) for row in csv.DictReader(csvfile)] == [seed, seed + 1]
+
+
+def test_benchmark_checks_capacity_before_generating_a_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import quport.pipeline as pipeline
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("generated a circuit that could never fit the architecture")
+
+    monkeypatch.setattr(pipeline, "random_benchmark_circuit", unexpected)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    with pytest.raises(ValueError, match="Logical qubits=3 exceed physical qubits=2"):
+        pipeline.benchmark_random_circuits(cfg, n_logical=3, depth=1, trials=1)
+
+
+def test_benchmark_keeps_a_previous_csv_if_writing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import csv
+
+    from quport.pipeline import benchmark_random_circuits
+
+    def fail(*args: object) -> None:
+        raise OSError("CSV write failed")
+
+    out = tmp_path / "previous.csv"
+    out.write_text("previous results\n", encoding="utf-8")
+    monkeypatch.setattr(csv.DictWriter, "writerows", fail)
+
+    with pytest.raises(OSError, match="CSV write failed"):
+        benchmark_random_circuits(
+            MultiQPUConfig(), n_logical=0, depth=0, trials=0, out_csv=str(out)
+        )
+
+    assert out.read_text(encoding="utf-8") == "previous results\n"
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("width", [0, 4])
+def test_qiskit_routing_is_reproducible_with_a_seed_wider_than_64_bits(
+    width: int,
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    seed = 2**65 + 1
+    qc = random_benchmark_circuit(width, 4, seed)
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+    )
+
+    first = transpile_baseline(qc, cfg, seed=seed)
+    assert first.mapped_circuit == transpile_baseline(qc, cfg, seed=seed).mapped_circuit
+    mapped = map_and_transpile(qc, cfg, seed=seed)
+    assert mapped.mapped_circuit == map_and_transpile(qc, cfg, seed=seed).mapped_circuit
+    compiled = compile_distributed(qc, cfg, seed=seed, strategy="balanced")
+    assert (
+        compiled.local_routed
+        == compile_distributed(qc, cfg, seed=seed, strategy="balanced").local_routed
+    )
 
 
 def test_sweep_writes_reproducible_topology_labels(tmp_path: Path) -> None:
@@ -1285,6 +1349,15 @@ def test_an_unusable_out_csv_is_refused_before_any_trial_runs(
         )
 
 
+def test_an_empty_benchmark_out_csv_does_not_skip_the_requested_write() -> None:
+    from quport.pipeline import benchmark_random_circuits
+
+    with pytest.raises(ValueError, match="out_csv must be a non-empty path"):
+        benchmark_random_circuits(
+            MultiQPUConfig(), n_logical=0, depth=0, trials=0, out_csv=""
+        )
+
+
 def test_basis_translation_keeps_a_namesake_nested_in_another_custom_gate() -> None:
     """Qiskit unrolls the wrapper and then translates what it holds by name,
     so a nested custom ``swap`` became a real SWAP and a nested parameterless
@@ -1427,6 +1500,34 @@ def test_global_routing_keeps_two_final_measurements_into_one_bit_in_order() -> 
         assert counts == {"0": 64}
 
 
+def test_global_routing_keeps_a_user_barrier_with_the_default_order_label() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(3, 1)
+    qc.x(2)
+    qc.barrier(1, label="quport_order")
+    qc.measure(2, 0)
+    qc.measure(0, 0)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        optimization_level=0,
+    )
+
+    mapped = transpile_baseline(qc, cfg, seed=3).mapped_circuit
+    order_labels = [
+        instruction.operation.label
+        for instruction in mapped.data
+        if isinstance(instruction.operation, Barrier)
+        and (instruction.operation.label or "").startswith("quport_order")
+    ]
+    assert order_labels == ["quport_order"]
+
+
 @pytest.mark.parametrize("wrap", ["control", "power", "inverse"])
 def test_basis_translation_keeps_a_namesake_inside_an_annotated_operation(
     wrap: str,
@@ -1502,7 +1603,8 @@ def test_out_csv_reports_windows_invalid_path_even_when_errno_is_enoent(
 
 
 @pytest.mark.parametrize(
-    "kind", ["dangling", "loop", "broken file", "directory spelling"]
+    "kind",
+    ["dangling", "loop", "broken file", "directory spelling", "missing traversal"],
 )
 def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) -> None:
     """mkdir could not create a directory where a broken link stood, and every
@@ -1521,10 +1623,13 @@ def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) 
     elif kind == "broken file":
         os.symlink(tmp_path / "missing" / "x.csv", tmp_path / "out.csv")
         path = tmp_path / "out.csv"
-    else:
+    elif kind == "directory spelling":
         os.symlink("missing/", tmp_path / "inner")
         os.symlink("inner", tmp_path / "out.csv")
         path = tmp_path / "out.csv"
+    else:
+        path = tmp_path / "out.csv"
+        os.symlink("missing/../target.csv", path)
 
     with pytest.raises(ValueError, match="cannot be created"):
         _validate_out_csv(str(path))

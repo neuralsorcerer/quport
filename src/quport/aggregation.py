@@ -54,6 +54,7 @@ which is where port hold times and link capacity turn into a makespan.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -62,7 +63,11 @@ from typing import Any, Literal
 from qiskit import QuantumCircuit
 
 from quport.architecture import MultiQPUArchitecture
-from quport.entanglement import diagonal_positions, is_directive
+from quport.entanglement import (
+    _definition_diagonal_positions,
+    diagonal_positions,
+    is_directive,
+)
 
 __all__ = [
     "AggregationPlan",
@@ -212,8 +217,8 @@ def _require_plan_for(
 ) -> None:
     """Check that the supplied blocks can place their operations on one QPU.
 
-    Gates with no blocks may remain unserved. A cat copy's quantum semantics
-    are checked separately by the protocol verifier.
+    Gates with no blocks may remain unserved. Cat-copy semantics are checked
+    separately.
     """
     if len(mapped.qubits) > arch.n_phys:
         raise ValueError("mapped circuit has more qubits than the architecture")
@@ -295,6 +300,46 @@ def _require_plan_for(
         raise ValueError(
             f"plan.epr_pairs must equal the {epr_pairs} pairs its blocks consume"
         )
+
+
+def _require_cat_copy_semantics(plan: AggregationPlan, mapped: QuantumCircuit) -> None:
+    """Check that every live cat copy keeps tracking its root's basis label."""
+    starts: dict[int, list[int]] = {}
+    ends: dict[int, list[int]] = {}
+    for block in plan.blocks:
+        if block.protocol == "cat":
+            starts.setdefault(block.start_index, []).append(block.root_phys)
+            ends.setdefault(block.end_index, []).append(block.root_phys)
+    if not starts:
+        return
+
+    qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
+    live: Counter[int] = Counter()
+    for index, instruction in enumerate(mapped.data):
+        live.update(starts.get(index, ()))
+        operation = instruction.operation
+        if live and not is_directive(operation):
+            roots = {
+                position: qindex[qubit]
+                for position, qubit in enumerate(instruction.qubits)
+                if qindex[qubit] in live
+            }
+            if roots:
+                diagonal = diagonal_positions(operation)
+                if roots.keys() - diagonal:
+                    # A supplied plan can use a diagonal custom gate that the
+                    # automatic aggregator conservatively skipped.
+                    diagonal |= _definition_diagonal_positions(operation)
+                if missing := roots.keys() - diagonal:
+                    root = roots[min(missing)]
+                    raise ValueError(
+                        f"plan keeps a cat copy of root {root} live at instruction "
+                        f"{index} ({operation.name}), which is not diagonal on it"
+                    )
+        for root in ends.get(index, ()):
+            live[root] -= 1
+            if live[root] == 0:
+                del live[root]
 
 
 class _OpenBlock:

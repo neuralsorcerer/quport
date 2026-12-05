@@ -25,12 +25,17 @@ custom workflows, use the Python API documented in [API reference](api-reference
   that the library rejects and a failed write each report a message and exit
   code 1. If a second output resolves to the first file after it exists, the
   command reports the collision and keeps the first output.
-- A file output cannot overwrite its input circuit or config, including through
-  a symbolic link or a hard link. `split` and `compile-dist` also protect inputs
+- A file output cannot overwrite its input circuit, config, or a file included
+  by an OpenQASM 2 input, including through a symbolic link or a hard link.
+  `split` and `compile-dist` also protect inputs
   from replacement or cleanup when the input names or aliases a bundle artifact.
   Both commands prepare all artifacts before replacing any file in the bundle.
   `compile-dist` audits both schedules before replacement. Existing links at
   artifact names are replaced as directory entries, leaving their targets intact.
+  Only one command can publish to a directory at a time. It restores the
+  previous artifacts if a replacement fails. If restoration also fails, the
+  error identifies the staging directory containing the saved originals.
+  Read the bundle after the command finishes publishing it.
 - Commands that operate on one circuit (`map`, `schedule`, `split`, `ebits`,
   `optimal`, `migrate`, and `compile-dist`) can either generate a random
   benchmark with `--n-logical` or

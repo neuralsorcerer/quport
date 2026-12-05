@@ -357,6 +357,25 @@ def test_schedule_and_audit_reject_a_plan_for_a_different_circuit() -> None:
     assert any("serves instruction 0" in problem for problem in problems)
 
 
+def test_schedule_rejects_a_plan_that_keeps_a_cat_copy_across_a_root_flip() -> None:
+    arch = _arch()
+    model = LatencyModel()
+    partner = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, partner)
+    mapped.z(0)
+    mapped.cx(0, partner)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert len(plan.blocks) == 1
+
+    altered = QuantumCircuit(arch.n_phys)
+    altered.cx(0, partner)
+    altered.x(0)
+    altered.cx(0, partner)
+    with pytest.raises(ValueError, match="cat copy of root 0 live at instruction 1"):
+        estimate_entanglement_schedule(altered, arch, model, plan=plan)
+
+
 # ---------------------------------------------------------------------------
 # Auditing a finished entanglement schedule
 # ---------------------------------------------------------------------------
@@ -526,6 +545,52 @@ def test_audit_reports_malformed_numeric_fields_before_arithmetic() -> None:
     problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
     assert any("remote_gates is True" in problem for problem in problems)
     assert any("port_busy_time[0] is 'invalid'" in problem for problem in problems)
+
+
+def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=4, link_capacity=2)
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    first, second = arch.block_of_qpu(1).compute
+    mapped.cx(0, first)
+    mapped.cx(1, second)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.peak_ports_in_use == (2, 2)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, peak_ports_in_use=(1, 1))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("simultaneously occupied ports" in problem for problem in problems)
+
+    forged = replace(summary, peak_ports_in_use=(3, 3))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("only 2 port acquisitions" in problem for problem in problems)
+
+
+def test_audit_checks_the_full_time_a_teleported_root_is_unavailable() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=4, link_capacity=4, async_classical=False)
+    model = LatencyModel(
+        swap=3.0, epr_gen=10.0, classical_rtt=5.0, remote_gate_overhead=4.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    partner = arch.block_of_qpu(1).compute[0]
+    for _ in range(3):
+        mapped.swap(0, partner)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 111.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, makespan=100.0, peak_ports_in_use=(2, 2))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("teleport returns" in problem for problem in problems)
 
 
 def test_audit_counts_the_gates_a_portless_plan_leaves_unserved():

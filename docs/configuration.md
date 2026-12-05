@@ -36,7 +36,8 @@ files beside benchmark outputs.
 
 `load_config` reads JSON or YAML, picking the parser from the suffix without
 regard to case, and drops a leading byte-order mark so a file saved by an editor
-that writes one still loads. `dump_config` creates the directory its path names.
+that writes one still loads. Both functions accept strings and path objects.
+`dump_config` creates the directory its path names.
 
 The CLI checks a `--config` file as it loads it: a path it cannot read, text
 neither parser accepts, an unknown field, and a document that parses but cannot
@@ -57,8 +58,8 @@ float, a `Fraction`, a `Decimal`) as plain numbers, and it serializes before
 opening the file, so a value the encoder rejects leaves an existing config
 untouched. JSON has no infinity or NaN, so a field holding one -- possible in a
 field the topology ignores, which is not checked -- is refused with a message
-naming it; YAML writes it. The write itself is not atomic: a failure partway through it, such
-as a full disk, can leave the file truncated.
+naming it; YAML writes it. A completed config replaces an ordinary file after
+the write succeeds. Symbolic links, hard links, and devices are opened directly.
 
 ### Derived quantities
 

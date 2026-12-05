@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
+import sys
 
 import pytest
 from qiskit import QuantumCircuit
@@ -560,3 +561,14 @@ def test_cut_search_does_not_prune_on_a_rounded_partial_sum() -> None:
     assert result.objective == cut_weight(
         dict(reversed(weights.items())), list(result.part)
     )
+
+
+def test_deep_cut_search_respects_its_node_budget() -> None:
+    n = 2 * (sys.getrecursionlimit() // 2 + 10)
+    weights = {(qubit, qubit + 1): 1.0 for qubit in range(n - 1)}
+    result = optimal_partition(n, 2, n // 2, weights=weights, max_nodes=2 * n)
+
+    assert result.nodes == 2 * n
+    assert not result.proved_optimal
+    assert result.part.count(0) == result.part.count(1) == n // 2
+    assert result.objective == cut_weight(weights, list(result.part)) == 1.0

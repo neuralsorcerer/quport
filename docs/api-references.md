@@ -438,11 +438,13 @@ The counterpart for `estimate_entanglement_schedule`, which returns aggregates a
 no trace — so instead of replaying events, this checks what the aggregates must
 satisfy whatever the timing:
 
-- a QPU with `P` ports cannot hold more than `P` cat copies at once, nor accrue
-  more than `P * makespan` of port-busy time; a link with `C` channels likewise;
+- a QPU with `P` ports can use at most `P` simultaneously. Its port-busy time
+  is bounded by the reported peak usage times the makespan. A link with `C`
+  channels can accrue at most `C * makespan` of link-busy time;
 - `entanglement_time` equals the sum of `link_busy_time`, by definition;
-- every gate on a qubit occupies that qubit's timeline, so the busiest qubit's own
-  work is a lower bound on the makespan;
+- every gate on a qubit occupies that qubit's timeline. Teleported operands
+  also occupy their original qubits for the full round trip. The busiest qubit's
+  own work is a lower bound on the makespan;
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
@@ -620,7 +622,10 @@ can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
 
 Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
-`program.local_circuits`.
+`program.local_circuits`. For programs read back from OpenQASM, reassembly
+uses the manifest's marker positions when the barriers have no labels. The
+initial and final layouts are separate artifacts because OpenQASM omits the
+routing permutation.
 
 ### Protocol emission and verification
 
@@ -646,16 +651,17 @@ the ground state. `n_ancillas` is a convenience property.
 `verify_telegate_equivalence` simulates the unitary form on a pseudo-random
 product input. It compares the joint output with the mapped circuit's data
 state and every ancilla in `|0>`. It raises for plans with unschedulable gates
-and circuits wider than `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
+and when active data qubits plus protocol ancillas exceed
+`quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
 A supplied plan must name instructions between each block's root and remote
 QPU, gather all operands of every served gate onto one QPU, and account for
-its blocks' EPR pairs. Otherwise `build_telegate_circuit` raises `ValueError`.
+its blocks' EPR pairs. `build_telegate_circuit` also requires every operation
+on a live cat copy's root to be diagonal on that root.
 A cross-QPU gate with no serving blocks counts toward `unschedulable_gates`.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
-tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`:
-correct programs land within about `1e-13` of a perfect fidelity from rounding
-alone, so a tighter tolerance than `1e-12` would fail them.
+tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
+The minimum of `1e-12` allows for floating-point rounding.
 
 ### Schedule dataclasses
 

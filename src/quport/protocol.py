@@ -81,6 +81,7 @@ from qiskit.circuit.library import Initialize
 from quport._validation import is_boolean
 from quport.aggregation import (
     AggregationPlan,
+    _require_cat_copy_semantics,
     _require_plan_for,
     aggregate_remote_operations,
 )
@@ -99,7 +100,7 @@ __all__ = [
     "verify_telegate_equivalence",
 ]
 
-#: Total qubit count above which state-vector verification is refused.
+#: Simulated qubit count above which state-vector verification is refused.
 #: 2**24 amplitudes is 256 MiB of complex128 per state vector, and a check
 #: holds a few at once.
 MAX_VERIFIABLE_QUBITS: int = 24
@@ -223,6 +224,25 @@ def build_telegate_circuit(
     (each ancilla provably ends in :math:`|+\\rangle`) and in the measured form
     by an explicit ``reset``.
     """
+    return _build_telegate_circuit(
+        mapped,
+        arch,
+        plan,
+        coherent=coherent,
+        ports_per_qpu=ports_per_qpu,
+        validate_cat_copies=True,
+    )
+
+
+def _build_telegate_circuit(
+    mapped: QuantumCircuit,
+    arch: MultiQPUArchitecture,
+    plan: AggregationPlan | None,
+    *,
+    coherent: bool,
+    ports_per_qpu: int | Sequence[int] | None,
+    validate_cat_copies: bool,
+) -> TelegateProgram:
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
     if not isinstance(arch, MultiQPUArchitecture):
@@ -236,6 +256,8 @@ def build_telegate_circuit(
         )
 
     resolved = _validate_plan(plan, mapped, arch, ports_per_qpu)
+    if plan is not None and validate_cat_copies:
+        _require_cat_copy_semantics(resolved, mapped)
 
     n_data = len(mapped.qubits)
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
@@ -252,22 +274,29 @@ def build_telegate_circuit(
             members.setdefault(gate_index, []).append(ordinal)
 
     # Two classical bits per cat block in the measured form; the coherent form
-    # needs none. Widths are counted before the register is created because a
-    # QuantumCircuit cannot grow a register mid-build without invalidating bits.
+    # needs none.
     cat_blocks = sum(1 for block in blocks if block.protocol == "cat")
     protocol_bits = 0 if coherent else 2 * cat_blocks
 
-    # One ancilla per live block plus a temporary helper when opening a cat
-    # block. The pool recycles both, and the register is trimmed afterwards.
-    max_ancillas = len(blocks) + 1
+    # Count the peak pool width from block starts and ends. Each opening holds
+    # its own copy, with one temporary helper during a cat entangler.
+    max_ancillas = live = 0
+    for index in sorted(starts.keys() | ends.keys()):
+        for ordinal in starts.get(index, ()):
+            live += 1
+            max_ancillas = max(max_ancillas, live + (blocks[ordinal].protocol == "cat"))
+        live -= len(ends.get(index, ()))
+
     # The mapped circuit's classical registers keep their names, so the
     # registers added here take names none of them uses.
     taken = {creg.name for creg in mapped.cregs}
     work = QuantumRegister(n_data, _fresh_register_name("q", taken))
     taken.add(work.name)
-    ancilla_register = QuantumRegister(max_ancillas, _fresh_register_name("cat", taken))
-    taken.add(ancilla_register.name)
-    circuit = QuantumCircuit(work, ancilla_register, global_phase=mapped.global_phase)
+    circuit = QuantumCircuit(work, global_phase=mapped.global_phase)
+    if max_ancillas:
+        ancilla_name = _fresh_register_name("cat", taken)
+        circuit.add_register(QuantumRegister(max_ancillas, ancilla_name))
+        taken.add(ancilla_name)
     if mapped.clbits:
         circuit.add_bits(mapped.clbits)
     for creg in mapped.cregs:
@@ -381,63 +410,15 @@ def build_telegate_circuit(
         for ordinal in ends.get(index, ()):
             close_block(ordinal)
 
-    used = pool.allocated
-    trimmed = _trim_unused_ancillas(
-        circuit, work, ancilla_register.name, mapped, protocol_register, used
-    )
-
     return TelegateProgram(
-        circuit=trimmed,
+        circuit=circuit,
         n_data=n_data,
-        ancillas=tuple(range(n_data, n_data + used)),
+        ancillas=tuple(range(n_data, n_data + pool.allocated)),
         blocks=len(blocks),
         epr_pairs=resolved.epr_pairs,
         unschedulable_gates=unserved,
         measured=not coherent,
     )
-
-
-def _trim_unused_ancillas(
-    circuit: QuantumCircuit,
-    work: QuantumRegister,
-    ancilla_name: str,
-    mapped: QuantumCircuit,
-    protocol_register: ClassicalRegister | None,
-    used: int,
-) -> QuantumCircuit:
-    """Rebuild ``circuit`` with only the ancillas the expansion actually used.
-
-    The ancilla register has to be sized before the walk, but recycling means
-    most of it usually goes untouched. Idle qubits would inflate every state
-    vector by a factor of two each, so they are dropped rather than kept.
-    """
-    n_data = len(work)
-    total = len(circuit.qubits)
-    if used == total - n_data:
-        return circuit
-
-    ancillas = QuantumRegister(used, ancilla_name)
-    registers = (work, ancillas) if used else (work,)
-    trimmed = QuantumCircuit(*registers, global_phase=circuit.global_phase)
-    if mapped.clbits:
-        trimmed.add_bits(mapped.clbits)
-    for creg in mapped.cregs:
-        trimmed.add_register(creg)
-    if protocol_register is not None:
-        trimmed.add_register(protocol_register)
-
-    keep = n_data + used
-    index_of = {qubit: position for position, qubit in enumerate(circuit.qubits)}
-    for instruction in circuit.data:
-        positions = [index_of[qubit] for qubit in instruction.qubits]
-        if any(position >= keep for position in positions):  # pragma: no cover
-            raise RuntimeError("emitted circuit touched a trimmed ancilla")
-        trimmed.append(
-            instruction.operation,
-            [trimmed.qubits[position] for position in positions],
-            list(instruction.clbits),
-        )
-    return trimmed
 
 
 def verify_telegate_equivalence(
@@ -473,8 +454,8 @@ def verify_telegate_equivalence(
     Raises
     ------
     ValueError
-        If the expanded circuit is too wide to simulate
-        (:data:`MAX_VERIFIABLE_QUBITS`), or if the plan leaves gates
+        If the active data qubits and ancillas exceed
+        :data:`MAX_VERIFIABLE_QUBITS`, or if the plan leaves gates
         unschedulable, which would make the comparison meaningless.
     """
     import numpy as np
@@ -484,8 +465,13 @@ def verify_telegate_equivalence(
         raise ValueError("mapped must be a QuantumCircuit")
     tolerance = _validated_atol(atol)
     _require_bound_parameters(mapped)
-    program = build_telegate_circuit(
-        mapped, arch, plan, coherent=True, ports_per_qpu=ports_per_qpu
+    program = _build_telegate_circuit(
+        mapped,
+        arch,
+        plan,
+        coherent=True,
+        ports_per_qpu=ports_per_qpu,
+        validate_cat_copies=False,
     )
     if program.unschedulable_gates:
         raise ValueError(
@@ -493,29 +479,31 @@ def verify_telegate_equivalence(
             "architecture enough comm ports first"
         )
 
-    total = len(program.circuit.qubits)
+    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
+    unitary_program = _unitary_part(program.circuit, label="the emitted protocol")
+    active = _acted_on_qubits(unitary_mapped, unitary_program)
+    data_qubits = [qubit for qubit in active if qubit < program.n_data]
+    n_data, total = len(data_qubits), len(active)
     if total > MAX_VERIFIABLE_QUBITS:
         raise ValueError(
-            f"circuit has {total} qubits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
+            f"circuit acts on {total} qubits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
             "state-vector verification limit"
         )
 
-    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
-    unitary_program = _unitary_part(program.circuit, label="the emitted protocol")
-
-    preparation = _random_product_state(program.n_data, seed)
+    preparation = _random_product_state(n_data, seed)
 
     protocol = _widen(preparation.copy(), total)
-    protocol.compose(unitary_program, qubits=range(total), inplace=True)
+    protocol.compose(_on_qubits(unitary_program, active), inplace=True)
 
     reference = preparation.copy()
-    reference.compose(unitary_mapped, qubits=range(program.n_data), inplace=True)
+    reference.compose(_on_qubits(unitary_mapped, data_qubits), inplace=True)
 
     # Qubits are little-endian, and the ancillas follow the data. The first
     # data-sized slice is the part of the state with every ancilla in |0>.
     actual = Statevector(protocol).data
     expected = Statevector(reference).data
-    fidelity = float(abs(np.vdot(expected, actual[: expected.size])) ** 2)
+    overlap = float(abs(np.vdot(expected, actual[: expected.size])))
+    fidelity = _normalized_fidelity(overlap, actual, expected)
     return bool(fidelity >= 1.0 - tolerance)
 
 
@@ -556,10 +544,10 @@ def verify_distributed_program(
     measured at most once and every classical bit written at most once, so a
     mapped circuit outside that is refused rather than compared on it.
 
-    A measured qubit is left in a fixed generic state, the same whichever bit
-    it was measured into. Routing swaps can move that state without changing
-    the comparison. Operations that change the state affect the comparison,
-    which can catch artifacts that use a qubit after measuring it.
+    A measured qubit is left in a generic state chosen by the verification
+    seed. All measured qubits receive the same state for that seed, so routing
+    swaps can move them without changing the comparison. Operations that
+    change the state can expose artifacts that use a qubit after measuring it.
 
     Parameters
     ----------
@@ -611,9 +599,9 @@ def verify_distributed_program(
             "state-vector verification limit"
         )
 
-    preparation = _widen(_random_product_state(width, seed), total)
-    for slot in range(width, total):
-        _prepare_left_behind_state(preparation, slot)
+    preparation = _random_product_state(
+        width, seed, n_outcome_ancillas=len(outcome_slots)
+    )
 
     actual = preparation.copy()
     actual.compose(
@@ -686,10 +674,8 @@ def _require_bound_parameters(circuit: QuantumCircuit) -> None:
         )
 
 
-#: The smallest tolerance on ``1 - fidelity`` a verifier accepts. Correct
-#: programs at the verifiable widths land within about ``1e-13`` of a perfect
-#: fidelity from floating-point rounding alone, so anything tighter would fail
-#: them on rounding rather than on what they compute.
+#: The smallest accepted tolerance on ``1 - fidelity`` leaves room for
+#: floating-point rounding.
 MIN_VERIFICATION_ATOL = 1e-12
 
 
@@ -698,8 +684,8 @@ def _validated_atol(atol: object) -> float:
 
     A boolean is not a tolerance, and one of 1 or more -- or an infinite one --
     passes every circuit, while NaN fails every one; each would turn the
-    verification into a constant. So would one below the simulation's rounding
-    error, from the other side: ``0`` fails even an empty circuit.
+    verification into a constant. A tolerance below the rounding floor can
+    reject equivalent states.
     """
     if is_boolean(atol):
         raise ValueError("atol must be numeric, not boolean")
@@ -856,7 +842,9 @@ def _on_qubits(circuit: QuantumCircuit, qubits: Sequence[int]) -> QuantumCircuit
     classical bits are kept as they are, so two circuits restricted alike
     still share them.
     """
-    out = QuantumCircuit(QuantumRegister(len(qubits), "q"))
+    out = QuantumCircuit(
+        QuantumRegister(len(qubits), "q"), global_phase=circuit.global_phase
+    )
     out.add_bits(circuit.clbits)
     renamed = {
         circuit.qubits[old]: out.qubits[new]
@@ -874,20 +862,29 @@ def _on_qubits(circuit: QuantumCircuit, qubits: Sequence[int]) -> QuantumCircuit
     return out
 
 
-def _random_product_state(n_qubits: int, seed: int) -> QuantumCircuit:
-    """Deterministic single-qubit rotations giving every qubit a generic state.
+def _random_product_state(
+    n_qubits: int, seed: int, *, n_outcome_ancillas: int = 0
+) -> QuantumCircuit:
+    """Prepare generic data inputs and a common state for outcome ancillas.
 
-    The angles are drawn independently for each qubit, with nonzero amplitudes
-    on both basis vectors. Two different circuits can still agree on the
-    sampled input and differ on others.
+    The angles are drawn independently for each data qubit, with nonzero
+    amplitudes on both basis vectors. When there are outcomes, all their
+    ancillas start in one additional sampled state. Two different circuits can
+    still agree on the sampled input and differ on others.
     """
     if is_boolean(seed) or not isinstance(seed, Integral):
         raise ValueError("seed must be an integer")
     rng = random.Random(int(seed))
-    circuit = QuantumCircuit(QuantumRegister(n_qubits, "q"))
-    for qubit in range(n_qubits):
-        circuit.ry(rng.uniform(math.pi / 6, 5 * math.pi / 6), qubit)
-        circuit.rz(rng.uniform(0, math.tau), qubit)
+    angles = [
+        (rng.uniform(math.pi / 6, 5 * math.pi / 6), rng.uniform(0, math.tau))
+        for _ in range(n_qubits + int(n_outcome_ancillas > 0))
+    ]
+    if n_outcome_ancillas:
+        angles.extend([angles[-1]] * (n_outcome_ancillas - 1))
+    circuit = QuantumCircuit(QuantumRegister(n_qubits + n_outcome_ancillas, "q"))
+    for qubit, (theta, phi) in enumerate(angles):
+        circuit.ry(theta, qubit)
+        circuit.rz(phi, qubit)
     return circuit
 
 
@@ -922,7 +919,7 @@ def _measurements_into_ancillas(
     value, so moving the qubit into an ancilla that is dephased afterwards
     keeps exactly what the measurement observes and nothing it does not. The
     qubit receives the ancilla's starting state, which
-    :func:`_prepare_left_behind_state` makes the same for every bit, so moving
+    :func:`_random_product_state` makes the same for every bit, so moving
     it afterwards -- the swaps undoing routing in a merged circuit, or a
     measurement Qiskit re-targeted past a ``swap`` -- cannot make two
     equivalent programs differ. The generic state lets the comparison catch
@@ -951,19 +948,6 @@ def _measurements_into_ancillas(
     return out
 
 
-#: Angles of the state every outcome ancilla starts in, and so the state a
-#: measured qubit is left in. Its two nonzero amplitudes let a later gate
-#: controlled by that qubit affect the comparison.
-_LEFT_BEHIND_ANGLES = (1.1, 0.7)
-
-
-def _prepare_left_behind_state(circuit: QuantumCircuit, qubit: int) -> None:
-    """Rotate ``qubit`` of ``circuit`` from ``|0>`` into the left-behind state."""
-    theta, phi = _LEFT_BEHIND_ANGLES
-    circuit.ry(theta, qubit)
-    circuit.rz(phi, qubit)
-
-
 def _dephased_fidelity(actual: Any, expected: Any, *, n_data: int) -> float:
     """Fidelity of two states once the qubits above ``n_data`` are measured.
 
@@ -980,7 +964,19 @@ def _dephased_fidelity(actual: Any, expected: Any, *, n_data: int) -> float:
     by_outcome_actual = actual.reshape(rows, 2**n_data)
     by_outcome_expected = expected.reshape(rows, 2**n_data)
     overlaps = np.einsum("ij,ij->i", by_outcome_expected.conj(), by_outcome_actual)
-    return float(np.sum(np.abs(overlaps)) ** 2)
+    return _normalized_fidelity(float(np.sum(np.abs(overlaps))), actual, expected)
+
+
+def _normalized_fidelity(overlap: float, actual: Any, expected: Any) -> float:
+    """Square an overlap after removing simulator drift from the state norms."""
+    import numpy as np
+
+    norm_product = float(
+        np.vdot(actual, actual).real * np.vdot(expected, expected).real
+    )
+    if not math.isfinite(norm_product) or norm_product <= 0:
+        return 0.0
+    return overlap**2 / norm_product
 
 
 def _widen(circuit: QuantumCircuit, total: int) -> QuantumCircuit:

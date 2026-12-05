@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import csv
 import os
+import random
+import stat
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO, TypeAlias, TypeVar, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 from qiskit import QuantumCircuit, transpile
 from qiskit.circuit import (
@@ -22,6 +24,7 @@ from qiskit.circuit import (
     ContinueLoopOp,
     ControlFlowOp,
     Gate,
+    Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
@@ -30,6 +33,7 @@ from qiskit.transpiler import CouplingMap
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
+from quport._artifacts import is_windows_null, open_text_output
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
@@ -79,17 +83,32 @@ def _names_a_directory(name: str) -> bool:
     return os.path.basename(name) in ("", ".", "..")
 
 
-def _link_names_a_directory(link: Path) -> bool:
-    """Whether the link chain names a directory or has too many links to follow."""
-    # Follow the spelling of each link: realpath removes trailing separators.
-    # A loop or a name that exceeds the system's symlink limit cannot be used.
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    """Read entry metadata, allowing only ordinary missing-file errors."""
+    try:
+        return path.lstat()
+    except FileNotFoundError as exc:
+        if getattr(exc, "winerror", None) not in (None, 2, 3):
+            raise
+        return None
+
+
+def _link_target_unwritable(link: Path) -> bool:
+    """Whether a file output cannot be created through a dangling symlink."""
+    # Follow each link as spelled. The filesystem still needs to traverse a
+    # missing directory followed by '..', even though realpath drops it.
     for _ in range(40):
         name = os.readlink(link)
         if _names_a_directory(name):
             return True
         link = link.parent / name
-        if not link.is_symlink():
+        if not link.parent.is_dir():
+            return True
+        target = _lstat_if_present(link)
+        if target is None:
             return False
+        if not stat.S_ISLNK(target.st_mode):
+            return stat.S_ISDIR(target.st_mode)
     return True
 
 
@@ -112,6 +131,8 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
     # either names a directory however the rest of the path turns out.
     if _names_a_directory(path):
         raise ValueError(f"{label} {path!r} names a directory, not a file")
+    if is_windows_null(path):
+        return path
     target = Path(path)
     try:
         if target.is_dir():
@@ -128,43 +149,22 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
                         "is not a directory"
                     )
                 break
-        if target.is_symlink() and not target.exists():
+        if (
+            target.is_symlink()
+            and not target.exists()
+            and _link_target_unwritable(target)
+        ):
             # Writing follows the link, so its own target must be creatable.
-            resolved = Path(os.path.realpath(path))
-            if (
-                resolved.is_symlink()
-                or not resolved.parent.is_dir()
-                or _link_names_a_directory(target)
-            ):
-                raise ValueError(
-                    f"{label} {path!r} cannot be created: it is a broken "
-                    "symbolic link"
-                )
+            raise ValueError(
+                f"{label} {path!r} cannot be created: it is a broken " "symbolic link"
+            )
         # Path predicates may hide filesystem errors, including an overlong
         # filename. A new output can be missing, so probe the entry and allow
         # only ordinary file-not-found or path-not-found errors.
-        try:
-            target.lstat()
-        except FileNotFoundError as exc:
-            if getattr(exc, "winerror", None) not in (None, 2, 3):
-                raise
+        _lstat_if_present(target)
     except OSError as exc:  # a name too long for the filesystem, for one
         raise ValueError(f"{label} {path!r} cannot be used: {exc}") from None
     return path
-
-
-def _open_csv_for_write(out_csv: str) -> TextIO:
-    """Open ``out_csv`` for writing, creating the directory it names.
-
-    A sweep can run for minutes before it reaches this line. Leaving the
-    directory to the caller meant the whole run was lost to a FileNotFoundError
-    once it finished, so the parent is created here as the bundle writers and
-    the ``--out-dir`` commands already do.
-    """
-    parent = Path(out_csv).parent
-    if parent != Path(""):
-        parent.mkdir(parents=True, exist_ok=True)
-    return open(out_csv, "w", newline="", encoding="utf-8")
 
 
 def benchmark_method_labels() -> dict[float, str]:
@@ -256,6 +256,20 @@ class MapResult:
     cost: CostBreakdown
 
 
+def _transpiler_seed(seed: int | None) -> int | None:
+    """Provide a reproducible seed that also fits Qiskit's unsigned 64-bit RNG."""
+    if seed is None or seed < 2**64:
+        return seed
+    return random.Random(seed).getrandbits(64)
+
+
+def _require_circuit_capacity(logical_qubits: int, arch: MultiQPUArchitecture) -> None:
+    if logical_qubits > arch.n_phys:
+        raise ValueError(
+            f"Logical qubits={logical_qubits} exceed physical qubits={arch.n_phys} in config."
+        )
+
+
 def _translate_to_basis(
     qc: QuantumCircuit, basis_gates: Sequence[str], seed: int | None
 ) -> QuantumCircuit:
@@ -267,7 +281,7 @@ def _translate_to_basis(
         _expand_standard_namesakes(qc),
         basis_gates=list(basis_gates),
         optimization_level=0,
-        seed_transpiler=seed,
+        seed_transpiler=_transpiler_seed(seed),
     )
 
 
@@ -328,11 +342,12 @@ def _holds_namesake(operation: Any) -> bool:
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
         return _holds_namesake(operation.base_op)
-    # Qiskit's transpiler also reserves directive and control-flow names.
-    # Its standard gate mapping does not include those names.
+    # Qiskit's transpiler also reserves instruction and control-flow names
+    # outside its standard gate mapping.
     if (
         operation.name in CONTROL_FLOW_OP_NAMES
         or (operation.name == "barrier" and not isinstance(operation, Barrier))
+        or (operation.name == "store" and not isinstance(operation, Store))
         or (operation.name == "snapshot" and isinstance(operation, Gate))
     ):
         return True
@@ -469,17 +484,18 @@ def _route_globally(
     operations as unschedulable rather than routing them.
     """
     # Qiskit's routing stage can swap two final measurements into one bit.
-    held = _hold_measurement_order(qc)
+    held, order_label = _hold_measurement_order(qc)
     try:
         routed = _route_keeping_order(
             held,
+            order_label=order_label,
             coupling_map=coupling,
             initial_layout=list(initial_layout),
             basis_gates=list(cfg.basis_gates),
             optimization_level=cfg.optimization_level,
             layout_method=cfg.layout_method,
             routing_method=cfg.routing_method,
-            seed_transpiler=seed,
+            seed_transpiler=_transpiler_seed(seed),
         )
     except BaseException as exc:
         # Qiskit reports disconnected operands as a TranspilerError, except
@@ -497,7 +513,7 @@ def _route_globally(
             "inter_topology); compile_distributed schedules such operations "
             "as unschedulable instead"
         ) from exc
-    return _release_order_barriers(routed)
+    return _release_order_barriers(routed, order_label)
 
 
 def _is_rust_panic(exc: BaseException) -> bool:
@@ -612,10 +628,7 @@ def map_and_transpile(
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
+    _require_circuit_capacity(qc.num_qubits, arch)
 
     coupling = arch.build_coupling_map()
 
@@ -781,10 +794,7 @@ def transpile_baseline(
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
+    _require_circuit_capacity(qc.num_qubits, arch)
 
     coupling = arch.build_coupling_map()
     qc_basis = _translate_to_basis(qc, cfg.basis_gates, seed)
@@ -868,7 +878,7 @@ def benchmark_random_circuits(
     """
     latency = latency or LatencyModel()
     rows: list[BenchmarkRow] = []
-    if out_csv:
+    if out_csv is not None:
         out_csv = _validate_out_csv(out_csv)
 
     n_logical_value = validate_nonnegative_integral(n_logical, label="n_logical")
@@ -879,6 +889,8 @@ def benchmark_random_circuits(
     selected_strategies = _validate_strategy_sequence(
         strategies, label="benchmark strategies"
     )
+    if trials_value:
+        _require_circuit_capacity(n_logical_value, MultiQPUArchitecture(cfg))
 
     fieldnames = [
         "trial",
@@ -933,8 +945,8 @@ def benchmark_random_circuits(
                 }
             )
 
-    if out_csv:
-        with _open_csv_for_write(out_csv) as f:
+    if out_csv is not None:
+        with open_text_output(Path(out_csv), newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
@@ -1083,7 +1095,7 @@ def sweep_topologies(
         "cost_median",
         "transpile_time_mean",
     ]
-    with _open_csv_for_write(out_csv) as f:
+    with open_text_output(Path(out_csv), newline="") as f:
         writer = csv.DictWriter(f, fieldnames=sweep_fieldnames)
         writer.writeheader()
         writer.writerows(summary)

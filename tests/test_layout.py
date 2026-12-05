@@ -62,6 +62,17 @@ def test_topk_comm_selection_ranks_by_external_weight() -> None:
     assert comm == {1, 2}
 
 
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+def test_comm_selection_preserves_small_external_weights(chooser: Chooser) -> None:
+    assignments = [0, 0, 1, 1, 1]
+    weights = {(0, 2): 1e16, (1, 2): 1e16, (1, 3): 1.0, (1, 4): 1.0}
+
+    assert chooser(5, assignments, weights, 2, 1) == {1, 2}
+    assert chooser(5, assignments, dict(reversed(weights.items())), 2, 1) == {1, 2}
+
+
 def test_diverse_comm_selection_prefers_remote_qpu_coverage() -> None:
     comm = choose_comm_logicals_diverse(
         5,

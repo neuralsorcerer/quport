@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
@@ -117,6 +118,14 @@ def _iter_validated_layout_weights(
         yield i, j, weight
 
 
+def _sum_external_weights(weights: Iterable[float]) -> float:
+    """Round a qubit's traffic once, regardless of edge insertion order."""
+    try:
+        return math.fsum(weights)
+    except OverflowError:
+        raise ValueError("external traffic weight must be finite") from None
+
+
 @dataclass(frozen=True)
 class LayoutHints:
     qpu_of_logical: list[int]
@@ -146,11 +155,12 @@ def choose_comm_logicals(
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    external = [0.0] * n_logical_value
+    external_terms: list[list[float]] = [[] for _ in range(n_logical_value)]
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         if qpu_of_logical[i] != qpu_of_logical[j]:
-            external[i] += weight
-            external[j] += weight
+            external_terms[i].append(weight)
+            external_terms[j].append(weight)
+    external = [_sum_external_weights(terms) for terms in external_terms]
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
@@ -208,19 +218,23 @@ def choose_comm_logicals_diverse(
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    # ext_by_qpu[i][remote_qpu] = weight
-    ext_by_qpu: list[dict[int, float]] = [
-        defaultdict(float) for _ in range(n_logical_value)
+    external_by_qpu: list[dict[int, list[float]]] = [
+        defaultdict(list) for _ in range(n_logical_value)
     ]
-    total_ext = [0.0] * n_logical_value
-
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         qi, qj = qpu_of_logical[i], qpu_of_logical[j]
         if qi != qj:
-            ext_by_qpu[i][qj] += weight
-            ext_by_qpu[j][qi] += weight
-            total_ext[i] += weight
-            total_ext[j] += weight
+            external_by_qpu[i][qj].append(weight)
+            external_by_qpu[j][qi].append(weight)
+
+    total_ext = [
+        _sum_external_weights(chain.from_iterable(remote.values()))
+        for remote in external_by_qpu
+    ]
+    ext_by_qpu = [
+        {qpu: _sum_external_weights(terms) for qpu, terms in remote.items()}
+        for remote in external_by_qpu
+    ]
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):

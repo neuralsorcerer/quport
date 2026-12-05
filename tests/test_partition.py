@@ -969,6 +969,19 @@ def test_single_path_partitioner_checks_routes_against_distances(
         )
 
 
+def test_single_path_partitioner_rejects_false_disconnections() -> None:
+    missing = UNREACHABLE_DISTANCE
+    paths = QpuShortestPaths(
+        dist=[[0, 1, missing], [1, 0, 1], [missing, 1, 0]],
+        next_hop=[[0, 1, -1], [0, 1, 2], [-1, 1, 2]],
+    )
+
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
+        tpccap_partition(
+            3, {(0, 2): 1.0}, 3, 1, 1, paths, congestion_routing="single_path"
+        )
+
+
 def test_tpccap_sa_partition_rejects_negative_distances() -> None:
     sp = QpuShortestPaths(
         dist=[[0, -1], [-1, 0]],
@@ -1337,6 +1350,21 @@ def test_balanced_greedy_accepts_capacity_beyond_float_range() -> None:
 
     assert result.loads == [2, 0]
     assert result.cut == 0.0
+
+
+def test_reported_cut_preserves_small_mirrored_edge_weights() -> None:
+    from quport.interaction import cut_weight
+
+    weights = {(0, 1): 1e16, (1, 0): 1.0, (0, 2): 1.0}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    results = (
+        balanced_greedy_partition(3, weights, 3, 1, seed=0),
+        tpccap_partition(3, weights, 3, 1, 1, paths, seed=0)[0],
+        tpccap_sa_partition(3, weights, 3, 1, 1, paths, seed=0, steps=1)[0],
+    )
+
+    for result in results:
+        assert result.cut == cut_weight(weights, result.part) == 1e16 + 2.0
 
 
 def test_greedy_tie_break_prefers_the_emptier_qpu() -> None:

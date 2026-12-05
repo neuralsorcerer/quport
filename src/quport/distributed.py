@@ -11,7 +11,8 @@ import json
 import math
 import os
 import re
-import tempfile
+import shutil
+import stat
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
@@ -25,6 +26,7 @@ from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import Barrier, ControlFlowOp, Measure, Store
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
+from quport._artifacts import open_text_output
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive
 
@@ -391,9 +393,8 @@ def write_remote_ops_json(remote_ops: Iterable[RemoteOp], path: _PathLike) -> No
     """
     text = _render_remote_ops_json(remote_ops)
     out_path = _coerce_output_path(path, label="path")
-    if out_path.parent != Path(""):
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(text, encoding="utf-8")
+    with open_text_output(out_path) as output:
+        output.write(text)
 
 
 def _encodable(text: str, *, label: str) -> str:
@@ -498,32 +499,60 @@ def write_distributed_program(
     _write_bundle_files(out_dir, files)
     written = {key: out_dir / f"{key}.qasm" for key in rendered}
     written["remote_ops"] = out_dir / "remote_ops.json"
-    # The layout and schedule summaries a CLI run left describe its manifest,
-    # which this one has replaced.
-    _remove_stale_programs(
-        out_dir, written.values(), stale=("layout.json", *_COMPILE_SUMMARIES)
-    )
     return written
 
 
 def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
-    """Stage every artifact before replacing the bundle's directory entries."""
+    """Publish a bundle, restoring its previous entries if publication fails."""
     directory = Path(out_dir)
-    for name in files:
-        target = directory / name
-        if not target.is_symlink() and target.exists() and not target.is_file():
-            raise ValueError(f"bundle artifact path is not a regular file: {target}")
-
     directory.mkdir(parents=True, exist_ok=True)
-    # Replacing a directory entry leaves any symlink or hard link target
-    # untouched. Staging first also protects the existing bundle from a
-    # write failure before all of the new artifacts are ready.
-    with tempfile.TemporaryDirectory(prefix=".quport-", dir=directory) as staging:
-        staged = Path(staging)
+    # One directory entry coordinates all publishers, including other CLI
+    # processes. Keep it if restoration fails so the originals stay available.
+    staging = directory / ".quport-write"
+    try:
+        staging.mkdir()
+    except FileExistsError as exc:
+        raise OSError(
+            f"bundle write already in progress or pending recovery: {staging}"
+        ) from exc
+
+    ready = staging / "new"
+    previous = staging / "previous"
+    saved: list[Path] = []
+    published: list[Path] = []
+    remove_staging = True
+    try:
+        existing = _existing_bundle_files(directory, files)
+        ready.mkdir()
+        previous.mkdir()
         for name, content in files.items():
-            (staged / name).write_text(content, encoding="utf-8")
+            (ready / name).write_text(content, encoding="utf-8")
+        # Move directory entries, including symlinks and hard links, without
+        # changing their referents. Moving stale entries here also makes their
+        # removal part of the same rollback as the replacements.
+        for path in existing:
+            path.replace(previous / path.name)
+            saved.append(path)
         for name in files:
-            (staged / name).replace(directory / name)
+            target = directory / name
+            (ready / name).replace(target)
+            published.append(target)
+    except BaseException:
+        remove_staging = False
+        try:
+            for target in reversed(published):
+                target.unlink()
+            for path in reversed(saved):
+                (previous / path.name).replace(path)
+        except OSError as exc:
+            raise OSError(
+                f"could not restore the previous bundle from {previous}"
+            ) from exc
+        remove_staging = True
+        raise
+    finally:
+        if remove_staging:
+            shutil.rmtree(staging)
 
 
 #: The summaries ``quport compile-dist`` writes beside its programs and manifest.
@@ -540,36 +569,23 @@ def is_bundle_file(name: str) -> bool:
     return bool(_PROGRAM_NAME.fullmatch(name)) or name in BUNDLE_FILES
 
 
-def _remove_stale_programs(
-    out_dir: _PathLike,
-    written: Iterable[_PathLike],
-    *,
-    stale: Iterable[str] = (),
-) -> list[Path]:
-    """Remove the files an earlier bundle left in ``out_dir``.
-
-    A consumer finds a bundle's programs by their names, ``qpu_<id>.qasm`` or,
-    routed, ``qpu_<id>_routed.qasm``, so one left behind -- for a QPU the new
-    bundle does not write, after a run on fewer QPUs or one that skipped empty
-    programs, or by the other kind of bundle, whose manifest the new one has
-    replaced -- would be read as part of it. Files named either way and not
-    among ``written`` are removed, as are those named in ``stale`` -- other
-    bundle files the new bundle does not write; nothing else is touched.
-    Returns the paths removed.
-    """
-    directory = Path(out_dir)
-    kept = {os.path.normcase(Path(path).name) for path in written}
-    names = set(stale)
-    removed: list[Path] = []
+def _existing_bundle_files(directory: Path, files: Mapping[str, str]) -> list[Path]:
+    """List current and stale artifacts while leaving unrelated entries alone."""
+    paths = {os.path.normcase(name): directory / name for name in files}
     for candidate in sorted(directory.iterdir()):
-        if (
-            (_PROGRAM_NAME.fullmatch(candidate.name) or candidate.name in names)
-            and os.path.normcase(candidate.name) not in kept
-            and (candidate.is_symlink() or candidate.is_file())
-        ):
-            candidate.unlink()
-            removed.append(candidate)
-    return removed
+        if is_bundle_file(candidate.name):
+            paths.setdefault(os.path.normcase(candidate.name), candidate)
+
+    existing: list[Path] = []
+    for path in paths.values():
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise ValueError(f"bundle artifact path is not a regular file: {path}")
+        existing.append(path)
+    return existing
 
 
 #: Prefix of the label QuPort puts on the barriers that mark remote operations.
@@ -795,7 +811,8 @@ def reassemble_distributed_program(
         trip exactly. Its other operations are taken from the programs.
     local_routed:
         Per-QPU programs, routed or not. Both are accepted; an unrouted program
-        simply has an identity layout.
+        simply has an identity layout. If OpenQASM omitted a barrier's label,
+        its manifest position identifies it.
     remote_ops:
         The manifest matching ``local_routed``. Pass
         :attr:`~quport.compiler.DistributedCompileResult.routed_remote_ops` for
@@ -839,6 +856,7 @@ def reassemble_distributed_program(
     # otherwise fail deep inside the merge.
     named: set[int] = set()
     source_qpus_by_ordinal: list[list[int]] = []
+    declared_markers: dict[tuple[int, int], int] = {}
     for entry, op in enumerate(remote_ops):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{entry}] must be a RemoteOp")
@@ -869,6 +887,17 @@ def reassemble_distributed_program(
         named.add(index)
         source_qpus_by_ordinal.append(source_qpus)
         _check_manifest_describes(entry, op, mapped, index)
+        manifest_positions = _manifest_marker_positions(
+            entry, op, list(dict.fromkeys(source_qpus))
+        )
+        for qpu, position in manifest_positions.items():
+            marker_key = (qpu, position)
+            if marker_key in declared_markers:
+                raise ValueError(
+                    f"remote operations {declared_markers[marker_key]} and {entry} "
+                    f"both name barrier {position} on QPU {qpu}"
+                )
+            declared_markers[marker_key] = entry
     if missing := remote_at.keys() - named:
         raise ValueError(f"remote_ops is missing mapped instructions {sorted(missing)}")
     for qpu in local_routed:
@@ -986,11 +1015,23 @@ def reassemble_distributed_program(
         reject_classical_storage(circuit, what="reassemble_distributed_program")
         instructions = list(circuit.data)
         positions = {qubit: index for index, qubit in enumerate(circuit.qubits)}
+        block = arch.block_of_qpu(qpu)
+        owned = set(block.compute + block.comm)
         per_qubit: dict[int, deque[int]] = {}
         per_clbit: dict[int, deque[int]] = {}
         barriers_before = 0
         for index, instruction in enumerate(instructions):
-            ordinal = _remote_barrier_ordinal(instruction.operation)
+            operation = instruction.operation
+            ordinal = _remote_barrier_ordinal(operation)
+            if ordinal is None and _is_barrier(operation) and operation.label is None:
+                ordinal = declared_markers.get((qpu, barriers_before))
+            qubits = [positions[qubit] for qubit in instruction.qubits]
+            if ordinal is not None or not is_directive(operation):
+                if foreign := set(qubits) - owned:
+                    raise ValueError(
+                        f"program for QPU {qpu} acts on physical qubits "
+                        f"{sorted(foreign)} outside its block"
+                    )
             if ordinal is not None:
                 if (
                     ordinal >= len(source_qpus_by_ordinal)
@@ -1005,13 +1046,11 @@ def reassemble_distributed_program(
                         f"remote operation {ordinal} is marked twice on QPU {qpu}"
                     )
                 marker_at[(ordinal, qpu)] = index
-                marker_qubits[(ordinal, qpu)] = [
-                    positions[qubit] for qubit in instruction.qubits
-                ]
+                marker_qubits[(ordinal, qpu)] = qubits
                 marker_position[(ordinal, qpu)] = barriers_before
-            barriers_before += _barrier_statements(instruction.operation)
-            for qubit in instruction.qubits:
-                per_qubit.setdefault(positions[qubit], deque()).append(index)
+            barriers_before += _barrier_statements(operation)
+            for qubit in qubits:
+                per_qubit.setdefault(qubit, deque()).append(index)
             for clbit in instruction.clbits:
                 per_clbit.setdefault(clbit_index(clbit), deque()).append(index)
         data[qpu] = instructions
@@ -1020,8 +1059,16 @@ def reassemble_distributed_program(
         clbit_queues[qpu] = per_clbit
         retired[qpu] = [False] * len(instructions)
 
-    for ordinal, op in enumerate(remote_ops):
-        _check_manifest_markers(ordinal, op, mapped, arch, marker_position)
+    for (qpu, position), ordinal in declared_markers.items():
+        actual = marker_position.get((ordinal, qpu))
+        if actual != position:
+            where = "has none" if actual is None else f"has it at barrier {actual}"
+            raise ValueError(
+                f"remote operation {ordinal} puts its marker at barrier "
+                f"{position} on QPU {qpu}, but that program {where}; the "
+                "manifest does not match these programs"
+            )
+    marker_instructions = {(qpu, index) for (_, qpu), index in marker_at.items()}
 
     # Each program carries its share of the phase, and routing adds its own.
     for qpu in qpus:
@@ -1092,7 +1139,7 @@ def reassemble_distributed_program(
             for index, instruction in enumerate(data[qpu]):
                 if retired[qpu][index] or not takes_part(instruction):
                     continue
-                if _remote_barrier_ordinal(instruction.operation) is not None:
+                if (qpu, index) in marker_instructions:
                     continue
                 if not leads(qpu, index):
                     continue
@@ -1481,26 +1528,10 @@ def _arrays_equal(left: np.ndarray, right: np.ndarray) -> bool:
         return all(_param_matches(a, b) for a, b in zip(left.ravel(), right.ravel()))
 
 
-def _check_manifest_markers(
-    ordinal: int,
-    op: RemoteOp,
-    mapped: QuantumCircuit,
-    arch: MultiQPUArchitecture,
-    marker_position: Mapping[tuple[int, int], int],
-) -> None:
-    """Check that a manifest entry points at its own markers.
-
-    The emitted programs' barriers carry no labels, so a consumer finds an
-    operation's marker by its position among a program's barriers; a position
-    naming another barrier pairs the operation with the wrong point in that
-    program.
-    """
-    source = mapped.data[op.index]
-    involved = list(
-        dict.fromkeys(
-            arch.qpu_of_phys(mapped.find_bit(qubit).index) for qubit in source.qubits
-        )
-    )
+def _manifest_marker_positions(
+    ordinal: int, op: RemoteOp, involved: list[int]
+) -> dict[int, int]:
+    """Collect an operation's declared positions, including legacy endpoints."""
     markers = _validate_manifest_pairs(op.markers, label="markers")
     if markers and [qpu for qpu, _ in markers] != involved:
         raise ValueError(
@@ -1518,17 +1549,16 @@ def _check_manifest_markers(
         ),
         *markers,
     ]
+    declared: dict[int, int] = {}
     for qpu, position in named:
         if position is None:
             continue
-        actual = marker_position.get((ordinal, qpu))
-        if actual != position:
-            where = "has none" if actual is None else f"has it at barrier {actual}"
+        if declared.setdefault(qpu, position) != position:
             raise ValueError(
-                f"remote operation {ordinal} puts its marker at barrier "
-                f"{position} on QPU {qpu}, but that program {where}; the "
-                "manifest does not match these programs"
+                f"remote operation {ordinal} names conflicting marker positions "
+                f"on QPU {qpu}"
             )
+    return declared
 
 
 def _accesses_once_decomposed(operation: Any) -> list[int] | None:
@@ -1662,18 +1692,25 @@ def _append_layout_restoration(
             # exactly like the missing layout of an unrouted program.
             continue
         block = arch.block_of_qpu(qpu)
-        for phys in block.compute + block.comm:
-            if phys < width and phys < len(positions):
-                final[phys] = positions[phys]
+        physical_qubits = block.compute + block.comm
+        routed_qubits = [
+            positions[phys] if phys < len(positions) else phys
+            for phys in physical_qubits
+        ]
+        if set(routed_qubits) != set(physical_qubits):
+            raise ValueError(f"routing layout for QPU {qpu} must permute its own block")
+        for before, after in zip(physical_qubits, routed_qubits):
+            final[before] = after
 
     holder = [0] * width
     for source, destination in enumerate(final):
         holder[destination] = source
     for target in range(width):
-        source = holder.index(target)
+        source = final[target]
         if source != target:
             circuit.swap(target, source)
             holder[target], holder[source] = holder[source], holder[target]
+            final[holder[target]], final[holder[source]] = target, source
 
 
 def _group_qubits_by_qpu_in_operand_order(
@@ -2010,7 +2047,7 @@ def _shared_clbits(mapped: QuantumCircuit, arch: MultiQPUArchitecture) -> set[An
 
 def _hold_cross_qpu_order(
     program: DistributedProgram, mapped: QuantumCircuit, arch: MultiQPUArchitecture
-) -> dict[int, QuantumCircuit]:
+) -> dict[int, tuple[QuantumCircuit, str | None]]:
     """Copies of ``program``'s circuits whose cross-QPU events routing keeps in order.
 
     A program meets the others at its remote markers and at its accesses to
@@ -2038,7 +2075,9 @@ def _hold_cross_qpu_order(
     }
 
 
-def _hold_measurement_order(circuit: QuantumCircuit) -> QuantumCircuit:
+def _hold_measurement_order(
+    circuit: QuantumCircuit,
+) -> tuple[QuantumCircuit, str | None]:
     """A copy of ``circuit`` whose measurements into one bit routing keeps in order.
 
     Qiskit's routing stage moves the final measurements behind a barrier and
@@ -2054,7 +2093,7 @@ def _hold_measurement_order(circuit: QuantumCircuit) -> QuantumCircuit:
 
 def _with_order_ties(
     circuit: QuantumCircuit, is_event: Callable[[Any], bool]
-) -> QuantumCircuit:
+) -> tuple[QuantumCircuit, str | None]:
     """Copy ``circuit``, tying each event to the previous one, and each
     measurement to the previous measurement into the same bit.
 
@@ -2069,6 +2108,15 @@ def _with_order_ties(
     the same, because without a tie or a marker nothing keeps that wire.
     """
     out = circuit.copy_empty_like()
+    order_label = _fresh_register_name(
+        _ORDER_BARRIER_LABEL,
+        (
+            operation.label
+            for operation in (instruction.operation for instruction in circuit.data)
+            if _is_barrier(operation) and operation.label is not None
+        ),
+    )
+    ties_added = False
     previous_event: Any = None
     last_access: dict[Any, Any] = {}
     for instruction in circuit.data:
@@ -2098,11 +2146,12 @@ def _with_order_ties(
                     + list(instruction.qubits)
                 )
             )
-            out.append(Barrier(len(tied), label=_ORDER_BARRIER_LABEL), tied)
+            out.append(Barrier(len(tied), label=order_label), tied)
+            ties_added = True
         for clbit in instruction.clbits:
             last_access[clbit] = instruction
         out.append(instruction)
-    return out
+    return out, order_label if ties_added else None
 
 
 def _ordered_by_a_shared_wire(first: Any, second: Any) -> bool:
@@ -2118,7 +2167,9 @@ def _ordered_by_a_shared_wire(first: Any, second: Any) -> bool:
     )
 
 
-def _holds_wire_order(circuit: QuantumCircuit) -> bool:
+def _holds_wire_order(
+    circuit: QuantumCircuit, order_label: str | None, hold_remote_markers: bool
+) -> bool:
     """True when ``circuit`` carries an order that only its wires encode.
 
     That is a remote marker -- the markers on one QPU are chained through a
@@ -2127,8 +2178,11 @@ def _holds_wire_order(circuit: QuantumCircuit) -> bool:
     return any(
         _is_barrier(instruction.operation)
         and (
-            _remote_barrier_ordinal(instruction.operation) is not None
-            or getattr(instruction.operation, "label", None) == _ORDER_BARRIER_LABEL
+            (
+                hold_remote_markers
+                and _remote_barrier_ordinal(instruction.operation) is not None
+            )
+            or (order_label is not None and instruction.operation.label == order_label)
         )
         for instruction in circuit.data
     )
@@ -2138,6 +2192,8 @@ def _route_local_program(
     circuit: QuantumCircuit,
     coupling_map: CouplingMap,
     physical_qubits: list[int],
+    *,
+    order_label: str | None = None,
     **options: Any,
 ) -> QuantumCircuit:
     """Route a local program and keep its global physical qubit numbers."""
@@ -2146,6 +2202,8 @@ def _route_local_program(
     ):
         return _route_keeping_order(
             circuit,
+            hold_remote_markers=True,
+            order_label=order_label,
             coupling_map=coupling_map,
             initial_layout=list(range(circuit.num_qubits)),
             **options,
@@ -2166,6 +2224,8 @@ def _route_local_program(
         )
     routed = _route_keeping_order(
         local,
+        hold_remote_markers=True,
+        order_label=order_label,
         coupling_map=coupling_map.reduce(physical_qubits),
         initial_layout=list(range(local.num_qubits)),
         **options,
@@ -2188,7 +2248,13 @@ def _route_local_program(
     return out
 
 
-def _route_keeping_order(circuit: QuantumCircuit, **options: Any) -> QuantumCircuit:
+def _route_keeping_order(
+    circuit: QuantumCircuit,
+    *,
+    order_label: str | None = None,
+    hold_remote_markers: bool = False,
+    **options: Any,
+) -> QuantumCircuit:
     """Transpile ``circuit`` as ``transpile(circuit, **options)`` does, keeping
     the order its barriers encode.
 
@@ -2201,7 +2267,7 @@ def _route_keeping_order(circuit: QuantumCircuit, **options: Any) -> QuantumCirc
     the same preset pass manager with those two permutations switched off; any
     other is transpiled unchanged.
     """
-    if not _holds_wire_order(circuit):
+    if not _holds_wire_order(circuit, order_label, hold_remote_markers):
         return transpile(circuit, **options)
 
     from qiskit.transpiler import PassManager
@@ -2228,14 +2294,18 @@ def _route_keeping_order(circuit: QuantumCircuit, **options: Any) -> QuantumCirc
     return manager.run(circuit)
 
 
-def _release_order_barriers(circuit: QuantumCircuit) -> QuantumCircuit:
+def _release_order_barriers(
+    circuit: QuantumCircuit, order_label: str | None
+) -> QuantumCircuit:
     """Take the barriers the hold functions added out of ``circuit``."""
+    if order_label is None:
+        return circuit
     circuit.data = [
         instruction
         for instruction in circuit.data
         if not (
             _is_barrier(instruction.operation)
-            and getattr(instruction.operation, "label", None) == _ORDER_BARRIER_LABEL
+            and instruction.operation.label == order_label
         )
     ]
     return circuit

@@ -2012,6 +2012,37 @@ def test_audit_checks_layer_pairs_and_local_work_against_the_circuit() -> None:
     assert any("the circuit's local gates take 2.0" in problem for problem in problems)
 
 
+def test_topology_audit_detects_a_shift_late_on_the_timeline() -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=1e9)
+    mapped = QuantumCircuit(1)
+    mapped.h(0)
+    mapped.h(0)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    forged = _replace_layer(plan, 1, start_time=plan.layers[1].start_time + 0.25)
+
+    problems = audit_topology_schedule_plan(forged, arch, model)
+    assert any("layer 1: starts at" in problem for problem in problems)
+
+
+def test_topology_audit_detects_a_missing_small_nonzero_duration() -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=5e-13)
+    mapped = QuantumCircuit(1)
+    mapped.h(0)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    forged = replace(plan, summary=replace(plan.summary, makespan=0.0))
+
+    problems = audit_topology_schedule_plan(forged, arch, model)
+    assert any("summary: makespan" in problem for problem in problems)
+
+
 def test_audit_accepts_a_plan_with_no_remote_operations():
     from quport.schedule import audit_topology_schedule_plan
 
@@ -2476,6 +2507,37 @@ def test_list_estimators_follow_data_through_classical_stores(kind: str) -> None
     assert estimate_parallel_makespan(qc, arch, model).makespan == 52.0
     assert estimate_entanglement_schedule(qc, arch, model).makespan == 52.0
     assert estimate_parallel_makespan_layered(qc, arch, model).makespan == 52.0
+
+
+@pytest.mark.parametrize("control_flow", ["if", "switch"])
+@pytest.mark.parametrize("use_register", [False, True])
+def test_list_estimators_follow_conditions_outside_classical_arguments(
+    control_flow: str, use_register: bool
+) -> None:
+    from qiskit.circuit import IfElseOp, SwitchCaseOp
+
+    from quport.schedule import estimate_entanglement_schedule
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    qc = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(50):
+        qc.x(0)
+    qc.measure(0, 0)
+    body = QuantumCircuit(1)
+    body.x(0)
+    condition = qc.cregs[0] if use_register else qc.clbits[0]
+    if control_flow == "if":
+        operation = IfElseOp((condition, 1), body)
+    else:
+        operation = SwitchCaseOp(condition, [(1, body)])
+    qc.append(operation, [arch.block_of_qpu(1).compute[0]], [])
+    assert not qc.data[-1].clbits
+
+    assert estimate_parallel_makespan(qc, arch, model).makespan == 52.0
+    assert estimate_entanglement_schedule(qc, arch, model).makespan == 52.0
 
 
 def test_audit_range_checks_penalty_rounds_too() -> None:

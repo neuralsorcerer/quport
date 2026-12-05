@@ -119,6 +119,9 @@ def test_verification_fails_when_a_block_spans_a_non_diagonal_root_gate() -> Non
     )
     assert not verify_telegate_equivalence(qc, arch, forced)
     assert not verify_telegate_equivalence(qc, arch, forced, atol=0.99)
+    for coherent in (False, True):
+        with pytest.raises(ValueError, match=r"cat copy.*instruction 2 \(x\)"):
+            build_telegate_circuit(qc, arch, forced, coherent=coherent)
 
 
 def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
@@ -164,22 +167,26 @@ def test_teleport_block_round_trips_the_operand() -> None:
     assert verify_telegate_equivalence(qc, arch, plan)
 
 
-def test_multiple_concurrent_blocks_recycle_ancillas() -> None:
+@pytest.mark.parametrize("coherent", [False, True])
+def test_multiple_concurrent_blocks_recycle_ancillas(coherent: bool) -> None:
     arch = _arch(comm=2)
     qc = QuantumCircuit(arch.n_phys)
     for _ in range(3):
+        qc.cx(0, 5)
+        qc.cx(1, 6)
         qc.cx(0, 5)
         qc.cx(1, 6)
         qc.x(0)
         qc.x(1)
 
     plan = aggregate_remote_operations(qc, arch)
-    program = build_telegate_circuit(qc, arch, plan)
+    program = build_telegate_circuit(qc, arch, plan, coherent=coherent)
 
     # Six blocks, but never more than two copies live at once, so the expansion
     # stays narrow instead of allocating one ancilla per block.
     assert program.blocks == 6
-    assert program.n_ancillas <= 3
+    assert program.n_ancillas == 3
+    assert program.circuit.num_qubits == arch.n_phys + program.n_ancillas
     assert verify_telegate_equivalence(qc, arch, plan)
 
 
@@ -290,10 +297,21 @@ def test_verification_refuses_a_plan_with_unschedulable_gates() -> None:
 def test_verification_refuses_circuits_too_wide_to_simulate() -> None:
     arch = _arch(n_qpus=4, compute=MAX_VERIFIABLE_QUBITS, comm=1)
     qc = QuantumCircuit(arch.n_phys)
-    qc.cx(0, arch.n_phys - 1)
+    qc.h(range(MAX_VERIFIABLE_QUBITS + 1))
 
     with pytest.raises(ValueError, match="state-vector verification limit"):
         verify_telegate_equivalence(qc, arch)
+
+
+def test_telegate_verification_uses_only_active_data_and_protocol_ancillas() -> None:
+    arch = MultiQPUArchitecture(MultiQPUConfig())
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, arch.block)
+    mapped.barrier()
+
+    assert arch.n_phys > MAX_VERIFIABLE_QUBITS
+    assert verify_telegate_equivalence(mapped, arch)
 
 
 def test_build_telegate_circuit_validates_arguments() -> None:
@@ -922,6 +940,18 @@ def test_verification_fits_in_memory_well_below_the_width_limit() -> None:
     assert verify_telegate_equivalence(qc, arch, plan)
 
 
+def test_telegate_verification_removes_norm_drift_from_long_circuits() -> None:
+    from quport.protocol import MIN_VERIFICATION_ATOL
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(2000):
+        mapped.cx(0, 2)
+        mapped.x(0)
+
+    assert verify_telegate_equivalence(mapped, arch, atol=MIN_VERIFICATION_ATOL)
+
+
 def test_verification_refuses_a_qubit_measured_twice() -> None:
     """Moving a measured qubit into its bit's ancilla describes one measurement.
 
@@ -1167,6 +1197,32 @@ def test_a_program_that_uses_a_qubit_after_measuring_it_fails() -> None:
     )
 
 
+def test_verification_does_not_always_leave_a_measured_qubit_in_one_probe_state() -> (
+    None
+):
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.measure(0, 0)
+    program = split_into_qpus(mapped, arch)
+
+    # With the old fixed post-measurement state, the inverse preparation
+    # put qubit 0 into |0> and hid the extra controlled operation on qubit 1.
+    edited = program.local_circuits[0].copy()
+    edited.rz(-0.7, 0)
+    edited.ry(-1.1, 0)
+    edited.cx(0, 1)
+    edited.ry(1.1, 0)
+    edited.rz(0.7, 0)
+
+    assert not verify_distributed_program(
+        mapped, {0: edited, 1: program.local_circuits[1]}, program.remote_ops, arch
+    )
+
+
 @pytest.mark.parametrize("directive", ["barrier", "delay"])
 def test_a_state_neutral_operation_after_measurement_is_supported(
     directive: str,
@@ -1343,6 +1399,20 @@ def test_verification_requires_clean_ancillas_even_if_the_data_match() -> None:
     assert not verify_telegate_equivalence(mapped, arch, forced)
 
 
+def test_a_supplied_plan_may_keep_a_copy_across_a_diagonal_custom_gate() -> None:
+    arch = _arch(compute=1)
+    body = QuantumCircuit(1)
+    body.rz(0.7, 0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    mapped.append(body.to_gate(), [0])
+    mapped.cx(0, 2)
+    supplied = _plan_with(_cat(0, 0, 2))
+
+    assert build_telegate_circuit(mapped, arch, supplied).n_ancillas == 2
+    assert verify_telegate_equivalence(mapped, arch, supplied)
+
+
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:
     from qiskit.circuit import Parameter
 
@@ -1494,7 +1564,7 @@ def _fan_out_bundle():
         ({"name": "swap"}, "names gate 'swap'"),
         ({"params": (2.5,)}, "gives parameters"),
         ({"clbits": (0,)}, "names classical bits"),
-        ({"qpu0_marker": 5}, "puts its marker at barrier 5"),
+        ({"qpu0_marker": 5, "markers": ()}, "puts its marker at barrier 5"),
     ],
     ids=["name", "params", "clbits", "marker"],
 )

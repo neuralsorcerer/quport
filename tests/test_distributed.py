@@ -1723,10 +1723,7 @@ def test_reassembly_accepts_programs_read_back_from_qasm() -> None:
     from qiskit import qasm3
 
     from quport.compiler import compile_distributed
-    from quport.distributed import (
-        reassemble_distributed_program,
-        remote_barrier_label,
-    )
+    from quport.distributed import reassemble_distributed_program
     from quport.pipeline import random_benchmark_circuit
     from quport.protocol import verify_distributed_program
 
@@ -1741,30 +1738,13 @@ def test_reassembly_accepts_programs_read_back_from_qasm() -> None:
     result = compile_distributed(random_benchmark_circuit(8, 10, 3), cfg, seed=3)
     assert result.routed_remote_ops, "the fixture must produce remote operations"
 
-    # Emitted QASM carries no barrier labels, so a consumer restores them from
-    # the manifest's marker positions -- which is what those fields are for.
+    # Emitted QASM carries no barrier labels. The manifest positions identify
+    # the markers when the physical programs are loaded back.
     reloaded: dict[int, QuantumCircuit] = {}
     for qpu, circuit in result.local_routed.items():
-        wanted = {
-            getattr(op, f"qpu{side}_marker"): ordinal
-            for ordinal, op in enumerate(result.routed_remote_ops)
-            for side in (0, 1)
-            if getattr(op, f"qpu{side}") == qpu
-        }
         loaded = qasm3.loads(qasm3.dumps(circuit))
         assert loaded.layout is not None, "the fixture must exercise the bad layout"
-        rebuilt = loaded.copy_empty_like()
-        seen = 0
-        for instruction in loaded.data:
-            operation = instruction.operation
-            if getattr(operation, "_directive", False):
-                ordinal = wanted.get(seen)
-                seen += 1
-                if ordinal is not None:
-                    operation = operation.copy()
-                    operation.label = remote_barrier_label(ordinal)
-            rebuilt.append(operation, instruction.qubits, instruction.clbits)
-        reloaded[qpu] = rebuilt
+        reloaded[qpu] = loaded
 
     merged = reassemble_distributed_program(
         result.physical_circuit, reloaded, result.routed_remote_ops, arch
@@ -1974,6 +1954,31 @@ def test_marker_indices_count_barriers_nested_in_control_flow() -> None:
     assert statements[marker] == "barrier q[0];"
     remapped = remap_remote_ops_to_routed(program.remote_ops, program.local_circuits)
     assert remapped[0].qpu0_marker == marker
+
+
+def test_unlabelled_markers_count_preceding_control_flow_barriers() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    condition = ClassicalRegister(1, "condition")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), condition)
+    mapped.measure(0, 0)
+    with mapped.if_test((condition, 0)):
+        mapped.x(0)
+        mapped.barrier(0)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
 
 
 def test_remap_counts_barriers_and_not_every_directive() -> None:
@@ -2333,6 +2338,41 @@ def test_reassembly_rejects_duplicate_marker_labels() -> None:
         )
 
 
+def test_reassembly_rejects_a_gate_outside_its_programs_block() -> None:
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(0)
+    program = split_into_qpus(mapped, arch)
+    programs = {0: program.local_circuits[1], 1: program.local_circuits[0]}
+
+    with pytest.raises(ValueError, match="QPU 1 acts on physical qubits .* outside"):
+        reassemble_distributed_program(mapped, programs, program.remote_ops, arch)
+
+
+def test_reassembly_rejects_a_routing_layout_that_leaves_its_block() -> None:
+    from qiskit.transpiler import Layout, TranspileLayout
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    program = split_into_qpus(mapped, arch)
+    routed = program.local_circuits[0]
+    initial = dict(zip(routed.qubits, range(arch.n_phys)))
+    final = dict(initial)
+    final[routed.qubits[0]], final[routed.qubits[3]] = 3, 0
+    routed._layout = TranspileLayout(
+        Layout(initial), initial, Layout(final), arch.n_phys, routed.qubits
+    )
+
+    with pytest.raises(ValueError, match="routing layout for QPU 0 must permute"):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
 def _cx_named(name: str) -> Any:
     body = QuantumCircuit(2)
     body.cx(0, 1)
@@ -2489,6 +2529,8 @@ def test_routing_holds_cross_qpu_events_in_order_and_then_lets_go() -> None:
     program = split_into_qpus(mapped, arch)
 
     held = _hold_cross_qpu_order(program, mapped, arch)
+    first, first_label = held[0]
+    second, _ = held[1]
 
     def shape(circuit: QuantumCircuit) -> list[tuple[str, list[int]]]:
         return [
@@ -2496,16 +2538,18 @@ def test_routing_holds_cross_qpu_events_in_order_and_then_lets_go() -> None:
             for i in circuit.data
         ]
 
-    assert shape(held[0]) == [
+    assert shape(first) == [
         ("measure", [0]),
         ("barrier", [0, 1]),
         ("measure", [1]),
         ("measure", [2]),
     ]
-    assert shape(held[1]) == [("if_else", [4]), ("barrier", [4, 5]), ("if_else", [5])]
-    order = [i.operation for i in held[0].data if isinstance(i.operation, Barrier)]
+    assert shape(second) == [("if_else", [4]), ("barrier", [4, 5]), ("if_else", [5])]
+    order = [i.operation for i in first.data if isinstance(i.operation, Barrier)]
     assert [barrier.label for barrier in order] == ["quport_order"]
-    assert shape(_release_order_barriers(held[0])) == shape(program.local_circuits[0])
+    assert shape(_release_order_barriers(first, first_label)) == shape(
+        program.local_circuits[0]
+    )
 
 
 def test_reassembly_keeps_a_block_routing_emptied_of_qubits() -> None:
@@ -3218,6 +3262,96 @@ def test_bundle_checks_every_destination_before_replacing_artifacts(
             DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
         )
     assert target.read_text(encoding="utf-8") == "previous program"
+
+
+def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    (tmp_path / "qpu_7_routed.qasm").write_text("stale program", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = Path.replace
+
+    def fail_manifest(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest)
+
+    with pytest.raises(PermissionError, match="manifest is busy"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
+        )
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_bundle_preserves_originals_when_restoration_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    program = DistributedProgram({0: QuantumCircuit(1)}, [])
+    write_distributed_program(program, tmp_path)
+    previous_qasm = (tmp_path / "qpu_0.qasm").read_bytes()
+    original_replace = Path.replace
+
+    def block_publish_and_restore(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        if source.parent.name == "previous" and target.name == "qpu_0.qasm":
+            raise PermissionError("program is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", block_publish_and_restore)
+
+    with pytest.raises(OSError, match="could not restore the previous bundle"):
+        write_distributed_program(program, tmp_path)
+
+    backup = tmp_path / ".quport-write" / "previous" / "qpu_0.qasm"
+    assert backup.read_bytes() == previous_qasm
+
+
+def test_bundle_refuses_an_overlapping_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from quport.distributed import write_distributed_program
+
+    ready = Event()
+    resume = Event()
+    original_replace = Path.replace
+
+    def pause_writer(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "qpu_0.qasm":
+            ready.set()
+            assert resume.wait(timeout=10)
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", pause_writer)
+    program = DistributedProgram({0: QuantumCircuit(1)}, [])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = pool.submit(write_distributed_program, program, tmp_path)
+        try:
+            assert ready.wait(timeout=10)
+            with pytest.raises(OSError, match="bundle write already in progress"):
+                write_distributed_program(program, tmp_path)
+        finally:
+            resume.set()
+        assert initial.result(timeout=10)["qpu_0"].is_file()
+
+    write_distributed_program(program, tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "qpu_0.qasm",
+        "remote_ops.json",
+    ]
 
 
 def test_genuine_array_parameters_survive_the_manifest_check() -> None:
