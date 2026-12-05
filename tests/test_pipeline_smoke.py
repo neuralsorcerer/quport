@@ -1636,6 +1636,8 @@ def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) 
 
 
 def test_out_csv_link_with_missing_traversal_matches_file_open(tmp_path: Path) -> None:
+    import errno
+
     from quport.pipeline import _validate_out_csv
 
     link = tmp_path / "out.csv"
@@ -1646,7 +1648,8 @@ def test_out_csv_link_with_missing_traversal_matches_file_open(tmp_path: Path) -
     # directory. Try the actual write to determine which behavior applies.
     try:
         link.write_bytes(b"probe")
-    except FileNotFoundError:
+    except OSError as exc:
+        assert exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL)
         with pytest.raises(ValueError, match="cannot be created"):
             _validate_out_csv(str(link))
     else:

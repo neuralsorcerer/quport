@@ -95,14 +95,14 @@ def _lstat_if_present(path: Path) -> os.stat_result | None:
 
 def _link_target_unwritable(link: Path) -> bool:
     """Whether a file output cannot be created through a dangling symlink."""
-    # Follow each link as spelled and let the OS resolve its parent. On POSIX
-    # a missing directory blocks traversal even when '..' follows it.
+    # Check every directory in the stored target. A parent like 'missing/..'
+    # can pass is_dir() on Windows even though opening the link fails.
     for _ in range(40):
         name = os.readlink(link)
         if _names_a_directory(name):
             return True
         link = link.parent / name
-        if not link.parent.is_dir():
+        if any(not parent.is_dir() for parent in link.parents):
             return True
         target = _lstat_if_present(link)
         if target is None:
