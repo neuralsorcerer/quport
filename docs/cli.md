@@ -21,11 +21,10 @@ custom workflows, use the Python API documented in [API reference](api-reference
   follows; and two outputs of one command naming the same regular file, or one
   reached through the other as a directory. A broken link to a new file in an
   existing directory is written, and `ebits` may write both of its outputs to
-  one device such as `/dev/null`. A config or circuit the library refuses --
-  one global routing cannot connect, say -- and a write that fails anyway end
-  the command with the message and exit code 1, rather than a Python
-  traceback; so does a second output that turns out, once the first exists, to
-  be the same file, which is left as written.
+  the null device (`/dev/null` on Unix or `NUL` on Windows). A circuit or config
+  that the library rejects and a failed write each report a message and exit
+  code 1. If a second output resolves to the first file after it exists, the
+  command reports the collision and keeps the first output.
 - A file output cannot overwrite its input circuit or config, including through
   a symbolic link or a hard link. `split` and `compile-dist` also protect inputs
   from replacement or cleanup when the input names or aliases a bundle artifact.

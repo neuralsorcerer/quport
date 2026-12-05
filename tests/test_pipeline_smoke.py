@@ -1477,6 +1477,30 @@ def test_an_out_csv_the_filesystem_rejects_is_a_value_error() -> None:
         _validate_out_csv("a" * 300 + ".csv")
 
 
+def test_out_csv_reports_windows_invalid_path_even_when_errno_is_enoent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from errno import ENOENT
+    from os import stat_result
+
+    from quport.pipeline import _validate_out_csv
+
+    target = Path("results.csv")
+    original_lstat = Path.lstat
+
+    def lstat(path: Path) -> stat_result:
+        if path == target:
+            error = FileNotFoundError(ENOENT, "filename or extension is too long")
+            error.winerror = 206  # type: ignore[attr-defined]
+            raise error
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    with pytest.raises(ValueError, match="cannot be used"):
+        _validate_out_csv(target)
+
+
 @pytest.mark.parametrize(
     "kind", ["dangling", "loop", "broken file", "directory spelling"]
 )

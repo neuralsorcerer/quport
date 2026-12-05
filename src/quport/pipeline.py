@@ -140,6 +140,14 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
                     f"{label} {path!r} cannot be created: it is a broken "
                     "symbolic link"
                 )
+        # Path predicates may hide filesystem errors, including an overlong
+        # filename. A new output can be missing, so probe the entry and allow
+        # only ordinary file-not-found or path-not-found errors.
+        try:
+            target.lstat()
+        except FileNotFoundError as exc:
+            if getattr(exc, "winerror", None) not in (None, 2, 3):
+                raise
     except OSError as exc:  # a name too long for the filesystem, for one
         raise ValueError(f"{label} {path!r} cannot be used: {exc}") from None
     return path

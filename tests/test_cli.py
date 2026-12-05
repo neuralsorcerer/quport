@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -2477,7 +2478,7 @@ def test_a_plot_name_is_the_file_matplotlib_writes(
     assert result.exit_code == 0, result.output
     assert (tmp_path / written).is_file()
     assert not list(tmp_path.rglob("*.png.png")) or written.endswith(".png.png")
-    assert f"Wrote plot to {written}" in result.output.replace("\n", "")
+    assert f"Wrote plot to {Path(written)}" in result.output.replace("\n", "")
 
 
 @pytest.mark.parametrize(
@@ -2533,12 +2534,12 @@ def test_two_outputs_naming_one_file_are_refused(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_two_outputs_may_share_a_device(tmp_path: Path) -> None:
-    """Neither write replaces the other on /dev/null, which runs the plan's
+def test_two_outputs_may_share_a_device() -> None:
+    """Neither write replaces the other on the null device, which runs the plan's
     audit and keeps nothing; the check refused it as one file."""
     result = CliRunner().invoke(
         app,
-        ["ebits", "--n-logical", "3", "--out", "/dev/null", "--emit-qasm", "/dev/null"],
+        ["ebits", "--n-logical", "3", "--out", os.devnull, "--emit-qasm", os.devnull],
     )
 
     assert result.exit_code == 0, result.output
@@ -2560,7 +2561,7 @@ def test_two_outputs_may_share_a_device(tmp_path: Path) -> None:
         ],
         ["ebits", "--n-logical", "3", "--out", "d/plan.json", "--emit-qasm", "d"],
         ["ebits", "--n-logical", "3", "--out", "x", "--emit-qasm", "x/../y.qasm"],
-        ["sweep", "--n-logical", "2", "--out", "/dev/null", "--plot", "p"],
+        ["sweep", "--n-logical", "2", "--out", os.devnull, "--plot", "p"],
     ],
     ids=["sweep", "ebits", "through-the-first", "plot-from-a-device"],
 )
@@ -2626,7 +2627,11 @@ def test_output_option_filesystem_errors_are_usage_errors(
         return original_lstat(path)
 
     monkeypatch.setattr(Path, "lstat", failed_lstat)
-    result = CliRunner().invoke(app, [command, "--n-logical", "2", option, str(output)])
+    result = CliRunner().invoke(
+        app,
+        [command, "--n-logical", "2", option, str(output)],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
 
     assert result.exit_code == 2, result.output
     assert "Filename too long" in " ".join(result.output.split())

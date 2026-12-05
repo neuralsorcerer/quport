@@ -85,7 +85,7 @@ def _output_path(out: str) -> Path:
     The ``--out-dir`` commands and the bundle writers already create theirs.
     """
     path = Path(out)
-    if path.is_dir():
+    if not _is_windows_null(out) and path.is_dir():
         raise typer.BadParameter(f"{out} is a directory; name a file to write")
     if path.parent != Path(""):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -499,12 +499,28 @@ def _check_output_path(path: Path) -> None:
     """Report filesystem errors encountered by option callbacks as usage errors."""
     try:
         path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
+    except (OSError, ValueError) as exc:
         # The output and its parents do not have to exist yet. Callers check
         # separately for an existing parent where a directory cannot be made.
-        pass
-    except (OSError, ValueError) as exc:
+        if isinstance(exc, NotADirectoryError) or (
+            isinstance(exc, FileNotFoundError)
+            and getattr(exc, "winerror", None) in (None, 2, 3)
+        ):
+            return
         raise typer.BadParameter(f"{path} cannot be used: {exc}") from exc
+
+
+def _is_windows_null(path: str) -> bool:
+    """Recognize Windows' null device even when file predicates hide it."""
+    return os.name == "nt" and os.path.normcase(os.path.normpath(path)) in (
+        os.devnull,
+        r"\\.\nul",
+    )
+
+
+def _is_existing_non_file(path: str) -> bool:
+    """Whether a path is a device, pipe, directory or other non-file entry."""
+    return _is_windows_null(path) or (os.path.exists(path) and not os.path.isfile(path))
 
 
 def _checked_output_file(value: str | None) -> str | None:
@@ -512,7 +528,7 @@ def _checked_output_file(value: str | None) -> str | None:
 
     An empty value means the option was not given, as the commands read it.
     """
-    if not value:
+    if not value or _is_windows_null(value):
         return value
     path = Path(value)
     _check_output_path(path)
@@ -621,7 +637,7 @@ def _one_file(first: str, second: str) -> bool:
             same = False
     # By the name itself: the system follows /dev/stdout to its pipe, which
     # os.path.realpath cannot name.
-    return same and (not os.path.exists(first) or os.path.isfile(first))
+    return same and not _is_existing_non_file(first)
 
 
 def _refuse_replacing(first_option: str, first: str | None, second: str) -> None:
@@ -669,7 +685,9 @@ def _checked_output_dir(value: str) -> str:
         raise typer.BadParameter("name a directory to write")
     path = Path(value)
     _check_output_path(path)
-    if (path.exists() or path.is_symlink()) and not path.is_dir():
+    if _is_windows_null(value) or (
+        (path.exists() or path.is_symlink()) and not path.is_dir()
+    ):
         raise typer.BadParameter(f"{value} is not a directory")
     blocker = _blocking_ancestor(path)
     if blocker is not None:
@@ -947,7 +965,7 @@ def sweep(
 ) -> None:
     """Sweep multiple topologies and comm-port counts; save summary CSV."""
     _refuse_one_file_for_two("--out", out, "--plot", plot)
-    if plot and os.path.exists(out) and not os.path.isfile(out):
+    if plot and _is_existing_non_file(out):
         raise typer.BadParameter(
             f"the plot is drawn from the --out CSV read back, and {out} is not a "
             "file to read it from",
