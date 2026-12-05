@@ -210,3 +210,12 @@ def test_a_count_beyond_float_range_is_a_value_error() -> None:
         LatencyModel().estimate_latency(huge, 0, 0, 0)
     with pytest.raises(ValueError, match="hops is too large"):
         LatencyModel().expected_epr_time(huge)
+
+
+def test_unused_remote_latency_does_not_overflow_local_cost() -> None:
+    model = LatencyModel(epr_gen=1e308, classical_rtt=1e308)
+    metrics = _metrics(n_1q=1, n_2q=0, swaps=0, remote_2q=0, depth=0, size=1)
+
+    cost = estimate_cost(metrics, model)
+    assert cost.remote == 0.0
+    assert cost.total == model.estimate_latency(1, 0, 0, 0) == 1.0

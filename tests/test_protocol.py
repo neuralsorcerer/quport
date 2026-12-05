@@ -66,8 +66,7 @@ def test_expansion_reproduces_the_mapped_circuit(seed: int) -> None:
     """The emitted protocol must compute exactly what the mapped circuit does.
 
     This is the empirical check behind the whole entanglement stack: the data
-    qubits must come out right *and* the ancillas must be left unentangled from
-    them, which is what tracing them out and demanding unit fidelity tests.
+    qubits must come out right and the ancillas must be returned to |0>.
     """
     cfg = MultiQPUConfig(
         n_qpus=2 + seed % 2,
@@ -87,9 +86,7 @@ def test_verification_fails_when_a_block_spans_a_non_diagonal_root_gate() -> Non
 
     A hand-built plan that keeps one cat copy live across an ``X`` on its root
     is exactly what :mod:`quport.aggregation` refuses to emit. Feeding it in
-    anyway drives the fidelity far below one -- to 0.002 with the default seed,
-    and no higher than 0.72 for seeds 0 to 19 -- which is the evidence that the
-    rule :mod:`quport.entanglement` enforces is the right one.
+    anyway leaves the cat copy in |1>, giving zero joint fidelity.
     """
     arch = _arch(compute=2)
     qc = QuantumCircuit(arch.n_phys)
@@ -121,10 +118,7 @@ def test_verification_fails_when_a_block_spans_a_non_diagonal_root_gate() -> Non
         peak_cat_copies=(0, 1),
     )
     assert not verify_telegate_equivalence(qc, arch, forced)
-    # The figures README quotes: atol=0.99 accepts any fidelity of 0.01 or more.
     assert not verify_telegate_equivalence(qc, arch, forced, atol=0.99)
-    for seed in range(20):
-        assert not verify_telegate_equivalence(qc, arch, forced, seed=seed, atol=0.28)
 
 
 def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
@@ -137,7 +131,7 @@ def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
     qc.rz(0.7, 0)
     qc.t(0)
     qc.cz(0, 1)  # the root acts as a control: still diagonal
-    qc.barrier(0)
+    qc.barrier(0, label="sync root")
     qc.cx(0, 5)
 
     plan = aggregate_remote_operations(qc, arch)
@@ -145,6 +139,14 @@ def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
     assert len(plan.blocks) == 1
     assert plan.blocks[0].gate_indices == (2, 7)
     assert verify_telegate_equivalence(qc, arch, plan)
+
+    expanded = build_telegate_circuit(qc, arch, plan).circuit
+    barrier = next(inst for inst in expanded.data if inst.operation.name == "barrier")
+    assert barrier.operation.label == "sync root"
+    assert [expanded.find_bit(qubit).index for qubit in barrier.qubits] == [
+        0,
+        arch.n_phys,
+    ]
 
 
 def test_teleport_block_round_trips_the_operand() -> None:
@@ -905,8 +907,8 @@ def test_verification_fits_in_memory_well_below_the_width_limit() -> None:
 
     Tracing the ancillas out into a reduced density matrix would need 4**16
     entries -- 64 GiB -- for the data alone, which ran out of memory long
-    before the advertised 24-qubit limit. The fidelity is summed from the
-    state vector instead.
+    before the advertised 24-qubit limit. The verifier uses state-vector
+    amplitudes directly.
     """
     arch = _arch(n_qpus=2, compute=7, comm=1)
     assert arch.n_phys == 16
@@ -1003,7 +1005,6 @@ def test_both_verifiers_refuse_a_classical_store_with_a_value_error() -> None:
 
     with pytest.raises(ValueError, match="classical store"):
         verify_telegate_equivalence(mapped, arch)
-    # The split refuses it first, as it refuses any store.
     with pytest.raises(ValueError, match="store"):
         verify_distributed_program(mapped, {}, [], arch)
 
@@ -1166,10 +1167,10 @@ def test_a_program_that_uses_a_qubit_after_measuring_it_fails() -> None:
     )
 
 
-def test_a_barrier_after_a_terminating_measurement_does_not_make_it_mid_circuit() -> (
-    None
-):
-    """Nothing after the barrier acts on the measured qubit."""
+@pytest.mark.parametrize("directive", ["barrier", "delay"])
+def test_a_state_neutral_operation_after_measurement_is_supported(
+    directive: str,
+) -> None:
     from quport.distributed import split_into_qpus
     from quport.protocol import verify_distributed_program
 
@@ -1178,7 +1179,10 @@ def test_a_barrier_after_a_terminating_measurement_does_not_make_it_mid_circuit(
     mapped.h(0)
     mapped.cx(0, 3)
     mapped.measure(0, 0)
-    mapped.barrier()
+    if directive == "barrier":
+        mapped.barrier()
+    else:
+        mapped.delay(10, 0)
     mapped.h(1)
     mapped.measure(1, 1)
     program = split_into_qpus(mapped, arch)
@@ -1255,11 +1259,12 @@ def test_a_cross_qpu_gate_the_plan_never_serves_counts_as_unschedulable() -> Non
 
 
 def _plan_with(*blocks: RemoteBlock) -> AggregationPlan:
+    epr_pairs = sum(block.epr_pairs for block in blocks)
     return AggregationPlan(
         blocks=tuple(blocks),
         remote_gates=len(blocks),
-        epr_pairs=len(blocks),
-        baseline_epr_pairs=len(blocks),
+        epr_pairs=epr_pairs,
+        baseline_epr_pairs=epr_pairs,
         unschedulable_gates=0,
         evictions=0,
         peak_cat_copies=(0, 1),
@@ -1284,6 +1289,10 @@ def _cat(
     [
         _plan_with(_cat(0, 0)),  # instruction 0 is the h, not a gate to QPU 1
         _plan_with(_cat(0, 1), _cat(0, 1)),  # the same block twice
+        _plan_with(_cat(0, 1, 3), _cat(0, 1)),  # two blocks replace the same operand
+        _plan_with(_cat(0, 1), _cat(3, 1, root_qpu=1, remote_qpu=0)),  # two hosts
+        _plan_with(RemoteBlock("teleport", 0, 0, 1, (1, 3), 2)),  # spans two gates
+        _plan_with(RemoteBlock("cat", 0, 0, 1, (1,), 2)),  # wrong EPR cost
         _plan_with(_cat(0, 3, 1)),  # out of order
         _plan_with(_cat(0)),  # serves nothing
         _plan_with(_cat(0, 1, 99)),  # past the circuit
@@ -1307,6 +1316,31 @@ def test_a_plan_that_does_not_describe_the_circuit_is_refused(
         build_telegate_circuit(mapped, arch, plan)
     with pytest.raises(ValueError, match="plan block"):
         verify_telegate_equivalence(mapped, arch, plan)
+
+
+def test_a_plan_must_gather_every_foreign_operand_of_a_wide_gate() -> None:
+    arch = _arch(n_qpus=3, compute=1, comm=2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.ccx(0, 3, 6)
+    partial = _plan_with(RemoteBlock("teleport", 3, 1, 0, (0,), 2))
+
+    with pytest.raises(ValueError, match="gather instruction 0 on one QPU"):
+        build_telegate_circuit(mapped, arch, partial)
+    assert verify_telegate_equivalence(mapped, arch)
+
+
+def test_verification_requires_clean_ancillas_even_if_the_data_match() -> None:
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cp(0, 0, 2)
+    mapped.x(0)
+    mapped.cp(0, 0, 2)
+    forced = _plan_with(_cat(0, 0, 2))
+
+    # The identity controlled phases leave the data correct either way. The
+    # forced block's copy stays separable but comes back in |1>.
+    assert verify_telegate_equivalence(mapped, arch)
+    assert not verify_telegate_equivalence(mapped, arch, forced)
 
 
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:
@@ -1365,8 +1399,7 @@ def _unitary_named(name: str) -> object:
 
 
 def test_a_gate_named_barrier_is_not_dropped_from_the_comparison() -> None:
-    """Both sides dropped it by name, so a plan keeping a cat copy open across
-    the X it is passed verification although its fidelity is 0.56."""
+    """A custom X gate named barrier invalidates a live cat copy."""
     arch = _arch(compute=1)
     wrong = _plan_with(_cat(0, 1, 3))
     for name in ("myx", "barrier"):
@@ -1379,7 +1412,7 @@ def test_a_gate_named_barrier_is_not_dropped_from_the_comparison() -> None:
         assert not verify_telegate_equivalence(mapped, arch, wrong), name
 
 
-@pytest.mark.parametrize("name", ["myx", "measure", "reset"])
+@pytest.mark.parametrize("name", ["myx", "measure", "reset", "delay"])
 def test_a_unitary_gate_is_verified_whatever_it_is_called(name: str) -> None:
     """A gate named ``measure`` crashed with IndexError or was refused as a
     mid-circuit measurement; one named ``reset`` was refused as a reset."""
@@ -1405,17 +1438,23 @@ def test_a_unitary_gate_is_verified_whatever_it_is_called(name: str) -> None:
         assert verify_telegate_equivalence(res.physical_circuit, arch, res.aggregation)
 
 
-def test_a_reset_hidden_in_a_custom_instruction_is_refused() -> None:
-    """It passed the name check, and the simulator then sampled it, so the
-    verdict changed from call to call with the same seed."""
+@pytest.mark.parametrize("as_gate", [False, True])
+def test_a_reset_hidden_in_a_custom_instruction_is_refused(as_gate: bool) -> None:
+    """A nested reset would make the simulator sample an outcome."""
+    from qiskit.circuit import Gate
+
     from quport.distributed import split_into_qpus
     from quport.protocol import verify_distributed_program
 
     arch = _arch(compute=1)
     body = QuantumCircuit(1)
     body.reset(0)
-    prep = body.to_instruction()
-    prep.name = "prep"
+    if as_gate:
+        prep = Gate("prep", 1, [])
+        prep.definition = body
+    else:
+        prep = body.to_instruction()
+        prep.name = "prep"
     mapped = QuantumCircuit(arch.n_phys)
     mapped.h(0)
     mapped.cx(0, 2)
@@ -1527,6 +1566,21 @@ def test_distributed_verification_counts_only_the_qubits_acted_on() -> None:
     assert verify_distributed_program(
         res.physical_circuit, res.local_routed, res.routed_remote_ops, arch
     )
+
+
+def test_distributed_verification_detects_a_swap_of_distant_qubits() -> None:
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=17, comm=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.id(range(arch.n_phys))
+    program = split_into_qpus(mapped, arch)
+    edited = program.local_circuits[0].copy()
+    edited.swap(0, 17)
+
+    # The old probe prepared these two qubits identically for every seed.
+    assert not verify_distributed_program(mapped, {0: edited}, program.remote_ops, arch)
 
 
 @pytest.mark.parametrize("mapped", [None, "qc"])

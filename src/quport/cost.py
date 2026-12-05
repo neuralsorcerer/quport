@@ -54,7 +54,11 @@ def estimate_cost(metrics: CircuitMetrics, model: LatencyModel) -> CostBreakdown
         oneq * n_1q + twoq * n_2q + swap * swaps, label="local cost"
     )
     remote = validate_finite_result(
-        remote_2q * (epr_gen + classical_rtt + remote_gate_overhead),
+        (
+            remote_2q * (epr_gen + classical_rtt + remote_gate_overhead)
+            if remote_2q
+            else 0.0
+        ),
         label="remote cost",
     )
     depth_penalty = validate_finite_result(0.1 * depth * twoq, label="depth penalty")

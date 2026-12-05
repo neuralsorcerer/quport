@@ -253,17 +253,14 @@ unverifiable by the route below. The two e-bits it costs are still accounted for
 
 ## Verifying it
 
-`verify_telegate_equivalence` runs the unitary form on a pseudo-random product
-input, traces out the ancillas, and compares the reduced state of the data qubits
-with the mapped circuit's. Unit fidelity certifies both halves at once: the data
-are right, and the ancillas came back unentangled — leftover entanglement would
-leave the reduced state mixed and the fidelity below one.
+`verify_telegate_equivalence` runs the unitary form and the mapped circuit on
+the same pseudo-random product input. Its expected joint output combines the
+mapped circuit's data state with every protocol ancilla in `|0>`. Unit fidelity
+checks that the data match and the ancillas end in their required ground state
+for that input.
 
-This is what makes the diagonality rule a tested property rather than a stated
-assumption. A hand-built plan that keeps a cat copy live across an `X` on its
-root — exactly what `aggregate_remote_operations` refuses to emit — drives the
-fidelity far below one, not merely down: to 0.002 with the default input seed,
-and no higher than 0.72 for any seed from 0 to 19.
+A hand-built plan that keeps a cat copy live across an `X` on its root leaves
+the copy in `|1>`, giving zero joint fidelity.
 
 The command-line examples on this page use a small architecture -- four QPUs of
 three qubits each -- saved as `small.json`:
@@ -348,7 +345,7 @@ result, and the report keeps them apart:
 | Field | Meaning |
 |---|---|
 | `static_cost` | the seed placement's cost |
-| `stationary_cost` | best migration-free placement the search reached |
+| `stationary_cost` | lowest cost of the single-window result and every visited window assignment held for the whole circuit |
 | `cost.total` | best placement with migration allowed |
 
 The temporal phase starts from the stationary optimum, and a plan whose moves

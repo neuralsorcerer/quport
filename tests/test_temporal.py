@@ -664,6 +664,39 @@ def test_a_plan_never_loses_to_a_window_assignment_it_contains() -> None:
     assert plan.cost.total == 7
 
 
+def test_temporal_search_keeps_the_stationary_cost_of_an_intermediate_plan() -> None:
+    qc = QuantumCircuit(7)
+    qc.swap(1, 2)
+    qc.swap(5, 6)
+    qc.cx(1, 3)
+    qc.swap(0, 3)
+    qc.swap(6, 3)
+    qc.cz(6, 2)
+    qc.swap(1, 2)
+    qc.cz(0, 1)
+    qc.cz(6, 1)
+    qc.swap(3, 2)
+    qc.cz(5, 0)
+    qc.cx(4, 5)
+    packets = build_distributable_packets(qc)
+    windows = split_windows(packets, 3)
+
+    plan = optimize_temporal_partition(
+        packets,
+        [q % 2 for q in range(7)],
+        2,
+        6,
+        windows,
+        migration_cost=0,
+        max_passes=2,
+        seed=916,
+    )
+
+    assert plan.stationary_cost == plan.cost.total == 1
+    assert plan.cost.moves == plan.migration_saved == 0
+    assert temporal_ebit_cost(packets, plan.partition, 2) == plan.cost
+
+
 @pytest.mark.parametrize("seed", range(12))
 def test_a_moving_plan_is_strictly_cheaper_than_each_placement_it_contains(
     seed: int,

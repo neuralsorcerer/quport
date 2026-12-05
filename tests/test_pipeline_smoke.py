@@ -85,6 +85,29 @@ def test_benchmark_writes_header_for_zero_trials(tmp_path: Path) -> None:
     assert out.read_text(encoding="utf-8").startswith("trial,seed,method,strategy")
 
 
+def test_benchmark_records_large_seeds_exactly(tmp_path: Path) -> None:
+    import csv
+
+    from quport.pipeline import benchmark_random_circuits
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    out = tmp_path / "large-seeds.csv"
+    seed = 2**53
+    rows = benchmark_random_circuits(
+        cfg,
+        n_logical=2,
+        depth=3,
+        trials=2,
+        seed=seed,
+        out_csv=str(out),
+        strategies=("baseline",),
+    )
+
+    assert [row["seed"] for row in rows] == [seed, seed + 1]
+    with out.open(encoding="utf-8", newline="") as csvfile:
+        assert [int(row["seed"]) for row in csv.DictReader(csvfile)] == [seed, seed + 1]
+
+
 def test_sweep_writes_reproducible_topology_labels(tmp_path: Path) -> None:
     from quport.pipeline import sweep_topologies
 
@@ -1106,6 +1129,72 @@ def test_basis_translation_keeps_a_custom_gate_that_shares_a_standard_name() -> 
     assert Operator(compiled.basis_circuit).equiv(Operator(expected))
 
 
+@pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
+def test_basis_translation_expands_directive_and_control_flow_namesakes(
+    name: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    body = QuantumCircuit(2, name=name)
+    body.cx(0, 1)
+    qc = QuantumCircuit(2)
+    qc.append(body.to_gate(), [1, 0])
+    expected = QuantumCircuit(2)
+    expected.cx(1, 0)
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    assert translated.count_ops() == {"cx": 1}
+    assert Operator(translated).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize("condition_kind", ["bit", "register", "expression"])
+def test_namesake_inlining_remaps_classical_conditions(condition_kind: str) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ClassicalRegister, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(1, 1)
+    if condition_kind == "register":
+        condition = (definition.cregs[0], 1)
+    elif condition_kind == "expression":
+        condition = expr.lift(definition.clbits[0])
+    else:
+        condition = (definition.clbits[0], 1)
+    with definition.if_test(condition):
+        definition.x(0)
+
+    instruction = Instruction("measure", 1, 1, [])
+    instruction.definition = definition
+    qc = QuantumCircuit(2, 3)
+    qc.append(instruction, [1], [2])
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        optimization_level=0,
+    )
+
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    conditional = mapped.data[0]
+    target = mapped.clbits[2]
+    assert conditional.clbits == (target,)
+    mapped_condition = conditional.operation.condition
+    if condition_kind == "expression":
+        assert mapped_condition == expr.lift(target)
+    elif condition_kind == "register":
+        register, value = mapped_condition
+        assert isinstance(register, ClassicalRegister)
+        assert list(register) == [target]
+        assert value == 1
+    else:
+        assert mapped_condition == (target, 1)
+
+
 @pytest.mark.parametrize(
     "entry", ["compile_distributed", "map_and_transpile", "baseline"]
 )
@@ -1388,7 +1477,9 @@ def test_an_out_csv_the_filesystem_rejects_is_a_value_error() -> None:
         _validate_out_csv("a" * 300 + ".csv")
 
 
-@pytest.mark.parametrize("kind", ["dangling", "loop", "broken file"])
+@pytest.mark.parametrize(
+    "kind", ["dangling", "loop", "broken file", "directory spelling"]
+)
 def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) -> None:
     """mkdir could not create a directory where a broken link stood, and every
     trial ran first."""
@@ -1403,8 +1494,12 @@ def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) 
         os.symlink(tmp_path / "b", tmp_path / "a")
         os.symlink(tmp_path / "a", tmp_path / "b")
         path = tmp_path / "a" / "x.csv"
-    else:
+    elif kind == "broken file":
         os.symlink(tmp_path / "missing" / "x.csv", tmp_path / "out.csv")
+        path = tmp_path / "out.csv"
+    else:
+        os.symlink("missing/", tmp_path / "inner")
+        os.symlink("inner", tmp_path / "out.csv")
         path = tmp_path / "out.csv"
 
     with pytest.raises(ValueError, match="cannot be created"):

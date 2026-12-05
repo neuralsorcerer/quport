@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import random
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -191,9 +191,10 @@ class TemporalResult:
         migration. ``stationary_cost`` separates the two.
     stationary_cost:
         Cost of the best migration-free placement the search reached: the
-        single-window search's, or any window's assignment held for the whole
-        circuit. The temporal phase starts from the first, and a plan that
-        does not beat the best of them is replaced by it, so
+        single-window result, or any window assignment in a visited plan
+        held for the whole circuit. The temporal phase starts from the
+        single-window result and uses the best stationary placement if it
+        cannot improve on its cost, so
         ``cost.total <= stationary_cost <= static_cost`` always, a plan that
         moves qubits is strictly cheaper than every placement it contains, and
         the difference between the first two is what migration actually bought.
@@ -234,8 +235,7 @@ class TemporalResult:
     def migration_reduction(self) -> float:
         """Fraction of the best stationary cost that migration saved.
 
-        This is the honest headline: it holds the placement search constant and
-        varies only whether qubits may move.
+        The comparison uses the cheapest stationary placement the search found.
         """
         if self.stationary_cost <= 0:
             return 0.0
@@ -516,8 +516,8 @@ def optimize_temporal_partition(
     capacity is normally sized to the circuit, leaving no free slot for a plain
     move to use.
 
-    Only a qubit some window in the run actually touches is considered: moving
-    an idle qubit changes no packet cost and can only add migrations.
+    A candidate move targets a qubit touched by at least one window in the
+    interval. A swap can exchange that qubit with an idle one.
 
     Because the whole-circuit interval is included, the search also improves the
     *static* placement it was seeded with, and a result can beat ``static_cost``
@@ -602,6 +602,20 @@ def optimize_temporal_partition(
         seed=seed,
     )
     base = stationary_assignment[0]
+    held_assignment = tuple(base)
+    held_cost = stationary_cost
+    seen = {held_assignment}
+
+    def record_stationary(placed: list[list[int]], span: range) -> None:
+        nonlocal held_assignment, held_cost
+        for window in span:
+            assignment = tuple(placed[window])
+            if assignment in seen:
+                continue
+            seen.add(assignment)
+            candidate = _cost(decomposition, [assignment], [0], last_stop, migration)
+            if candidate.total < held_cost.total:
+                held_assignment, held_cost = assignment, candidate
 
     if len(windows) == 1:
         assignments = [list(base)]
@@ -623,30 +637,15 @@ def optimize_temporal_partition(
             migration=migration,
             max_passes=passes_allowed,
             seed=seed,
+            on_improvement=record_stationary,
         )
         passes += stationary_passes
 
-    # Every window's assignment, held for the whole circuit, is a stationary
-    # placement the search reached too -- phase two's interval moves re-place
-    # qubits for many windows at once, and can find a better one than phase
-    # one did. The best of them is the honest stationary reference: counting
-    # that re-placement as a migration saving would report migration buying
-    # something no qubit's move bought. And a plan that loses to, or only ties,
-    # one of them is not worth its migrations, so that placement is returned.
-    held_assignment, held_cost = base, stationary_cost
-    for assignment in dict.fromkeys(tuple(window) for window in assignments):
-        candidate = _cost(
-            decomposition,
-            [list(assignment) for _ in windows],
-            starts,
-            last_stop,
-            migration,
-        )
-        if candidate.total < held_cost.total:
-            held_assignment, held_cost = list(assignment), candidate
+    # Stationary placements from intermediate plans also establish what the
+    # search could save through placement alone.
     if held_cost.total <= best.total:
         assignments = [list(held_assignment) for _ in windows]
-        best = _cost(decomposition, assignments, starts, last_stop, migration)
+        best = held_cost
 
     partition = TemporalPartition(
         windows=tuple(windows),
@@ -674,6 +673,7 @@ def _descend(
     migration: int,
     max_passes: int,
     seed: int | None,
+    on_improvement: Callable[[list[list[int]], range], None] | None = None,
 ) -> tuple[list[list[int]], TemporalCost, int]:
     """First-improvement descent over interval moves and interval swaps.
 
@@ -725,6 +725,8 @@ def _descend(
                             if origin != target:
                                 loads[w][origin] -= 1
                                 loads[w][target] += 1
+                        if on_improvement is not None:
+                            on_improvement(assignments, span)
                         improved = True
                         break
                     for offset, w in enumerate(span):
@@ -748,6 +750,8 @@ def _descend(
                         # A swap puts each qubit in the slot the other left, so
                         # every QPU's load is unchanged in every window.
                         best = candidate
+                        if on_improvement is not None:
+                            on_improvement(assignments, span)
                         improved = True
                         break
                     for w in span:

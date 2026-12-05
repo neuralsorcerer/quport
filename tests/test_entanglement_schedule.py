@@ -338,6 +338,25 @@ def test_schedule_rejects_invalid_arguments() -> None:
         estimate_entanglement_schedule(qc, arch, LatencyModel(), ports_per_qpu=[1])
 
 
+def test_schedule_and_audit_reject_a_plan_for_a_different_circuit() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2)
+    model = LatencyModel()
+    remote = QuantumCircuit(arch.n_phys)
+    remote.cx(0, arch.block_of_qpu(1).compute[0])
+    plan = aggregate_remote_operations(remote, arch)
+
+    local = QuantumCircuit(arch.n_phys)
+    local.cx(0, 1)
+    with pytest.raises(ValueError, match="serves instruction 0"):
+        estimate_entanglement_schedule(local, arch, model, plan=plan)
+
+    summary = estimate_entanglement_schedule(local, arch, model)
+    problems = audit_entanglement_schedule(summary, local, arch, model, plan=plan)
+    assert any("serves instruction 0" in problem for problem in problems)
+
+
 # ---------------------------------------------------------------------------
 # Auditing a finished entanglement schedule
 # ---------------------------------------------------------------------------
@@ -490,6 +509,23 @@ def test_audit_holds_a_schedule_to_the_plan_it_describes():
         assert any(
             expected in problem for problem in problems
         ), f"audit reported {problems} for {expected!r}"
+
+
+def test_audit_reports_malformed_numeric_fields_before_arithmetic() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    malformed = replace(
+        summary,
+        remote_gates=True,
+        port_busy_time=("invalid", *summary.port_busy_time[1:]),  # type: ignore[arg-type]
+    )
+
+    problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
+    assert any("remote_gates is True" in problem for problem in problems)
+    assert any("port_busy_time[0] is 'invalid'" in problem for problem in problems)
 
 
 def test_audit_counts_the_gates_a_portless_plan_leaves_unserved():

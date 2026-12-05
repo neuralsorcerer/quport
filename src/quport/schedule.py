@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 from typing import Any, SupportsFloat, SupportsIndex, cast
@@ -17,10 +18,11 @@ from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.circuit import Barrier, Clbit, ControlFlowOp, Store
 from qiskit.circuit.classical import expr
 
-from quport._validation import is_boolean
+from quport._validation import is_boolean, validate_finite_result
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _require_plan_for,
     aggregate_remote_operations,
 )
 from quport.architecture import MultiQPUArchitecture
@@ -168,6 +170,34 @@ def _first_remote_partner(qpus: Sequence[int]) -> int | None:
     return next((qpu for qpu in qpus[1:] if qpu != first), None)
 
 
+def _dag_layer_work(
+    mapped: QuantumCircuit, arch: MultiQPUArchitecture, lat: _ValidatedLatencyValues
+) -> Iterator[tuple[float, list[QpuEdge]]]:
+    """Yield the longest local gate and the remote pairs in each DAG layer."""
+    from qiskit.converters import circuit_to_dag
+
+    qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
+    for layer in circuit_to_dag(mapped).layers():
+        local_duration = 0.0
+        remote_pairs: list[QpuEdge] = []
+        for node in layer["graph"].op_nodes():
+            if is_directive(node.op) or not node.qargs:
+                continue
+            qpus = _instruction_qpus(node.qargs, qindex, phys_to_qpu)
+            partner = _first_remote_partner(qpus)
+            if partner is not None:
+                remote_pairs.append((min(qpus[0], partner), max(qpus[0], partner)))
+                continue
+            if len(qpus) == 1:
+                duration = lat.oneq
+            elif is_standard_gate(node.op, "swap"):
+                duration = lat.swap
+            else:
+                duration = lat.twoq
+            local_duration = max(local_duration, duration)
+        yield local_duration, remote_pairs
+
+
 def _classical_wires(instruction: Any) -> list[Any]:
     """Every classical bit and variable ``instruction`` reads or writes.
 
@@ -306,7 +336,10 @@ def estimate_parallel_makespan(
         for wire in wires:
             classical_ready[wire] = finish
 
-    return ScheduleSummary(makespan=max(t), steps=steps, remote_ops=len(remote_indices))
+    makespan = validate_finite_result(max(t), label="schedule makespan")
+    return ScheduleSummary(
+        makespan=makespan, steps=steps, remote_ops=len(remote_indices)
+    )
 
 
 def estimate_parallel_makespan_layered(
@@ -338,8 +371,6 @@ def estimate_parallel_makespan_layered(
     This corresponds to a best-case overlap model where remote communication can be pipelined
     alongside local compute when it uses distinct comm resources.
     """
-    from qiskit.converters import circuit_to_dag
-
     lat = _validate_schedule_inputs(arch, model)
 
     n_qpus = arch.cfg.n_qpus
@@ -347,50 +378,14 @@ def estimate_parallel_makespan_layered(
         arch.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
     )
 
-    dag = circuit_to_dag(mapped)
-    qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
-
     remote_cost = lat.remote_cost
 
     total_time = 0.0
     total_remote = 0
     steps = 0
 
-    for layer in dag.layers():
+    for layer_local, remote_pairs in _dag_layer_work(mapped, arch, lat):
         steps += 1
-        # Map: qpu -> local duration needed in this layer
-        local_dur = [0.0] * n_qpus
-        # Remote edges in this layer (qpu0,qpu1)
-        remote_pairs: list[tuple[int, int]] = []
-
-        for node in layer["graph"].op_nodes():
-            # Compiler directives (barriers) act as layer separators in the DAG
-            # but consume no time and are never remote operations.
-            if getattr(node.op, "_directive", False):
-                continue
-            qpus = _instruction_qpus(node.qargs, qindex, phys_to_qpu)
-            if len(qpus) == 0:
-                continue
-            if len(qpus) == 1:
-                qpu = qpus[0]
-                local_dur[qpu] = max(local_dur[qpu], lat.oneq)
-            elif len(qpus) == 2:
-                q0, q1 = qpus
-                if q0 == q1:
-                    if is_standard_gate(node.op, "swap"):
-                        local_dur[q0] = max(local_dur[q0], lat.swap)
-                    else:
-                        local_dur[q0] = max(local_dur[q0], lat.twoq)
-                else:
-                    remote_pairs.append((q0, q1))
-            else:
-                partner = _first_remote_partner(qpus)
-                if partner is None:
-                    local_dur[qpus[0]] = max(local_dur[qpus[0]], lat.twoq)
-                else:
-                    remote_pairs.append((qpus[0], partner))
-
-        layer_local = max(local_dur)
 
         # Compute number of remote rounds needed given comm port capacity.
         if not remote_pairs:
@@ -412,7 +407,8 @@ def estimate_parallel_makespan_layered(
 
         total_time += layer_time
 
-    return ScheduleSummary(makespan=total_time, steps=steps, remote_ops=total_remote)
+    makespan = validate_finite_result(total_time, label="schedule makespan")
+    return ScheduleSummary(makespan=makespan, steps=steps, remote_ops=total_remote)
 
 
 def _json_ready_nonnegative_int(value: object, *, label: str) -> int:
@@ -707,15 +703,10 @@ def _topology_schedule_plan(
     The public summary function projects this plan down to the historical
     :class:`TopologyScheduleSummary` return type.
     """
-    from qiskit.converters import circuit_to_dag
-
     lat = _validate_schedule_inputs(arch, model)
 
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
-    dag = circuit_to_dag(mapped)
-    qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
-
     ports = _validated_nonnegative_int(
         cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
     )
@@ -828,42 +819,9 @@ def _topology_schedule_plan(
             )
         )
 
-    for layer in dag.layers():
+    for layer_local, remote_pairs in _dag_layer_work(mapped, arch, lat):
         layer_start = total
         layers += 1
-        local_dur = [0.0] * n_qpus
-        remote_pairs: list[tuple[int, int]] = []
-
-        for node in layer["graph"].op_nodes():
-            # Compiler directives (barriers) act as layer separators in the DAG
-            # but consume no time and are never remote operations.
-            if getattr(node.op, "_directive", False):
-                continue
-            qs = [qindex[q] for q in node.qargs]
-            if len(qs) == 0:
-                continue
-            if len(qs) == 1:
-                qpu = phys_to_qpu[qs[0]]
-                local_dur[qpu] = max(local_dur[qpu], lat.oneq)
-            elif len(qs) == 2:
-                q0 = phys_to_qpu[qs[0]]
-                q1 = phys_to_qpu[qs[1]]
-                if q0 == q1:
-                    if is_standard_gate(node.op, "swap"):
-                        local_dur[q0] = max(local_dur[q0], lat.swap)
-                    else:
-                        local_dur[q0] = max(local_dur[q0], lat.twoq)
-                else:
-                    remote_pairs.append((q0, q1))
-            else:
-                op_qpus = [phys_to_qpu[q] for q in qs]
-                partner = _first_remote_partner(op_qpus)
-                if partner is None:
-                    local_dur[op_qpus[0]] = max(local_dur[op_qpus[0]], lat.twoq)
-                else:
-                    remote_pairs.append((op_qpus[0], partner))
-
-        layer_local = max(local_dur) if local_dur else 0.0
 
         if not remote_pairs:
             total += layer_local
@@ -1049,7 +1007,7 @@ def _topology_schedule_plan(
         )
 
     summary = TopologyScheduleSummary(
-        makespan=total,
+        makespan=validate_finite_result(total, label="schedule makespan"),
         layers=layers,
         remote_ops=total_remote,
         remote_rounds=total_rounds,
@@ -1108,9 +1066,9 @@ def audit_topology_schedule_plan(
       or route could serve, and consumes no port or link;
     - the six summary fields agree with the trace they summarise.
 
-    Passing ``mapped`` adds the one check that needs the circuit: that the plan
-    accounts for exactly the operations that actually span QPUs, counted the way
-    :func:`quport.distributed.split_into_qpus` counts them.
+    Passing ``mapped`` also checks each layer's local duration and the multiset
+    of QPU pairs the rounds must serve, counted the way
+    :func:`quport.distributed.split_into_qpus` counts remote operations.
 
     What this does *not* re-derive is the cost model itself -- per-hop EPR time,
     classical-RTT overlap, and the round-packing policy are taken as given, since
@@ -1145,7 +1103,13 @@ def audit_topology_schedule_plan(
     problems: list[str] = []
 
     def close(left: float, right: float) -> bool:
-        return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
+        return (
+            math.isfinite(left)
+            and math.isfinite(right)
+            and left >= 0.0
+            and right >= 0.0
+            and math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
+        )
 
     summary = plan.summary
     elapsed = 0.0
@@ -1153,11 +1117,16 @@ def audit_topology_schedule_plan(
     seen_remote = 0
     peak_link = 0
     peak_ports = 0
+    traced_pairs: list[Counter[QpuEdge]] = []
 
     for index, layer in enumerate(plan.layers):
         where = f"layer {index}"
+        layer_pairs: Counter[QpuEdge] = Counter()
+        traced_pairs.append(layer_pairs)
         if layer.layer_index != index:
             problems.append(f"{where}: layer_index is {layer.layer_index}")
+        if not math.isfinite(layer.local_duration) or layer.local_duration < 0.0:
+            problems.append(f"{where}: invalid local duration {layer.local_duration}")
         if not close(layer.start_time, elapsed):
             problems.append(
                 f"{where}: starts at {layer.start_time}, but the layers before it "
@@ -1206,16 +1175,25 @@ def audit_topology_schedule_plan(
                     )
                 peak_link = max(peak_link, count)
 
-            if any(
-                type(qpu) is not int or not 0 <= qpu < n_qpus
+            pairs_have_two_endpoints = all(len(pair) == 2 for pair in rnd.qpu_pairs)
+            valid_qpus = pairs_have_two_endpoints and all(
+                type(qpu) is int and 0 <= qpu < n_qpus
                 for pair in rnd.qpu_pairs
                 for qpu in pair
-            ):
+            )
+            if not pairs_have_two_endpoints:
+                problems.append(f"{spot}: each remote operation must name two QPUs")
+            elif not valid_qpus:
                 # Checked first, for penalty rounds as well: nothing else about
                 # a round can be judged once it names a QPU that does not exist.
                 problems.append(
                     f"{spot}: pairs {list(rnd.qpu_pairs)} name a QPU outside the "
                     f"{n_qpus}-QPU architecture"
+                )
+            elif any(a == b for a, b in rnd.qpu_pairs):
+                problems.append(
+                    f"{spot}: pairs {list(rnd.qpu_pairs)} name one QPU twice, which "
+                    "is not a remote operation"
                 )
             elif rnd.unschedulable_ops:
                 # A penalty round stands for one operation that could not be
@@ -1253,11 +1231,6 @@ def audit_topology_schedule_plan(
                 # The estimator only closes a round once it has placed an
                 # operation, so a real round with none can only be padding.
                 problems.append(f"{spot}: places no operation but lasts {rnd.duration}")
-            elif any(a == b for a, b in rnd.qpu_pairs):
-                problems.append(
-                    f"{spot}: pairs {list(rnd.qpu_pairs)} name one QPU twice, which "
-                    "is not a remote operation"
-                )
             elif any(sp.dist[a][b] >= UNREACHABLE_DISTANCE for a, b in rnd.qpu_pairs):
                 # No route joins them, so no round can place the operation; the
                 # estimator charges it as a penalty round instead.
@@ -1278,7 +1251,7 @@ def audit_topology_schedule_plan(
                 for a, b in rnd.qpu_pairs:
                     expected_ports[a] += 1
                     expected_ports[b] += 1
-                    for edge in path_edges(sp, a, b):
+                    for edge in path_edges(sp, min(a, b), max(a, b)):
                         expected_link[edge] = expected_link.get(edge, 0) + 1
                     worst = max(
                         worst,
@@ -1302,6 +1275,8 @@ def audit_topology_schedule_plan(
                         f"takes {worst + reconfig}"
                     )
 
+            if valid_qpus and mapped is not None:
+                layer_pairs.update((min(a, b), max(a, b)) for a, b in rnd.qpu_pairs)
             seen_rounds += 1
             seen_remote += rnd.unschedulable_ops or len(rnd.qpu_pairs)
 
@@ -1351,26 +1326,33 @@ def audit_topology_schedule_plan(
         )
 
     if mapped is not None:
-        actual = _count_cross_qpu_operations(mapped, arch)
+        circuit_layers = list(_dag_layer_work(mapped, arch, lat))
+        actual = sum(len(pairs) for _local, pairs in circuit_layers)
         if summary.remote_ops != actual:
             problems.append(
                 f"summary: accounts for {summary.remote_ops} remote ops, the circuit "
                 f"has {actual} operations spanning more than one QPU"
             )
+        if len(plan.layers) != len(circuit_layers):
+            problems.append(
+                f"trace has {len(plan.layers)} layers, the circuit has "
+                f"{len(circuit_layers)} DAG layers"
+            )
+        for index, (layer, pairs, (local, circuit_pairs)) in enumerate(
+            zip(plan.layers, traced_pairs, circuit_layers)
+        ):
+            if pairs != Counter(circuit_pairs):
+                problems.append(
+                    f"layer {index}: traces QPU pairs {sorted(pairs.elements())}, "
+                    f"the circuit uses {sorted(circuit_pairs)}"
+                )
+            if not close(layer.local_duration, local):
+                problems.append(
+                    f"layer {index}: local duration is {layer.local_duration}, "
+                    f"the circuit's local gates take {local}"
+                )
 
     return tuple(problems)
-
-
-def _count_cross_qpu_operations(
-    mapped: QuantumCircuit, arch: MultiQPUArchitecture
-) -> int:
-    """Count operations spanning more than one QPU, as one remote event each.
-
-    A wide operation is charged once, between its leading QPU and the first
-    operand elsewhere, matching :func:`quport.distributed.split_into_qpus` and
-    every schedule estimator.
-    """
-    return len(_cross_qpu_operation_indices(mapped, arch))
 
 
 def _cross_qpu_operation_indices(
@@ -1586,7 +1568,7 @@ def estimate_entanglement_schedule(
     EntanglementScheduleSummary
     """
     lat = _validate_schedule_inputs(arch, model)
-    success = validate_epr_success_prob(model.epr_success_prob)
+    validate_epr_success_prob(model.epr_success_prob)
 
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
@@ -1600,26 +1582,8 @@ def estimate_entanglement_schedule(
 
     if plan is None:
         plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
-    elif not isinstance(plan, AggregationPlan):
-        raise ValueError("plan must be an AggregationPlan")
     else:
-        # A plan built against a larger budget would silently exhaust the port
-        # pools here and be reported as unschedulable; say so instead.
-        for qpu, peak in enumerate(plan.peak_cat_copies[:n_qpus]):
-            if peak > ports[qpu]:
-                raise ValueError(
-                    "aggregation plan exceeds the schedule's comm-port budget "
-                    f"(QPU {qpu} holds {peak} cat copies, budget is {ports[qpu]}); "
-                    "build the plan with the same ports_per_qpu"
-                )
-        # Fitting the copies is not the whole budget: a block's entangler also
-        # needs a port on the root's QPU while it runs.
-        shortfall = _plan_port_shortfall(plan, ports)
-        if shortfall is not None:
-            raise ValueError(
-                f"aggregation plan exceeds the schedule's comm-port budget "
-                f"({shortfall}); build the plan with the same ports_per_qpu"
-            )
+        _require_schedule_plan_for(plan, mapped, arch, ports)
 
     sp = arch.qpu_shortest_paths()
     classical_eff = _effective_classical_rtt(cfg, lat)
@@ -1880,17 +1844,23 @@ def estimate_entanglement_schedule(
         makespan = max(makespan, pool.horizon())
 
     return EntanglementScheduleSummary(
-        makespan=makespan,
+        makespan=validate_finite_result(makespan, label="schedule makespan"),
         blocks=len(blocks),
         epr_pairs=plan.epr_pairs,
         remote_gates=remote_gates,
         unschedulable_gates=unschedulable,
-        entanglement_time=entanglement_time,
+        entanglement_time=validate_finite_result(
+            entanglement_time, label="entanglement time"
+        ),
         peak_ports_in_use=tuple(
             _peak_overlap(intervals) for intervals in port_intervals
         ),
-        port_busy_time=tuple(port_busy),
-        qpu_busy_time=tuple(qpu_busy),
+        port_busy_time=tuple(
+            validate_finite_result(busy, label="port busy time") for busy in port_busy
+        ),
+        qpu_busy_time=tuple(
+            validate_finite_result(busy, label="QPU busy time") for busy in qpu_busy
+        ),
         link_busy_time=tuple(sorted(link_busy.items())),
     )
 
@@ -1942,6 +1912,8 @@ def _budget_over(count: int, makespan: float) -> float:
     A budget beyond float range -- the documented way to lift a constraint is
     a large one -- allows unbounded busy time.
     """
+    if makespan == 0.0:
+        return 0.0
     try:
         return float(count) * makespan
     except OverflowError:
@@ -2016,7 +1988,9 @@ def audit_entanglement_schedule(
         getattr(arch.cfg, "link_capacity", 1), label="link_capacity"
     )
     makespan = summary.makespan
-    problems: list[str] = []
+    problems = _entanglement_scalar_problems(summary)
+    if problems:
+        return tuple(problems)
 
     for label, values in (
         ("peak_ports_in_use", summary.peak_ports_in_use),
@@ -2049,7 +2023,10 @@ def audit_entanglement_schedule(
                 f"over a {makespan} makespan allow at most {allowed}"
             )
 
-    total_link = math.fsum(busy for _edge, busy in summary.link_busy_time)
+    try:
+        total_link = math.fsum(busy for _edge, busy in summary.link_busy_time)
+    except OverflowError:
+        total_link = math.inf
     if not math.isclose(
         summary.entanglement_time, total_link, rel_tol=1e-9, abs_tol=1e-6
     ):
@@ -2077,7 +2054,7 @@ def audit_entanglement_schedule(
             f"{UNSCHEDULABLE_PENALTY}, but the makespan is {makespan}"
         )
 
-    actual = _count_cross_qpu_operations(mapped, arch)
+    actual = len(remote)
     if summary.remote_gates != actual:
         problems.append(
             f"accounts for {summary.remote_gates} remote gates, the circuit has "
@@ -2088,6 +2065,12 @@ def audit_entanglement_schedule(
 
     if plan is None:
         plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
+    else:
+        try:
+            _require_schedule_plan_for(plan, mapped, arch, ports)
+        except ValueError as error:
+            problems.append(str(error))
+            return tuple(problems)
     if summary.blocks != len(plan.blocks):
         problems.append(
             f"reports {summary.blocks} blocks, the plan has {len(plan.blocks)}"
@@ -2097,70 +2080,78 @@ def audit_entanglement_schedule(
             f"reports {summary.epr_pairs} EPR pairs, the plan spends "
             f"{plan.epr_pairs}"
         )
-    overfull = next(
-        (
-            qpu
-            for qpu, peak in enumerate(plan.peak_cat_copies[:n_qpus])
-            if peak > ports[qpu]
-        ),
-        None,
-    )
-    shortfall = (
-        f"QPU {overfull} holds more cat copies than its {ports[overfull]} ports"
-        if overfull is not None
-        else _plan_port_shortfall(plan, ports)
-    )
-    if shortfall is not None:
-        # The estimator refuses such a plan, so no summary describes it.
-        problems.append(f"the plan exceeds the comm-port budget: {shortfall}")
-    else:
-        problems.extend(
-            _plan_derived_problems(
-                summary,
-                mapped,
-                arch,
-                model,
-                lat,
-                plan,
-                link_cap,
-                (load, local_work, remote),
-            )
+    problems.extend(
+        _plan_derived_problems(
+            summary,
+            mapped,
+            arch,
+            model,
+            lat,
+            plan,
+            link_cap,
+            (load, local_work, remote),
         )
+    )
 
     return tuple(problems)
 
 
-def _entanglement_field_problems(
-    summary: EntanglementScheduleSummary, arch: MultiQPUArchitecture
-) -> list[str]:
-    """Check the summary's fields one by one: signs, links, and port holds."""
+def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[str]:
+    """Check the numeric types and ranges before using them in calculations."""
     problems: list[str] = []
-    scalars: list[tuple[str, object]] = [
-        ("makespan", summary.makespan),
-        ("entanglement_time", summary.entanglement_time),
+    counts = [
         ("blocks", summary.blocks),
         ("epr_pairs", summary.epr_pairs),
         ("remote_gates", summary.remote_gates),
         ("unschedulable_gates", summary.unschedulable_gates),
     ]
+    counts.extend(
+        (f"peak_ports_in_use[{index}]", peak)
+        for index, peak in enumerate(summary.peak_ports_in_use)
+    )
+    for label, count in counts:
+        if is_boolean(count) or not isinstance(count, Integral) or count < 0:
+            problems.append(f"{label} is {count!r}, not a non-negative integer")
+
+    durations = [
+        ("makespan", summary.makespan),
+        ("entanglement_time", summary.entanglement_time),
+    ]
     for label, values in (
-        ("peak_ports_in_use", summary.peak_ports_in_use),
         ("port_busy_time", summary.port_busy_time),
         ("qpu_busy_time", summary.qpu_busy_time),
     ):
-        scalars.extend(
+        durations.extend(
             (f"{label}[{index}]", value) for index, value in enumerate(values)
         )
-    scalars.extend((f"link {edge}", busy) for edge, busy in summary.link_busy_time)
-    for label, value in scalars:
+    for edge, busy in summary.link_busy_time:
         if (
-            is_boolean(value)
-            or not isinstance(value, Real)
-            or not math.isfinite(value)
-            or value < 0
+            not isinstance(edge, tuple)
+            or len(edge) != 2
+            or any(type(qpu) is not int for qpu in edge)
         ):
+            problems.append(f"link {edge!r} must contain two integer QPU indices")
+        durations.append((f"link {edge}", busy))
+    for label, value in durations:
+        try:
+            valid = (
+                not is_boolean(value)
+                and isinstance(value, Real)
+                and value >= 0
+                and math.isfinite(value)
+            )
+        except OverflowError:
+            valid = False
+        if not valid:
             problems.append(f"{label} is {value!r}, not a finite non-negative number")
+    return problems
 
+
+def _entanglement_field_problems(
+    summary: EntanglementScheduleSummary, arch: MultiQPUArchitecture
+) -> list[str]:
+    """Check that links and port holds describe the known architecture."""
+    problems: list[str] = []
     graph = arch.qpu_graph()
     links = {(u, v) for u, neighbours in enumerate(graph) for v in neighbours if u < v}
     seen: set[QpuEdge] = set()
@@ -2221,13 +2212,6 @@ def _plan_derived_problems(
     """
     load, local_work, remote = serialised
     n_qpus = arch.cfg.n_qpus
-    for block in plan.blocks:
-        outside = [index for index in block.gate_indices if index >= len(mapped.data)]
-        if outside:
-            return [
-                f"a block serves instruction {outside[0]}, the circuit has "
-                f"{len(mapped.data)}"
-            ]
     sp = arch.qpu_shortest_paths()
     classical = _effective_classical_rtt(arch.cfg, lat)
     failed: set[int] = set()
@@ -2272,7 +2256,7 @@ def _plan_derived_problems(
         longest_hold = max(longest_hold, (hold, steps))
 
     problems: list[str] = []
-    expected = plan.unschedulable_gates + len(failed)
+    expected = len(remote) - len(host_of) + len(failed)
     if summary.unschedulable_gates != expected:
         problems.append(
             f"reports {summary.unschedulable_gates} unschedulable gates, the plan "
@@ -2371,6 +2355,36 @@ def _normalized_port_budget(
     ]
 
 
+def _require_schedule_plan_for(
+    plan: AggregationPlan,
+    mapped: QuantumCircuit,
+    arch: MultiQPUArchitecture,
+    ports: Sequence[int],
+) -> None:
+    """Validate a supplied plan before scheduling or auditing its blocks."""
+    if not isinstance(plan, AggregationPlan):
+        raise ValueError("plan must be an AggregationPlan")
+    _require_plan_for(plan, mapped, arch)
+    if not isinstance(plan.peak_cat_copies, Sequence) or len(
+        plan.peak_cat_copies
+    ) != len(ports):
+        raise ValueError("plan.peak_cat_copies must contain one count per QPU")
+    for qpu, peak in enumerate(plan.peak_cat_copies):
+        peak = _validated_nonnegative_int(peak, label=f"plan.peak_cat_copies[{qpu}]")
+        if peak > ports[qpu]:
+            raise ValueError(
+                "aggregation plan exceeds the schedule's comm-port budget "
+                f"(QPU {qpu} holds {peak} cat copies, budget is {ports[qpu]}); "
+                "build the plan with the same ports_per_qpu"
+            )
+    shortfall = _plan_port_shortfall(plan, ports)
+    if shortfall is not None:
+        raise ValueError(
+            "aggregation plan exceeds the schedule's comm-port budget "
+            f"({shortfall}); build the plan with the same ports_per_qpu"
+        )
+
+
 def _plan_port_shortfall(plan: AggregationPlan, ports: Sequence[int]) -> str | None:
     """Replay a plan's port holds in the order the scheduler takes them.
 
@@ -2391,17 +2405,13 @@ def _plan_port_shortfall(plan: AggregationPlan, ports: Sequence[int]) -> str | N
     Returns ``None`` when the plan fits, otherwise a description of the first
     shortfall.
     """
-    n_qpus = len(ports)
     starts: dict[int, list[RemoteBlock]] = {}
     ends: dict[int, list[RemoteBlock]] = {}
     for block in plan.blocks:
-        for qpu in (block.root_qpu, block.remote_qpu):
-            if qpu < 0 or qpu >= n_qpus:
-                return f"a block names QPU {qpu}, the architecture has {n_qpus}"
         starts.setdefault(block.start_index, []).append(block)
         ends.setdefault(block.end_index, []).append(block)
 
-    held = [0] * n_qpus
+    held = [0] * len(ports)
     for index in sorted(starts.keys() | ends.keys()):
         for block in starts.get(index, ()):
             for qpu, role in ((block.remote_qpu, "host"), (block.root_qpu, "root")):

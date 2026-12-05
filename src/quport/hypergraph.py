@@ -61,6 +61,7 @@ from typing import Literal
 
 from qiskit import QuantumCircuit
 
+from quport._validation import float_count, validate_finite_result
 from quport.entanglement import diagonal_positions, is_directive
 
 __all__ = [
@@ -236,9 +237,9 @@ def build_distributable_packets(
         - ``"min_index"``: always the lower qubit index.
         - ``"first_operand"``: always operand 0, as written in the circuit.
 
-        All three are deterministic. Because each gate is charged to exactly one
-        root, the resulting e-bit count is exact for the chosen assignment and an
-        upper bound over all assignments.
+        Each policy deterministically assigns one root per gate. The resulting
+        count is exact for those roots and is an upper bound on the cost of
+        choosing roots optimally with the same placement and unlimited ports.
 
     Notes
     -----
@@ -248,7 +249,10 @@ def build_distributable_packets(
     """
     if not isinstance(qc, QuantumCircuit):
         raise ValueError("qc must be a QuantumCircuit")
-    if symmetric_root not in _SYMMETRIC_ROOT_POLICIES:
+    if (
+        not isinstance(symmetric_root, str)
+        or symmetric_root not in _SYMMETRIC_ROOT_POLICIES
+    ):
         allowed = ", ".join(sorted(_SYMMETRIC_ROOT_POLICIES))
         raise ValueError(f"symmetric_root must be one of: {allowed}")
 
@@ -405,7 +409,10 @@ def ebit_objective(
         part, n_qubits=decomposition.n_qubits, n_qpus=n_qpus_value
     )
     distances = _validate_distances(dist, n_qpus_value)
-    return _ebit_objective_fast(decomposition, assignments, n_qpus_value, distances)
+    ebits, weighted = _ebit_objective_fast(
+        decomposition, assignments, n_qpus_value, distances
+    )
+    return ebits, validate_finite_result(weighted, label="hop-weighted e-bit cost")
 
 
 def _validate_distances(
@@ -431,7 +438,7 @@ def _validate_distances(
             value = int(entry)
             if value < 0:
                 raise ValueError("dist must contain non-negative distances")
-            values.append(float(value))
+            values.append(float_count(value, label="dist entry"))
         out.append(values)
     return out
 

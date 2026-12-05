@@ -263,7 +263,11 @@ class LatencyModel:
         )
 
         base = oneq * n_1q_value + twoq * n_2q_value + swap * swaps_value
-        remote = remote_2q_value * (epr_gen + classical_rtt + remote_gate_overhead)
+        # An unused remote operation contributes zero even when the sum of its
+        # individually finite latency coefficients would overflow.
+        remote = 0.0
+        if remote_2q_value:
+            remote = remote_2q_value * (epr_gen + classical_rtt + remote_gate_overhead)
         # Optionally include depth as a soft penalty
         if depth is not None:
             depth_value = float_count(
@@ -339,7 +343,9 @@ def _plain_value(value: object) -> object:
     if isinstance(value, Real | Decimal):
         return float(value)
     if isinstance(value, str):
-        return str(value)
+        # String enums and other subclasses can define a display name that
+        # differs from the value used by the topology validators.
+        return str.__str__(value)
     if isinstance(value, Sequence):
         return [_plain_value(item) for item in value]
     return value

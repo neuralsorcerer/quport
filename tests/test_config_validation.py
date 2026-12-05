@@ -232,6 +232,25 @@ def test_a_failed_dump_leaves_the_existing_config_untouched(tmp_path: Path) -> N
     assert load_config(str(path)) == MultiQPUConfig()
 
 
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_preserves_string_enum_values(tmp_path: Path, suffix: str) -> None:
+    from enum import Enum
+
+    from quport.config import dump_config, load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+
+    class Topology(str, Enum):
+        RING = "ring"
+
+    cfg = MultiQPUConfig(inter_topology=Topology.RING)  # type: ignore[arg-type]
+    path = tmp_path / f"cfg{suffix}"
+    dump_config(cfg, str(path))
+
+    assert load_config(str(path)).inter_topology == "ring"
+
+
 @pytest.mark.parametrize(
     "call",
     [

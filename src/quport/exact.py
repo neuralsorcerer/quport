@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from quport.hypergraph import PacketDecomposition, _ebit_cost_fast
-from quport.interaction import WeightValue, _iter_validated_weights
+from quport.interaction import WeightValue, _iter_validated_weights, cut_weight
 
 __all__ = [
     "DEFAULT_MAX_NODES",
@@ -144,7 +144,7 @@ class _IncrementalCost(Protocol):
     is what makes the running total an admissible bound.
     """
 
-    def assign(self, qubit: int, qpu: int) -> float:
+    def assign(self, qubit: int, qpu: int) -> int:
         """Assign ``qubit`` to ``qpu`` and return the cost this adds."""
 
     def undo(self, qubit: int, qpu: int) -> None:
@@ -157,15 +157,20 @@ class _CutCost:
     __slots__ = ("_neighbours", "_assigned")
 
     def __init__(self, n: int, edges: Sequence[tuple[int, int, float]]) -> None:
-        neighbours: list[list[tuple[int, float]]] = [[] for _ in range(n)]
-        for i, j, weight in edges:
-            neighbours[i].append((j, weight))
-            neighbours[j].append((i, weight))
+        # Float weights have power-of-two denominators. Scale them to common
+        # integer units so rounding cannot prune a better assignment.
+        ratios = [weight.as_integer_ratio() for _, _, weight in edges]
+        scale = max((denominator for _, denominator in ratios), default=1)
+        neighbours: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+        for (i, j, _), (numerator, denominator) in zip(edges, ratios, strict=True):
+            units = numerator * (scale // denominator)
+            neighbours[i].append((j, units))
+            neighbours[j].append((i, units))
         self._neighbours = neighbours
         self._assigned = [-1] * n
 
-    def assign(self, qubit: int, qpu: int) -> float:
-        delta = 0.0
+    def assign(self, qubit: int, qpu: int) -> int:
+        delta = 0
         assigned = self._assigned
         for other, weight in self._neighbours[qubit]:
             placed = assigned[other]
@@ -231,9 +236,9 @@ class _EbitCost:
         # One saved-state frame per assigned qubit, popped on backtrack.
         self._undo: list[list[tuple[int, int, int, int]]] = []
 
-    def assign(self, qubit: int, qpu: int) -> float:
+    def assign(self, qubit: int, qpu: int) -> int:
         bit = 1 << qpu
-        delta = 0.0
+        delta = 0
         packet_frame: list[tuple[int, int, int, int]] = []
 
         for index in self._roots_of[qubit]:
@@ -250,7 +255,7 @@ class _EbitCost:
             # root's own, is now settled as remote.
             counted = self._partners[index] & ~bit
             self._counted[index] = counted
-            delta += float(counted.bit_count())
+            delta += counted.bit_count()
 
         for index in self._partner_in[qubit]:
             packet_frame.append(
@@ -265,7 +270,7 @@ class _EbitCost:
             root = self._root_qpu[index]
             if root >= 0 and root != qpu and not self._counted[index] & bit:
                 self._counted[index] |= bit
-                delta += 1.0
+                delta += 1
 
         # A guest's round trip is settled once both it and its host are placed,
         # by whichever of the two comes second, so it is charged exactly once.
@@ -273,11 +278,11 @@ class _EbitCost:
         for guest in self._hosted[qubit]:
             placed = qpu_of[guest]
             if placed >= 0 and placed != qpu:
-                delta += 2.0
+                delta += 2
         for host in self._guests_of[qubit]:
             placed = qpu_of[host]
             if placed >= 0 and placed != qpu:
-                delta += 2.0
+                delta += 2
         qpu_of[qubit] = qpu
 
         self._undo.append(packet_frame)
@@ -398,9 +403,9 @@ def optimal_partition(
     packets:
         A :class:`~quport.hypergraph.PacketDecomposition` of the same circuit.
     max_nodes:
-        Ceiling on explored nodes. Reaching it stops the search and clears
-        ``proved_optimal``; the returned partition is still feasible and still
-        the best one found.
+        Ceiling on explored nodes. If the search needs more nodes to close,
+        ``proved_optimal`` is false and the result is the best feasible
+        partition found within the budget.
 
     Returns
     -------
@@ -432,6 +437,8 @@ def optimal_partition(
     else:
         if packets is None:
             raise ValueError("objective 'ebits' requires packets")
+        if not isinstance(packets, PacketDecomposition):
+            raise ValueError("packets must be a PacketDecomposition")
         if packets.n_qubits != n_value:
             raise ValueError("packets must describe the same number of qubits as n")
         cost = _EbitCost(packets)
@@ -439,12 +446,12 @@ def optimal_partition(
     if n_value == 0:
         return ExactPartition(part=(), objective=0.0, proved_optimal=True, nodes=0)
 
-    order = _search_order(n_value, edges, packets)
+    order = _search_order(n_value, edges, packets if objective == "ebits" else None)
 
     # Seed the incumbent with first-fit, so the very first node has something to
     # be bounded against and `best_part` is never empty however small the budget.
     best_part = _first_fit(order, n_qpus_value, capacity_value)
-    best_cost = 0.0
+    best_cost = 0
     for qubit in order:
         best_cost += cost.assign(qubit, best_part[qubit])
     for qubit in reversed(order):
@@ -455,7 +462,7 @@ def optimal_partition(
     nodes = 0
     exhausted = False
 
-    def descend(depth: int, running: float, blocks_used: int) -> None:
+    def descend(depth: int, running: int, blocks_used: int) -> None:
         nonlocal best_part, best_cost, nodes, exhausted
 
         if depth == n_value:
@@ -492,17 +499,11 @@ def optimal_partition(
             if exhausted:
                 return
 
-    descend(0, 0.0, 0)
+    descend(0, 0, 0)
 
-    # The search sums its cost one qubit at a time, in search order, and
-    # floating-point addition does not associate; report the cost the way
-    # `cut_weight` and `ebit_cost` compute it, so the objective is the same
-    # number they give for the same partition.
     if objective == "cut":
-        reported = 0.0
-        for i, j, weight in edges:
-            if best_part[i] != best_part[j]:
-                reported += weight
+        assert weights is not None
+        reported = cut_weight(weights, best_part)
     else:
         assert packets is not None
         reported = float(_ebit_cost_fast(packets, best_part, n_qpus_value))
@@ -557,7 +558,6 @@ def partition_gap(
         negative gap.
     """
     from quport.hypergraph import ebit_cost
-    from quport.interaction import cut_weight
 
     n_qpus_value = _validate_positive_int(n_qpus, label="n_qpus")
     capacity_value = _validate_nonnegative_int(capacity, label="capacity")
@@ -580,10 +580,7 @@ def partition_gap(
         assert packets is not None
         heuristic = float(ebit_cost(packets, assignments, n_qpus_value))
 
-    # Two partitions of equal cost can still sum to costs an ulp apart, so the
-    # tolerance scales with the cost rather than being fixed.
-    tolerance = 1e-9 * max(1.0, abs(exact.objective))
-    if exact.proved_optimal and heuristic < exact.objective - tolerance:
+    if exact.proved_optimal and heuristic < exact.objective:
         raise ValueError(
             f"heuristic cost {heuristic} beats the proved optimum "
             f"{exact.objective}; one of the two is wrong"

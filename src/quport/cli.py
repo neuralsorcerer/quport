@@ -24,6 +24,7 @@ from qiskit.transpiler.exceptions import TranspilerError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
@@ -37,15 +38,18 @@ from quport.config import (
 from quport.distributed import (
     _COMPILE_SUMMARIES,
     _remove_stale_programs,
+    _render_remote_ops_json,
+    _write_bundle_files,
     is_bundle_file,
     qasm3_text,
-    write_remote_ops_json,
 )
 from quport.entanglement import is_standard_gate
 from quport.exact import DEFAULT_MAX_NODES, Objective, partition_gap
 from quport.interaction import extract_twoq_weights, validate_temporal_decay
 from quport.network import build_qpu_graph, topology_metrics
 from quport.pipeline import (
+    _link_names_a_directory,
+    _names_a_directory,
     _validate_strategy_sequence,
     benchmark_method_labels,
     benchmark_random_circuits,
@@ -66,7 +70,11 @@ app = typer.Typer(
 )
 console = Console()
 
-_QASM_VERSION_RE = re.compile(r"\AOPENQASM\s+([23])(?:\.0)?\s*;", re.ASCII)
+_QASM_VERSION_RE = re.compile(
+    r"\AOPENQASM(?:\s|//[^\r\n]*(?:\r\n?|\n))+"
+    r"([23])(?:\.\d+)?(?:\s|//[^\r\n]*(?:\r\n?|\n))*;",
+    re.ASCII,
+)
 
 
 def _output_path(out: str) -> Path:
@@ -121,11 +129,13 @@ def _qasm_version(source: str) -> int | None:
     return int(match.group(1))
 
 
-_QASM2_DEFINITION_RE = re.compile(r"\bgate\s+([A-Za-z_][A-Za-z0-9_]*)")
-_QASM2_OPAQUE_RE = re.compile(
-    r"\bopaque\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*([^;]*);"
+_QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
+_QASM2_DECLARATION_RE = re.compile(
+    r'\binclude\s+"(?P<include>[^"]+)"\s*;|"[^"]*"|'
+    r"\bgate\s+(?P<gate>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"\bopaque\s+(?P<opaque>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?:\((?P<params>[^)]*)\))?\s*(?P<qubits>[^;]*);"
 )
-_QASM2_INCLUDE_RE = re.compile(r'\binclude\s+"([^"]+)"\s*;')
 
 
 def _qasm2_declarations(
@@ -139,13 +149,22 @@ def _qasm2_declarations(
     own and is skipped. A file that cannot be read is left for the parser to
     report.
     """
-    code = re.sub(r"//[^\n]*", "", source)
-    names = set(_QASM2_DEFINITION_RE.findall(code))
-    opaque = {
-        name: (_count_qasm2_names(params), _count_qasm2_names(qubits))
-        for name, params, qubits in _QASM2_OPAQUE_RE.findall(code)
-    }
-    for included in _QASM2_INCLUDE_RE.findall(code):
+    code = _QASM2_COMMENT_OR_STRING_RE.sub(
+        lambda match: match[0] if match[0].startswith('"') else " ", source
+    )
+    names: set[str] = set()
+    opaque: dict[str, tuple[int, int]] = {}
+    for declaration in _QASM2_DECLARATION_RE.finditer(code):
+        if name := declaration["gate"]:
+            names.add(name)
+        if name := declaration["opaque"]:
+            opaque[name] = (
+                _count_qasm2_names(declaration["params"] or ""),
+                _count_qasm2_names(declaration["qubits"]),
+            )
+        included = declaration["include"]
+        if included is None:
+            continue
         if included == "qelib1.inc" or included in seen:
             continue
         seen.add(included)
@@ -187,11 +206,14 @@ def _qasm2_custom_instructions(
     """
     from qiskit.circuit.library import get_standard_gate_name_mapping
 
-    instructions = [
-        instruction
-        for instruction in qasm2.LEGACY_CUSTOM_INSTRUCTIONS
-        if instruction.name not in defined
-    ]
+    instructions = []
+    for instruction in qasm2.LEGACY_CUSTOM_INSTRUCTIONS:
+        signature = (instruction.num_params, instruction.num_qubits)
+        if (
+            instruction.name not in defined
+            and opaque.get(instruction.name, signature) == signature
+        ):
+            instructions.append(instruction)
     legacy = {instruction.name for instruction in instructions}
     standard = get_standard_gate_name_mapping()
     for name, (num_params, num_qubits) in opaque.items():
@@ -229,11 +251,19 @@ def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
         # path; keep that, so a program including a sibling file still resolves.
         include_path = (".", str(input_path.parent))
         defined, opaque = _qasm2_declarations(source, include_path, set())
-        return qasm2.loads(
-            source,
-            include_path=include_path,
-            custom_instructions=_qasm2_custom_instructions(defined, opaque),
-        )
+        try:
+            return qasm2.loads(
+                source,
+                include_path=include_path,
+                custom_instructions=_qasm2_custom_instructions(defined, opaque),
+            )
+        except IndexError as exc:
+            if "store" in defined or "store" in opaque:
+                raise ValueError(
+                    "Qiskit could not load a custom gate named 'store'; rename the "
+                    "gate and its uses in the OpenQASM 2 input"
+                ) from exc
+            raise
 
     def parse_qasm3() -> QuantumCircuit:
         return qasm3.loads(source)
@@ -314,19 +344,20 @@ def _load_or_random_circuit(
     return random_benchmark_circuit(n_logical, depth, seed)
 
 
-def _write_layout(path: Path, initial: list[int], final: list[int]) -> None:
-    """Write where each input qubit starts and ends on the physical machine.
+def _layout_text(initial: list[int], final: list[int]) -> str:
+    """Render where each input qubit starts and ends on the physical machine.
 
     The OpenQASM 3 programs record no layout, so without this a reader of the
     files alone cannot tell which physical qubit holds which input qubit, nor
     where routing left it.
     """
-    path.write_text(
+    return (
         json.dumps(
-            {"initial_layout": list(initial), "final_layout": list(final)}, indent=2
+            {"initial_layout": initial, "final_layout": final},
+            indent=2,
+            allow_nan=False,
         )
-        + "\n",
-        encoding="utf-8",
+        + "\n"
     )
 
 
@@ -382,32 +413,49 @@ def _checked_temporal_decay(value: float) -> float:
         raise typer.BadParameter(str(exc)) from exc
 
 
-def _refuse_input_in_bundle(input_qasm: str | None, out_dir: str) -> None:
+def _names_bundle_file(path: Path) -> bool:
+    """Whether a path names a bundle entry on this filesystem."""
+    name = path.name.lower()
+    return is_bundle_file(path.name) or (
+        is_bundle_file(name) and _one_file(str(path), str(path.with_name(name)))
+    )
+
+
+def _refuse_input_in_bundle(
+    input_option: str, input_path: str | None, out_dir: str
+) -> None:
     """Refuse an input that the bundle about to be written would replace.
 
     A file in the output directory named like one of the bundle's -- a
     program, the manifest, the layout or a schedule summary -- would be
     overwritten, removed as stale, or read as part of the new bundle.
     """
-    if not input_qasm:
+    if not input_path:
         return
-    source = Path(input_qasm)
-    target = Path(out_dir).resolve()
+    source = Path(input_path)
+    target = Path(os.path.realpath(out_dir))
     # Both the name it was given and, through a symlink, the file it is.
     named_like = any(
-        candidate.parent == target and is_bundle_file(candidate.name)
-        for candidate in (source.parent.resolve() / source.name, source.resolve())
+        candidate.parent == target and _names_bundle_file(candidate)
+        for candidate in (
+            Path(os.path.realpath(source.parent)) / source.name,
+            Path(os.path.realpath(source)),
+        )
     )
     # A bundle file already there that is the input, through a symlink or a
     # hard link, would be written over it.
-    linked = target.is_dir() and any(
-        entry.exists() and source.exists() and entry.samefile(source)
-        for entry in target.iterdir()
-        if is_bundle_file(entry.name)
+    linked = (
+        source.exists()
+        and target.is_dir()
+        and any(
+            _one_file(str(entry), input_path)
+            for entry in target.iterdir()
+            if _names_bundle_file(entry)
+        )
     )
     if named_like or linked:
         raise typer.BadParameter(
-            f"--input-qasm {input_qasm} is, or is named like, a file of the bundle "
+            f"{input_option} {input_path} is, or is named like, a file of the bundle "
             f"written to {out_dir}; move it or choose another --out-dir"
         )
 
@@ -447,6 +495,18 @@ def _blocking_ancestor(path: Path) -> Path | None:
     return None
 
 
+def _check_output_path(path: Path) -> None:
+    """Report filesystem errors encountered by option callbacks as usage errors."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        # The output and its parents do not have to exist yet. Callers check
+        # separately for an existing parent where a directory cannot be made.
+        pass
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"{path} cannot be used: {exc}") from exc
+
+
 def _checked_output_file(value: str | None) -> str | None:
     """Refuse a file option that cannot be written, before any work is done.
 
@@ -454,8 +514,9 @@ def _checked_output_file(value: str | None) -> str | None:
     """
     if not value:
         return value
-    _refuse_a_directory(value)
     path = Path(value)
+    _check_output_path(path)
+    _refuse_a_directory(value)
     blocker = _blocking_ancestor(path)
     if blocker is not None:
         raise typer.BadParameter(
@@ -482,29 +543,6 @@ def _refuse_a_directory(value: str) -> None:
         raise typer.BadParameter(f"{value} is a directory; name a file to write")
     if _names_a_directory(value):
         raise typer.BadParameter(f"{value} names a directory; name a file to write")
-
-
-def _names_a_directory(name: str) -> bool:
-    """Whether a path ends in a directory's name, such as ``new/`` or ``new/.``."""
-    return os.path.basename(name) in ("", ".", "..")
-
-
-#: The most links the system follows to resolve one name.
-_MAX_LINK_HOPS = 40
-
-
-def _link_names_a_directory(link: Path) -> bool:
-    """Whether a chain of symlinks ends in a directory's name, which
-    ``os.path.realpath`` hides -- it reduces ``new/`` to ``new`` -- or is too
-    long for the system to follow."""
-    for _ in range(_MAX_LINK_HOPS):
-        text = os.readlink(link)
-        if _names_a_directory(text):
-            return True
-        link = link.parent / text
-        if not link.is_symlink():
-            return False
-    return True
 
 
 def _checked_plot_file(value: str | None) -> str | None:
@@ -596,6 +634,24 @@ def _refuse_replacing(first_option: str, first: str | None, second: str) -> None
         )
 
 
+def _refuse_input_output_alias(
+    output_option: str,
+    output: str | None,
+    *,
+    config: str | None,
+    input_qasm: str | None = None,
+) -> None:
+    """Refuse a file output that would replace a command input."""
+    if not output:
+        return
+    for option, source in (("--config", config), ("--input-qasm", input_qasm)):
+        if source and _one_file(source, output):
+            raise typer.BadParameter(
+                f"{output} is the {option} input file; name another",
+                param_hint=output_option,
+            )
+
+
 def _checked_required_output_file(value: str) -> str:
     """As :func:`_checked_output_file`, for an option that always writes."""
     if not value:
@@ -612,6 +668,7 @@ def _checked_output_dir(value: str) -> str:
     if not value:
         raise typer.BadParameter("name a directory to write")
     path = Path(value)
+    _check_output_path(path)
     if (path.exists() or path.is_symlink()) and not path.is_dir():
         raise typer.BadParameter(f"{value} is not a directory")
     blocker = _blocking_ancestor(path)
@@ -732,7 +789,7 @@ def _pretty_config(cfg: MultiQPUConfig) -> None:
     t.add_column("field")
     t.add_column("value")
     for k, v in cfg.__dict__.items():
-        t.add_row(k, str(v))
+        t.add_row(k, Text(str(v)))
     console.print(t)
 
 
@@ -796,6 +853,7 @@ def map(
     ),
 ) -> None:
     """Map+transpile a single random circuit and print key metrics."""
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
@@ -843,6 +901,7 @@ def bench(
     ),
 ) -> None:
     """Benchmark baseline vs QuPort on multiple random circuits."""
+    _refuse_input_output_alias("--out", out, config=config)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     _require_room(n_logical, cfg)
@@ -894,6 +953,7 @@ def sweep(
             "file to read it from",
             param_hint="--plot",
         )
+    plot_modules = _load_plot_modules() if plot else None
     sweep_topologies(
         n_logical=n_logical,
         depth=depth,
@@ -904,29 +964,32 @@ def sweep(
     )
     _print_path(f"Wrote sweep summary to {out}")
 
-    if plot:
+    if plot and plot_modules is not None:
         _refuse_replacing("--out", out, plot)
-        plt, pd = _load_plot_modules()
+        plt, pd = plot_modules
 
         df = pd.read_csv(out)
         fig = plt.figure()
-        method_labels = benchmark_method_labels()
-        for method in sorted(df["method"].unique()):
-            sub = df[df["method"] == method]
-            plt.scatter(
-                sub["ports"],
-                sub["cost_mean"],
-                label=method_labels.get(float(method), str(method)),
+        try:
+            method_labels = benchmark_method_labels()
+            for method, rows in df.groupby("method"):
+                plt.scatter(
+                    rows["ports"],
+                    rows["cost_mean"],
+                    label=method_labels.get(float(method), str(method)),
+                )
+            plt.xlabel("comm ports per QPU")
+            plt.ylabel("mean estimated cost")
+            if not df.empty:
+                plt.legend()
+            fig.savefig(
+                _output_path(plot),
+                format=_plot_format(plot),
+                dpi=180,
+                bbox_inches="tight",
             )
-        plt.xlabel("comm ports per QPU")
-        plt.ylabel("mean estimated cost")
-        plt.legend()
-        fig.savefig(
-            _output_path(plot),
-            format=_plot_format(plot),
-            dpi=180,
-            bbox_inches="tight",
-        )
+        finally:
+            plt.close(fig)
         _print_path(f"Wrote plot to {plot}")
 
 
@@ -1002,7 +1065,8 @@ def split(
     """
     from .distributed import split_into_qpus
 
-    _refuse_input_in_bundle(input_qasm, out_dir)
+    _refuse_input_in_bundle("--input-qasm", input_qasm, out_dir)
+    _refuse_input_in_bundle("--config", config, out_dir)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
@@ -1016,20 +1080,15 @@ def split(
     arch = MultiQPUArchitecture(cfg)
     prog = split_into_qpus(res.mapped_circuit, arch)
 
-    # Every program is rendered before any file is written, so a circuit that
-    # cannot be leaves an earlier bundle as it was.
-    texts = [_qasm3_or_exit(c) for c in prog.local_circuits.values()]
+    files = {
+        f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit)
+        for qpu, circuit in prog.local_circuits.items()
+    }
+    programs = tuple(files)
+    files["remote_ops.json"] = _render_remote_ops_json(prog.remote_ops)
+    files["layout.json"] = _layout_text(*_mapped_layouts(res.mapped_circuit))
     outp = Path(out_dir)
-    outp.mkdir(parents=True, exist_ok=True)
-
-    # write per-QPU QASM3
-    programs = [outp / f"qpu_{qpu}.qasm" for qpu in prog.local_circuits]
-    for path, text in zip(programs, texts):
-        path.write_text(text, encoding="utf-8")
-
-    # write remote ops
-    write_remote_ops_json(prog.remote_ops, outp / "remote_ops.json")
-    _write_layout(outp / "layout.json", *_mapped_layouts(res.mapped_circuit))
+    _write_bundle_files(outp, files)
     # A compile-dist bundle's summaries describe its own manifest, which this
     # one has replaced.
     _remove_stale_programs(outp, programs, stale=_COMPILE_SUMMARIES)
@@ -1088,6 +1147,10 @@ def ebits(
     comm-port and link budgets.
     """
     _refuse_one_file_for_two("--out", out, "--emit-qasm", emit_qasm)
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
+    _refuse_input_output_alias(
+        "--emit-qasm", emit_qasm, config=config, input_qasm=input_qasm
+    )
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
@@ -1120,11 +1183,10 @@ def ebits(
     table.add_row("unschedulable gates", str(sched.unschedulable_gates))
     console.print(table)
 
+    arch = MultiQPUArchitecture(cfg)
     if out:
-        # The same rule as `compile-dist`: a manifest written for someone else to
-        # act on is checked before it ships, not after they trust it.
         problems = audit_entanglement_schedule(
-            sched, res.physical_circuit, MultiQPUArchitecture(cfg), latency, plan=plan
+            sched, res.physical_circuit, arch, latency, plan=plan
         )
         if problems:
             console.print("[bold red]Entanglement schedule is inconsistent:[/bold red]")
@@ -1132,36 +1194,24 @@ def ebits(
                 console.print(f"  {escape(problem)}")
             raise typer.Exit(code=1)
 
-        _output_path(out).write_text(
-            json.dumps(
-                {
-                    "aggregation": plan.to_dict(),
-                    "ebits": report.to_dict(),
-                    "schedule": sched.to_dict(),
-                },
-                indent=2,
-                allow_nan=False,
-            ),
-            encoding="utf-8",
+        plan_text = json.dumps(
+            {
+                "aggregation": plan.to_dict(),
+                "ebits": report.to_dict(),
+                "schedule": sched.to_dict(),
+            },
+            indent=2,
+            allow_nan=False,
         )
-        _print_path(f"Wrote entanglement plan to {out}")
 
     if emit_qasm or verify:
         from .protocol import build_telegate_circuit, verify_telegate_equivalence
-
-        arch = MultiQPUArchitecture(cfg)
 
     if emit_qasm:
         program = build_telegate_circuit(
             res.physical_circuit, arch, plan, coherent=False
         )
         text = _qasm3_or_exit(program.circuit)
-        _refuse_replacing("--out", out, emit_qasm)
-        _output_path(emit_qasm).write_text(text, encoding="utf-8")
-        _print_path(
-            f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
-            f"to {emit_qasm}"
-        )
 
     if verify:
         try:
@@ -1173,6 +1223,17 @@ def ebits(
         else:
             console.print("[bold red]Verification failed[/bold red]")
             raise typer.Exit(code=1)
+
+    if out:
+        _output_path(out).write_text(plan_text, encoding="utf-8")
+        _print_path(f"Wrote entanglement plan to {out}")
+    if emit_qasm:
+        _refuse_replacing("--out", out, emit_qasm)
+        _output_path(emit_qasm).write_text(text, encoding="utf-8")
+        _print_path(
+            f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
+            f"to {emit_qasm}"
+        )
 
 
 @app.command()
@@ -1213,6 +1274,7 @@ def optimal(
     and the e-bit objective. The tree is over set partitions, so this is for
     calibration on small instances -- roughly a dozen qubits -- not compiling.
     """
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     qc = _load_or_random_circuit(
         input_qasm=input_qasm,
@@ -1338,6 +1400,7 @@ def migrate(
     windows. The search starts from the static placement, so the reported plan
     never costs more than holding one assignment for the whole circuit.
     """
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     qc = _load_or_random_circuit(
         input_qasm=input_qasm,
@@ -1451,7 +1514,8 @@ def compile_dist(
       - entanglement_plan.json : aggregated EPR blocks, e-bit report, and the
         entanglement-aware schedule summary
     """
-    _refuse_input_in_bundle(input_qasm, out_dir)
+    _refuse_input_in_bundle("--input-qasm", input_qasm, out_dir)
+    _refuse_input_in_bundle("--config", config, out_dir)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
@@ -1471,35 +1535,13 @@ def compile_dist(
         temporal_decay=temporal_decay,
     )
 
-    texts = [_qasm3_or_exit(c) for c in res.local_routed.values()]
-    outp = Path(out_dir)
-    outp.mkdir(parents=True, exist_ok=True)
-
-    programs = [outp / f"qpu_{qpu}_routed.qasm" for qpu in res.local_routed]
-    for path, text in zip(programs, texts):
-        path.write_text(text, encoding="utf-8")
-    _remove_stale_programs(outp, programs)
-
-    # The bundle ships routed programs, so it ships the manifest that matches
-    # them: local routing permutes qubits inside a QPU unless the intra-QPU
-    # topology is a clique, and the pre-routing indices would point elsewhere.
-    write_remote_ops_json(res.routed_remote_ops, outp / "remote_ops.json")
-    initial, _ = _mapped_layouts(res.physical_circuit)
-    _write_layout(
-        outp / "layout.json",
-        initial,
-        _routed_final_layout(initial, res.local_routed, MultiQPUArchitecture(cfg)),
-    )
-    (outp / "schedule.json").write_text(
-        json.dumps(res.schedule.to_dict(), indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
+    arch = MultiQPUArchitecture(cfg)
     # The trace is written for downstream consumers to schedule against, and a
     # consumer cannot tell a sound manifest from a self-consistent-looking wrong
     # one. Re-derive its numbers before shipping it, and refuse to ship a
     # manifest that does not add up.
     inconsistencies = audit_topology_schedule_plan(
-        res.schedule_plan, MultiQPUArchitecture(cfg), latency, res.physical_circuit
+        res.schedule_plan, arch, latency, res.physical_circuit
     )
     if inconsistencies:
         console.print("[bold red]Schedule plan is inconsistent:[/bold red]")
@@ -1509,14 +1551,10 @@ def compile_dist(
             console.print(f"  ... and {len(inconsistencies) - 10} more")
         raise typer.Exit(code=1)
 
-    (outp / "schedule_trace.json").write_text(
-        json.dumps(res.schedule_plan.to_dict(), indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
     entanglement_problems = audit_entanglement_schedule(
         res.entanglement_schedule,
         res.physical_circuit,
-        MultiQPUArchitecture(cfg),
+        arch,
         latency,
         plan=res.aggregation,
     )
@@ -1526,18 +1564,35 @@ def compile_dist(
             console.print(f"  {escape(problem)}")
         raise typer.Exit(code=1)
 
-    (outp / "entanglement_plan.json").write_text(
-        json.dumps(
-            {
-                "aggregation": res.aggregation.to_dict(),
-                "ebits": res.ebits.to_dict(),
-                "schedule": res.entanglement_schedule.to_dict(),
-            },
-            indent=2,
-            allow_nan=False,
-        ),
-        encoding="utf-8",
+    files = {
+        f"qpu_{qpu}_routed.qasm": _qasm3_or_exit(circuit)
+        for qpu, circuit in res.local_routed.items()
+    }
+    programs = tuple(files)
+    # The manifest uses the physical positions in the routed programs. Local
+    # routing can permute qubits within a QPU.
+    files["remote_ops.json"] = _render_remote_ops_json(res.routed_remote_ops)
+    initial, _ = _mapped_layouts(res.physical_circuit)
+    files["layout.json"] = _layout_text(
+        initial, _routed_final_layout(initial, res.local_routed, arch)
     )
+    files["schedule.json"] = json.dumps(
+        res.schedule.to_dict(), indent=2, allow_nan=False
+    )
+    files["schedule_trace.json"] = json.dumps(
+        res.schedule_plan.to_dict(), indent=2, allow_nan=False
+    )
+    files["entanglement_plan.json"] = json.dumps(
+        {
+            "aggregation": res.aggregation.to_dict(),
+            "ebits": res.ebits.to_dict(),
+            "schedule": res.entanglement_schedule.to_dict(),
+        },
+        indent=2,
+        allow_nan=False,
+    )
+    _write_bundle_files(out_dir, files)
+    _remove_stale_programs(out_dir, programs)
 
     swaps_total = sum(m.get("swap", 0) for m in res.local_metrics.values())
     console.print(

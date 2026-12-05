@@ -33,7 +33,7 @@ The output is suitable for:
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from qiskit import QuantumCircuit, transpile
@@ -47,7 +47,7 @@ from quport.distributed import (
     RemoteOp,
     _hold_cross_qpu_order,
     _release_order_barriers,
-    _route_keeping_order,
+    _route_local_program,
     remap_remote_ops_to_routed,
     split_into_qpus,
 )
@@ -73,10 +73,7 @@ from quport.partition import (
     tpccap_partition,
     tpccap_sa_partition,
 )
-from quport.pipeline import (
-    _expand_standard_namesakes,
-    _refuse_classical_register_named_q,
-)
+from quport.pipeline import _refuse_classical_register_named_q, _translate_to_basis
 from quport.schedule import (
     EntanglementScheduleSummary,
     TopologySchedulePlan,
@@ -84,23 +81,6 @@ from quport.schedule import (
     estimate_entanglement_schedule,
     estimate_topology_schedule_plan,
 )
-
-
-def _translate_to_basis(
-    qc: QuantumCircuit, basis_gates: Sequence[str], seed: int | None
-) -> QuantumCircuit:
-    """Translate the circuit into a safe basis before any mapping.
-
-    Why: Qiskit can only automatically flip directions for a subset of 2Q gates.
-    Translating early ensures we only see basis operations (e.g., CX, RZ, SX, X)
-    and avoids errors like "cy cannot be flipped".
-    """
-    return transpile(
-        _expand_standard_namesakes(qc),
-        basis_gates=list(basis_gates),
-        optimization_level=0,
-        seed_transpiler=seed,
-    )
 
 
 @dataclass(frozen=True)
@@ -339,16 +319,16 @@ def compile_distributed(
     local_routed: dict[int, QuantumCircuit] = {}
     local_counts: dict[int, dict[str, int]] = {}
 
-    identity_layout = list(range(arch.n_phys))
     # Routing must not reorder the points where a program meets the others,
     # which the mapped circuit orders; see `_hold_cross_qpu_order`.
     held = _hold_cross_qpu_order(program, physical, arch)
     for qpu_id, local_qc in held.items():
+        block = arch.block_of_qpu(qpu_id)
         cm_intra = arch.build_intra_coupling_map(qpu_id)
-        routed = _route_keeping_order(
+        routed = _route_local_program(
             local_qc,
-            coupling_map=cm_intra,
-            initial_layout=identity_layout,
+            cm_intra,
+            block.compute + block.comm,
             basis_gates=list(cfg.basis_gates),
             optimization_level=cfg.optimization_level,
             layout_method="trivial",

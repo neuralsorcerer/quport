@@ -409,7 +409,7 @@ def _balanced_greedy_partition_from_normalized(
 
     part = [-1] * n
     loads = [0] * n_qpus
-    inv_capacity = 1.0 / max(1, capacity)
+    inv_capacity = 1 / capacity
 
     for v in order:
         best_q = None
@@ -762,10 +762,10 @@ def _objective_tpccap(
     congestion_max = max(cong.max_load, unreachable_max)
 
     obj = (
-        w_dist * wcd
-        + w_port * port_overflow_l2
-        + w_cong * congestion_l2
-        + w_ebit * weighted_ebits
+        (w_dist * wcd if w_dist else 0.0)
+        + (w_port * port_overflow_l2 if w_port else 0.0)
+        + (w_cong * congestion_l2 if w_cong else 0.0)
+        + (w_ebit * weighted_ebits if w_ebit else 0.0)
     )
     diag = PartitionDiagnostics(
         weighted_cut_distance=wcd,
@@ -778,38 +778,36 @@ def _objective_tpccap(
     return obj, diag
 
 
-def _validate_sp_dimensions(sp: QpuShortestPaths, n_qpus: int) -> None:
+def _validate_sp_dimensions(
+    sp: QpuShortestPaths, n_qpus: int, *, check_routes: bool = False
+) -> None:
     """Validate shortest-path tables for shape and basic metric consistency."""
+    if not isinstance(sp, QpuShortestPaths):
+        raise ValueError("sp must be a QpuShortestPaths")
     if len(sp.dist) != n_qpus or len(sp.next_hop) != n_qpus:
         raise ValueError("shortest-path dimensions do not match n_qpus")
 
-    dist_rows: list[list[float]] = []
     for row in sp.dist:
         if len(row) != n_qpus:
             raise ValueError("shortest-path dimensions do not match n_qpus")
-        out_row: list[float] = []
-        for d in row:
-            if is_boolean(d):
-                raise ValueError("shortest-path distances must be numeric")
-            try:
-                d_float = float(d)
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError("shortest-path distances must be numeric") from None
-            if not math.isfinite(d_float):
-                raise ValueError("shortest-path distances must be finite")
-            if d_float < 0:
+        for distance in row:
+            if is_boolean(distance) or not isinstance(distance, Integral):
+                raise ValueError("shortest-path distances must contain integers")
+            if distance < 0:
                 raise ValueError("shortest-path distances must be non-negative")
-            out_row.append(d_float)
-        dist_rows.append(out_row)
+            if distance > UNREACHABLE_DISTANCE:
+                raise ValueError("shortest-path distance exceeds the unreachable value")
 
     for i in range(n_qpus):
-        if not math.isclose(dist_rows[i][i], 0.0, rel_tol=0.0, abs_tol=1e-12):
+        if sp.dist[i][i] != 0:
             raise ValueError("shortest-path distance diagonal must be zero")
         for j in range(i + 1, n_qpus):
-            if not math.isclose(
-                dist_rows[i][j], dist_rows[j][i], rel_tol=0.0, abs_tol=1e-12
-            ):
+            if sp.dist[i][j] != sp.dist[j][i]:
                 raise ValueError("shortest-path distances must be symmetric")
+            if sp.dist[i][j] == 0:
+                raise ValueError(
+                    "shortest-path distances between distinct QPUs must be positive"
+                )
 
     for i, row in enumerate(sp.next_hop):
         if len(row) != n_qpus:
@@ -821,6 +819,18 @@ def _validate_sp_dimensions(sp: QpuShortestPaths, n_qpus: int) -> None:
                 raise ValueError("shortest-path next_hop contains invalid indices")
             if i == j and hop not in (-1, i):
                 raise ValueError("shortest-path next_hop diagonal must be -1 or self")
+            if check_routes and i != j:
+                distance = sp.dist[i][j]
+                if distance == UNREACHABLE_DISTANCE:
+                    consistent = hop == -1
+                else:
+                    consistent = (
+                        hop >= 0
+                        and sp.dist[i][hop] == 1
+                        and sp.dist[hop][j] == distance - 1
+                    )
+                if not consistent:
+                    raise ValueError("shortest-path next_hop must agree with distances")
 
 
 def _tpccap_partition_from_normalized(
@@ -1048,12 +1058,14 @@ def tpccap_partition(
         congestion_routing=congestion_routing,
     )
     w_ebit_value = _validate_nonnegative_float(w_ebit, label="w_ebit")
-    _validate_sp_dimensions(sp, n_qpus)
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
+    )
+    _validate_sp_dimensions(
+        sp, n_qpus, check_routes=congestion_routing == "single_path"
     )
     packets_value = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(
@@ -1198,13 +1210,13 @@ def tpccap_sa_partition(
             anneal_w_cong, label="anneal_w_cong"
         )
     w_ebit = _validate_nonnegative_float(w_ebit, label="w_ebit")
-    _validate_sp_dimensions(sp, n_qpus)
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
     )
+    _validate_sp_dimensions(sp, n_qpus)
     packets = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(congestion_source, packets=packets)
     if n == 0:
@@ -1365,13 +1377,19 @@ def tpccap_sa_partition(
             idx += 1
         return free_qpus[idx]
 
+    log_start, log_end = math.log(temp0), math.log(temp_end)
+    log_min, log_max = min(log_start, log_end), max(log_start, log_end)
     for step in range(steps):
-        # Exponential temperature schedule
-        if steps <= 1:
+        # Interpolate the logarithms: the ratio of two positive finite
+        # temperatures can still overflow or underflow.
+        if step == steps - 1:
             temp = temp_end
+        elif step == 0:
+            temp = temp0
         else:
-            frac = step / float(steps - 1)
-            temp = temp0 * ((temp_end / temp0) ** frac)
+            fraction = step / (steps - 1)
+            log_temp = log_start + fraction * (log_end - log_start)
+            temp = math.exp(min(log_max, max(log_min, log_temp)))
 
         proposal_swap = rng.random() < p_swap
         v = -1
@@ -1417,8 +1435,9 @@ def tpccap_sa_partition(
 
         new_obj, new_diag = objective(part)
 
-        delta = new_obj - cur_obj
-        accept = delta <= 0 or rng.random() < math.exp(-delta / max(temp, 1e-12))
+        accept = new_obj <= cur_obj or rng.random() < math.exp(
+            (cur_obj - new_obj) / temp
+        )
 
         if accept:
             accepted += 1
@@ -1487,9 +1506,9 @@ def ebit_partition(
       random partitions, up to 11x -- so it competes with the term it was meant
       to bias rather than nudging it. It measures the wrong resource anyway:
       what a cat-entanglement compiler needs a port for is a live cat copy, not
-      every boundary qubit. Under aggregation a port shortage is already priced
-      -- it costs an eviction and a fresh EPR pair -- so the penalty would be
-      double-counted.
+      every boundary qubit. A port shortage can evict copies and consume extra
+      EPR pairs in the scheduled plan. The partitioner's packet count assumes
+      unconstrained ports.
     - Congestion is kept, but routed from EPR demand rather than gate demand
       (``congestion_source="ebits"``), so it describes the same traffic the
       e-bit term prices.

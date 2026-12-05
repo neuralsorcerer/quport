@@ -53,6 +53,9 @@ def _write_qasm(path: Path, *, leading_text: str = "") -> None:
         ("qreg q[1];\n", None),
         ("// trailing line comment with no newline", None),
         ("// one\n// two\nOPENQASM 3;\n", 3),
+        ("OPENQASM 3.1;\n", 3),
+        ("OPENQASM// version follows\n2.0 // comment\n;\n", 2),
+        ("OPENQASM 3 // ;", None),
         ("OPENQASM 4.0;\n", None),
     ],
 )
@@ -76,11 +79,12 @@ def test_input_qasm_loader_accepts_qasm2_with_leading_comments(tmp_path: Path) -
     assert circuit.num_qubits == 3
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1"])
 def test_input_qasm_loader_reports_missing_qasm3_importer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
     input_path = tmp_path / "input.qasm"
-    input_path.write_text("OPENQASM 3.0;\nqubit[1] q;\n", encoding="utf-8")
+    input_path.write_text(f"OPENQASM {version};\nqubit[1] q;\n", encoding="utf-8")
 
     def _missing_importer(source: str) -> QuantumCircuit:
         raise MissingOptionalLibraryError(
@@ -613,6 +617,7 @@ def test_sweep_reports_missing_viz_extra_as_a_cli_error(
     assert result.exit_code != 0
     assert "[viz]" in result.output
     assert not isinstance(result.exception, ImportError)
+    assert not (tmp_path / "sweep.csv").exists()
     assert not (tmp_path / "sweep.png").exists()
 
 
@@ -1586,6 +1591,71 @@ def test_an_opaque_gate_with_another_signature_stays_custom(tmp_path: Path) -> N
     assert loaded.data[0].operation.definition is None
 
 
+def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
+    tmp_path: Path,
+) -> None:
+    from qiskit.circuit.library import SXGate
+    from qiskit.quantum_info import Operator
+
+    (tmp_path / "gates").mkdir()
+    (tmp_path / "gates" / "report gate sx.inc").write_text(
+        "gate swap a, b { CX a, b; }\n", encoding="utf-8"
+    )
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        'OPENQASM 2.0;\ninclude "gates//report gate sx.inc";\n'
+        "qreg q[2];\nsx q[0];\nswap q[0], q[1];\n",
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+    expected = QuantumCircuit(2)
+    expected.sx(0)
+    expected.cx(0, 1)
+    assert isinstance(loaded.data[0].operation, SXGate)
+    assert Operator(loaded).equiv(Operator(expected))
+
+
+def test_an_opaque_legacy_gate_with_another_signature_stays_custom(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        "OPENQASM 2.0; opaque sx(a) q; qreg q[1]; sx(0.3) q[0];",
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    operation = loaded.data[0].operation
+    assert operation.name == "sx"
+    assert operation.params == [0.3]
+    assert operation.definition is None
+
+
+def test_qasm2_explains_a_qiskit_custom_store_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        "OPENQASM 2.0; gate store a { U(0, 0, 0) a; } qreg q[1]; store q[0];",
+        encoding="utf-8",
+    )
+
+    def reject_custom_store(*args: object, **kwargs: object) -> QuantumCircuit:
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(qasm2, "loads", reject_custom_store)
+    result = CliRunner().invoke(app, ["map", "--input-qasm", str(source)])
+
+    assert result.exit_code == 2, result.output
+    assert "custom gate named 'store'" in " ".join(result.output.split())
+
+
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
 def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
     tmp_path: Path, command: str
@@ -2034,6 +2104,127 @@ def test_a_bundle_file_linked_to_the_input_is_refused(
     assert source.read_text(encoding="utf-8") == qasm2.dumps(circuit)
 
 
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_a_config_named_like_a_bundle_file_is_refused(
+    tmp_path: Path, command: str
+) -> None:
+    config = tmp_path / "schedule.json"
+    _write_small_config(config)
+    original = config.read_bytes()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            command,
+            "--n-logical",
+            "2",
+            "--config",
+            str(config),
+            "--out-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert config.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize(
+    ("command", "output_option", "input_option"),
+    [
+        ("map", "--out", "--input-qasm"),
+        ("optimal", "--out", "--input-qasm"),
+        ("migrate", "--out", "--input-qasm"),
+        ("ebits", "--out", "--input-qasm"),
+        ("ebits", "--emit-qasm", "--input-qasm"),
+        ("bench", "--out", "--config"),
+    ],
+)
+def test_a_single_file_output_cannot_replace_an_input(
+    tmp_path: Path, command: str, output_option: str, input_option: str
+) -> None:
+    if input_option == "--config":
+        source = tmp_path / "config.json"
+        _write_small_config(source)
+        options = ["--n-logical", "2"]
+    else:
+        source = tmp_path / "input.qasm"
+        _write_qasm(source)
+        options = []
+    original = source.read_bytes()
+    output = tmp_path / "output"
+    output.hardlink_to(source)
+
+    result = CliRunner().invoke(
+        app, [command, *options, input_option, str(source), output_option, str(output)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert source.read_bytes() == output.read_bytes() == original
+
+
+def test_compile_dist_preserves_the_bundle_when_a_schedule_audit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundle"
+    args = [
+        "compile-dist",
+        "--n-logical",
+        "2",
+        "--depth",
+        "1",
+        "--config",
+        str(_small_config(tmp_path)),
+        "--out-dir",
+        str(out),
+    ]
+    _run(args)
+    original = {path.name: path.read_bytes() for path in out.iterdir()}
+    monkeypatch.setattr(
+        "quport.cli.audit_entanglement_schedule", lambda *args, **kwargs: ["broken"]
+    )
+
+    result = CliRunner().invoke(app, [*args, "--depth", "2"])
+
+    assert result.exit_code == 1, result.output
+    assert "Entanglement schedule is inconsistent" in result.output
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == original
+
+
+def test_ebits_preserves_outputs_when_verification_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_text("previous plan", encoding="utf-8")
+    program.write_text("previous program", encoding="utf-8")
+    monkeypatch.setattr(
+        "quport.protocol.verify_telegate_equivalence", lambda *args: False
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--verify",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Verification failed" in result.output
+    assert plan.read_text(encoding="utf-8") == "previous plan"
+    assert program.read_text(encoding="utf-8") == "previous program"
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -2418,3 +2609,47 @@ def test_an_error_mentioning_brackets_is_printed_verbatim(tmp_path: Path) -> Non
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit)
     assert "runs[old]" in result.output.replace("\n", "")
+
+
+@pytest.mark.parametrize(
+    ("command", "option"), [("map", "--out"), ("split", "--out-dir")]
+)
+def test_output_option_filesystem_errors_are_usage_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, option: str
+) -> None:
+    output = tmp_path / "unusable"
+    original_lstat = Path.lstat
+
+    def failed_lstat(path: Path) -> object:
+        if path == output:
+            raise OSError("Filename too long")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failed_lstat)
+    result = CliRunner().invoke(app, [command, "--n-logical", "2", option, str(output)])
+
+    assert result.exit_code == 2, result.output
+    assert "Filename too long" in " ".join(result.output.split())
+
+
+def test_bench_prints_config_values_as_text(tmp_path: Path) -> None:
+    config = tmp_path / "config.json"
+    config.write_text('{"grid_rows": "[/b]"}', encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "bench",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--config",
+            str(config),
+            "--out",
+            str(tmp_path / "bench.csv"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "[/b]" in result.output

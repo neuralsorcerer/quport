@@ -348,6 +348,26 @@ def test_a_controlled_gate_is_judged_by_its_definition_not_its_base_gate() -> No
     assert set(diagonal_positions(gate)) == _commuting_positions(gate) == {1}
 
 
+def test_a_small_nonzero_basis_flip_is_not_diagonal() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlledGate
+    from qiskit.circuit.library import RXGate
+
+    angle = 1e-11
+    definition = QuantumCircuit(2)
+    definition.crx(angle, 0, 1)
+    gate = ControlledGate(
+        "tiny_crx",
+        2,
+        [angle],
+        num_ctrl_qubits=1,
+        definition=definition,
+        base_gate=RXGate(angle),
+    )
+
+    assert diagonal_positions(gate) == frozenset({0})
+
+
 def test_a_mislabelled_controlled_gate_closes_the_cat_copy_it_would_break() -> None:
     from qiskit import QuantumCircuit
 

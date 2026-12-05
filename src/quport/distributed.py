@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
@@ -22,6 +23,7 @@ from typing import Any, TypeAlias
 import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import Barrier, ControlFlowOp, Measure, Store
+from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive
@@ -91,6 +93,18 @@ class _JsonForm:
         items.sort(key=lambda item: json.dumps(item, sort_keys=True))
         return {"type": type(value).__name__, "items": items}
 
+    def mapping_entries(self, entries: list[list[Any]]) -> Any:
+        """A mapping whose keys cannot be represented in a JSON object."""
+        return {"type": "mapping", "entries": entries}
+
+    def array_item(self, value: np.ndarray, item: Any) -> Any:
+        """The item of a single-element array."""
+        return item
+
+    def extended(self, value: np.longdouble | np.clongdouble, rounded: Any) -> Any:
+        """An extended-precision number, rounded to its JSON representation."""
+        return rounded
+
 
 _WRITTEN = _JsonForm()
 
@@ -109,14 +123,16 @@ def _json_safe_mapping(
             safe_item = _json_safe_value(item, seen, form)
             entries.append([safe_key, safe_item])
 
-            if isinstance(key, str) and key not in converted and not use_entries:
-                converted[key] = safe_item
+            # JSON writes a string subclass as its underlying string, regardless
+            # of any different hash or equality the subclass implements.
+            if isinstance(key, str) and safe_key not in converted and not use_entries:
+                converted[safe_key] = safe_item
             else:
                 use_entries = True
 
         if not use_entries:
             return converted
-        return {"type": "mapping", "entries": entries}
+        return form.mapping_entries(entries)
     finally:
         seen.remove(object_id)
 
@@ -156,10 +172,14 @@ def _json_safe_value(
     """
     active_seen = set() if seen is None else seen
 
-    if value is None or isinstance(value, bool | int | str):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
     if isinstance(value, float):
-        return _json_safe_float(value)
+        return _json_safe_float(float.__float__(value))
     if isinstance(value, complex):
         return {
             "type": "complex",
@@ -183,9 +203,9 @@ def _json_safe_value(
     # NumPy's extended precision has no Python type, so its item() gives it
     # back; JSON holds it as the double it rounds to.
     if isinstance(value, np.longdouble):
-        return _json_safe_float(float(value))
+        return form.extended(value, _json_safe_float(float(value)))
     if isinstance(value, np.clongdouble):
-        return _json_safe_value(complex(value), active_seen, form)
+        return form.extended(value, _json_safe_value(complex(value), active_seen, form))
     item = getattr(value, "item", None)
     if callable(item):
         try:
@@ -200,7 +220,10 @@ def _json_safe_value(
             ):
                 object_id = _enter_container(value, active_seen)
                 try:
-                    return _json_safe_value(plain, active_seen, form)
+                    converted = _json_safe_value(plain, active_seen, form)
+                    if isinstance(value, np.ndarray):
+                        return form.array_item(value, converted)
+                    return converted
                 finally:
                     active_seen.remove(object_id)
 
@@ -463,32 +486,44 @@ def write_distributed_program(
     # Render every artifact, and check that it encodes, before writing any of
     # them: a bad manifest found after the programs were written would leave
     # new programs beside a stale manifest that no longer matches them.
-    rendered: list[tuple[int, str]] = [
-        (
-            qpu_id,
-            _encodable(qasm3_text(circuit), label=f"the program for QPU {qpu_id}"),
+    rendered = {
+        f"qpu_{qpu_id}": _encodable(
+            qasm3_text(circuit), label=f"the program for QPU {qpu_id}"
         )
         for qpu_id, circuit in sorted(entries, key=lambda item: item[0])
         if include_empty_circuits or len(circuit.data) > 0
-    ]
-    manifest = _render_remote_ops_json(program.remote_ops)
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written: dict[str, Path] = {}
-    for qpu_id, text in rendered:
-        qpu_path = out_dir / f"qpu_{qpu_id}.qasm"
-        qpu_path.write_text(text, encoding="utf-8")
-        written[f"qpu_{qpu_id}"] = qpu_path
-
-    remote_path = out_dir / "remote_ops.json"
-    remote_path.write_text(manifest, encoding="utf-8")
-    written["remote_ops"] = remote_path
+    }
+    files = {f"{key}.qasm": text for key, text in rendered.items()}
+    files["remote_ops.json"] = _render_remote_ops_json(program.remote_ops)
+    _write_bundle_files(out_dir, files)
+    written = {key: out_dir / f"{key}.qasm" for key in rendered}
+    written["remote_ops"] = out_dir / "remote_ops.json"
     # The layout and schedule summaries a CLI run left describe its manifest,
     # which this one has replaced.
     _remove_stale_programs(
         out_dir, written.values(), stale=("layout.json", *_COMPILE_SUMMARIES)
     )
     return written
+
+
+def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
+    """Stage every artifact before replacing the bundle's directory entries."""
+    directory = Path(out_dir)
+    for name in files:
+        target = directory / name
+        if not target.is_symlink() and target.exists() and not target.is_file():
+            raise ValueError(f"bundle artifact path is not a regular file: {target}")
+
+    directory.mkdir(parents=True, exist_ok=True)
+    # Replacing a directory entry leaves any symlink or hard link target
+    # untouched. Staging first also protects the existing bundle from a
+    # write failure before all of the new artifacts are ready.
+    with tempfile.TemporaryDirectory(prefix=".quport-", dir=directory) as staging:
+        staged = Path(staging)
+        for name, content in files.items():
+            (staged / name).write_text(content, encoding="utf-8")
+        for name in files:
+            (staged / name).replace(directory / name)
 
 
 #: The summaries ``quport compile-dist`` writes beside its programs and manifest.
@@ -523,14 +558,14 @@ def _remove_stale_programs(
     Returns the paths removed.
     """
     directory = Path(out_dir)
-    kept = {Path(path).resolve() for path in written}
+    kept = {os.path.normcase(Path(path).name) for path in written}
     names = set(stale)
     removed: list[Path] = []
     for candidate in sorted(directory.iterdir()):
         if (
             (_PROGRAM_NAME.fullmatch(candidate.name) or candidate.name in names)
-            and candidate.is_file()
-            and candidate.resolve() not in kept
+            and os.path.normcase(candidate.name) not in kept
+            and (candidate.is_symlink() or candidate.is_file())
         ):
             candidate.unlink()
             removed.append(candidate)
@@ -588,7 +623,7 @@ def _remote_barrier_ordinal(operation: object) -> int | None:
     if not isinstance(label, str) or not label.startswith(REMOTE_BARRIER_LABEL_PREFIX):
         return None
     suffix = label[len(REMOTE_BARRIER_LABEL_PREFIX) :]
-    if not suffix.isdigit():
+    if not suffix.isascii() or not suffix.isdecimal():
         return None
     return int(suffix)
 
@@ -773,9 +808,9 @@ def reassemble_distributed_program(
     Raises
     ------
     ValueError
-        If a marker is missing, or if the programs impose contradictory orders
-        on the remote operations or classical bits -- a genuine inconsistency
-        rather than a scheduling choice.
+        If the manifest or its markers fail to match the mapped operations,
+        or the programs impose contradictory orders on remote operations or
+        classical bits.
     """
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
@@ -783,12 +818,27 @@ def reassemble_distributed_program(
         raise ValueError("local_routed must be a mapping of QPU id to circuit")
     if not isinstance(arch, MultiQPUArchitecture):
         raise ValueError("arch must be a MultiQPUArchitecture")
-    if not isinstance(remote_ops, Sequence) or isinstance(remote_ops, str):
+    if not isinstance(remote_ops, Sequence) or isinstance(
+        remote_ops, str | bytes | bytearray | memoryview
+    ):
         raise ValueError("remote_ops must be a sequence of RemoteOp")
+    reject_classical_storage(mapped, what="reassemble_distributed_program")
+    mapped_at = {qubit: index for index, qubit in enumerate(mapped.qubits)}
+    remote_at: dict[int, list[int]] = {}
+    for index, instruction in enumerate(mapped.data):
+        if _is_barrier(instruction.operation):
+            continue
+        operand_qpus = [
+            arch.qpu_of_phys(mapped_at[qubit]) for qubit in instruction.qubits
+        ]
+        if len(set(operand_qpus)) > 1:
+            remote_at[index] = operand_qpus
+
     # A manifest read back from JSON is a list of dicts, and one from other
     # programs can name instructions the circuit does not have; both would
     # otherwise fail deep inside the merge.
     named: set[int] = set()
+    source_qpus_by_ordinal: list[list[int]] = []
     for entry, op in enumerate(remote_ops):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{entry}] must be a RemoteOp")
@@ -803,12 +853,28 @@ def reassemble_distributed_program(
                 f"remote_ops[{entry}] names instruction {index}, as an earlier "
                 "entry does"
             )
+        source_qpus = remote_at.get(index)
+        if source_qpus is None:
+            raise ValueError(f"remote_ops[{entry}] names a local instruction {index}")
+        first, second, *_ = dict.fromkeys(source_qpus)
+        endpoints = (
+            _validate_manifest_int(op.qpu0, label=f"remote_ops[{entry}].qpu0"),
+            _validate_manifest_int(op.qpu1, label=f"remote_ops[{entry}].qpu1"),
+        )
+        if endpoints != (first, second):
+            raise ValueError(
+                f"remote operation {entry} names QPUs {endpoints}, but "
+                f"its first operands on distinct QPUs are on {(first, second)}"
+            )
         named.add(index)
+        source_qpus_by_ordinal.append(source_qpus)
         _check_manifest_describes(entry, op, mapped, index)
+    if missing := remote_at.keys() - named:
+        raise ValueError(f"remote_ops is missing mapped instructions {sorted(missing)}")
     for qpu in local_routed:
-        _validate_manifest_int(qpu, label="local circuit QPU id")
-
-    reject_classical_storage(mapped, what="reassemble_distributed_program")
+        qpu_id = _validate_manifest_int(qpu, label="local circuit QPU id")
+        if qpu_id >= arch.cfg.n_qpus:
+            raise ValueError(f"local circuit QPU id {qpu_id} is out of range")
 
     width = max(arch.n_phys, len(mapped.qubits))
     name = _fresh_register_name("q", (creg.name for creg in mapped.cregs))
@@ -845,7 +911,6 @@ def reassemble_distributed_program(
     # how a consumer of the emitted files, whose barriers carry no labels,
     # finds it.
     marker_position: dict[tuple[int, int], int] = {}
-    mapped_at = {qubit: index for index, qubit in enumerate(mapped.qubits)}
 
     def carried_clbits(instruction: Any) -> list[Any]:
         """Map an instruction's classical arguments onto the merged circuit."""
@@ -927,6 +992,18 @@ def reassemble_distributed_program(
         for index, instruction in enumerate(instructions):
             ordinal = _remote_barrier_ordinal(instruction.operation)
             if ordinal is not None:
+                if (
+                    ordinal >= len(source_qpus_by_ordinal)
+                    or qpu not in source_qpus_by_ordinal[ordinal]
+                ):
+                    raise ValueError(
+                        f"program for QPU {qpu} has an unexpected marker for "
+                        f"remote operation {ordinal}"
+                    )
+                if (ordinal, qpu) in marker_at:
+                    raise ValueError(
+                        f"remote operation {ordinal} is marked twice on QPU {qpu}"
+                    )
                 marker_at[(ordinal, qpu)] = index
                 marker_qubits[(ordinal, qpu)] = [
                     positions[qubit] for qubit in instruction.qubits
@@ -1036,9 +1113,7 @@ def reassemble_distributed_program(
             # is the set `split_into_qpus` emitted markers for. Reading it from
             # the operation rather than from the manifest's two endpoints is what
             # lets an operation on three or more qubits be rebuilt at all.
-            source_qpus = [
-                arch.qpu_of_phys(mapped_at[qubit]) for qubit in source.qubits
-            ]
+            source_qpus = source_qpus_by_ordinal[ordinal]
             sides: list[tuple[int, int]] = []
             for qpu in dict.fromkeys(source_qpus):
                 marker = marker_at.get((ordinal, qpu))
@@ -1096,15 +1171,24 @@ def _check_manifest_describes(
             f"is {source.operation.name!r}"
         )
     params = getattr(source.operation, "params", [])
-    if not _params_match(op.params, params):
+    named_params = _validate_manifest_sequence(
+        op.params, label=f"remote_ops[{entry}].params"
+    )
+    if not _params_match(named_params, params):
         raise ValueError(
-            f"remote_ops[{entry}] gives parameters {list(op.params)}, but "
+            f"remote_ops[{entry}] gives parameters {list(named_params)}, but "
             f"instruction {index} takes {list(params)}"
         )
     clbits = [mapped.find_bit(clbit).index for clbit in source.clbits]
-    if list(op.clbits) != clbits:
+    manifest_clbits = [
+        _validate_manifest_int(bit, label=f"remote_ops[{entry}].clbits index")
+        for bit in _validate_manifest_sequence(
+            op.clbits, label=f"remote_ops[{entry}].clbits"
+        )
+    ]
+    if manifest_clbits != clbits:
         raise ValueError(
-            f"remote_ops[{entry}] names classical bits {list(op.clbits)}, but "
+            f"remote_ops[{entry}] names classical bits {manifest_clbits}, but "
             f"instruction {index} uses {clbits}"
         )
 
@@ -1127,26 +1211,11 @@ def _params_match(named: Sequence[object], actual: Sequence[object]) -> bool:
 
 #: Parameters written as text that depends on the process.
 _UNSTABLE_TYPES = (QuantumCircuit, np.ndarray)
-#: NumPy's extended precision, written as the double it rounds to.
-_EXTENDED_TYPES = (np.longdouble, np.clongdouble)
 
 
 def _param_matches(named: object, actual: object) -> bool:
-    if isinstance(named, _UNSTABLE_TYPES) and isinstance(actual, _UNSTABLE_TYPES):
-        return _same_unstable(named, actual)
-    for kind in _EXTENDED_TYPES:
-        if isinstance(named, kind) and isinstance(actual, kind):
-            return _same_extended(named, actual)
-    if (
-        isinstance(actual, Mapping)
-        and isinstance(named, Mapping)
-        and set(named) == set(actual)
-    ):
-        return all(_param_matches(named[key], actual[key]) for key in actual)
-    if isinstance(actual, list | tuple) and isinstance(named, list | tuple):
-        return _params_match(named, actual)
     # Read back from JSON, or held in another form: compare the forms the two
-    # are written in, keeping what has no stable text.
+    # are written in, keeping values that writing would blur or round away.
     return _matches_written(
         _json_safe_value(named, form=_COMPARED),
         _json_safe_value(actual, form=_COMPARED),
@@ -1176,11 +1245,23 @@ def _same_unstable(
     return False
 
 
+_OPAQUE = object()
+
+
 @dataclass(frozen=True, eq=False)
 class _Unstable:
-    """A circuit or an array, whose written text is not stable."""
+    """A live circuit or array, with the item an array writes when it has one."""
 
     value: QuantumCircuit | np.ndarray
+    item: Any = _OPAQUE
+
+
+@dataclass(frozen=True, eq=False)
+class _Extended:
+    """A live extended-precision value and its written representation."""
+
+    value: np.longdouble | np.clongdouble
+    rounded: Any
 
 
 @dataclass(frozen=True, eq=False)
@@ -1191,9 +1272,15 @@ class _SetOf:
     items: list[Any]
 
 
+@dataclass(frozen=True, eq=False)
+class _MappingEntries:
+    """Mappings represented by their key-value pairs."""
+
+    entries: list[list[Any]]
+
+
 class _ComparedForm(_JsonForm):
-    """The form manifests are compared in: it keeps a circuit or an array,
-    and leaves a set's items unordered."""
+    """Keep live values, and compare mapping entries and sets without order."""
 
     def opaque(self, value: object) -> Any:
         if isinstance(value, _UNSTABLE_TYPES):
@@ -1202,6 +1289,15 @@ class _ComparedForm(_JsonForm):
 
     def set_items(self, value: Set[object], items: list[Any]) -> Any:
         return _SetOf(type(value).__name__, items)
+
+    def mapping_entries(self, entries: list[list[Any]]) -> Any:
+        return _MappingEntries(entries)
+
+    def array_item(self, value: np.ndarray, item: Any) -> Any:
+        return _Unstable(value, item)
+
+    def extended(self, value: np.longdouble | np.clongdouble, rounded: Any) -> Any:
+        return _Extended(value, rounded)
 
 
 _COMPARED = _ComparedForm()
@@ -1217,11 +1313,39 @@ def _matches_written(named: Any, expected: Any) -> bool:
     if isinstance(expected, _Unstable):
         if isinstance(named, _Unstable):
             return _same_unstable(named.value, expected.value)
+        if expected.item is not _OPAQUE:
+            return _matches_written(named, expected.item)
         return (
             isinstance(named, dict)
             and set(named) == {"type", "repr"}
             and named["type"] == type(expected.value).__name__
+            and isinstance(named["repr"], str)
         )
+    if isinstance(named, _Unstable) and named.item is not _OPAQUE:
+        return _matches_written(named.item, expected)
+    if isinstance(expected, _Extended):
+        if isinstance(named, _Extended):
+            if isinstance(named.value, np.clongdouble) != isinstance(
+                expected.value, np.clongdouble
+            ):
+                return False
+            return _same_extended(named.value, expected.value)
+        return _matches_written(named, expected.rounded)
+    if isinstance(named, _Extended):
+        return _matches_written(named.rounded, expected)
+    if isinstance(expected, _MappingEntries):
+        if isinstance(named, _MappingEntries):
+            entries = named.entries
+        elif (
+            isinstance(named, dict)
+            and set(named) == {"type", "entries"}
+            and named["type"] == "mapping"
+            and isinstance(named["entries"], list)
+        ):
+            entries = named["entries"]
+        else:
+            return False
+        return _same_items(entries, expected.entries)
     if isinstance(expected, _SetOf):
         if isinstance(named, _SetOf):
             name, items = named.name, named.items
@@ -1237,16 +1361,8 @@ def _matches_written(named: Any, expected: Any) -> bool:
     if isinstance(expected, dict):
         if not isinstance(named, dict):
             return False
-        # Keys, like values, compare as the base strings they are written as,
-        # unless two of one mapping's are one string, kept apart only by a
-        # subclass's own hash: then as they are given.
-        named_by_key = {_plain_key(key): item for key, item in named.items()}
-        expected_by_key = {_plain_key(key): item for key, item in expected.items()}
-        if len(named_by_key) < len(named) or len(expected_by_key) < len(expected):
-            named_by_key, expected_by_key = named, expected
-        return named_by_key.keys() == expected_by_key.keys() and all(
-            _matches_written(named_by_key[key], item)
-            for key, item in expected_by_key.items()
+        return named.keys() == expected.keys() and all(
+            _matches_written(named[key], item) for key, item in expected.items()
         )
     if isinstance(expected, list):
         return (
@@ -1255,7 +1371,7 @@ def _matches_written(named: Any, expected: Any) -> bool:
             and all(map(_matches_written, named, expected))
         )
     # A string or a number compares as the base value it is written as.
-    if isinstance(named, dict | list | _Unstable | _SetOf):
+    if isinstance(named, dict | list | _Unstable | _SetOf | _MappingEntries):
         return False
     return bool(_plain_key(named) == _plain_key(expected))
 
@@ -1266,18 +1382,14 @@ def _same_items(named: list[Any], expected: list[Any]) -> bool:
         return False
     if not any(map(_holds_kept, named)) and not any(map(_holds_kept, expected)):
         # Plain values match exactly when their keys are equal, so the items
-        # pair up when the two sides hold the same keys as often -- unless a
-        # value of a type that defines equality alone has no key.
-        try:
-            return Counter(map(_plain_key, named)) == Counter(map(_plain_key, expected))
-        except TypeError:
-            pass
+        # pair up when the two sides hold the same keys as often.
+        return Counter(map(_plain_key, named)) == Counter(map(_plain_key, expected))
     return _perfect_matching(named, expected)
 
 
 def _holds_kept(form: Any) -> bool:
-    """Whether a compared form holds a kept circuit, array or set."""
-    if isinstance(form, _Unstable | _SetOf):
+    """Whether a compared form needs more than equality to match."""
+    if isinstance(form, _Unstable | _Extended | _SetOf | _MappingEntries):
         return True
     if isinstance(form, dict):
         return any(map(_holds_kept, form.values()))
@@ -1296,14 +1408,9 @@ def _plain_key(form: Any) -> Any:
     genuine manifest read back from JSON finds it.
     """
     if isinstance(form, dict):
-        keys = {_plain_key(key): key for key in form}
-        if len(keys) < len(form):
-            # Two keys one string: :func:`_matches_written` compares such a
-            # mapping by its keys as given, which no key can stand for.
-            raise TypeError("mapping keys collide as written")
         return (
             "dict",
-            tuple((key, _plain_key(form[keys[key]])) for key in sorted(keys)),
+            tuple((key, _plain_key(value)) for key, value in sorted(form.items())),
         )
     if isinstance(form, list):
         return ("list", tuple(map(_plain_key, form)))
@@ -1357,15 +1464,21 @@ def _perfect_matching(named: list[Any], expected: list[Any]) -> bool:
 
 def _arrays_equal(left: np.ndarray, right: np.ndarray) -> bool:
     """Element-wise equality, NaN equal to NaN; arrays of the same shape."""
+    left = np.asarray(left)
+    right = np.asarray(right)
     try:
+        if left.dtype.kind == "c" or right.dtype.kind == "c":
+            # array_equal treats a complex number with any NaN component as
+            # entirely NaN, which can hide a difference in its other part.
+            return bool(
+                np.array_equal(left.real, right.real, equal_nan=True)
+                and np.array_equal(left.imag, right.imag, equal_nan=True)
+            )
         return bool(np.array_equal(left, right, equal_nan=True))
     except TypeError:
         # An object or text array: its elements are parameters in their own
         # right. As plain arrays, since a raveled matrix is still a matrix.
-        return all(
-            _param_matches(a, b)
-            for a, b in zip(np.asarray(left).ravel(), np.asarray(right).ravel())
-        )
+        return all(_param_matches(a, b) for a, b in zip(left.ravel(), right.ravel()))
 
 
 def _check_manifest_markers(
@@ -1388,15 +1501,21 @@ def _check_manifest_markers(
             arch.qpu_of_phys(mapped.find_bit(qubit).index) for qubit in source.qubits
         )
     )
-    markers = [(qpu, position) for qpu, position in op.markers]
+    markers = _validate_manifest_pairs(op.markers, label="markers")
     if markers and [qpu for qpu, _ in markers] != involved:
         raise ValueError(
             f"remote operation {ordinal} lists markers on QPUs "
             f"{[qpu for qpu, _ in markers]}, but its operands are on {involved}"
         )
     named: list[tuple[int, int | None]] = [
-        (op.qpu0, op.qpu0_marker),
-        (op.qpu1, op.qpu1_marker),
+        (
+            op.qpu0,
+            _validate_optional_manifest_int(op.qpu0_marker, label="qpu0_marker"),
+        ),
+        (
+            op.qpu1,
+            _validate_optional_manifest_int(op.qpu1_marker, label="qpu1_marker"),
+        ),
         *markers,
     ]
     for qpu, position in named:
@@ -1488,7 +1607,7 @@ def _remote_operands(
             )
 
     # A manifest rebuilt from JSON holds lists where split_into_qpus holds tuples.
-    named = [tuple(pair) for pair in op.operands]
+    named = _validate_manifest_pairs(op.operands, label="operands")
     if named and named != list(zip(source_qpus, operands)):
         raise ValueError(
             f"remote operation {ordinal} names operands {named}, but "
@@ -1503,6 +1622,7 @@ def _remote_operands(
         (op.qpu0, op.q0_phys, "q0_phys"),
         (op.qpu1, op.q1_phys, "q1_phys"),
     ):
+        named_qubit = _validate_manifest_int(named_qubit, label=field)
         marked_qubit = leading.get(named_qpu)
         if marked_qubit != named_qubit:
             raise ValueError(
@@ -1734,8 +1854,8 @@ def split_into_qpus(
 
         if not qs:
             if _is_barrier(op):
-                for qpu in range(n_qpus):
-                    local[qpu].barrier()
+                for qpu, block in enumerate(arch.all_blocks()):
+                    local[qpu].barrier(*(block.compute + block.comm))
                     barriers_emitted[qpu] += 1
             else:
                 # No QPU owns an instruction without qubits, but it must still
@@ -2012,6 +2132,60 @@ def _holds_wire_order(circuit: QuantumCircuit) -> bool:
         )
         for instruction in circuit.data
     )
+
+
+def _route_local_program(
+    circuit: QuantumCircuit,
+    coupling_map: CouplingMap,
+    physical_qubits: list[int],
+    **options: Any,
+) -> QuantumCircuit:
+    """Route a local program and keep its global physical qubit numbers."""
+    if circuit.num_qubits == len(physical_qubits) or not any(
+        isinstance(instruction.operation, ControlFlowOp) for instruction in circuit.data
+    ):
+        return _route_keeping_order(
+            circuit,
+            coupling_map=coupling_map,
+            initial_layout=list(range(circuit.num_qubits)),
+            **options,
+        )
+
+    # Qiskit 2.0's SABRE control-flow reconciliation tries to swap idle tokens
+    # through disconnected components. The other QPUs' wires are idle by
+    # construction, so route on just this block and restore their labels after.
+    local = _new_local_circuit(circuit, len(physical_qubits))
+    local.global_phase = circuit.global_phase
+    local_qubit = {
+        circuit.qubits[phys]: qubit
+        for phys, qubit in zip(physical_qubits, local.qubits)
+    }
+    for instruction in circuit.data:
+        local.append(
+            instruction.replace(qubits=[local_qubit[q] for q in instruction.qubits])
+        )
+    routed = _route_keeping_order(
+        local,
+        coupling_map=coupling_map.reduce(physical_qubits),
+        initial_layout=list(range(local.num_qubits)),
+        **options,
+    )
+
+    out = circuit.copy_empty_like()
+    out.global_phase = 0
+    out.compose(routed, qubits=physical_qubits, inplace=True)
+    final = list(range(circuit.num_qubits))
+    if routed.layout is not None:
+        for before, after in enumerate(routed.layout.final_index_layout()):
+            final[physical_qubits[before]] = physical_qubits[after]
+    out._layout = TranspileLayout(
+        initial_layout=Layout({qubit: i for i, qubit in enumerate(circuit.qubits)}),
+        input_qubit_mapping={qubit: i for i, qubit in enumerate(circuit.qubits)},
+        final_layout=Layout(dict(zip(out.qubits, final))),
+        _input_qubit_count=circuit.num_qubits,
+        _output_qubit_list=out.qubits,
+    )
+    return out
 
 
 def _route_keeping_order(circuit: QuantumCircuit, **options: Any) -> QuantumCircuit:

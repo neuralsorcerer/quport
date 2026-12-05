@@ -21,6 +21,7 @@ from quport.schedule import (
     RemoteRoundTrace,
     TopologySchedulePlan,
     TopologyScheduleSummary,
+    audit_topology_schedule_plan,
     estimate_parallel_makespan,
     estimate_parallel_makespan_layered,
     estimate_parallel_makespan_topology,
@@ -1992,6 +1993,25 @@ def test_audit_checks_the_plan_against_the_circuit_it_came_from():
     )
 
 
+def test_audit_checks_layer_pairs_and_local_work_against_the_circuit() -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0, twoq=2.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    mapped.h(6)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+    other = QuantumCircuit(arch.n_phys)
+    other.cx(0, 6)
+    other.cx(3, 4)
+    problems = audit_topology_schedule_plan(plan, arch, model, other)
+    assert any("the circuit uses [(0, 2)]" in problem for problem in problems)
+    assert any("the circuit's local gates take 2.0" in problem for problem in problems)
+
+
 def test_audit_accepts_a_plan_with_no_remote_operations():
     from quport.schedule import audit_topology_schedule_plan
 
@@ -2393,7 +2413,7 @@ def test_audit_catches_a_round_that_places_nothing():
     assert any("places no operation" in problem for problem in problems)
 
 
-@pytest.mark.parametrize("pair", [(0, 7), (-1, 1), (True, 2)])
+@pytest.mark.parametrize("pair", [(0, 7), (-1, 1), (True, 2), ("x", 2)])
 def test_audit_reports_pairs_outside_the_architecture_instead_of_crashing(pair):
     """A negative index would wrap; a large one raised IndexError."""
     from quport.schedule import audit_topology_schedule_plan
@@ -2403,7 +2423,7 @@ def test_audit_reports_pairs_outside_the_architecture_instead_of_crashing(pair):
     index = _first_round_layer(plan)
 
     broken = _replace_first_round(plan, index, qpu_pairs=(pair,))
-    problems = audit_topology_schedule_plan(broken, arch, model)
+    problems = audit_topology_schedule_plan(broken, arch, model, res.physical_circuit)
     assert any("outside the 3-QPU architecture" in problem for problem in problems)
 
 
@@ -2572,7 +2592,12 @@ def test_a_gate_named_store_is_scheduled_as_a_gate() -> None:
         qc = QuantumCircuit(arch.n_phys)
         qc.h(0)
         qc.cx(0, 1)
-        qc.append(_named(name, flip), [1])
+        try:
+            qc.append(_named(name, flip), [1])
+        except IndexError:
+            if name != "store":
+                raise
+            pytest.skip("this Qiskit release reserves the name 'store'")
         spans[name] = [
             estimate(qc, arch, LatencyModel()).makespan  # type: ignore[operator]
             for estimate in _all_estimators()
@@ -2616,6 +2641,33 @@ def test_only_qiskits_swap_is_charged_swap_latency() -> None:
             qc.append(gate, [0, 1])
         for estimate in _all_estimators():
             assert estimate(qc, arch, model).makespan == expected  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("estimate", _all_estimators())
+def test_schedule_rejects_makespan_overflow(estimate: object) -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    qc = QuantumCircuit(1)
+    qc.h(0)
+    qc.h(0)
+
+    with pytest.raises(ValueError, match="schedule makespan must be finite"):
+        estimate(qc, arch, LatencyModel(oneq=1e308))  # type: ignore[operator]
+
+
+def test_audit_rejects_a_penalty_round_naming_only_one_qpu() -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 1)
+    model = LatencyModel()
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    bad_plan = _replace_first_round(plan, 0, qpu_pairs=((1, 1),))
+
+    problems = audit_topology_schedule_plan(bad_plan, arch, model)
+    assert any("name one QPU twice" in problem for problem in problems)
 
 
 def test_audit_refuses_a_round_over_the_switch_pair_budget() -> None:

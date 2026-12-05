@@ -207,6 +207,96 @@ class AggregationPlan:
         }
 
 
+def _require_plan_for(
+    plan: AggregationPlan, mapped: QuantumCircuit, arch: MultiQPUArchitecture
+) -> None:
+    """Check that the supplied blocks can place their operations on one QPU.
+
+    Gates with no blocks may remain unserved. A cat copy's quantum semantics
+    are checked separately by the protocol verifier.
+    """
+    if len(mapped.qubits) > arch.n_phys:
+        raise ValueError("mapped circuit has more qubits than the architecture")
+    if not isinstance(plan.blocks, Sequence) or isinstance(
+        plan.blocks, (str, bytes, bytearray)
+    ):
+        raise ValueError("plan.blocks must be a sequence of RemoteBlock")
+
+    width = len(mapped.qubits)
+    n_qpus = arch.cfg.n_qpus
+    qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
+    phys_to_qpu = [arch.qpu_of_phys(index) for index in range(width)]
+    placements: dict[int, dict[int, int]] = {}
+    epr_pairs = 0
+    for ordinal, block in enumerate(plan.blocks):
+        where = f"plan block {ordinal}"
+        if not isinstance(block, RemoteBlock):
+            raise ValueError(f"{where} must be a RemoteBlock")
+        if block.protocol not in ("cat", "teleport"):
+            raise ValueError(f"{where} has unknown protocol {block.protocol!r}")
+        expected_pairs = _EPR_PER_PROTOCOL[block.protocol]
+        if type(block.epr_pairs) is not int or block.epr_pairs != expected_pairs:
+            raise ValueError(f"{where} must consume {expected_pairs} EPR pairs")
+        epr_pairs += expected_pairs
+
+        indices = block.gate_indices
+        if (
+            not isinstance(indices, tuple)
+            or not indices
+            or any(type(index) is not int for index in indices)
+            or any(b <= a for a, b in zip(indices, indices[1:]))
+            or indices[0] < 0
+            or indices[-1] >= len(mapped.data)
+        ):
+            raise ValueError(
+                f"{where} must name a non-empty, increasing run of the circuit's "
+                f"{len(mapped.data)} instructions"
+            )
+        if block.protocol == "teleport" and len(indices) != 1:
+            raise ValueError(f"{where} must teleport its operand for one instruction")
+
+        root = block.root_phys
+        if type(root) is not int or not 0 <= root < width:
+            raise ValueError(f"{where} roots a qubit the circuit does not have")
+        if type(block.root_qpu) is not int or block.root_qpu != phys_to_qpu[root]:
+            raise ValueError(f"{where} places its root on the wrong QPU")
+        host = block.remote_qpu
+        if type(host) is not int or not 0 <= host < n_qpus or host == block.root_qpu:
+            raise ValueError(f"{where} names an invalid remote QPU")
+        for index in indices:
+            instruction = mapped.data[index]
+            operands = [qindex[qubit] for qubit in instruction.qubits]
+            if (
+                is_directive(instruction.operation)
+                or root not in operands
+                or not any(phys_to_qpu[operand] == host for operand in operands)
+            ):
+                raise ValueError(
+                    f"{where} serves instruction {index}, which is not a gate "
+                    f"between its root and QPU {host}"
+                )
+            placement = placements.setdefault(index, {})
+            if root in placement:
+                raise ValueError(
+                    f"{where} serves operand {root} of instruction {index} twice"
+                )
+            placement[root] = host
+
+    for index, placement in placements.items():
+        qpus = {
+            placement.get(operand, phys_to_qpu[operand])
+            for operand in (qindex[qubit] for qubit in mapped.data[index].qubits)
+        }
+        if len(qpus) != 1:
+            raise ValueError(
+                f"plan blocks do not gather instruction {index} on one QPU"
+            )
+    if type(plan.epr_pairs) is not int or plan.epr_pairs != epr_pairs:
+        raise ValueError(
+            f"plan.epr_pairs must equal the {epr_pairs} pairs its blocks consume"
+        )
+
+
 class _OpenBlock:
     """A cat block that is still accepting gates."""
 

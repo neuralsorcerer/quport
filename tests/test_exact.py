@@ -500,8 +500,7 @@ def test_the_reported_cut_optimum_is_cut_weight_of_its_partition() -> None:
     assert gap.relative == 0.0
 
 
-def test_partition_gap_tolerance_scales_with_the_cost() -> None:
-    """Equal-cost partitions may sum an ulp apart; that is not a contradiction."""
+def test_partition_gap_stays_zero_on_the_optimum_for_large_fractional_weights() -> None:
     rng = random.Random(3)
     for _ in range(300):
         n = rng.randint(2, 6)
@@ -514,9 +513,10 @@ def test_partition_gap_tolerance_scales_with_the_cost() -> None:
             if rng.random() < 0.7
         }
         best = optimal_partition(n, n_qpus, capacity, objective="cut", weights=weights)
-        partition_gap(
+        gap = partition_gap(
             list(best.part), n_qpus, capacity, objective="cut", weights=weights
         )
+        assert gap.absolute == 0.0
 
 
 def test_an_exhausted_search_reports_the_nodes_it_explored() -> None:
@@ -542,3 +542,21 @@ def test_an_exhausted_search_reports_the_nodes_it_explored() -> None:
     # A budget of exactly the nodes the proof needs still proves it.
     assert exact_budget.proved_optimal
     assert exact_budget.objective == full.objective
+
+
+def test_cut_search_does_not_prune_on_a_rounded_partial_sum() -> None:
+    weights = {
+        (1, 3): 2.0,
+        (1, 2): 2.0,
+        (0, 2): 2e16,
+        (0, 3): 3.0,
+        (0, 1): 2e16,
+    }
+    result = optimal_partition(4, 2, 2, weights=weights)
+
+    assert result.proved_optimal
+    assert result.objective == math.fsum([2e16, 2.0, 3.0])
+    assert result.objective == brute_force(4, 2, 2, lambda p: cut_weight(weights, p))
+    assert result.objective == cut_weight(
+        dict(reversed(weights.items())), list(result.part)
+    )

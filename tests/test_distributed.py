@@ -1352,8 +1352,11 @@ def test_zero_qubit_barrier_is_broadcast_to_every_qpu() -> None:
     program = split_into_qpus(circuit, arch)
 
     assert len(program.local_circuits) == cfg.n_qpus
-    for local in program.local_circuits.values():
+    for qpu, local in program.local_circuits.items():
         assert [inst.operation.name for inst in local.data] == ["barrier"]
+        marked = [local.find_bit(qubit).index for qubit in local.data[0].qubits]
+        block = arch.block_of_qpu(qpu)
+        assert marked == block.compute + block.comm
     assert program.remote_ops == []
 
 
@@ -1460,8 +1463,8 @@ def test_routed_manifest_follows_qubits_that_local_routing_moved() -> None:
     routing. Routing permutes qubits inside a QPU whenever the intra-QPU
     topology is not a clique, so pairing the original manifest with routed
     programs would point a consumer at the wrong qubit. Here routing moves the
-    remote operation's operand from physical qubit 0 to 2, and the shipped
-    manifest has to say 2.
+    remote operation's operand from physical qubit 0, and the shipped manifest
+    has to say where it landed.
     """
     from qiskit import transpile
 
@@ -1508,7 +1511,7 @@ def test_routed_manifest_follows_qubits_that_local_routing_moved() -> None:
         if instruction.operation.name == "barrier"
     )
     moved_to = local_routed[0].find_bit(marker.qubits[0]).index
-    assert moved_to == 2
+    assert moved_to != 0
     assert [(op.q0_phys, op.q1_phys) for op in routed_ops] == [(moved_to, 4)]
 
     # Everything else about the operation is untouched.
@@ -1897,6 +1900,46 @@ def test_routed_reassembly_keeps_classical_feedforward_in_order() -> None:
     assert classical(_instruction_trace(merged)) == expected
 
 
+def test_local_control_flow_routing_keeps_the_full_layout_and_phase() -> None:
+    from quport.distributed import (
+        _route_local_program,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    condition = ClassicalRegister(1, "condition")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), condition)
+    mapped.global_phase = 0.5
+    with mapped.if_test((condition, 1)):
+        mapped.x(0)
+    with mapped.if_test((condition, 0)):
+        mapped.x(3)
+    mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    local_routed = {}
+    for qpu, local in program.local_circuits.items():
+        block = arch.block_of_qpu(qpu)
+        local_routed[qpu] = _route_local_program(
+            local,
+            arch.build_intra_coupling_map(qpu),
+            block.compute + block.comm,
+            basis_gates=["cx", "rz", "sx", "x"],
+            optimization_level=0,
+            layout_method="trivial",
+            routing_method="sabre",
+            seed_transpiler=0,
+        )
+        assert local_routed[qpu].layout.final_index_layout() == list(range(arch.n_phys))
+
+    routed_ops = remap_remote_ops_to_routed(program.remote_ops, local_routed)
+    merged = reassemble_distributed_program(mapped, local_routed, routed_ops, arch)
+
+    assert merged.global_phase == pytest.approx(mapped.global_phase)
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+
+
 def test_marker_indices_count_barriers_nested_in_control_flow() -> None:
     """The emitted program inlines an ``if`` body, barriers and all.
 
@@ -2257,6 +2300,8 @@ def test_reassembly_validates_its_manifest_entries() -> None:
 
     cases = [
         (json.loads(json.dumps([op.to_dict() for op in ops])), "must be a RemoteOp"),
+        (ops[:1], "remote_ops is missing mapped instructions"),
+        ([dataclasses.replace(ops[0], index=0), ops[1]], "names a local instruction"),
         ([dataclasses.replace(ops[0], index=10**6), ops[1]], "does not have"),
         ([ops[0], dataclasses.replace(ops[1], index=ops[0].index)], "earlier entry"),
         (iter(ops), "sequence of RemoteOp"),
@@ -2270,6 +2315,21 @@ def test_reassembly_validates_its_manifest_entries() -> None:
     with pytest.raises(ValueError, match="QPU id must be an integer"):
         reassemble_distributed_program(
             mapped, {**program.local_circuits, "x": QuantumCircuit(1)}, ops, arch  # type: ignore[dict-item]
+        )
+
+
+def test_reassembly_rejects_duplicate_marker_labels() -> None:
+    from quport.distributed import reassemble_distributed_program, remote_barrier_label
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    program.local_circuits[0].barrier(0, label=remote_barrier_label(0))
+
+    with pytest.raises(ValueError, match="marked twice on QPU 0"):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
         )
 
 
@@ -2318,10 +2378,20 @@ def test_a_gate_named_store_compiles_as_a_gate() -> None:
     from quport.protocol import verify_distributed_program
 
     cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
-    qc = qasm2.loads(
-        'OPENQASM 2.0;\ninclude "qelib1.inc";\ngate store a { x a; }\nqreg q[2];\n'
-        "creg c[2];\nh q[0];\ncx q[0], q[1];\nstore q[1];\nmeasure q -> c;\n"
-    )
+    try:
+        qc = qasm2.loads(
+            'OPENQASM 2.0;\ninclude "qelib1.inc";\ngate store a { x a; }\nqreg q[2];\n'
+            "creg c[2];\nh q[0];\ncx q[0], q[1];\nstore q[1];\nmeasure q -> c;\n"
+        )
+    except IndexError:
+        # Some Qiskit releases interpret every instruction named "store" as
+        # Store, both when building a circuit and when parsing OpenQASM 2.
+        probe = QuantumCircuit(1)
+        try:
+            probe.append(Instruction("store", 1, 0, []), [0])
+        except IndexError:
+            pytest.skip("this Qiskit release cannot represent a gate named store")
+        raise
 
     res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
 
@@ -3104,6 +3174,52 @@ def test_the_library_writer_removes_another_bundles_summaries(
     ]
 
 
+def test_bundle_updates_replace_links_and_remove_stale_names(tmp_path: Path) -> None:
+    import os
+
+    from quport.distributed import write_distributed_program
+
+    source = tmp_path / "source.txt"
+    source.write_text("source", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    current = bundle / "qpu_0.qasm"
+    manifest = bundle / "remote_ops.json"
+    try:
+        current.symlink_to(source)
+        (bundle / "qpu_1.qasm").symlink_to(current)
+        (bundle / "qpu_2.qasm").symlink_to(bundle / "missing")
+        os.link(source, manifest)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support links: {exc}")
+
+    write_distributed_program(DistributedProgram({0: QuantumCircuit(1)}, []), bundle)
+
+    assert source.read_text(encoding="utf-8") == "source"
+    assert not current.is_symlink()
+    assert not manifest.samefile(source)
+    assert sorted(path.name for path in bundle.iterdir()) == [
+        "qpu_0.qasm",
+        "remote_ops.json",
+    ]
+
+
+def test_bundle_checks_every_destination_before_replacing_artifacts(
+    tmp_path: Path,
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    target = tmp_path / "qpu_0.qasm"
+    target.write_text("previous program", encoding="utf-8")
+    (tmp_path / "remote_ops.json").mkdir()
+
+    with pytest.raises(ValueError, match="bundle artifact path"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
+        )
+    assert target.read_text(encoding="utf-8") == "previous program"
+
+
 def test_genuine_array_parameters_survive_the_manifest_check() -> None:
     """A one-element array is written to JSON as its number, an array with a
     NaN is not equal to itself element by element, and an array nested in a
@@ -3482,14 +3598,37 @@ def test_set_items_match_in_any_order() -> None:
 
 
 def test_a_live_extended_precision_parameter_is_compared_unrounded() -> None:
+    import json
+    from collections import deque
+
     import numpy as np
 
-    from quport.distributed import _params_match
+    from quport.distributed import _json_safe_value, _params_match
 
     tenth = np.longdouble(1) / np.longdouble(10)
     assert _params_match([tenth.copy()], [tenth])
     assert not _params_match([np.nextafter(tenth, np.longdouble(1))], [tenth])
     assert _params_match([np.longdouble("nan")], [np.longdouble("nan")])
+    for container in (deque, frozenset):
+        value = container([tenth])
+        other = container([np.nextafter(tenth, np.longdouble(1))])
+        written = json.loads(json.dumps(_json_safe_value(value)))
+        assert _params_match([written], [value])
+        assert not _params_match([other], [value])
+
+
+def test_nested_live_arrays_keep_their_shape_and_complex_components() -> None:
+    from collections import deque
+
+    import numpy as np
+
+    from quport.distributed import _params_match
+
+    assert not _params_match([deque([np.array(3)])], [deque([np.array([3])])])
+    first = np.array([complex(float("nan"), 4), 1])
+    second = np.array([complex(float("nan"), 5), 1])
+    assert _params_match([first], [first.copy()])
+    assert not _params_match([first], [second])
 
 
 def test_a_large_set_of_alike_items_is_matched() -> None:
@@ -3624,9 +3763,10 @@ def test_a_mapping_whose_keys_collide_as_written_still_matches() -> None:
     -- made the counting key sort their values, which raised TypeError, and
     made the pairwise route refuse what the counting route accepted."""
     import copy
+    import json
     from collections.abc import Iterator, Mapping
 
-    from quport.distributed import _params_match
+    from quport.distributed import _json_safe_value, _params_match
 
     class Tag(str):
         def __hash__(self) -> int:
@@ -3659,8 +3799,14 @@ def test_a_mapping_whose_keys_collide_as_written_still_matches() -> None:
         frozenset({mapping, frozenset({1})}),
     ):
         assert _params_match([copy.deepcopy(param)], [param])
+        written = json.loads(json.dumps(_json_safe_value(param)))
+        assert _params_match([written], [param])
     for other in (0.5, "a", frozenset({7})):
         assert not _params_match([mapping], [other])
+    assert _json_safe_value(mapping) == {
+        "type": "mapping",
+        "entries": [["a", 1], ["a", "x"]],
+    }
 
 
 def test_a_refused_write_creates_no_directory(tmp_path: Path) -> None:

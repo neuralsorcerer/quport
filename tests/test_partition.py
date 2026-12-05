@@ -946,6 +946,29 @@ def test_tpccap_partition_rejects_invalid_next_hop_values() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("distance", "message"),
+    [
+        (UNREACHABLE_DISTANCE, "next_hop must agree with distances"),
+        (2, "next_hop must agree with distances"),
+        ("1", "distances must contain integers"),
+    ],
+)
+def test_single_path_partitioner_checks_routes_against_distances(
+    distance: int | str,
+    message: str,
+) -> None:
+    paths = QpuShortestPaths(
+        dist=[[0, distance], [distance, 0]],  # type: ignore[list-item]
+        next_hop=[[0, 1], [0, 1]],
+    )
+
+    with pytest.raises(ValueError, match=message):
+        tpccap_partition(
+            2, {(0, 1): 1.0}, 2, 1, 1, paths, congestion_routing="single_path"
+        )
+
+
 def test_tpccap_sa_partition_rejects_negative_distances() -> None:
     sp = QpuShortestPaths(
         dist=[[0, -1], [-1, 0]],
@@ -1309,6 +1332,13 @@ def test_annealing_temperature_schedule_cools_rather_than_heats() -> None:
     assert cooling > heating * 1.05
 
 
+def test_balanced_greedy_accepts_capacity_beyond_float_range() -> None:
+    result = balanced_greedy_partition(2, {(0, 1): 1.0}, 2, 10**400, seed=0)
+
+    assert result.loads == [2, 0]
+    assert result.cut == 0.0
+
+
 def test_greedy_tie_break_prefers_the_emptier_qpu() -> None:
     """With no interaction weight every QPU ties, so load must break the tie.
 
@@ -1384,6 +1414,54 @@ def test_tpccap_sa_single_step_anneals_at_the_end_temperature() -> None:
     assert hot_start == cold_start
     # The end temperature is cold enough to reject the single worsening proposal.
     assert hot_start[1] == 0
+
+
+def test_annealing_interpolates_extreme_finite_temperatures() -> None:
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    weights = {
+        (0, 2): 5.0,
+        (0, 3): 3.0,
+        (1, 3): 7.0,
+        (1, 4): 2.0,
+        (1, 5): 1.0,
+        (3, 4): 8.0,
+    }
+    _, _, anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        3,
+        1,
+        paths,
+        seed=0,
+        steps=3,
+        p_swap=1.0,
+        temp0=1e-300,
+        temp_end=1e300,
+    )
+
+    # The middle temperature is 1, so its worsening proposal is rejected.
+    # Forming the endpoint ratio overflows and would accept it unconditionally.
+    assert anneal.accepted == 1
+
+
+def test_disabled_congestion_term_does_not_poison_annealing_objective() -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): 1e180},
+        2,
+        1,
+        1,
+        paths,
+        seed=0,
+        steps=1,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert diagnostics.congestion_l2 == float("inf")
+    assert anneal.best_objective == 1e180
 
 
 def test_dsu_union_merges_by_size_and_reports_new_joins() -> None:

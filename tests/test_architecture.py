@@ -401,6 +401,20 @@ def test_zero_qubit_qpu_preserves_empty_device_behavior() -> None:
     assert arch.build_interconnect_coupling_map().size() == 0
 
 
+@pytest.mark.parametrize("dimension", ["grid_rows", "grid_cols"])
+def test_grid_inference_uses_integer_dimensions(dimension: str) -> None:
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="grid2d",
+        **{dimension: 10**400},
+    )
+
+    edges = MultiQPUArchitecture(config).build_coupling_map().get_edges()
+    assert set(edges) == {(0, 1), (1, 0), (1, 2), (2, 1)}
+
+
 @pytest.mark.parametrize("qpu_id", [-1, 2, True, 1.5, "1"])
 def test_build_intra_coupling_map_reuses_qpu_id_validation(qpu_id: object) -> None:
     arch = MultiQPUArchitecture(

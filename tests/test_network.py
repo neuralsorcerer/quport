@@ -7,7 +7,7 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
-from typing import get_args
+from typing import Literal, get_args
 
 import pytest
 
@@ -21,7 +21,9 @@ from quport.network import (
     compute_traffic_matrix,
     congestion_metrics,
     path_edges,
+    prepare_routing_tables,
     route_link_loads,
+    route_prepared_link_loads,
     topology_metrics,
 )
 
@@ -359,6 +361,47 @@ def test_compute_traffic_matrix_preserves_tiny_positive_weight() -> None:
     traffic = compute_traffic_matrix({(0, 1): tiny}, [0, 1], n_qpus=2)
     assert traffic[0][1] == pytest.approx(tiny)
     assert traffic[1][0] == pytest.approx(tiny)
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_preserves_tiny_positive_load(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    tiny = 5e-13
+    traffic = compute_traffic_matrix({(0, 1): tiny}, [0, 2], n_qpus=3)
+    expected = {(0, 1): tiny, (1, 2): tiny}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
+        expected
+    )
+
+
+def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match="symmetric"):
+        route_link_loads([[0.0, 1e-13], [0.0, 0.0]], sp)
+
+
+def test_prepared_next_hops_are_independent_of_the_original_table() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    tables = prepare_routing_tables(sp, 2)
+    sp.next_hop[0][1] = -1
+
+    traffic = [[0.0, 1.0], [1.0, 0.0]]
+    assert route_prepared_link_loads(traffic, tables) == {(0, 1): 1.0}
+
+
+def test_routing_path_rejects_a_negative_index_below_the_unreachable_marker() -> None:
+    sp = QpuShortestPaths(dist=[[0, 1], [1, 0]], next_hop=[[0, -2], [0, 1]])
+    with pytest.raises(ValueError, match="invalid indices"):
+        sp.path(0, 1)
+
+
+def test_congestion_squares_the_total_for_a_bidirectional_link() -> None:
+    metrics = congestion_metrics({(0, 1): 1e200, (1, 0): 1e200})
+    assert metrics.max_load == 2e200
+    assert metrics.l2_load == math.inf
 
 
 def test_partition_validation_rejects_bool_partition_assignment() -> None:

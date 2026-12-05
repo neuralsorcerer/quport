@@ -26,6 +26,12 @@ custom workflows, use the Python API documented in [API reference](api-reference
   the command with the message and exit code 1, rather than a Python
   traceback; so does a second output that turns out, once the first exists, to
   be the same file, which is left as written.
+- A file output cannot overwrite its input circuit or config, including through
+  a symbolic link or a hard link. `split` and `compile-dist` also protect inputs
+  from replacement or cleanup when the input names or aliases a bundle artifact.
+  Both commands prepare all artifacts before replacing any file in the bundle.
+  `compile-dist` audits both schedules before replacement. Existing links at
+  artifact names are replaced as directory entries, leaving their targets intact.
 - Commands that operate on one circuit (`map`, `schedule`, `split`, `ebits`,
   `optimal`, `migrate`, and `compile-dist`) can either generate a random
   benchmark with `--n-logical` or
@@ -35,7 +41,9 @@ custom workflows, use the Python API documented in [API reference](api-reference
   gates Qiskit's exporter writes but `qelib1.inc` lacks (`sx`, `swap`, `cp`, ...)
   read as Qiskit's, while a program's own `gate` definition of any name is kept.
   A Qiskit standard gate declared `opaque` with that gate's signature -- the usual
-  way to declare a native gate such as `ecr` -- reads as Qiskit's gate.
+  way to declare a native gate such as `ecr` -- reads as Qiskit's gate. Some
+  Qiskit versions reserve `store` internally. If the CLI reports that error,
+  rename the custom `store` gate in its declaration and calls.
 
 ## `quport gen-config`
 
@@ -143,10 +151,7 @@ end, which the OpenQASM files cannot record. The directory then holds
 this one bundle: a `qpu_<id>.qasm` an earlier run left there for a QPU this run does
 not write is removed, and so are the routed programs and the `schedule.json`,
 `schedule_trace.json` and `entanglement_plan.json` a `compile-dist` run left, whose
-manifest this one has replaced. `compile-dist` likewise removes any program it did
-not write. An `--input-qasm` file inside the output directory named like one of the
-bundle's files is refused, since the run would overwrite it, remove it, or leave it
-to be read as part of the bundle.
+manifest this one has replaced. `compile-dist` likewise removes stale programs.
 
 This command is useful for inspecting how a globally routed circuit is decomposed,
 but it is not the preferred distributed-compilation workflow. Prefer `compile-dist`
@@ -220,10 +225,10 @@ instruction stream into `--windows` windows, gives each its own placement, and
 charges `--migration-cost` EPR pairs (one by default) for every qubit whose QPU
 changes between neighbouring windows.
 
-Three costs are printed, because two different effects contribute: the seed
-placement's cost, the best migration-free placement the search reached -- with
-migration forbidden, or any window's placement held for the whole circuit -- and
-the best with migration allowed. "saved by migration" compares the last two, so
+The command prints the seed placement's cost, the best migration-free cost, and
+the best cost with migration allowed. The migration-free cost includes the
+single-window search and each visited window assignment held for the whole
+circuit. "Saved by migration" compares the last two costs, so
 re-placement the search found is never credited to migration, and is the number
 that answers whether teleport-based migration is worth having. Each migration is listed as
 `qubit q: QPU a -> b after window w`.
@@ -262,8 +267,8 @@ validate timings, counts, QPU pairs, and link-utilization pairs before export.
 Before `schedule_trace.json` is written, `audit_topology_schedule_plan` re-derives
 every figure in it independently — layer and round intervals, per-round port and
 link usage against the configured budgets, round durations, and all six summary
-aggregates — plus a check that the plan accounts for exactly the cross-QPU
-operations the circuit contains. A manifest that does not add up is reported and
+aggregates. For each circuit layer it also checks local duration and the QPU
+pairs that need communication. A manifest that does not add up is reported and
 not written, and the command exits non-zero.
 
 Recommended checks after running:

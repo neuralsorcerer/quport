@@ -420,11 +420,9 @@ respect. This checks that:
 - each round lasts as long as its slowest placed operation;
 - the six summary fields agree with the trace they summarise.
 
-Passing `mapped` adds the check that needs the circuit: that the plan accounts for
-exactly the operations spanning more than one QPU, counted as `split_into_qpus`
-counts them. The cost model itself — per-hop EPR time, classical-RTT overlap, the
-round-packing policy — is taken as given; those are modelling choices, and the
-audit checks the plan is a faithful, feasible account of them.
+Passing `mapped` also checks the local duration and required QPU pairs for each
+layer. The audit checks feasibility under the supplied architecture and latency
+model. Multiple round packings may satisfy those constraints.
 
 `quport compile-dist` runs this before writing `schedule_trace.json` and refuses to
 write a manifest that does not add up.
@@ -569,8 +567,8 @@ Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
 - `TemporalResult(partition, cost, static_cost, stationary_cost, passes)` with
   `saved` / `reduction` against the seed, and `migration_saved` /
   `migration_reduction` against the best migration-free placement the search
-  reached -- the single-window search's, or any window's assignment held for the
-  whole circuit. `cost.total <= stationary_cost <= static_cost` holds by
+  reached by the single-window search or by holding a visited window assignment
+  for the whole circuit. `cost.total <= stationary_cost <= static_cost` holds by
   construction, and a plan that moves qubits is strictly cheaper than every
   placement it contains.
 
@@ -597,21 +595,18 @@ survive the round trip. Each remote operation runs as the mapped circuit has it,
 and a manifest entry naming another gate, other parameters, other classical bits,
 or a marker position other than where its marker sits is refused with
 `ValueError` (a branch body or a matrix in a manifest read back from JSON, written
-as unstable text, is checked by its type). `verify_distributed_program` does that comparison by state-vector
-simulation. Terminating measurements are compared by outcome, per classical bit:
-each is swapped into an ancilla for its bit, and the ancillas are dephased, so
-the measurement-aware optimizations of `optimization_level` 2 and 3 (dropping a
-diagonal gate before a measurement, re-targeting the bit of a measurement after a
-`swap`) verify, while a measurement written to the wrong bit does not, and nor
-does a program that acts on a qubit after measuring it other than to move it.
-Each measured bit counts toward the 24-qubit simulation limit, as does each qubit
-the programs or the circuit act on; idle qubits of the architecture are left out.
-A measurement is
-terminating when nothing but barriers acts on its qubit afterwards; a circuit with
-mid-circuit measurement, reset, or classical control is refused with
-`ValueError`, including a measurement or reset hidden inside a custom
-instruction. Measurements, resets and barriers are recognised by class, so a
-unitary gate named `measure` is verified as a gate.
+as unstable text, is checked by its type). `verify_distributed_program` compares
+terminating measurement outcomes per classical bit using dephased ancillas. This
+allows Qiskit's measurement-aware optimizations, such as dropping a diagonal
+gate before measurement or moving a measurement across a SWAP, and checks which
+bit receives each outcome. A later gate that changes a measured qubit's prepared
+state can affect the comparison.
+
+Each measured bit and each active qubit count toward the 24-qubit simulation
+limit. Barriers and delays may follow a terminating measurement. The verifier
+raises `ValueError` for mid-circuit measurement, reset, and classical control,
+including measurements and resets inside custom definitions. It identifies
+these operations by their Qiskit classes.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
 qubit, so instructions on disjoint qubits may run in either order, and two QPUs
@@ -637,11 +632,11 @@ verify_telegate_equivalence(mapped, arch, plan=None, *, seed=0, atol=1e-9,
 ```
 
 `build_telegate_circuit` expands an aggregation plan into the circuit that
-performs it. `coherent=True` (default) emits the deferred-measurement form,
-which is unitary and therefore verifiable; `coherent=False` emits real
-mid-circuit measurement with `if` feedforward and `reset`, suitable for OpenQASM
-3 export. Ancillas are recycled between blocks, so the emitted width follows the
-number of concurrently live cat copies.
+performs it. `coherent=True` (default) emits unitary protocol gadgets using
+deferred measurement. `coherent=False` emits protocol measurements with `if`
+feedforward and `reset`, suitable for OpenQASM 3 export. Both forms preserve
+operations from the mapped circuit. Ancillas are recycled between blocks, so
+the emitted width follows the number of concurrently live blocks.
 
 `TelegateProgram(circuit, n_data, ancillas, blocks, epr_pairs,
 unschedulable_gates, measured)` — the first `n_data` qubits of `circuit` are the
@@ -649,13 +644,13 @@ mapped circuit's, in order; the rest are protocol ancillas that start and end in
 the ground state. `n_ancillas` is a convenience property.
 
 `verify_telegate_equivalence` simulates the unitary form on a pseudo-random
-product input, traces out the ancillas, and compares the data qubits' reduced
-state with the mapped circuit's. It raises for plans with unschedulable gates,
-and for circuits wider than `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
-A supplied plan must describe the circuit -- each block an increasing run of its
-instructions, every one a gate between the block's root and its remote QPU --
-or `build_telegate_circuit` raises `ValueError`; a cross-QPU gate the plan
-leaves unserved counts toward `unschedulable_gates`.
+product input. It compares the joint output with the mapped circuit's data
+state and every ancilla in `|0>`. It raises for plans with unschedulable gates
+and circuits wider than `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
+A supplied plan must name instructions between each block's root and remote
+QPU, gather all operands of every served gate onto one QPU, and account for
+its blocks' EPR pairs. Otherwise `build_telegate_circuit` raises `ValueError`.
+A cross-QPU gate with no serving blocks counts toward `unschedulable_gates`.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`:

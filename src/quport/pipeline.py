@@ -17,6 +17,7 @@ from typing import Any, TextIO, TypeAlias, TypeVar, cast
 from qiskit import QuantumCircuit, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
+    Barrier,
     BreakLoopOp,
     ContinueLoopOp,
     ControlFlowOp,
@@ -57,7 +58,7 @@ from quport.partition import (
     tpccap_sa_partition,
 )
 
-BenchmarkRow: TypeAlias = dict[str, float | str]
+BenchmarkRow: TypeAlias = dict[str, int | float | str]
 SweepSummaryRow: TypeAlias = dict[str, float | str]
 _StringT = TypeVar("_StringT", bound=str)
 _BENCHMARK_METHOD_IDS = {
@@ -71,6 +72,25 @@ _BENCHMARK_METHOD_IDS = {
 _BENCHMARK_METHOD_LABELS = {
     method_id: strategy for strategy, method_id in _BENCHMARK_METHOD_IDS.items()
 }
+
+
+def _names_a_directory(name: str) -> bool:
+    """Whether a path ends in a directory's name, such as ``new/`` or ``new/.``."""
+    return os.path.basename(name) in ("", ".", "..")
+
+
+def _link_names_a_directory(link: Path) -> bool:
+    """Whether the link chain names a directory or has too many links to follow."""
+    # Follow the spelling of each link: realpath removes trailing separators.
+    # A loop or a name that exceeds the system's symlink limit cannot be used.
+    for _ in range(40):
+        name = os.readlink(link)
+        if _names_a_directory(name):
+            return True
+        link = link.parent / name
+        if not link.is_symlink():
+            return False
+    return True
 
 
 def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
@@ -90,7 +110,7 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
         raise ValueError(f"{label} must not contain a NUL character")
     # Path() drops a trailing separator and a final ".", so look at the text:
     # either names a directory however the rest of the path turns out.
-    if os.path.basename(path) in ("", ".", ".."):
+    if _names_a_directory(path):
         raise ValueError(f"{label} {path!r} names a directory, not a file")
     target = Path(path)
     try:
@@ -111,7 +131,11 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
         if target.is_symlink() and not target.exists():
             # Writing follows the link, so its own target must be creatable.
             resolved = Path(os.path.realpath(path))
-            if resolved.is_symlink() or not resolved.parent.is_dir():
+            if (
+                resolved.is_symlink()
+                or not resolved.parent.is_dir()
+                or _link_names_a_directory(target)
+            ):
                 raise ValueError(
                     f"{label} {path!r} cannot be created: it is a broken "
                     "symbolic link"
@@ -296,6 +320,14 @@ def _holds_namesake(operation: Any) -> bool:
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
         return _holds_namesake(operation.base_op)
+    # Qiskit's transpiler also reserves directive and control-flow names.
+    # Its standard gate mapping does not include those names.
+    if (
+        operation.name in CONTROL_FLOW_OP_NAMES
+        or (operation.name == "barrier" and not isinstance(operation, Barrier))
+        or (operation.name == "snapshot" and isinstance(operation, Gate))
+    ):
+        return True
     definition = _user_definition(operation)
     return definition is not None and _has_standard_namesake(definition)
 
@@ -329,17 +361,10 @@ def _append_expanded(
         if _holds_namesake(operation):
             operation = _without_namesakes(operation)
     elif _holds_namesake(operation):
-        definition = _definition_to_expand(operation)
-        qubit_of = dict(zip(definition.qubits, qubits))
-        clbit_of = dict(zip(definition.clbits, clbits))
-        out.global_phase += definition.global_phase
-        for inner in definition.data:
-            _append_expanded(
-                out,
-                inner.operation,
-                [qubit_of[qubit] for qubit in inner.qubits],
-                [clbit_of[clbit] for clbit in inner.clbits],
-            )
+        definition = _expand_standard_namesakes(_definition_to_expand(operation))
+        # Compose also remaps classical resources referenced by each operation,
+        # including registers or expressions used in control-flow conditions.
+        out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
         return
     out.append(operation, qubits, clbits)
 
@@ -863,6 +888,10 @@ def benchmark_random_circuits(
         "transpile_time_s",
     ]
 
+    # Preserve the historical CSV spelling when every seed in the run fits
+    # exactly in a float. Use integers throughout a larger run so that reading
+    # the seed column back does not round the seeds needed to reproduce it.
+    float_seeds = seed_value + trials_value - 1 <= 2**53
     for t in range(trials_value):
         s = seed_value + t
         qc = random_benchmark_circuit(n_logical_value, depth_value, s)
@@ -881,7 +910,7 @@ def benchmark_random_circuits(
             rows.append(
                 {
                     "trial": float(t),
-                    "seed": float(s),
+                    "seed": float(s) if float_seeds else s,
                     "method": _BENCHMARK_METHOD_IDS[strat],
                     "strategy": strat,
                     "swaps": float(r.metrics.swaps),

@@ -86,6 +86,7 @@ Inspect `compile_out/`:
 
 - `qpu_<id>_routed.qasm` files are locally routed QPU programs.
 - `remote_ops.json` is the ordered list of remote operations.
+- `layout.json` records the initial and final physical positions of each input qubit.
 - `schedule.json` is a strict JSON topology-aware summary produced by `TopologyScheduleSummary.to_dict()`.
 - `schedule_trace.json` is the strict JSON layer/round trace produced by `TopologySchedulePlan.to_dict()`, including absolute `start_time` and `end_time` offsets for timeline inspection.
 - `entanglement_plan.json` holds the aggregated EPR blocks, the e-bit report for the chosen partition, and the entanglement-aware schedule summary.

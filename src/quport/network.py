@@ -272,9 +272,9 @@ class QpuShortestPaths:
             nxt = row[dst]
             if type(nxt) is not int:
                 raise ValueError("shortest-path next_hop must contain integer indices")
-            if nxt < 0:
+            if nxt == -1:
                 return []
-            if nxt >= n:
+            if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
             out.append(nxt)
             cur = nxt
@@ -573,9 +573,11 @@ def route_link_loads(
                 w_back = coerce_traffic(traffic_matrix[b][a])
                 if w < 0 or w_back < 0:
                     raise ValueError("traffic matrix must be non-negative")
-                if not math.isclose(w, w_back, rel_tol=0.0, abs_tol=zero_tol):
+                if (w == 0.0) != (w_back == 0.0) or not math.isclose(
+                    w, w_back, rel_tol=0.0, abs_tol=zero_tol
+                ):
                     raise ValueError("traffic matrix must be symmetric")
-                if math.isclose(w, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+                if w == 0.0:
                     continue
                 yield a, b, w
 
@@ -705,7 +707,13 @@ def prepare_routing_tables(
                 label="shortest-path adjacency",
             ),
         )
-    return RoutingTables(n=n, mode=mode, dist=[], neighbors=[], next_hop=hop_matrix)
+    return RoutingTables(
+        n=n,
+        mode=mode,
+        dist=[],
+        neighbors=[],
+        next_hop=[tuple(row) for row in hop_matrix],
+    )
 
 
 def _require_shortest_next_hops(
@@ -762,7 +770,6 @@ def route_prepared_link_loads(
     """
     n = tables.n
     loads: dict[QpuEdge, float] = {}
-    zero_tol = 1e-12
 
     def add_load(u: int, v: int, w: float) -> None:
         e = (u, v) if u < v else (v, u)
@@ -773,7 +780,7 @@ def route_prepared_link_loads(
             row_a = traffic[a]
             for b in range(a + 1, n):
                 w = row_a[b]
-                if math.isclose(w, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+                if w == 0.0:
                     continue
                 yield a, b, w
 
@@ -1004,8 +1011,6 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
         return CongestionMetrics(max_load=0.0, l2_load=0.0)
 
     edge_totals: dict[QpuEdge, float] = {}
-    mx = 0.0
-    l2 = 0.0
     for edge, w_raw in loads.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("link-load keys must be 2-tuples of QPU indices")
@@ -1029,15 +1034,12 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
             raise ValueError("link loads must be non-negative")
 
         key = (u, v) if u < v else (v, u)
-        prev = edge_totals.get(key, 0.0)
-        total = prev + w
-        edge_totals[key] = total
+        edge_totals[key] = edge_totals.get(key, 0.0) + w
 
-        l2 += total * total - prev * prev
-        if total > mx:
-            mx = total
-
-    return CongestionMetrics(max_load=mx, l2_load=l2)
+    totals = edge_totals.values()
+    return CongestionMetrics(
+        max_load=max(totals), l2_load=sum(total * total for total in totals)
+    )
 
 
 def path_edges(sp: QpuShortestPaths, src: int, dst: int) -> list[QpuEdge]:

@@ -57,7 +57,7 @@ from functools import cache
 from typing import Any
 
 import numpy as np
-from qiskit.circuit import ControlledGate, Delay, Operation, QuantumCircuit
+from qiskit.circuit import ControlledGate, Delay, Gate, Operation, QuantumCircuit
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -280,34 +280,44 @@ def _is_qiskit_operation(operation: Any) -> bool:
     return is_standard_gate(operation) or module.startswith("qiskit.circuit.library")
 
 
+def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
+    """Check a small unitary for basis-label changes, if it can be built."""
+    num_qubits = _num_qubits(operation)
+    if num_qubits > _MAX_UNITARY_QUBITS:
+        return None
+    from qiskit.quantum_info import Operator
+
+    try:
+        unitary = Operator(operation).data
+    except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
+        return None
+    width = 2**num_qubits
+    if unitary.shape != (width, width):
+        return None
+    labels = np.arange(width)
+    positions = set()
+    for position in range(num_qubits):
+        bit = (labels >> position) & 1
+        # Even a small nonzero amplitude can flip a live cat copy's label.
+        # Roundoff can therefore conservatively cost an extra copy.
+        if not np.any(unitary[bit[:, None] != bit[None, :]]):
+            positions.add(position)
+    return frozenset(positions)
+
+
 def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
     """Diagonal operands of an operation, from what its definition does.
 
-    A narrow enough operation with bound parameters is judged by its unitary,
-    exactly. Otherwise an operand is diagonal when every gate of the definition
-    acts on it diagonally, since a product of operators that each commute with
-    ``Z`` commutes with it too. An operation whose unitary and definition both
-    fail to build, however they fail, is reported non-diagonal everywhere.
+    A narrow enough operation with bound parameters is judged by its unitary.
+    Otherwise an operand is diagonal when every gate of the definition acts on
+    it diagonally, since a product of operators that each commute with ``Z``
+    commutes with it too.
     """
+    positions = _unitary_diagonal_positions(operation)
+    if positions is not None:
+        return positions
+
     num_qubits = _num_qubits(operation)
-    if num_qubits <= _MAX_UNITARY_QUBITS:
-        from qiskit.quantum_info import Operator
-
-        try:
-            unitary = Operator(operation).data
-        except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
-            pass
-        else:
-            labels = np.arange(2**num_qubits)
-            positions = set()
-            for position in range(num_qubits):
-                bit = (labels >> position) & 1
-                # U commutes with Z on an operand exactly when it never maps a
-                # basis state to one with that operand's bit flipped.
-                if np.allclose(unitary[bit[:, None] != bit[None, :]], 0.0, atol=1e-10):
-                    positions.add(position)
-            return frozenset(positions)
-
     try:
         definition = operation.definition
     except Exception:  # noqa: BLE001 - no definition to read: judged non-diagonal
@@ -319,7 +329,12 @@ def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
     index = {qubit: position for position, qubit in enumerate(definition.qubits)}
     disturbed: set[int] = set()
     for instruction in definition.data:
-        diagonal = diagonal_positions(instruction.operation)
+        nested = instruction.operation
+        diagonal = diagonal_positions(nested)
+        if not diagonal and type(nested) is Gate:
+            # Older Qiskit releases wrap known controlled gates in a generic
+            # Gate during synthesis. Inspect those small subgates directly.
+            diagonal = _unitary_diagonal_positions(nested) or frozenset()
         disturbed.update(
             index[qubit]
             for position, qubit in enumerate(instruction.qubits)

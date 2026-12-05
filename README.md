@@ -639,29 +639,21 @@ This is the inverse of `split_into_qpus`, and it is a verification tool rather
 than a runtime -- the point of distributed compilation is that these programs run
 on separate devices.
 
-Both verifiers compare state vectors, so they speak about the state a circuit
-prepares. `verify_telegate_equivalence` drops measurements that come last, since
-they read that state out without changing it. `verify_distributed_program`
-compares what those measurements record instead: each is swapped into an ancilla
-standing for its classical bit, and the ancillas are dephased before the
-comparison. Local routing at `optimization_level` 2 or 3 may drop a diagonal gate
+`verify_telegate_equivalence` skips terminating measurements and compares the
+state before readout. `verify_distributed_program` compares what those
+measurements record. Each readout is swapped into an ancilla for its classical
+bit, and the ancillas are dephased before the comparison. Local routing at
+`optimization_level` 2 or 3 may drop a diagonal gate
 right before a measurement, or re-target the classical bit of a measurement that
 follows a `swap`; neither changes an outcome, and neither now fails verification.
 Comparing per classical bit also checks which bit each measurement writes, and
-each measured bit counts toward the 24-qubit simulation limit, as does every qubit
-the programs or the circuit act on; the architecture's idle qubits do not. A
-measured qubit is
-left in a fixed generic state, so a program that acts on a qubit after measuring
-it, other than to move it, fails the check. A measurement terminates when nothing
-but barriers acts on its qubit afterwards; a measurement or reset that later
-operations depend on
-genuinely changes what the circuit computes and is refused rather than quietly
-ignored, as is one hidden inside a custom instruction's definition. So is
-classical control -- an `if` block or other control-flow
-operation -- which has no state-vector evolution to compare. Measurements,
-resets and barriers are recognised by their Qiskit class, as the simulator
-recognises them, so a unitary gate that merely carries one of those names is
-verified as the gate it is.
+each measured bit and each active qubit count toward the 24-qubit simulation
+limit. The comparison leaves each measured qubit in a fixed generic state.
+Routing swaps can move that state, and later operations that change it affect
+the comparison. Both verifiers allow barriers and delays after a terminating
+measurement. They reject mid-circuit measurements, resets, and classical
+control. Checks use Qiskit operation classes and inspect custom definitions
+for nested measurement or reset.
 
 ### From plan to circuit, and proving it
 
@@ -694,17 +686,14 @@ concurrent cat copies, not block count. Passing `coherent=False` emits the real
 thing instead: mid-circuit measurement, `if` feedforward, and `reset`, which
 exports to OpenQASM 3 and runs on hardware that supports dynamic circuits.
 
-`verify_telegate_equivalence` then runs the unitary form on a pseudo-random
-product input, traces the ancillas out, and compares the reduced state of the
-data qubits against the mapped circuit. Unit fidelity certifies both halves of
-the claim at once: the data are right, **and** the ancillas came back
-unentangled — residual entanglement would show up as a mixed reduced state.
+`verify_telegate_equivalence` runs the unitary form and the mapped circuit on
+the same pseudo-random product input. It compares the joint output with the
+mapped circuit's data state and every protocol ancilla in `|0>`. Unit fidelity
+means the data match and the ancillas end in their required ground state for
+that input.
 
-That check is what makes the diagonality rule a tested property rather than a
-stated assumption. Feeding in a hand-built plan that keeps a cat copy live
-across an `X` on its root — precisely what `aggregate_remote_operations` refuses
-to emit — sends the fidelity far below one, not merely down a little: to 0.002
-with the default input seed, and no higher than 0.72 for any seed from 0 to 19
+A hand-built plan that keeps a cat copy live across an `X` on its root leaves
+the copy in `|1>`, giving zero joint fidelity
 (`tests/test_protocol.py::test_verification_fails_when_a_block_spans_a_non_diagonal_root_gate`).
 
 ### Measured effect
@@ -1040,7 +1029,7 @@ $$
 \tau_{\mathrm{RTT,eff}}=(1-\rho)\tau_{\mathrm{RTT}},
 $$
 
-where $\rho=\mathtt{async\_overlap}$ clipped to $[0,1]$.
+where $\rho=\mathtt{async\_overlap}$ must be in $[0,1]$.
 
 For QPU pair $(a,b)$ with shortest-path hop count $d(a,b)$, the remote cost is modeled as:
 
@@ -1102,13 +1091,12 @@ window. It returns:
 - `peak_ports_in_use`, `port_busy_time`, and `qpu_busy_time` per QPU;
 - `link_busy_time` per inter-QPU link.
 
-It neither serializes independent QPUs nor pays per gate, but it holds comm ports
-and links for as long as each block lasts, so its makespan is not bounded by the
-topology-aware figure in either direction. It is often well below it; with one comm
-port per QPU, the default, contention can put it above -- run, the `compile-dist`
-example under "Distributed compile" below prints an entanglement-aware makespan of
-124,100 against a topology-aware 118,618. The two answer different questions and
-should not be mixed inside one comparison.
+The entanglement-aware estimate shares EPR pairs across eligible gates and runs
+independent work concurrently. It holds communication ports across a block's
+gates and reserves link channels during EPR distribution. Port contention can put
+the estimate above the topology-aware figure. For example, the `compile-dist`
+command under "Distributed compile" below produced makespans of 124,100 and
+118,618, respectively, with Qiskit 2.6.3.
 
 ---
 
@@ -1372,9 +1360,9 @@ Keep the instance small — the tree is over set partitions.
 quport migrate --n-logical 12 --depth 20 --windows 4 --config small.json --out plan.json
 ```
 
-Prints the seed placement's EPR cost, the best migration-free placement the
-search reached (with migration forbidden, or any window's placement held for the
-whole circuit), and the best with migration allowed, plus every migration as
+Prints the seed placement's EPR cost, the best migration-free placement found
+by the single-window search or by holding a visited window assignment fixed,
+and the best cost with migration allowed. It lists each migration as
 `qubit q: QPU a -> b after window w`. The middle column is the control: "saved
 by migration" compares against it, so re-placement the search found is never
 counted as migration. `--migration-cost` prices a teleport; set it high enough
@@ -1731,11 +1719,9 @@ from the outside — layer and round intervals chain and each `end_time` is its
 durations})$; each round's port and link usage is exactly what routing its pairs
 consumes, and neither exceeds `comm_qubits_per_qpu` or `link_capacity`; each round
 lasts as long as its slowest placed operation; and all six summary fields agree
-with the trace. Passing the mapped circuit adds the one check that needs it: that
-the plan accounts for exactly the operations spanning more than one QPU. What it
-deliberately does not re-derive is the cost model — per-hop EPR time, classical-RTT
-overlap, the round-packing policy — because those are modelling choices rather than
-claims; the audit checks the plan is a faithful, feasible account of them.
+with the trace. With the mapped circuit, the audit also derives the local duration
+and required cross-QPU operations for each layer. It uses the supplied latency
+model and checks whether the reported packing fits the architecture's budgets.
 `compile-dist` refuses to write a manifest that does not add up.
 
 `entanglement_plan.json` gets the same treatment from
@@ -1874,7 +1860,7 @@ python examples/reproduce_readme_figures.py calibration
 - Topology-aware scheduling is a deterministic estimator, not a full hardware-control stack.
 - Diagonality analysis is conservative: an operation QuPort cannot prove diagonal closes the packet, which over-counts EPR pairs rather than claiming a cat copy that would not survive.
 - Each gate is charged to exactly one packet root, so the e-bit count is exact for that assignment and an upper bound over all assignments of symmetric gates.
-- Teleport blocks are not merged: every non-diagonal cross-QPU gate pays its own round trip of two e-bits.
+- Teleport blocks are scheduled one gate at a time, at two e-bits per operand teleported to and from the gate's execution QPU.
 - Emitted protocol circuits expand cat blocks in full; teleport blocks show the state movement as a `swap` in and out of the host ancilla rather than the Bell-measurement gadget, because the return trip needs a mid-circuit reset that would make the program non-unitary and so unverifiable by the same route.
 - State-vector verification is exponential in circuit width and is refused above 24 qubits, and it is refused outright for circuits with mid-circuit measurement, reset, or classical control.
 - Cross-QPU classical feedforward is not marked in the emitted bundle: a program can read a classical bit another QPU writes, and the order of those accesses across QPUs is recorded only in the mapped circuit.

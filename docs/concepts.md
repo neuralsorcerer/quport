@@ -145,7 +145,7 @@ programs with explicit network operations.
 
 ## Distributed compilation
 
-`compile_distributed` keeps cross-QPU two-qubit operations explicit:
+`compile_distributed` keeps operations that span QPUs explicit:
 
 1. translate the input circuit into the configured basis gates;
 2. partition logical qubits across QPUs;
@@ -198,14 +198,13 @@ QuPort exposes four schedule estimators:
 - `estimate_entanglement_schedule`: event-driven model over aggregated EPR blocks, with
   per-port hold times, per-link channels, and probabilistic entanglement distribution.
 
-The first three charge one entanglement transaction per cross-QPU gate, and the
-layered and topology-aware estimators also slice the circuit into DAG layers, which
-imposes a global barrier between layers. The fourth does neither, but holds comm
-ports and links for as long as each block lasts, so its makespan can land on either
-side of theirs: often well below, and above them when a single comm port per QPU,
-the default, makes blocks wait for each other. The two families answer different
-questions and should not be mixed inside one comparison. See
-[Entanglement model](entanglement.md).
+The first three charge one entanglement transaction per cross-QPU operation.
+The layered and topology-aware estimators also impose a global barrier between
+DAG layers. The entanglement-aware estimator can share EPR pairs across gates
+and schedules work as its dependencies permit. It holds communication ports
+during a block and link channels during EPR distribution. Port contention can
+make it slower than an estimator that charges per operation. Use the same
+estimator across the cases in a comparison. [Entanglement model](entanglement.md)
 
 Use `estimate_topology_schedule_plan` when you need the detailed layer and round trace.
 Its trace includes absolute `start_time` / `end_time` offsets for both layers and

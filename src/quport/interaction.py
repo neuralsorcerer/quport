@@ -15,7 +15,11 @@ from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
-from quport._validation import is_boolean, validate_nonnegative_integral
+from quport._validation import (
+    is_boolean,
+    validate_finite_result,
+    validate_nonnegative_integral,
+)
 
 WeightValue: TypeAlias = SupportsFloat | SupportsIndex | str
 
@@ -164,11 +168,15 @@ def cut_weight(
         if int(qpu) < 0:
             raise ValueError(f"part[{idx}] must be non-negative")
 
-    cut = 0.0
-    for i, j, weight in _iter_validated_weights(weights, len(part)):
-        if int(part[i]) != int(part[j]):
-            cut += weight
-    return cut
+    try:
+        cut = math.fsum(
+            weight
+            for i, j, weight in _iter_validated_weights(weights, len(part))
+            if int(part[i]) != int(part[j])
+        )
+    except OverflowError:
+        cut = math.inf
+    return validate_finite_result(cut, label="cut weight")
 
 
 def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
