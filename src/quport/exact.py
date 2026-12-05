@@ -103,11 +103,13 @@ class PartitionGap:
     heuristic:
         Cost of the supplied partition.
     optimal:
-        Cost of the best partition the search found.
+        The proved optimum, or the lowest cost among the supplied partition and
+        the search results if the search ran out of nodes.
     proved_optimal:
         Whether ``optimal`` is the proved optimum. When false the search ran out
         of nodes, so the true optimum may be lower and ``absolute`` is a
-        *lower* bound on what the heuristic leaves behind.
+        *lower* bound on what the heuristic leaves behind. A supplied partition
+        with zero cost also proves optimality because costs are nonnegative.
     """
 
     heuristic: float
@@ -357,7 +359,7 @@ def _search_order(
     return sorted(range(n), key=lambda qubit: (-degree[qubit], qubit))
 
 
-def _first_fit(order: Sequence[int], n_qpus: int, capacity: int) -> list[int]:
+def _first_fit(order: Sequence[int], capacity: int) -> list[int]:
     """Fill QPUs in order, giving the search an incumbent to prune against.
 
     Feasible whenever ``len(order) <= n_qpus * capacity``, which the caller
@@ -447,10 +449,11 @@ def optimal_partition(
         return ExactPartition(part=(), objective=0.0, proved_optimal=True, nodes=0)
 
     order = _search_order(n_value, edges, packets if objective == "ebits" else None)
+    max_blocks = min(n_value, n_qpus_value)
 
     # Seed the incumbent with first-fit, so the very first node has something to
     # be bounded against and `best_part` is never empty however small the budget.
-    best_part = _first_fit(order, n_qpus_value, capacity_value)
+    best_part = _first_fit(order, capacity_value)
     best_cost = 0
     for qubit in order:
         best_cost += cost.assign(qubit, best_part[qubit])
@@ -458,7 +461,7 @@ def optimal_partition(
         cost.undo(qubit, best_part[qubit])
 
     assignment = [0] * n_value
-    loads = [0] * n_qpus_value
+    loads = [0] * max_blocks
     nodes = 0
     exhausted = False
 
@@ -502,7 +505,7 @@ def optimal_partition(
         loads[qpu] += 1
         next_blocks_used = max(blocks_used, qpu + 1)
         # Existing blocks and the first unused one cover every relabelling.
-        limit = min(next_blocks_used + 1, n_qpus_value)
+        limit = min(next_blocks_used + 1, max_blocks)
         stack.append((iter(range(limit)), total, next_blocks_used))
 
     if objective == "cut":
@@ -510,7 +513,7 @@ def optimal_partition(
         reported = cut_weight(weights, best_part)
     else:
         assert packets is not None
-        reported = float(_ebit_cost_fast(packets, best_part, n_qpus_value))
+        reported = float(_ebit_cost_fast(packets, best_part, max_blocks))
 
     return ExactPartition(
         part=tuple(best_part),
@@ -528,13 +531,13 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
     proved optimum, when the real fault is that it solved a different problem.
     """
     assignments: list[int] = []
-    loads = [0] * n_qpus
+    loads: dict[int, int] = {}
     for index, qpu in enumerate(part):
         if type(qpu) is bool or not isinstance(qpu, int):
             raise ValueError(f"part[{index}] must be an integer QPU index")
         if qpu < 0 or qpu >= n_qpus:
             raise ValueError(f"part[{index}] is outside the valid QPU range")
-        loads[qpu] += 1
+        loads[qpu] = loads.get(qpu, 0) + 1
         if loads[qpu] > capacity:
             raise ValueError(f"part places more than {capacity} qubits on QPU {qpu}")
         assignments.append(qpu)
@@ -582,7 +585,11 @@ def partition_gap(
         heuristic = cut_weight(weights, assignments)
     else:
         assert packets is not None
-        heuristic = float(ebit_cost(packets, assignments, n_qpus_value))
+        # The e-bit objective is invariant to QPU labels. Compact the occupied
+        # labels so cost evaluation only tracks QPUs used by this placement.
+        labels: dict[int, int] = {}
+        compact = [labels.setdefault(qpu, len(labels)) for qpu in assignments]
+        heuristic = float(ebit_cost(packets, compact, max(1, len(labels))))
 
     if exact.proved_optimal and heuristic < exact.objective:
         raise ValueError(
@@ -592,6 +599,6 @@ def partition_gap(
 
     return PartitionGap(
         heuristic=heuristic,
-        optimal=exact.objective,
-        proved_optimal=exact.proved_optimal,
+        optimal=min(exact.objective, heuristic),
+        proved_optimal=exact.proved_optimal or heuristic == 0.0,
     )

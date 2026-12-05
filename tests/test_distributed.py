@@ -2061,6 +2061,109 @@ def test_reassembly_rebinds_classical_bits_from_openqasm(register_name: str) -> 
     assert qasm3.dumps(merged) == qasm3.dumps(mapped)
 
 
+@pytest.mark.parametrize("parameter_case", ["plain", "colliding", "vector"])
+def test_reassembly_reuses_source_parameters_after_openqasm(
+    parameter_case: str,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter, ParameterVector
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import reassemble_distributed_program
+
+    if parameter_case == "vector":
+        angles = ParameterVector("angle", 11)
+        first, second = angles[2], angles[10]
+    elif parameter_case == "colliding":
+        first, second = Parameter("rx"), Parameter("rx_0")
+    else:
+        first, second = Parameter("first"), Parameter("second")
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    if parameter_case == "colliding":
+        # Parameters reserve their symbols before a same-named register or
+        # user-defined gate is emitted, as they do in the lookup template.
+        mapped.add_register(ClassicalRegister(1, "rx_0"))
+        custom = QuantumCircuit(1, name="rx_0")
+        custom.h(0)
+        mapped.append(custom.to_gate(), [0])
+    mapped.rx(first + 2 * second, 0)
+    mapped.crz(first, 0, 3)
+    mapped.ry(second + 2 * first, 3)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+    saved = json.loads(json.dumps(program.remote_ops_payload()))
+    remote_ops = [
+        replace(op, params=tuple(record["params"]))
+        for op, record in zip(program.remote_ops, saved, strict=True)
+    ]
+
+    merged = reassemble_distributed_program(mapped, reloaded, remote_ops, arch)
+
+    assert set(merged.parameters) == {first, second}
+    values = {first: 0.25, second: 0.625}
+    assert Operator(merged.assign_parameters(values)).equiv(
+        Operator(mapped.assign_parameters(values))
+    )
+
+
+@pytest.mark.parametrize(
+    ("removed_name", "kept_name", "loaded_name", "error"),
+    [
+        ("h", "rx", "rx_0", None),
+        ("rx", "rx_0", "rx_0", "cannot uniquely identify"),
+        ("h", "rx", "unknown", "cannot uniquely identify"),
+        ("h", "rx", "rx_999", "names do not match"),
+    ],
+)
+def test_reassembly_rebinds_changed_openqasm_parameter_suffixes(
+    removed_name: str, kept_name: str, loaded_name: str, error: str | None
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import RZGate
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import InverseCancellation
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    removed, kept = Parameter(removed_name), Parameter(kept_name)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rz(removed, 0)
+    mapped.rz(-removed, 0)
+    mapped.rx(kept, 0)
+    mapped.crz(kept, 0, 3)
+    program = split_into_qpus(mapped, arch)
+    optimized = PassManager(
+        [InverseCancellation([(RZGate(removed), RZGate(-removed))])]
+    ).run(program.local_circuits[0])
+    assert list(optimized.parameters) == [kept]
+    reloaded = {
+        **program.local_circuits,
+        0: qasm3.loads(qasm3.dumps(optimized).replace("rx_0", loaded_name)),
+    }
+    assert [parameter.name for parameter in reloaded[0].parameters] == [loaded_name]
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+    else:
+        merged = reassemble_distributed_program(
+            mapped, reloaded, program.remote_ops, arch
+        )
+        assert list(merged.parameters) == [kept]
+
+
 def test_remap_counts_barriers_and_not_every_directive() -> None:
     """A classical store is a directive too, but it is not a barrier."""
     from qiskit.circuit.classical import expr

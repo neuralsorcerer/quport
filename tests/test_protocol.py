@@ -1452,6 +1452,39 @@ def test_a_supplied_plan_may_keep_a_copy_across_a_diagonal_custom_gate() -> None
     assert verify_telegate_equivalence(mapped, arch, supplied)
 
 
+def test_nested_symbolic_gates_preserve_the_packet_and_cat_copy() -> None:
+    from qiskit.circuit import Parameter
+
+    from quport.hypergraph import build_distributable_packets, ebit_cost, ebit_report
+
+    arch = _arch(compute=1)
+    theta = Parameter("theta")
+    phase = QuantumCircuit(1)
+    phase.p(theta, 0)
+    wrapped_phase = QuantumCircuit(1)
+    wrapped_phase.append(phase.to_gate(), [0])
+    wrapped_phase.rz(0.4, 0)
+    controlled_rotation = QuantumCircuit(2)
+    controlled_rotation.crx(theta, 0, 1)
+
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    mapped.append(wrapped_phase.to_gate(), [0])
+    mapped.append(controlled_rotation.to_gate(), [0, 2])
+
+    part = [0, 0, 1, 1]
+    packets = build_distributable_packets(mapped)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert ebit_cost(packets, part, 2) == ebit_report(packets, part, 2).ebits == 1
+    assert [block.gate_indices for block in plan.blocks] == [(0, 2)]
+    assert plan.epr_pairs == 1
+    expanded = build_telegate_circuit(mapped, arch, plan)
+    assert list(expanded.circuit.parameters) == [theta]
+    assert verify_telegate_equivalence(
+        mapped.assign_parameters({theta: 0.7}), arch, plan
+    )
+
+
 @pytest.mark.parametrize("coherent", [False, True])
 def test_a_symbolic_annotated_control_can_use_a_cat_copy(coherent: bool) -> None:
     from qiskit.circuit import (

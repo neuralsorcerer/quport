@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from math import ulp
 
 import pytest
 
@@ -578,6 +579,49 @@ def test_audit_reports_a_link_entry_without_a_busy_time() -> None:
     malformed = replace(summary, link_busy_time=(((0, 1),),))  # type: ignore[arg-type]
     problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
     assert any("must contain an edge and busy time" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("latency", [1e-12, 1e-300, ulp(0.0)])
+def test_audit_detects_missing_work_at_small_time_scales(latency: float) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(
+        oneq=latency,
+        twoq=latency,
+        swap=latency,
+        epr_gen=latency,
+        classical_rtt=latency,
+        remote_gate_overhead=latency,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    no_span = replace(summary, makespan=0.0)
+    problems = audit_entanglement_schedule(no_span, mapped, arch, model)
+    assert any("makespan is 0.0" in problem for problem in problems)
+
+    no_total = replace(summary, entanglement_time=0.0)
+    problems = audit_entanglement_schedule(no_total, mapped, arch, model)
+    assert any("per-link busy times sum to" in problem for problem in problems)
+
+    no_work = replace(
+        summary,
+        makespan=0.0,
+        entanglement_time=0.0,
+        peak_ports_in_use=(0, 0),
+        port_busy_time=(0.0, 0.0),
+        qpu_busy_time=(0.0, 0.0),
+        link_busy_time=tuple((edge, 0.0) for edge, _busy in summary.link_busy_time),
+    )
+    problems = audit_entanglement_schedule(no_work, mapped, arch, model)
+    assert any("makespan is 0.0" in problem for problem in problems)
+    assert any("gates take" in problem for problem in problems)
+    assert any("plan's blocks put" in problem for problem in problems)
 
 
 def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:

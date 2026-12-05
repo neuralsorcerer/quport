@@ -28,7 +28,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from quport._artifacts import is_windows_null, open_text_output
+from quport._artifacts import is_windows_null, open_text_output, stage_output
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
 from quport.config import (
@@ -77,21 +77,6 @@ _QASM_VERSION_RE = re.compile(
     r"([23])(?:\.\d+)?(?:\s|//[^\r\n]*(?:\r\n?|\n))*;",
     re.ASCII,
 )
-
-
-def _output_path(out: str) -> Path:
-    """Return ``out`` as a path, creating the directory it names.
-
-    A command has already done its work by the time it writes; leaving the
-    directory to the caller threw the results away with a FileNotFoundError.
-    The ``--out-dir`` commands and the bundle writers already create theirs.
-    """
-    path = Path(out)
-    if not is_windows_null(out) and path.is_dir():
-        raise typer.BadParameter(f"{out} is a directory; name a file to write")
-    if path.parent != Path(""):
-        path.parent.mkdir(parents=True, exist_ok=True)
-    return path
 
 
 def _write_output_text(out: str, text: str) -> None:
@@ -1065,12 +1050,9 @@ def sweep(
             plt.ylabel("mean estimated cost")
             if not df.empty:
                 plt.legend()
-            fig.savefig(
-                _output_path(plot),
-                format=plot_format,
-                dpi=180,
-                bbox_inches="tight",
-            )
+            _refuse_a_directory(plot)
+            with stage_output(Path(plot)) as staged:
+                fig.savefig(staged, format=plot_format, dpi=180, bbox_inches="tight")
             _print_path(f"Wrote plot to {plot}")
 
 

@@ -314,6 +314,46 @@ def test_gap_measures_a_bad_partition():
     assert gap.relative == 8.0
 
 
+def test_gap_uses_a_cheaper_feasible_partition_when_search_is_exhausted() -> None:
+    weights = {(0, 1): 1.0, (1, 2): 20.0, (2, 3): 1.0, (0, 3): 20.0}
+    limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
+    gap = partition_gap([0, 1, 1, 0], 2, 2, weights=weights, max_nodes=1)
+
+    assert limited.objective == 40.0
+    assert gap == PartitionGap(heuristic=2.0, optimal=2.0, proved_optimal=False)
+    assert gap.absolute == gap.relative == 0.0
+
+
+def test_a_zero_cost_heuristic_proves_optimality_even_on_a_small_budget() -> None:
+    weights = {(0, 2): 2.0, (1, 3): 2.0}
+    limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
+    gap = partition_gap([0, 1, 0, 1], 2, 2, weights=weights, max_nodes=1)
+
+    assert limited.objective == 4.0
+    assert not limited.proved_optimal
+    assert gap == PartitionGap(heuristic=0.0, optimal=0.0, proved_optimal=True)
+
+
+@pytest.mark.parametrize(("objective", "expected"), [("cut", 3.0), ("ebits", 1.0)])
+def test_exact_costs_allow_sparse_qpu_labels(objective, expected):
+    n_qpus = 10**400
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    options = dict(
+        objective=objective,
+        weights={(0, 1): 3.0},
+        packets=build_distributable_packets(circuit),
+    )
+
+    exact = optimal_partition(2, n_qpus, 1, **options)
+    gap = partition_gap([n_qpus - 1, n_qpus - 2], n_qpus, 1, **options)
+
+    assert exact.proved_optimal and exact.objective == expected
+    assert gap == PartitionGap(
+        heuristic=expected, optimal=expected, proved_optimal=True
+    )
+
+
 def test_relative_gap_is_zero_when_the_optimum_is_zero():
     weights = {(0, 1): 2.0}
     gap = partition_gap([0, 0], 2, 2, objective="cut", weights=weights)

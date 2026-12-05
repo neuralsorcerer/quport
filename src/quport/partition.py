@@ -511,15 +511,20 @@ def refine_local_moves(
         old_q = part[v]
         if old_q == new_q:
             return 0.0
-        delta = 0.0
+        changes: list[float] = []
         for u, w in nbrs[v]:
             if part[u] == old_q:
                 # edge (v,u) was internal, becomes cut
-                delta += w
+                changes.append(w)
             elif part[u] == new_q:
                 # edge was cut, becomes internal
-                delta -= w
-        return delta
+                changes.append(-w)
+        # Signed edge contributions can nearly cancel. Rounding partial sums
+        # can reverse the sign of the cut change.
+        try:
+            return math.fsum(changes)
+        except OverflowError:
+            return _objective_float(sum((Fraction(w) for w in changes), Fraction()))
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -616,11 +621,11 @@ def _remove_unroutable_traffic(
 
 
 def _objective_float(value: Fraction) -> float:
-    """Round an exact, nonnegative score and saturate it at infinity."""
+    """Round a rational score, preserving its sign on overflow."""
     try:
         return float(value)
     except OverflowError:
-        return math.inf
+        return math.inf if value >= 0 else -math.inf
 
 
 @dataclass(frozen=True)
@@ -924,11 +929,9 @@ def _tpccap_partition_from_normalized(
             if q >= 0:
                 aff[q] += w
 
-        out = heapq.nlargest(topk, range(n_qpus), key=aff.__getitem__)
         cur = part[v]
-        if cur not in out:
-            out.append(cur)
-        return out
+        available = (q for q in range(n_qpus) if q != cur and loads[q] < capacity)
+        return heapq.nlargest(topk, available, key=aff.__getitem__)
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -943,11 +946,6 @@ def _tpccap_partition_from_normalized(
             best_here_diag = best_diag
 
             for q in cands:
-                if q == old_q:
-                    continue
-                if loads[q] >= capacity:
-                    continue
-
                 part[v] = q
                 loads[old_q] -= 1
                 loads[q] += 1
@@ -1072,6 +1070,9 @@ def tpccap_partition(
         and requires ``packets``. With uniform weights and cat-servable gates,
         gate demand upper-bounds e-bit demand, so on an aggregating machine it
         reports congestion that never happens.
+    max_candidate_qpus:
+        Maximum destinations scored per qubit and pass, selected by interaction
+        weight from the other QPUs with free capacity.
 
     Returns
     -------
@@ -1200,14 +1201,13 @@ def tpccap_sa_partition(
     That asymmetry decides how results compare. Annealing returns the best state it
     saw under its own objective, so it never loses ground there, but the partition it
     returns can score worse than its seed when measured with the seed's weighting.
-    That is uncommon on random circuits -- 3 of 240 instances across 2 to 6 QPUs and
-    every interconnect, 3 of 72 at the default 10-QPU configuration with 80 logical
+    That is uncommon on random circuits -- 4 of 240 instances across 2 to 6 QPUs and
+    five interconnects, 4 of 72 at the default 10-QPU configuration with 80 logical
     qubits -- but it happens. Any comparison between
     ``tpccap`` and ``tpccap_sa`` therefore has to say which weighting it scored with,
     or the two are being ranked on different scales.
 
-    The defaults reproduce the historical behaviour exactly, so existing benchmark
-    numbers are unaffected by exposing these as parameters.
+    The default weights are the ones used in the published comparisons.
 
     ``congestion_source`` selects which demand the congestion term routes, and
     ``w_ebit`` which communication volume the objective prices; see

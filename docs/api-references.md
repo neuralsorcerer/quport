@@ -56,8 +56,9 @@ LatencyModel(oneq=1.0, twoq=10.0, swap=30.0, epr_gen=200.0,
 ```
 
 Cost model used by mapping costs and schedule estimators. `estimate_latency(...)`
-returns a finite non-negative scalar latency proxy. Coefficients are arbitrary units;
-use consistent units within a study.
+returns a finite non-negative scalar latency proxy. It uses the same component
+calculation as `estimate_cost`, which also reports the local, remote, and depth
+costs separately. Use consistent units for coefficients within a study.
 
 `epr_success_prob` is the heralded entanglement success probability per attempt, in
 `(0, 1]`. `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the
@@ -540,7 +541,9 @@ uniform.
   properties. `relative` is `0.0` when the heuristic is optimal and `math.inf` when
   the optimum is zero and the heuristic is not. `partition_gap` raises if `part` is
   infeasible, or if it scores below a proved optimum — which would mean one of the
-  two implementations is wrong.
+  two implementations is wrong. If the search exhausts its node budget, the
+  reported bound includes the cost of the supplied feasible partition. A cost of
+  zero proves optimality for either objective.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
 exists to calibrate the heuristics, not to compile.
@@ -630,8 +633,10 @@ Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
 uses the manifest's marker positions when the barriers have no labels. It
 matches unregistered classical bits in declaration order. Register widths and
 declaration order identify registered bits when the exporter renames their
-registers. The initial and final layouts are separate artifacts because
-OpenQASM omits the routing permutation.
+registers. When exported names identify symbolic inputs unambiguously, reassembly
+restores their original Qiskit parameters, including parameter-vector elements.
+The initial and final layouts are separate artifacts because OpenQASM omits the
+routing permutation.
 
 ### Protocol emission and verification
 
@@ -731,6 +736,7 @@ CircuitMetrics(swaps, depth, size, n_1q, n_2q, remote_2q)
 ```
 
 Returned by `compute_metrics(qc, arch)` and embedded in mapping/distributed results.
+Physical operands of counted instructions must fit within the architecture.
 `remote_2q` is derived by comparing the QPU ownership of each two-qubit operation's
 physical operands. Instructions inside control-flow bodies are counted on the
 qubits the block applies them to, once each and in every branch, instead of the

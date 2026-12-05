@@ -68,6 +68,7 @@ from qiskit.circuit import (
     PowerModifier,
     QuantumCircuit,
 )
+from qiskit.circuit.library import UnitaryGate
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -124,8 +125,7 @@ DIAGONAL_QARG_POSITIONS: dict[str, tuple[int, ...]] = {
     "initialize": (),
 }
 
-#: Widest controlled gate outside Qiskit's library whose unitary is built to
-#: find its diagonal operands; a wider one is judged gate by gate.
+#: Widest gate whose matrix is inspected for diagonal operands.
 _MAX_UNITARY_QUBITS = 6
 
 
@@ -226,7 +226,7 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     label of operand ``i``. Those are exactly the operands that may serve as, or
     coexist with, a live cat copy.
 
-    The result is derived from four rules, in order:
+    The result is derived from five rules, in order:
 
     1. An annotated operation's controls are diagonal. Inversion and powers
        preserve the base operation's diagonal positions. The modifiers are
@@ -245,6 +245,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        does: by its unitary when it has at most six qubits and bound
        parameters, otherwise gate by gate through its definition.
     4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
+    5. User-defined gates are checked by their matrix or recursively through
+       their definition. Small explicit unitary matrices are inspected directly.
 
     Anything else is reported as non-diagonal on every operand.
     """
@@ -290,6 +292,11 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     if _num_qubits(operation) == 1 and isinstance(name, str) and named:
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
+
+    if isinstance(operation, UnitaryGate):
+        return _unitary_diagonal_positions(operation) or frozenset()
+    if isinstance(operation, Gate) and not _is_qiskit_operation(operation):
+        return _definition_diagonal_positions(operation)
 
     return frozenset()
 
@@ -354,12 +361,7 @@ def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
     index = {qubit: position for position, qubit in enumerate(definition.qubits)}
     disturbed: set[int] = set()
     for instruction in definition.data:
-        nested = instruction.operation
-        diagonal = diagonal_positions(nested)
-        if not diagonal and type(nested) is Gate:
-            # Older Qiskit releases wrap known controlled gates in a generic
-            # Gate during synthesis. Inspect those small subgates directly.
-            diagonal = _unitary_diagonal_positions(nested) or frozenset()
+        diagonal = diagonal_positions(instruction.operation)
         disturbed.update(
             index[qubit]
             for position, qubit in enumerate(instruction.qubits)

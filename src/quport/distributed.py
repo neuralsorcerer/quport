@@ -23,7 +23,7 @@ from typing import Any, TypeAlias
 
 import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
-from qiskit.circuit import Barrier, ControlFlowOp, Measure, Store
+from qiskit.circuit import Barrier, ControlFlowOp, Measure, Parameter, Store
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
 from quport._artifacts import open_text_output
@@ -839,7 +839,8 @@ def reassemble_distributed_program(
         Per-QPU programs, routed or not. Both are accepted; an unrouted program
         simply has an identity layout. If OpenQASM omitted a barrier's label,
         its manifest position identifies it. Loose bits and renamed classical
-        registers from OpenQASM are matched in declaration order.
+        registers from OpenQASM are matched in declaration order. Symbolic
+        inputs read from OpenQASM recover their source parameter identities.
     remote_ops:
         The manifest matching ``local_routed``. Pass
         :attr:`~quport.compiler.DistributedCompileResult.routed_remote_ops` for
@@ -1034,6 +1035,8 @@ def reassemble_distributed_program(
                 return False
         return True
 
+    mapped_parameters = set(mapped.parameters)
+    original_program: DistributedProgram | None = None
     for qpu in qpus:
         circuit = local_routed[qpu]
         if not isinstance(circuit, QuantumCircuit):
@@ -1042,6 +1045,12 @@ def reassemble_distributed_program(
         reject_classical_storage(circuit, what="reassemble_distributed_program")
         if any(bit not in clbit_at for bit in circuit.clbits):
             circuit = _rebind_qasm_clbits(circuit, mapped)
+        if any(parameter not in mapped_parameters for parameter in circuit.parameters):
+            if original_program is None:
+                original_program = split_into_qpus(mapped, arch)
+            circuit = _rebind_qasm_parameters(
+                circuit, original_program.local_circuits[qpu]
+            )
         instructions = list(circuit.data)
         positions = {qubit: index for index, qubit in enumerate(circuit.qubits)}
         block = arch.block_of_qpu(qpu)
@@ -1270,6 +1279,69 @@ def _rebind_qasm_clbits(
         inplace=True,
     )
     return rebound
+
+
+_QASM_PARAMETER_DECLARATION = re.compile(r"^input float(?:\[\d+\])? ([^;\s]+);$", re.M)
+
+
+def _qasm_parameter_names(parameters: Sequence[Parameter]) -> dict[str, Parameter]:
+    """Ask the OpenQASM exporter how it declares these parameters together."""
+    template = QuantumCircuit(1)
+    for parameter in parameters:
+        template.rx(parameter, 0)
+    names = _QASM_PARAMETER_DECLARATION.findall(qasm3_text(template))
+    return dict(zip(names, template.parameters, strict=True))
+
+
+def _rebind_qasm_parameters(
+    circuit: QuantumCircuit, source: QuantumCircuit
+) -> QuantumCircuit:
+    """Reconnect imported symbolic inputs to the corresponding source objects."""
+    source_parameters = list(source.parameters)
+    exported = _qasm_parameter_names(source_parameters)
+    imported_names = {parameter.name for parameter in circuit.parameters}
+    candidates = {name: [parameter] for name, parameter in exported.items()}
+    if imported_names != exported.keys() and any(
+        name != parameter.name for name, parameter in exported.items()
+    ):
+        # Dropping an unused symbol can change later collision suffixes. With
+        # a partial list, allow only names that identify one possible source.
+        candidates = {name: [] for name in imported_names}
+        for parameter in source_parameters:
+            alone = next(iter(_qasm_parameter_names([parameter])))
+            stem = parameter.name if alone == f"{parameter.name}_0" else alone
+            prefix = f"{stem}_"
+            for name in candidates:
+                suffix = name.removeprefix(prefix)
+                if name == alone or (
+                    name.startswith(prefix) and suffix.isascii() and suffix.isdecimal()
+                ):
+                    candidates[name].append(parameter)
+    bindings: dict[Parameter, Parameter] = {}
+    for parameter in circuit.parameters:
+        if parameter in source_parameters:
+            continue
+        matches = candidates.get(parameter.name, [])
+        if len(matches) != 1:
+            raise ValueError(
+                f"cannot uniquely identify the source parameter for {parameter.name!r}"
+            )
+        bindings[parameter] = matches[0]
+    restored = [bindings.get(parameter, parameter) for parameter in circuit.parameters]
+    if len(set(restored)) != len(restored):
+        raise ValueError("multiple OpenQASM inputs identify the same source parameter")
+    if bindings and not all(
+        exported.get(name.name) == parameter for name, parameter in bindings.items()
+    ):
+        remaining_exports = _qasm_parameter_names(restored)
+        if not all(
+            remaining_exports.get(name.name) == parameter
+            for name, parameter in bindings.items()
+        ):
+            raise ValueError(
+                "OpenQASM input names do not match their source parameters"
+            )
+    return circuit.assign_parameters(bindings) if bindings else circuit
 
 
 def _check_manifest_describes(

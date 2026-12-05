@@ -1302,6 +1302,54 @@ def test_refinement_rejects_moves_that_do_not_reduce_the_cut() -> None:
         assert loads == [2, 0]
 
 
+def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    weights = {
+        (0, 1): 1e16,
+        (0, 2): 1.0,
+        (0, 3): 1.0,
+        (0, 4): 1.0,
+        (0, 5): 1e16,
+        (0, 6): 1.0,
+    }
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in range(7)]
+    for (left, right), weight in weights.items():
+        neighbors[left].append((right, weight))
+        neighbors[right].append((left, weight))
+    part = [0, 0, 0, 0, 0, 1, 1]
+    original_cut = cut_weight(weights, part)
+
+    refined, loads = refine_local_moves(
+        part, [5, 2], neighbors, capacity=5, max_passes=1, seed=14
+    )
+
+    assert cut_weight(weights, refined) == original_cut
+    assert loads == [5, 2]
+
+
+def test_tpccap_candidate_budget_counts_only_feasible_destinations() -> None:
+    weights = {
+        (0, 3): 5.0,
+        (0, 4): 2.0,
+        (1, 2): 5.0,
+        (1, 4): 6.0,
+        (2, 4): 6.0,
+        (3, 4): 1.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    params = dict(seed=0, max_candidate_qpus=1, w_port=0.0, w_cong=0.0)
+    _, seed = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=0, **params)
+    result, refined = tpccap_partition(
+        5, weights, 3, 2, 1, paths, max_passes=1, **params
+    )
+
+    assert seed.weighted_cut_distance == 17.0
+    assert refined.weighted_cut_distance == 14.0
+    assert result.loads == [1, 2, 2]
+
+
 def test_heavy_edge_clustering_keeps_the_heaviest_edge_local() -> None:
     """Clusters must be merged in descending weight order.
 
@@ -1324,24 +1372,20 @@ def test_tpccap_honors_the_candidate_qpu_budget() -> None:
     Narrowing the budget to a single candidate changes which moves TPCCAP can
     consider, so the resulting assignment differs from the wider search.
     """
-    import random
-
-    n = 12
-    rng = random.Random(3)
-    weights = {
-        (i, j): float(rng.randint(1, 6))
-        for i in range(n)
-        for j in range(i + 1, n)
-        if rng.random() < 0.4
-    }
+    weights = {(0, 3): 1.0, (1, 3): 3.0, (1, 4): 2.0, (3, 4): 5.0}
     sp = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
 
-    narrow, _ = tpccap_partition(n, weights, 4, 4, 1, sp, seed=3, max_candidate_qpus=1)
-    wide, _ = tpccap_partition(n, weights, 4, 4, 1, sp, seed=3, max_candidate_qpus=4)
+    narrow, narrow_diag = tpccap_partition(
+        5, weights, 4, 2, 1, sp, seed=3, max_candidate_qpus=1
+    )
+    wide, wide_diag = tpccap_partition(
+        5, weights, 4, 2, 1, sp, seed=3, max_candidate_qpus=4
+    )
 
-    assert narrow.part != wide.part
+    assert narrow_diag.weighted_cut_distance == 7.0
+    assert wide_diag.weighted_cut_distance == 6.0
     for result in (narrow, wide):
-        assert max(result.loads) <= 4
+        assert max(result.loads) <= 2
         assert result.loads == [result.part.count(qpu) for qpu in range(4)]
 
 

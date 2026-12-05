@@ -402,13 +402,13 @@ The objective $J$ is not identical in the two stages. The seed is built with
 `anneal_w_cong = 0.2` — four times the congestion penalty. The annealing returns the
 best state it saw under *its* objective, so it never loses ground there, but the
 partition it hands back can score worse than its own seed when measured with the
-seed's weighting. That is uncommon -- on random circuits it happened for $3$ of $240$
-instances spanning $2$ to $6$ QPUs and every interconnect, and for $3$ of $72$ at the
-default $10$-QPU configuration with $80$ logical qubits -- but it is possible
-(`python examples/reproduce_readme_figures.py annealing`). Both
-are parameters of `tpccap_sa_partition`, and `anneal_w_cong=None` anneals on exactly
-the objective the seed was built for. The defaults are the values every published
-QuPort result was produced with.
+seed's weighting. This happened in $4$ of $240$ random instances spanning $2$ to
+$6$ QPUs and five interconnects, and in $4$ of $72$ at the default $10$-QPU
+configuration with $80$ logical qubits
+(`python examples/reproduce_readme_figures.py annealing`). Both weights are
+parameters of `tpccap_sa_partition`, and `anneal_w_cong=None` uses the seed's
+objective during annealing. The defaults are the values every published QuPort
+result was produced with.
 
 Together with the interaction-weight difference described above, this is the second
 reason a `tpccap` versus `tpccap_sa` comparison has to state its configuration: the
@@ -460,14 +460,13 @@ $\mathrm{CX}$ that uses $c$ as its *target* breaks it, and the copy must be rele
 first.
 
 `quport.entanglement.diagonal_positions` answers, for one operation, which operand
-positions commute with $Z$. It derives them from three rules, in order: an explicit
-table for gates such as `rzz` and `rzx`; `ControlledGate` structure, where every
-control operand is diagonal regardless of `ctrl_state` and every operand that is
-diagonal for the base gate stays diagonal once controlled; and a table of diagonal
-single-qubit gates. Anything else is reported as non-diagonal on every operand.
-Under-reporting only costs extra EPR pairs, so the conservative default is the safe
-one; `tests/test_entanglement.py` checks every claim against the actual unitary of
-every constructible gate in Qiskit's standard library.
+positions commute with $Z$. It uses tables for standard gates and the structure of
+controlled and annotated operations. Every control operand is diagonal regardless
+of `ctrl_state`, and diagonal base operands stay diagonal once controlled. For a
+custom gate it can inspect a small bound unitary or analyze the component gates in
+its definition, including nested symbolic gates. When it cannot establish
+diagonality, it closes the cat copy. `tests/test_entanglement.py` checks the standard
+gate classifications against their unitaries.
 
 ### Distributable packets and the $\lambda-1$ metric
 
@@ -1797,7 +1796,7 @@ writes unrouted programs, correctly ships the pre-routing manifest.
 
 Cost is reported both ways because it is heavily skewed across random circuits.
 Comparing `tpccap` with `balanced` instance by instance on 24 qubits over 6 QPUs,
-the per-instance cost ratio spans $-39\%$ to $+38\%$, and in one of four
+the per-instance cost ratio spans $-68\%$ to $+31\%$, and in one of four
 topology settings the mean and the median rank the two strategies the opposite way
 round (`python examples/reproduce_readme_figures.py sweep_skew`). A handful of hard
 instances can move the mean far enough to reverse which strategy looks better. Quote

@@ -58,6 +58,7 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
     n_2q = 0
     remote_2q = 0
     qpu_at: dict[int, int] = {}
+    check_physical_indices = qc.num_qubits > arch.n_phys
 
     def qpu_of(position: int) -> int:
         if position not in qpu_at:
@@ -77,6 +78,9 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
             ):
                 continue
             qubits = [qubit_index[qubit] for qubit in inst.qubits]
+            if check_physical_indices:
+                for position in qubits:
+                    qpu_of(position)
             if isinstance(operation, ControlFlowOp):
                 for block in operation.blocks:
                     walk(block, qubits)

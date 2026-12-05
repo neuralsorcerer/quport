@@ -1042,6 +1042,103 @@ def test_a_zero_qubit_benchmark_circuit_is_empty_and_maps() -> None:
     assert compile_distributed(qc, cfg, seed=0).routed_remote_ops == []
 
 
+@pytest.mark.parametrize("compute_qubits", [0, 2])
+def test_classical_only_mapping_preserves_stores_and_the_empty_input_layout(
+    compute_qubits: int,
+) -> None:
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(
+        QuantumRegister(0, "q"), ClassicalRegister(2, "q_1"), global_phase=0.25
+    )
+    qc.store(qc.clbits[0], True)
+    with qc.if_test(expr.lift(qc.clbits[0])):
+        qc.store(qc.clbits[1], True)
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=compute_qubits, comm_qubits_per_qpu=0
+    )
+
+    for run in (map_and_transpile, transpile_baseline):
+        mapped = run(qc, cfg, seed=0).mapped_circuit
+        assert mapped.num_qubits == cfg.total_physical_qubits()
+        assert mapped.global_phase == 0.25
+        assert mapped.clbits == qc.clbits
+        assert list(mapped.data) == list(qc.data)
+        if compute_qubits:
+            assert mapped.layout.initial_index_layout(filter_ancillas=True) == []
+            assert mapped.layout.final_index_layout() == []
+
+
+def test_zero_qubit_architecture_keeps_local_classical_control() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+
+    qc = QuantumCircuit(0, 1, global_phase=0.125)
+    with qc.if_test((qc.clbits[0], 0)):
+        with qc.box():
+            pass
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=0, comm_qubits_per_qpu=0)
+
+    result = compile_distributed(qc, cfg, seed=0)
+
+    assert result.partition == []
+    assert result.routed_remote_ops == []
+    assert result.local_metrics == {0: {"if_else": 1, "box": 1}, 1: {}}
+    assert result.local_routed[0].num_qubits == 0
+    assert result.local_routed[0].global_phase == 0.125
+    assert result.local_routed[1].global_phase == 0.0
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("routing_method", "missing_plugin", "routing_method"),
+        ("basis_gates", ("x", "ccx"), "basis_gates entry 'ccx'"),
+    ],
+)
+def test_zero_quantum_wires_still_require_valid_routing_settings(
+    key: str, value: object, message: str
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=0,
+        comm_qubits_per_qpu=0,
+        **{key: value},  # type: ignore[arg-type]
+    )
+    qc = QuantumCircuit(0)
+    for run in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(ValueError, match=message):
+            run(qc, cfg, seed=0)
+
+
+def test_zero_quantum_wire_compilation_validates_its_own_layout_method() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=0,
+        comm_qubits_per_qpu=0,
+        layout_method="missing_plugin",
+    )
+    qc = QuantumCircuit(0)
+    for run in (map_and_transpile, transpile_baseline):
+        with pytest.raises(ValueError, match="layout_method"):
+            run(qc, cfg, seed=0)
+    assert compile_distributed(qc, cfg, seed=0).partition == []
+
+
 @pytest.mark.parametrize(
     ("n_logical", "strategies"),
     [(1, ("baseline", "balanced", "tpccap")), (4, ("baseline",))],

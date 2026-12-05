@@ -12,7 +12,7 @@ import json
 import math
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from decimal import Decimal
 from numbers import Integral, Real
 from pathlib import Path
@@ -68,6 +68,15 @@ def validate_epr_success_prob(
     if probability <= 0.0 or probability > 1.0:
         raise ValueError(f"{label} must be within (0, 1]")
     return probability
+
+
+def _sum_latency_terms(*terms: float, label: str) -> float:
+    """Add nonnegative costs without rounding away smaller terms."""
+    try:
+        total = math.fsum(terms)
+    except OverflowError:
+        raise ValueError(f"{label} must be finite") from None
+    return validate_finite_result(total, label=label)
 
 
 def _normalize_basis_gates(value: object) -> tuple[str, ...]:
@@ -244,13 +253,22 @@ class LatencyModel:
     def estimate_latency(
         self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int | None = None
     ) -> float:
-        n_1q_value, n_2q_value, swaps_value, remote_2q_value = (
+        costs = self._latency_components(
+            n_1q, n_2q, swaps, remote_2q, 0 if depth is None else depth
+        )
+        return _sum_latency_terms(*costs, label="estimated latency")
+
+    def _latency_components(
+        self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int
+    ) -> tuple[float, float, float]:
+        n_1q_value, n_2q_value, swaps_value, remote_2q_value, depth_value = (
             float_count(validate_nonnegative_integral(value, label=label), label=label)
             for value, label in (
                 (n_1q, "n_1q"),
                 (n_2q, "n_2q"),
                 (swaps, "swaps"),
                 (remote_2q, "remote_2q"),
+                (depth, "depth"),
             )
         )
 
@@ -265,19 +283,23 @@ class LatencyModel:
             self.remote_gate_overhead, label="remote_gate_overhead"
         )
 
-        base = oneq * n_1q_value + twoq * n_2q_value + swap * swaps_value
+        local = _sum_latency_terms(
+            oneq * n_1q_value, twoq * n_2q_value, swap * swaps_value, label="local cost"
+        )
         # An unused remote operation contributes zero even when the sum of its
         # individually finite latency coefficients would overflow.
         remote = 0.0
         if remote_2q_value:
-            remote = remote_2q_value * (epr_gen + classical_rtt + remote_gate_overhead)
-        # Optionally include depth as a soft penalty
-        if depth is not None:
-            depth_value = float_count(
-                validate_nonnegative_integral(depth, label="depth"), label="depth"
+            per_remote = _sum_latency_terms(
+                epr_gen, classical_rtt, remote_gate_overhead, label="remote cost"
             )
-            base += 0.1 * depth_value * twoq
-        return validate_finite_result(base + remote, label="estimated latency")
+            remote = validate_finite_result(
+                remote_2q_value * per_remote, label="remote cost"
+            )
+        depth_penalty = validate_finite_result(
+            0.1 * depth_value * twoq, label="depth penalty"
+        )
+        return local, remote, depth_penalty
 
 
 def _validate_config_data(data: Any, path: str) -> dict[str, Any]:
@@ -361,7 +383,9 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     The directory the path names is created, as ``write_remote_ops_json`` does,
     so writing a config into a fresh results directory does not fail.
     """
-    values = asdict(cfg)
+    # Read the values directly so they can be normalized without first
+    # deep-copying objects that support float() but cannot be copied.
+    values = {field.name: getattr(cfg, field.name) for field in fields(cfg)}
     try:
         values["switch_reconfig_delay"] = validate_nonnegative_finite_float(
             values["switch_reconfig_delay"], label="switch_reconfig_delay"

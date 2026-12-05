@@ -227,6 +227,74 @@ def test_gen_config_writes_a_loadable_config(tmp_path: Path) -> None:
     assert load_config(str(out)) == MultiQPUConfig()
 
 
+def test_gen_config_updates_a_writable_file_without_adjacent_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    from quport.config import MultiQPUConfig, load_config
+
+    out = tmp_path / "config.json"
+    _write_small_config(out)
+    before = out.stat()
+    make_temp = tempfile.TemporaryDirectory
+
+    def deny_adjacent_staging(*args: object, **kwargs: object) -> object:
+        if kwargs.get("dir") == tmp_path:
+            raise PermissionError("cannot create entries in the output directory")
+        return make_temp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "quport._artifacts.tempfile.TemporaryDirectory", deny_adjacent_staging
+    )
+
+    _run(["gen-config", "--out", str(out)])
+
+    assert os.path.samestat(before, out.stat())
+    assert load_config(out) == MultiQPUConfig()
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX sticky directories")
+@pytest.mark.parametrize("replaced", [False, True], ids=["same-file", "changed-file"])
+def test_gen_config_falls_back_when_sticky_directory_blocks_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    from quport.config import MultiQPUConfig, load_config
+
+    directory = tmp_path / "sticky"
+    directory.mkdir()
+    directory.chmod(0o1777)
+    out = directory / "config.json"
+    _write_small_config(out)
+    original = out.read_bytes()
+    before = out.stat()
+    previous = directory / "previous.json"
+    user = max(directory.stat().st_uid, before.st_uid) + 1
+
+    def deny_replace(source: Path, target: Path) -> Path:
+        assert target == out
+        if replaced:
+            target.rename(previous)
+            target.write_bytes(b"second writer's output")
+        raise PermissionError("sticky directory blocks replacement")
+
+    monkeypatch.setattr(os, "geteuid", lambda: user)
+    monkeypatch.setattr(Path, "replace", deny_replace)
+    result = CliRunner().invoke(app, ["gen-config", "--out", str(out)])
+
+    if replaced:
+        assert result.exit_code == 1, result.output
+        assert "output file changed" in result.output
+        assert previous.read_bytes() == original
+        assert out.read_bytes() == b"second writer's output"
+    else:
+        assert result.exit_code == 0, result.output
+        assert os.path.samestat(before, out.stat())
+        assert load_config(out) == MultiQPUConfig()
+        assert list(directory.iterdir()) == [out]
+
+
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
     """Rich wraps at 80 columns when stdout is not a terminal, which used to
     split long output paths across lines and break copy/paste.
@@ -652,6 +720,51 @@ def test_sweep_preserves_csv_when_plot_format_is_unsupported(tmp_path: Path) -> 
     assert result.exit_code == 2, result.output
     assert csv.read_text(encoding="utf-8") == "previous summary"
     assert plt.get_fignums() == figures
+
+
+def test_sweep_preserves_previous_plot_if_saving_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.figure import Figure
+
+    plot = tmp_path / "previous.png"
+    original = b"previous plot"
+    plot.write_bytes(original)
+    save = Figure.savefig
+
+    def interrupted_save(figure: Figure, path: Path, **options: object) -> None:
+        assert path.name == plot.name
+        save(figure, path, **options)
+        assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        raise OSError("plot save interrupted")
+
+    monkeypatch.setattr(Figure, "savefig", interrupted_save)
+
+    csv = tmp_path / "sweep.csv"
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--out",
+            str(csv),
+            "--plot",
+            str(plot),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "plot save interrupted" in result.output
+    assert plot.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {csv, plot}
 
 
 def test_module_entry_point_runs_the_cli() -> None:
@@ -2640,6 +2753,31 @@ def test_a_plot_name_without_a_suffix_is_checked_as_the_file_written(
     assert result.exit_code == 0, result.output
     assert (tmp_path / "plot.png").is_file()
     assert "plot.png" in result.output.replace("\n", "")
+
+
+def test_a_plot_output_that_names_a_directory_is_rejected(tmp_path: Path) -> None:
+    plot_directory = tmp_path / "plot.png"
+    plot_directory.mkdir()
+    csv = tmp_path / "sweep.csv"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--out",
+            str(csv),
+            "--plot",
+            str(tmp_path / "plot"),
+        ],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "name a file to write" in result.output
+    assert plot_directory.is_dir()
+    assert not csv.exists()
 
 
 @pytest.mark.parametrize(

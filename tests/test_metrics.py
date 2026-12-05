@@ -67,6 +67,24 @@ def test_compute_metrics_counts_gates_but_not_barriers_in_mixed_circuit() -> Non
     assert metrics.remote_2q == 0
 
 
+@pytest.mark.parametrize("boxed", [False, True])
+def test_compute_metrics_rejects_operations_on_nonphysical_qubits(boxed: bool) -> None:
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys + 1)
+    circuit.x(0)
+    assert compute_metrics(circuit, arch).n_1q == 1
+
+    missing_qubit = arch.n_phys
+    if boxed:
+        with circuit.box():
+            circuit.x(missing_qubit)
+    else:
+        circuit.x(missing_qubit)
+
+    with pytest.raises(ValueError, match="physical qubit index out of range"):
+        compute_metrics(circuit, arch)
+
+
 def test_count_ops_tallies_each_instruction_once() -> None:
     from qiskit import QuantumCircuit
 

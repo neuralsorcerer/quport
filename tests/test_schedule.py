@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+from math import ulp
 
 import pytest
 
@@ -2041,6 +2042,32 @@ def test_topology_audit_detects_a_missing_small_nonzero_duration() -> None:
 
     problems = audit_topology_schedule_plan(forged, arch, model)
     assert any("summary: makespan" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("latency", [1e-12, 1e-300, ulp(0.0)])
+def test_topology_audit_detects_an_erased_remote_duration(latency: float) -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(epr_gen=latency, classical_rtt=0.0, remote_gate_overhead=0.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+    round_trace = plan.layers[0].remote_rounds[0]
+    forged = _replace_layer(
+        plan,
+        0,
+        duration=0.0,
+        end_time=0.0,
+        remote_rounds=(replace(round_trace, duration=0.0, end_time=0.0),),
+    )
+    forged = replace(forged, summary=replace(plan.summary, makespan=0.0))
+    problems = audit_topology_schedule_plan(forged, arch, model)
+    assert any("its slowest operation takes" in problem for problem in problems)
 
 
 @pytest.mark.parametrize("round_count", [2, 3])

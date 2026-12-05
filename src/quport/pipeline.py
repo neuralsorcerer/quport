@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast, get_args
 
-from qiskit import QuantumCircuit, transpile
+from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
     Barrier,
@@ -29,7 +29,7 @@ from qiskit.circuit import (
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
-from qiskit.transpiler import CouplingMap
+from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
@@ -39,6 +39,7 @@ from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
 from quport.cost import CostBreakdown, estimate_cost
 from quport.distributed import (
+    _fresh_register_name,
     _hold_measurement_order,
     _release_order_barriers,
     _route_keeping_order,
@@ -440,7 +441,9 @@ def _without_namesakes(operation: Any) -> Any:
     return expanded.to_instruction()
 
 
-def validate_transpiler_settings(cfg: MultiQPUConfig) -> None:
+def validate_transpiler_settings(
+    cfg: MultiQPUConfig, *, layout_method: str | None = None
+) -> None:
     """Check the config's transpiler settings name things Qiskit has.
 
     ``MultiQPUConfig`` checks only that they are non-empty strings; Qiskit
@@ -449,9 +452,10 @@ def validate_transpiler_settings(cfg: MultiQPUConfig) -> None:
     map -- which every QuPort pipeline routes on -- but only once ``transpile``
     runs, after partitioning. This applies the same rules up front, read from
     Qiskit's own registries, so what passes here is what ``transpile`` accepts.
+    Pass ``layout_method`` when the pipeline fixes its own layout stage.
     """
     for stage, method in (
-        ("layout", cfg.layout_method),
+        ("layout", cfg.layout_method if layout_method is None else layout_method),
         ("routing", cfg.routing_method),
     ):
         available = list_stage_plugins(stage)
@@ -498,6 +502,25 @@ def _route_globally(
     The distributed compiler handles the same machine: it schedules such
     operations as unschedulable rather than routing them.
     """
+    if not qc.num_qubits:
+        validate_transpiler_settings(cfg)
+        # Routing has no quantum state to place. On some Qiskit versions SABRE
+        # drops operations from zero-qubit circuits, or fails on a zero-wire target.
+        mapped = qc.copy()
+        if arch.n_phys:
+            registers = (*mapped.qregs, *mapped.cregs)
+            name = _fresh_register_name("q", (reg.name for reg in registers))
+            mapped.add_register(QuantumRegister(arch.n_phys, name))
+            idle_positions = dict(zip(mapped.qubits, range(arch.n_phys)))
+            mapped._layout = TranspileLayout(
+                initial_layout=Layout(idle_positions),
+                input_qubit_mapping=idle_positions,
+                final_layout=None,
+                _input_qubit_count=0,
+                _output_qubit_list=mapped.qubits,
+            )
+        return mapped
+
     # Qiskit's routing stage can swap two final measurements into one bit.
     held, order_label = _hold_measurement_order(qc)
     try:

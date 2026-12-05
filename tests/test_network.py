@@ -772,6 +772,26 @@ def test_qpu_shortest_paths_path_rejects_next_hop_cycle() -> None:
         sp.path(0, 1)
 
 
+def test_qpu_shortest_paths_reject_off_graph_hops() -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    assert path_edges(sp, 0, 2) == [(0, 1), (1, 2)]
+
+    sp.next_hop[0][2] = 2
+    with pytest.raises(ValueError, match=r"link \(0, 2\).*missing from the graph"):
+        path_edges(sp, 0, 2)
+
+
+def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
+    sp = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    sp.next_hop[0][2] = 1
+    with pytest.raises(ValueError, match="does not match the recorded distance"):
+        sp.path(0, 2)
+
+    sp.next_hop[0][2] = -1
+    with pytest.raises(ValueError, match="before reaching a connected QPU"):
+        sp.path(0, 2)
+
+
 def test_qpu_shortest_paths_path_rejects_non_integer_src_dst_indices() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     with pytest.raises(ValueError, match="integer QPU indices"):

@@ -224,6 +224,18 @@ def test_hop_weighted_objective_scales_with_distance() -> None:
     assert ebit_objective(decomposition, part, 3)[1] == pytest.approx(2.0)
 
 
+def test_teleport_hop_weight_uses_both_directions_of_the_round_trip() -> None:
+    circuit = QuantumCircuit(2)
+    circuit.swap(0, 1)
+    packets = build_distributable_packets(circuit)
+    # On the directed cycle 0 -> 1 -> 2 -> 0, the same round trip has
+    # one direct hop and two hops in the reverse direction.
+    dist = [[0, 1, 2], [2, 0, 1], [1, 2, 0]]
+
+    assert ebit_objective(packets, [0, 1], 3, dist) == (2, 3.0)
+    assert ebit_objective(packets, [1, 0], 3, dist) == (2, 3.0)
+
+
 def test_hop_weighted_objective_rejects_unrepresentable_costs() -> None:
     circuit = QuantumCircuit(2)
     circuit.swap(0, 1)

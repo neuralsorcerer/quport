@@ -2177,9 +2177,7 @@ def audit_entanglement_schedule(
         total_link = math.fsum(busy for _edge, busy in summary.link_busy_time)
     except OverflowError:
         total_link = math.inf
-    if not math.isclose(
-        summary.entanglement_time, total_link, rel_tol=1e-9, abs_tol=1e-6
-    ):
+    if not math.isclose(summary.entanglement_time, total_link, rel_tol=1e-9):
         problems.append(
             f"entanglement_time is {summary.entanglement_time}, but the per-link "
             f"busy times sum to {total_link}"
@@ -2316,10 +2314,15 @@ def _rounding_slack(scale: float, steps: int) -> float:
     The estimator works in absolute times, so each of the ``steps`` additions
     and subtractions behind a figure can lose half an ulp of a time no larger
     than ``scale``: a latency far below the makespan can vanish altogether
-    once penalties have pushed a timeline far out. A small relative and
-    absolute margin covers the rest.
+    once penalties have pushed a timeline far out. A small relative margin
+    covers the rest and scales down with the measured times.
     """
-    return 1e-6 + 1e-9 * scale + steps * math.ulp(scale)
+    spacing = math.ulp(scale)
+    if spacing == math.ulp(0.0):
+        # These sums and differences are exact while the spacing between
+        # floats is the least positive float.
+        return 0.0
+    return 1e-9 * scale + steps * spacing
 
 
 def _plan_derived_problems(
@@ -2404,7 +2407,7 @@ def _plan_derived_problems(
         )
 
     def close(left: float, right: float) -> bool:
-        return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-6)
+        return math.isclose(left, right, rel_tol=1e-9)
 
     reported = dict(summary.link_busy_time)
     for edge in sorted(links.keys() | reported.keys()):

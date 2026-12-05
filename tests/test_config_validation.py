@@ -373,8 +373,9 @@ def test_dump_config_writes_decimal_values_as_numbers(tmp_path, suffix: str) -> 
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("delay", [b"2.5", memoryview(b"2.5")])
 def test_dump_config_round_trips_a_coercible_switch_delay(
-    tmp_path: Path, suffix: str
+    tmp_path: Path, suffix: str, delay: bytes | memoryview
 ) -> None:
     from quport.config import dump_config, load_config
     from quport.schedule import validate_network_limits
@@ -382,7 +383,7 @@ def test_dump_config_round_trips_a_coercible_switch_delay(
     if suffix == ".yaml":
         pytest.importorskip("yaml")
 
-    config = MultiQPUConfig(switch_reconfig_delay=b"2.5")  # type: ignore[arg-type]
+    config = MultiQPUConfig(switch_reconfig_delay=delay)  # type: ignore[arg-type]
     path = tmp_path / f"config{suffix}"
     validate_network_limits(config)
     dump_config(config, path)

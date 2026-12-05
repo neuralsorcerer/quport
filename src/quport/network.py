@@ -260,11 +260,31 @@ class QpuShortestPaths:
             raise ValueError("src and dst must be integer QPU indices")
         if src < 0 or dst < 0 or src >= n or dst >= n:
             raise ValueError("src and dst must be valid QPU indices")
+        if src == dst:
+            return [src]
+
+        adjacency = self.adj
+        expected_length: int | None = None
+        if adjacency is not None:
+            if not _is_nonstring_sequence(adjacency) or len(adjacency) != n:
+                raise ValueError("shortest-path adjacency dimensions are inconsistent")
+            if not _is_nonstring_sequence(self.dist) or len(self.dist) != n:
+                raise ValueError("shortest-path distance dimensions are inconsistent")
+            distance_row = self.dist[src]
+            if not _is_nonstring_sequence(distance_row) or len(distance_row) != n:
+                raise ValueError("shortest-path distance dimensions are inconsistent")
+            expected_length = _require_nonnegative_int(
+                distance_row[dst], label="shortest-path distance"
+            )
 
         out = [src]
         cur = src
         for _ in range(n):
             if cur == dst:
+                if expected_length is not None and len(out) - 1 != expected_length:
+                    raise ValueError(
+                        "shortest-path next_hop does not match the recorded distance"
+                    )
                 return out
             row = next_hop[cur]
             if not _is_nonstring_sequence(row):
@@ -275,9 +295,23 @@ class QpuShortestPaths:
             if type(nxt) is not int:
                 raise ValueError("shortest-path next_hop must contain integer indices")
             if nxt == -1:
+                if (
+                    expected_length is not None
+                    and expected_length < UNREACHABLE_DISTANCE
+                ):
+                    raise ValueError(
+                        "shortest-path next_hop ends before reaching a connected QPU"
+                    )
                 return []
             if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
+            if adjacency is not None:
+                neighbors = adjacency[cur]
+                if not _is_nonstring_sequence(neighbors) or nxt not in neighbors:
+                    raise ValueError(
+                        f"shortest-path next_hop uses link ({cur}, {nxt}), "
+                        "which is missing from the graph"
+                    )
             out.append(nxt)
             cur = nxt
 

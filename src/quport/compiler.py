@@ -80,6 +80,7 @@ from quport.pipeline import (
     _require_mapping_strategy,
     _translate_to_basis,
     _transpiler_seed,
+    validate_transpiler_settings,
 )
 from quport.schedule import (
     EntanglementScheduleSummary,
@@ -194,6 +195,8 @@ def compile_distributed(
         if is_tpccap
         else 1.0
     )
+    if not arch.n_phys:
+        validate_transpiler_settings(cfg, layout_method="trivial")
 
     # 0) Translate into safe basis (prevents direction-fixing errors)
     qc_basis = _translate_to_basis(qc, cfg.basis_gates, seed)
@@ -322,19 +325,22 @@ def compile_distributed(
     # which the mapped circuit orders; see `_hold_cross_qpu_order`.
     held = _hold_cross_qpu_order(program, physical, arch)
     for qpu_id, (local_qc, order_label) in held.items():
-        block = arch.block_of_qpu(qpu_id)
-        cm_intra = arch.build_intra_coupling_map(qpu_id)
-        routed = _route_local_program(
-            local_qc,
-            cm_intra,
-            block.compute + block.comm,
-            order_label=order_label,
-            basis_gates=list(cfg.basis_gates),
-            optimization_level=cfg.optimization_level,
-            layout_method="trivial",
-            routing_method=cfg.routing_method,
-            seed_transpiler=transpiler_seed,
-        )
+        if local_qc.num_qubits:
+            block = arch.block_of_qpu(qpu_id)
+            cm_intra = arch.build_intra_coupling_map(qpu_id)
+            routed = _route_local_program(
+                local_qc,
+                cm_intra,
+                block.compute + block.comm,
+                order_label=order_label,
+                basis_gates=list(cfg.basis_gates),
+                optimization_level=cfg.optimization_level,
+                layout_method="trivial",
+                routing_method=cfg.routing_method,
+                seed_transpiler=transpiler_seed,
+            )
+        else:
+            routed = local_qc
         routed = _release_order_barriers(routed, order_label)
         local_routed[qpu_id] = routed
         local_counts[qpu_id] = dict(count_ops(routed))

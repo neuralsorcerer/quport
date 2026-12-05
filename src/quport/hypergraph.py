@@ -402,7 +402,8 @@ def ebit_objective(
     ----------
     dist:
         All-pairs QPU distances, typically ``arch.qpu_shortest_paths().dist``.
-        When omitted every pair is charged one hop.
+        When omitted every pair is charged one hop. A teleport round trip
+        charges the distance in each direction.
     """
     n_qpus_value = _validate_n_qpus(n_qpus)
     assignments = _validate_part(
@@ -480,14 +481,13 @@ def _ebit_objective_fast(
 
     for gate in decomposition.unpackable_gates:
         host = part[gate.qubits[0]]
-        row = None if dist is None else dist[host]
         # One round trip per operand off the host, even when several share a
         # QPU: each EPR pair teleports exactly one qubit.
         for qubit in gate.qubits[1:]:
             qpu = part[qubit]
             if qpu != host:
                 count += 2
-                weighted += 2 * (1 if row is None else row[qpu])
+                weighted += 2 if dist is None else dist[qpu][host] + dist[host][qpu]
                 if traffic is not None:
                     traffic[host][qpu] += 2.0
                     traffic[qpu][host] += 2.0

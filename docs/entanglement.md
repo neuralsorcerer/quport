@@ -43,23 +43,24 @@ Ten gates from one control into one QPU therefore cost ten units of cut weight a
 ## Diagonality analysis
 
 `quport.entanglement.diagonal_positions(operation)` returns the operand positions on
-which an operation commutes with `Z`, from three rules applied in order:
+which an operation commutes with `Z`. It uses the following rules.
 
-1. an explicit table for operations whose structure is not otherwise derivable
-   (`rzz` on both operands, `rzx` on operand 0, `swap`/`ecr`/`rxx` on neither);
-2. `ControlledGate` structure, for Qiskit's own controlled gates — every control
-   operand is diagonal regardless of `ctrl_state`, and because
-   `C(U) = P_0 (x) I + P_1 (x) U`, every operand that is diagonal for the base gate
-   stays diagonal once controlled. Any other controlled gate, one built with
-   `Gate.control` or by hand, runs its definition whatever its `base_gate` says, so
-   it is judged by what it does: by its unitary when it has at most six qubits and
-   bound parameters, otherwise gate by gate through its definition;
-3. a table of diagonal single-qubit gates (`z`, `s`, `t`, `rz`, `p`, …).
+1. An annotated operation's control modifiers add diagonal operands. Inverse and
+   power modifiers preserve established diagonal operands.
+2. Tables for Qiskit's standard gates identify diagonal operands for operations
+   such as `rzz`, `rzx`, `z`, and `p`.
+3. For Qiskit's own controlled gates, every control operand is diagonal regardless
+   of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
+   diagonal operands of the base gate.
+4. For custom gates, including custom controlled gates, QuPort inspects the unitary
+   when it can build a matrix of at most six qubits. Otherwise it analyzes their
+   definitions recursively. An operand is diagonal if each gate acting on it in
+   the definition is diagonal there. Explicit unitary gates of at most six qubits
+   are checked directly.
 
-Anything else is reported as non-diagonal on every operand. That direction of error
-is the safe one: it can only over-count EPR pairs, never claim a copy that would not
-survive. `tests/test_entanglement.py` checks every claim against the actual unitary
-of every constructible gate in Qiskit's standard library.
+An operand whose diagonality remains unproven closes a cat copy on that operand.
+`tests/test_entanglement.py` checks the standard gate classifications against their
+unitaries.
 
 ## Distributable packets and the λ−1 metric
 

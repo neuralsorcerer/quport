@@ -28,6 +28,7 @@ from qiskit.circuit.library import (
     RZXGate,
     RZZGate,
     SwapGate,
+    UnitaryGate,
     XGate,
     standard_gates,
 )
@@ -68,6 +69,12 @@ def _commuting_positions(gate: Gate) -> set[int]:
         if np.allclose(unitary @ z, z @ unitary, atol=1e-10):
             out.add(position)
     return out
+
+
+def test_explicit_unitary_classifies_only_its_diagonal_operands() -> None:
+    controlled_x = UnitaryGate(Operator(CXGate()).data)
+
+    assert diagonal_positions(controlled_x) == {0}
 
 
 def _instantiable_standard_gates() -> list[Gate]:
@@ -234,8 +241,8 @@ def test_measure_and_reset_close_cat_copies() -> None:
 
 
 @pytest.mark.parametrize("name", ["t", "rz", "z", "rzz", "rccx"])
-def test_a_custom_gate_named_like_a_diagonal_gate_is_not_trusted(name: str) -> None:
-    """Names are lookup keys: a custom ``t`` that is really an ``X`` is no ``T``."""
+def test_diagonal_operands_of_a_namesake_come_from_its_actual_gate(name: str) -> None:
+    """The custom X disturbs its first operand and leaves every other one idle."""
     from qiskit import QuantumCircuit
 
     from quport.entanglement import diagonal_positions, is_standard_namesake
@@ -246,7 +253,7 @@ def test_a_custom_gate_named_like_a_diagonal_gate_is_not_trusted(name: str) -> N
     impostor = body.to_gate()
 
     assert is_standard_namesake(impostor)
-    assert diagonal_positions(impostor) == frozenset()
+    assert diagonal_positions(impostor) == frozenset(range(1, width))
 
 
 def test_a_namesake_does_not_keep_a_cat_copy_alive_end_to_end() -> None:

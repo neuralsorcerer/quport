@@ -219,3 +219,27 @@ def test_unused_remote_latency_does_not_overflow_local_cost() -> None:
     cost = estimate_cost(metrics, model)
     assert cost.remote == 0.0
     assert cost.total == model.estimate_latency(1, 0, 0, 0) == 1.0
+
+
+def test_cost_apis_keep_small_components_at_large_latency_scale() -> None:
+    model = LatencyModel(
+        oneq=2.0**53, twoq=2.0, epr_gen=1.0, classical_rtt=0, remote_gate_overhead=0
+    )
+    metrics = CircuitMetrics(swaps=0, depth=6, size=6, n_1q=1, n_2q=1, remote_2q=1)
+
+    cost = estimate_cost(metrics, model)
+
+    assert cost.local == 2.0**53 + 2
+    assert cost.remote == 1.0
+    assert cost.depth_penalty == pytest.approx(1.2)
+    assert cost.total == model.estimate_latency(1, 1, 0, 1, depth=6) == 2.0**53 + 4
+
+
+def test_cost_apis_reject_overflow_when_adding_finite_components() -> None:
+    model = LatencyModel(oneq=1e308, epr_gen=1e308)
+    metrics = CircuitMetrics(swaps=0, depth=0, size=2, n_1q=1, n_2q=1, remote_2q=1)
+
+    with pytest.raises(ValueError, match="total cost must be finite"):
+        estimate_cost(metrics, model)
+    with pytest.raises(ValueError, match="estimated latency must be finite"):
+        model.estimate_latency(1, 1, 0, 1)
