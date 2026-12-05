@@ -1452,6 +1452,33 @@ def test_a_supplied_plan_may_keep_a_copy_across_a_diagonal_custom_gate() -> None
     assert verify_telegate_equivalence(mapped, arch, supplied)
 
 
+@pytest.mark.parametrize("coherent", [False, True])
+def test_a_symbolic_annotated_control_can_use_a_cat_copy(coherent: bool) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        Parameter,
+    )
+    from qiskit.circuit.library import RXGate
+
+    arch = _arch(compute=1)
+    theta = Parameter("theta")
+    gate = AnnotatedOperation(RXGate(theta), [InverseModifier(), ControlModifier(1, 0)])
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.append(gate, [0, 2])
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.protocol for block in plan.blocks] == ["cat"]
+    assert plan.blocks[0].root_phys == 0
+    expanded = build_telegate_circuit(mapped, arch, plan, coherent=coherent)
+    assert list(expanded.circuit.parameters) == [theta]
+    assert verify_telegate_equivalence(
+        mapped.assign_parameters({theta: 0.7}), arch, plan
+    )
+
+
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:
     from qiskit.circuit import Parameter
 

@@ -2043,7 +2043,60 @@ def test_topology_audit_detects_a_missing_small_nonzero_duration() -> None:
     assert any("summary: makespan" in problem for problem in problems)
 
 
-def test_topology_audit_reports_malformed_counts_and_times() -> None:
+@pytest.mark.parametrize("round_count", [2, 3])
+def test_fractional_topology_round_boundaries(round_count: int) -> None:
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=3, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(
+        oneq=0.01, epr_gen=0.03, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    left, right = (arch.block_of_qpu(qpu).compute[:round_count] for qpu in range(2))
+    for qubit in left + right:
+        mapped.x(qubit)
+    for a, b in zip(left, right):
+        mapped.cx(a, b)
+
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    layer = plan.layers[1]
+    rounds = layer.remote_rounds
+    assert len(rounds) == round_count
+    assert all(a.end_time == b.start_time for a, b in zip(rounds, rounds[1:]))
+    assert rounds[-1].end_time == layer.end_time
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+    legacy_rounds = tuple(
+        replace(rnd, end_time=rnd.start_time + rnd.duration) for rnd in rounds
+    )
+    assert legacy_rounds[1].end_time > rounds[1].end_time
+    legacy_plan = _replace_layer(plan, 1, remote_rounds=legacy_rounds)
+    assert audit_topology_schedule_plan(legacy_plan, arch, model, mapped) == ()
+
+    shifted_start = replace(rounds[1], start_time=nextafter(rounds[1].start_time, inf))
+    forged = _replace_layer(
+        plan, 1, remote_rounds=(rounds[0], shifted_start, *rounds[2:])
+    )
+    problems = audit_topology_schedule_plan(forged, arch, model, mapped)
+    assert any("round 1: starts at" in problem for problem in problems)
+
+    overhang = replace(
+        rounds[-1],
+        end_time=nextafter(max(rounds[-1].end_time, legacy_rounds[-1].end_time), inf),
+    )
+    forged = _replace_layer(plan, 1, remote_rounds=(*rounds[:-1], overhang))
+    problems = audit_topology_schedule_plan(forged, arch, model, mapped)
+    assert any("after the layer ends" in problem for problem in problems)
+
+    forged = _replace_layer(plan, 1, end_time=nextafter(layer.end_time, inf))
+    problems = audit_topology_schedule_plan(forged, arch, model, mapped)
+    assert any("but the trace ends at" in problem for problem in problems)
+
+
+def test_topology_audit_reports_malformed_round_fields() -> None:
     from dataclasses import replace
 
     arch = MultiQPUArchitecture(
@@ -2072,6 +2125,14 @@ def test_topology_audit_reports_malformed_counts_and_times() -> None:
         (
             "layer 0 round 0.link_utilization[(0, 1)].count is True",
             _replace_first_round(plan, 0, link_utilization=(((0, 1), True),)),
+        ),
+        (
+            "each remote operation must name two QPUs",
+            _replace_first_round(plan, 0, qpu_pairs=(None,)),
+        ),
+        (
+            "each link utilization needs an edge and count",
+            _replace_first_round(plan, 0, link_utilization=(((0, 1),),)),
         ),
     )
     for description, forged in cases:

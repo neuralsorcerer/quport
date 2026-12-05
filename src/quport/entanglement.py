@@ -57,7 +57,17 @@ from functools import cache
 from typing import Any
 
 import numpy as np
-from qiskit.circuit import ControlledGate, Delay, Gate, Operation, QuantumCircuit
+from qiskit.circuit import (
+    AnnotatedOperation,
+    ControlledGate,
+    ControlModifier,
+    Delay,
+    Gate,
+    InverseModifier,
+    Operation,
+    PowerModifier,
+    QuantumCircuit,
+)
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -216,12 +226,15 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     label of operand ``i``. Those are exactly the operands that may serve as, or
     coexist with, a live cat copy.
 
-    The result is derived from three rules, in order:
+    The result is derived from four rules, in order:
 
-    1. An explicit entry in :data:`DIAGONAL_QARG_POSITIONS`, for Qiskit's own
+    1. An annotated operation's controls are diagonal. Inversion and powers
+       preserve the base operation's diagonal positions. The modifiers are
+       applied in order so each control shifts the preceding operand positions.
+    2. An explicit entry in :data:`DIAGONAL_QARG_POSITIONS`, for Qiskit's own
        gate of that name -- a custom gate that merely shares the name gets
        none of the tables' entries.
-    2. :class:`~qiskit.circuit.ControlledGate` structure, for Qiskit's own
+    3. :class:`~qiskit.circuit.ControlledGate` structure, for Qiskit's own
        controlled gates. A controlled gate is block diagonal in its control
        basis, so all ``num_ctrl_qubits`` control operands are diagonal
        regardless of ``ctrl_state``; and because
@@ -231,13 +244,25 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        definition its ``base_gate`` need not describe -- is judged by what it
        does: by its unitary when it has at most six qubits and bound
        parameters, otherwise gate by gate through its definition.
-    3. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
+    4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
 
     Anything else is reported as non-diagonal on every operand.
     """
     if is_directive(operation):
         # A barrier applies no unitary, so it trivially commutes with every Z.
         return frozenset(range(_num_qubits(operation)))
+
+    if isinstance(operation, AnnotatedOperation):
+        annotated_positions = diagonal_positions(operation.base_op)
+        for modifier in operation.modifiers:
+            if isinstance(modifier, ControlModifier):
+                controls = modifier.num_ctrl_qubits
+                annotated_positions = frozenset(range(controls)) | frozenset(
+                    controls + position for position in annotated_positions
+                )
+            elif not isinstance(modifier, (InverseModifier, PowerModifier)):
+                return frozenset()
+        return annotated_positions
 
     name = getattr(operation, "name", None)
     named = _is_named_operation(operation)

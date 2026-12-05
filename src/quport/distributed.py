@@ -518,8 +518,8 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
 
     ready = staging / "new"
     previous = staging / "previous"
-    saved: list[Path] = []
-    published: list[Path] = []
+    existing: list[Path] = []
+    publishing = False
     remove_staging = True
     try:
         existing = _existing_bundle_files(directory, files)
@@ -532,18 +532,28 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
         # removal part of the same rollback as the replacements.
         for path in existing:
             path.replace(previous / path.name)
-            saved.append(path)
+        publishing = True
         for name in files:
-            target = directory / name
-            (ready / name).replace(target)
-            published.append(target)
+            (ready / name).replace(directory / name)
     except BaseException:
         remove_staging = False
         try:
-            for target in reversed(published):
-                target.unlink()
-            for path in reversed(saved):
-                (previous / path.name).replace(path)
+            # An interrupt can arrive after a rename has taken effect and
+            # before Python resumes. Inspect the staging entries to determine
+            # which moves actually happened.
+            if publishing:
+                for name in files:
+                    try:
+                        (ready / name).lstat()
+                    except FileNotFoundError:
+                        (directory / name).unlink(missing_ok=True)
+            for path in reversed(existing):
+                backup = previous / path.name
+                try:
+                    backup.lstat()
+                except FileNotFoundError:
+                    continue
+                backup.replace(path)
         except OSError as exc:
             raise OSError(
                 f"could not restore the previous bundle from {previous}"
@@ -561,7 +571,7 @@ _COMPILE_SUMMARIES = ("schedule.json", "schedule_trace.json", "entanglement_plan
 #: Every file a bundle may hold, by name, besides its programs.
 BUNDLE_FILES = ("remote_ops.json", "layout.json", *_COMPILE_SUMMARIES)
 
-_PROGRAM_NAME = re.compile(r"qpu_\d+(?:_routed)?\.qasm")
+_PROGRAM_NAME = re.compile(r"qpu_(?:0|[1-9][0-9]*)(?:_routed)?\.qasm")
 
 
 def is_bundle_file(name: str) -> bool:
@@ -678,15 +688,15 @@ def remap_remote_ops_to_routed(
     Raises
     ------
     ValueError
-        If a routed program is missing, or a remote operation's marker barrier
-        cannot be found -- which would mean the routed programs and the manifest
-        no longer describe the same computation.
+        If the routed programs and the manifest disagree on a marker's
+        presence, QPU or operand count.
     """
     if not isinstance(local_routed, Mapping):
         raise ValueError("local_routed must be a mapping of QPU id to circuit")
+    entries = _validate_manifest_sequence(remote_ops, label="remote_ops")
 
-    # (ordinal, qpu) -> (routed physical qubits in operand order, barrier position)
-    markers: dict[tuple[int, int], tuple[list[int], int]] = {}
+    # Remote operation -> QPU -> (routed physical qubits, barrier position)
+    markers: dict[int, dict[int, tuple[list[int], int]]] = {}
     for qpu, circuit in local_routed.items():
         qpu_id = _validate_manifest_int(qpu, label="local circuit QPU id")
         if not isinstance(circuit, QuantumCircuit):
@@ -702,41 +712,57 @@ def remap_remote_ops_to_routed(
             ordinal = _remote_barrier_ordinal(instruction.operation)
             if ordinal is None:
                 continue
-            key = (ordinal, qpu_id)
-            if key in markers:
+            if ordinal >= len(entries):
+                raise ValueError(
+                    f"routed program for QPU {qpu_id} references unknown "
+                    f"remote operation {ordinal}"
+                )
+            on_qpu = markers.setdefault(ordinal, {})
+            if qpu_id in on_qpu:
                 raise ValueError(
                     f"remote operation {ordinal} is marked twice on QPU {qpu_id}"
                 )
-            markers[key] = (
+            on_qpu[qpu_id] = (
                 [positions[qubit] for qubit in instruction.qubits],
                 position,
             )
 
     out: list[RemoteOp] = []
-    for ordinal, op in enumerate(remote_ops):
+    for ordinal, op in enumerate(entries):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{ordinal}] must be a RemoteOp")
         # split_into_qpus emits each marker over that QPU's operands in operand
         # order, so its leading qubits are where routing left them: q0_phys and
         # q1_phys are the first on their QPUs, and the operands are read off in
         # turn, QPU by QPU.
-        involved = [qpu for qpu, _ in op.markers] or [op.qpu0, op.qpu1]
-        found = {
-            qpu: _routed_marker(markers, ordinal, qpu)
-            for qpu in dict.fromkeys([op.qpu0, op.qpu1, *involved])
-        }
-        cursors: dict[int, int] = {}
-        operands: list[tuple[int, int]] = []
-        for qpu, _ in op.operands:
-            marked = found.setdefault(qpu, _routed_marker(markers, ordinal, qpu))[0]
-            cursor = cursors.get(qpu, 0)
-            if cursor >= len(marked):
-                raise ValueError(
-                    f"the marker for remote operation {ordinal} on QPU {qpu} names "
-                    f"{len(marked)} qubits, fewer than the operation uses there"
-                )
-            cursors[qpu] = cursor + 1
-            operands.append((qpu, marked[cursor]))
+        recorded_markers = _validate_manifest_pairs(op.markers, label="markers")
+        recorded_operands = _validate_manifest_pairs(op.operands, label="operands")
+        operand_qpus = [qpu for qpu, _ in recorded_operands]
+        marker_qpus = [qpu for qpu, _ in recorded_markers]
+        endpoints = [
+            _validate_manifest_int(op.qpu0, label="remote operation qpu0"),
+            _validate_manifest_int(op.qpu1, label="remote operation qpu1"),
+        ]
+        involved = list(dict.fromkeys(operand_qpus or marker_qpus or endpoints))
+        if involved[:2] != endpoints:
+            raise ValueError(
+                f"remote operation {ordinal} names QPUs {endpoints} as its "
+                f"first endpoints, but its recorded QPUs are {involved}"
+            )
+        _manifest_marker_positions(ordinal, op, involved)
+        on_qpu = markers.get(ordinal, {})
+        # Endpoint-only records never specified all involved QPUs, so only
+        # check for extra markers when the operation records its full sides.
+        extra = on_qpu.keys() - involved
+        if extra and (recorded_markers or recorded_operands):
+            raise ValueError(
+                f"remote operation {ordinal} has markers on unexpected "
+                f"QPUs {sorted(extra)}"
+            )
+        found = {qpu: _routed_marker(on_qpu, ordinal, qpu) for qpu in involved}
+        operands = _marked_operands(
+            ordinal, operand_qpus, {qpu: marked for qpu, (marked, _) in found.items()}
+        )
         out.append(
             replace(
                 op,
@@ -744,18 +770,18 @@ def remap_remote_ops_to_routed(
                 q1_phys=found[op.qpu1][0][0],
                 qpu0_marker=found[op.qpu0][1],
                 qpu1_marker=found[op.qpu1][1],
-                operands=tuple(operands),
-                markers=tuple((qpu, found[qpu][1]) for qpu, _ in op.markers),
+                operands=tuple(zip(operand_qpus, operands)),
+                markers=tuple((qpu, found[qpu][1]) for qpu, _ in recorded_markers),
             )
         )
     return out
 
 
 def _routed_marker(
-    markers: Mapping[tuple[int, int], tuple[list[int], int]], ordinal: int, qpu: int
+    markers: Mapping[int, tuple[list[int], int]], ordinal: int, qpu: int
 ) -> tuple[list[int], int]:
     """Return the routed qubits and barrier position of one QPU's marker."""
-    entry = markers.get((ordinal, qpu))
+    entry = markers.get(qpu)
     if entry is None or not entry[0]:
         raise ValueError(
             f"routed program for QPU {qpu} has no marker for remote operation "
@@ -1655,30 +1681,11 @@ def _remote_operands(
     with programs it was not written for names the wrong qubits, and that is a
     mistake worth reporting rather than merging.
     """
-    cursors: dict[int, int] = {}
-    operands: list[int] = []
-    for qpu in source_qpus:
-        marked = marker_qubits[(ordinal, qpu)]
-        cursor = cursors.get(qpu, 0)
-        if cursor >= len(marked):
-            raise ValueError(
-                f"the marker for remote operation {ordinal} on QPU {qpu} names "
-                f"{len(marked)} qubits, fewer than the operation uses there"
-            )
-        cursors[qpu] = cursor + 1
-        operands.append(marked[cursor])
-
-    for qpu, used in cursors.items():
-        marked = marker_qubits[(ordinal, qpu)]
-        # A marker names the operation's operands on that QPU, and may name one
-        # more after them: the shared qubit that orders it against the QPU's
-        # other markers, which is what keeps routing from reordering them.
-        # Anything beyond that does not describe this operation.
-        if len(marked) > used + 1:
-            raise ValueError(
-                f"the marker for remote operation {ordinal} on QPU {qpu} names "
-                f"{len(marked)} qubits, more than the operation uses there"
-            )
+    operands = _marked_operands(
+        ordinal,
+        source_qpus,
+        {qpu: marker_qubits[(ordinal, qpu)] for qpu in dict.fromkeys(source_qpus)},
+    )
 
     # A manifest rebuilt from JSON holds lists where split_into_qpus holds tuples.
     named = _validate_manifest_pairs(op.operands, label="operands")
@@ -1706,6 +1713,23 @@ def _remote_operands(
             )
 
     return operands
+
+
+def _marked_operands(
+    ordinal: int, source_qpus: Sequence[int], marker_qubits: Mapping[int, list[int]]
+) -> list[int]:
+    """Read the operands before each marker's optional ordering qubit."""
+    for qpu, used in Counter(source_qpus).items():
+        width = len(marker_qubits[qpu])
+        if used <= width <= used + 1:
+            continue
+        sizing = "fewer" if width < used else "more"
+        raise ValueError(
+            f"the marker for remote operation {ordinal} on QPU {qpu} names "
+            f"{width} qubits, {sizing} than the operation uses there"
+        )
+    by_qpu = {qpu: iter(qubits) for qpu, qubits in marker_qubits.items()}
+    return [next(by_qpu[qpu]) for qpu in source_qpus]
 
 
 def _append_layout_restoration(

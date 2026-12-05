@@ -622,6 +622,32 @@ def test_a_plan_without_moves_reports_no_migration_saving() -> None:
     assert held.migration_reduction == 0.0
 
 
+def test_a_single_qpu_fit_cannot_need_temporal_migration() -> None:
+    circuit = QuantumCircuit(4)
+    for _ in range(4):
+        circuit.swap(0, 1)
+        circuit.swap(2, 3)
+    for _ in range(3):
+        circuit.swap(1, 2)
+    for _ in range(4):
+        circuit.swap(0, 1)
+        circuit.swap(2, 3)
+    packets = build_distributable_packets(circuit)
+    windows = (TemporalWindow(0, 8), TemporalWindow(8, 11), TemporalWindow(11, 19))
+
+    seed = optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 4, windows, max_passes=0, seed=0
+    )
+    optimized = optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 4, windows, seed=0
+    )
+
+    assert seed.cost.total == optimized.static_cost == 6
+    assert optimized.cost.total == optimized.stationary_cost == 0
+    assert optimized.migration_saved == optimized.cost.moves == 0
+    assert temporal_ebit_cost(packets, optimized.partition, 2) == optimized.cost
+
+
 def test_a_plan_never_loses_to_a_window_assignment_it_contains() -> None:
     """Phase two re-places qubits too; its windows are stationary placements.
 

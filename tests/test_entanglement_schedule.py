@@ -569,6 +569,17 @@ def test_audit_reports_malformed_numeric_fields_before_arithmetic() -> None:
     assert any("port_busy_time[0] is 'invalid'" in problem for problem in problems)
 
 
+def test_audit_reports_a_link_entry_without_a_busy_time() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    malformed = replace(summary, link_busy_time=(((0, 1),),))  # type: ignore[arg-type]
+    problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
+    assert any("must contain an edge and busy time" in problem for problem in problems)
+
+
 def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
     from dataclasses import replace
 

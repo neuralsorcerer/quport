@@ -1667,9 +1667,36 @@ def test_qasm2_scans_deep_include_chains(tmp_path: Path) -> None:
         'OPENQASM 2.0; include "0.inc";', (str(tmp_path),), includes
     )
 
-    assert defined == {"sx"}
+    assert defined == {"sx": "gate"}
     assert opaque == {"ecr": (0, 2)}
     assert len(includes) == 1050
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "OPENQASM 2.0; qreg sx[1]; U(0,0,0) sx[0];",
+        "OPENQASM 2.0; qreg q[1]; creg swap[1]; measure q[0] -> swap[0];",
+    ],
+    ids=["quantum-register", "classical-register"],
+)
+def test_qasm2_keeps_register_names_used_by_legacy_gates(
+    tmp_path: Path, program: str
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(program, encoding="utf-8")
+    config = tmp_path / "config.json"
+    _write_small_config(config)
+    out = tmp_path / "mapped.qasm"
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+    assert loaded == qasm2.loads(program)
+    _run(
+        ["map", "--input-qasm", str(source), "--config", str(config), "--out", str(out)]
+    )
+    assert out.read_text(encoding="utf-8").startswith("OPENQASM 3.0;")
 
 
 def test_qasm2_reader_preserves_legacy_math_functions(tmp_path: Path) -> None:
@@ -1745,6 +1772,14 @@ def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
     beside the new bundle, where a consumer globbing the names would read it."""
     suffix = "_routed" if command == "compile-dist" else ""
     out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    unrelated = {
+        "notes.txt": b"mine",
+        "qpu_00.qasm": b"external numbered program",
+        "qpu_\u0662.qasm": b"external program with a Unicode digit",
+    }
+    for name, content in unrelated.items():
+        (out_dir / name).write_bytes(content)
     for n_qpus in (3, 2):
         config = tmp_path / f"cfg{n_qpus}.json"
         config.write_text(
@@ -1772,13 +1807,13 @@ def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
                 str(out_dir),
             ]
         )
-    (out_dir / "notes.txt").write_text("mine", encoding="utf-8")
-
-    assert sorted(path.name for path in out_dir.glob("qpu_*.qasm")) == [
+    assert {path.name for path in out_dir.glob("qpu_*.qasm")} == {
         f"qpu_0{suffix}.qasm",
         f"qpu_1{suffix}.qasm",
-    ]
-    assert (out_dir / "notes.txt").exists()
+        "qpu_00.qasm",
+        "qpu_\u0662.qasm",
+    }
+    assert {name: (out_dir / name).read_bytes() for name in unrelated} == unrelated
 
 
 @pytest.mark.parametrize(

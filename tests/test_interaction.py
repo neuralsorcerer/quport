@@ -93,6 +93,14 @@ def test_degree_and_cut_weight_accept_integral_and_float_like_valid_values() -> 
     assert cut_weight(weights, [0, 0, 1, 1]) == 1.5
 
 
+def test_degree_preserves_small_weights_regardless_of_edge_order() -> None:
+    edges = [((0, 1), 1e16), ((0, 2), 1.0), ((0, 3), 1.0)]
+    expected = [1e16 + 2.0, 1e16, 1.0, 1.0]
+
+    assert degree(dict(edges), 4) == expected
+    assert degree(dict(reversed(edges)), 4) == expected
+
+
 @pytest.mark.parametrize(
     ("weights", "n", "match"),
     [

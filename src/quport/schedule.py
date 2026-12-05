@@ -790,6 +790,7 @@ def _topology_schedule_plan(
     ) -> float:
         """Append one penalty round and return updated remote-round elapsed time."""
         round_start = layer_start + elapsed_rounds_time
+        elapsed_rounds_time += UNSCHEDULABLE_PENALTY
         round_traces.append(
             RemoteRoundTrace(
                 layer_index=layers - 1,
@@ -800,10 +801,10 @@ def _topology_schedule_plan(
                 link_utilization=(),
                 unschedulable_ops=1,
                 start_time=round_start,
-                end_time=round_start + UNSCHEDULABLE_PENALTY,
+                end_time=layer_start + elapsed_rounds_time,
             )
         )
-        return elapsed_rounds_time + UNSCHEDULABLE_PENALTY
+        return elapsed_rounds_time
 
     def append_layer_trace(
         *,
@@ -985,6 +986,8 @@ def _topology_schedule_plan(
             # Round duration is the max remote cost in this round + optional reconfig
             if is_switch_like and sw_reconf > 0.0:
                 round_max_cost += sw_reconf
+            # Use one rounded absolute boundary for this round's end and the
+            # next round's start, even when summing durations loses precision.
             round_start = layer_start + rounds_time
             rounds_time += round_max_cost
             rounds_here += 1
@@ -997,7 +1000,7 @@ def _topology_schedule_plan(
                     qpu_ports_used=tuple(used_ports),
                     link_utilization=tuple(sorted(used_link.items())),
                     start_time=round_start,
-                    end_time=round_start + round_max_cost,
+                    end_time=layer_start + rounds_time,
                 )
             )
 
@@ -1045,6 +1048,13 @@ def estimate_topology_schedule_plan(
     return _topology_schedule_plan(mapped, arch, model)
 
 
+def _is_pair_sequence(items: object) -> bool:
+    """Recognize two-field records from dataclasses or a JSON round trip."""
+    return isinstance(items, (tuple, list)) and all(
+        isinstance(item, (tuple, list)) and len(item) == 2 for item in items
+    )
+
+
 def _audit_numeric_problems(
     counts: Sequence[tuple[str, object]], durations: Sequence[tuple[str, object]]
 ) -> list[str]:
@@ -1085,8 +1095,9 @@ def audit_topology_schedule_plan(
     self-consistent-looking wrong one. This walks the finished plan and rebuilds
     each figure independently:
 
-    - layer and round intervals chain, and every ``end_time`` is its
-      ``start_time`` plus its duration;
+    - layer and round intervals chain, accounting for the legacy rounding of
+      round ends, and adding each duration to its ``start_time`` agrees with
+      ``end_time`` within floating-point rounding;
     - a layer lasts ``max(local_duration, sum of its round durations)``;
     - each round's ``qpu_ports_used`` and ``link_utilization`` are exactly what
       routing its ``qpu_pairs`` over shortest paths consumes, and neither exceeds
@@ -1158,6 +1169,7 @@ def audit_topology_schedule_plan(
         )
 
     elapsed = 0.0
+    previous_layer_end = 0.0
     seen_rounds = 0
     seen_remote = 0
     peak_link = 0
@@ -1184,20 +1196,36 @@ def audit_topology_schedule_plan(
         traced_pairs.append(layer_pairs)
         if layer.layer_index != index:
             problems.append(f"{where}: layer_index is {layer.layer_index}")
-        if not close(layer.start_time, elapsed):
+        if layer.start_time != previous_layer_end:
             problems.append(
                 f"{where}: starts at {layer.start_time}, but the layers before it "
-                f"end at {elapsed}"
+                f"end at {previous_layer_end}"
             )
-        if not close(layer.end_time, layer.start_time + layer.duration):
+        if layer.end_time < layer.start_time or not close(
+            layer.end_time, layer.start_time + layer.duration
+        ):
             problems.append(
                 f"{where}: ends at {layer.end_time}, not start + duration "
                 f"({layer.start_time + layer.duration})"
             )
 
         rounds_time = 0.0
+        previous_round_end = layer.start_time
+        previous_round_has_legacy_end = False
         for r_index, rnd in enumerate(layer.remote_rounds):
             spot = f"{where} round {r_index}"
+            if not _is_pair_sequence(rnd.qpu_pairs):
+                return (*problems, f"{spot}: each remote operation must name two QPUs")
+            if not _is_pair_sequence(rnd.link_utilization):
+                return (
+                    *problems,
+                    f"{spot}: each link utilization needs an edge and count",
+                )
+            if not isinstance(rnd.qpu_ports_used, (tuple, list)):
+                return (
+                    *problems,
+                    f"{spot}: qpu_ports_used must be a sequence of counts",
+                )
             invalid = _audit_numeric_problems(
                 (
                     (f"{spot}.layer_index", rnd.layer_index),
@@ -1224,17 +1252,31 @@ def audit_topology_schedule_plan(
                 problems.append(f"{spot}: layer_index is {rnd.layer_index}")
             if rnd.round_index != r_index:
                 problems.append(f"{spot}: round_index is {rnd.round_index}")
-            if not close(rnd.start_time, layer.start_time + rounds_time):
+            expected_start = layer.start_time + rounds_time
+            # Older traces rounded a round end by adding its duration to
+            # its already-rounded start. Their next start still came from
+            # the cumulative durations, so recognize that exact pair only.
+            legacy_join = (
+                previous_round_has_legacy_end and rnd.start_time == expected_start
+            )
+            if rnd.start_time != previous_round_end and not legacy_join:
                 problems.append(
                     f"{spot}: starts at {rnd.start_time}, but the rounds before it "
-                    f"end at {layer.start_time + rounds_time}"
+                    f"end at {previous_round_end}"
                 )
-            if not close(rnd.end_time, rnd.start_time + rnd.duration):
+            derived_round_end = rnd.start_time + rnd.duration
+            if rnd.end_time < rnd.start_time or not close(
+                rnd.end_time, derived_round_end
+            ):
                 problems.append(
                     f"{spot}: ends at {rnd.end_time}, not start + duration "
-                    f"({rnd.start_time + rnd.duration})"
+                    f"({derived_round_end})"
                 )
             rounds_time += rnd.duration
+            previous_round_end = rnd.end_time
+            previous_round_has_legacy_end = (
+                rnd.start_time == expected_start and rnd.end_time == derived_round_end
+            )
 
             if len(rnd.qpu_ports_used) != n_qpus:
                 problems.append(
@@ -1254,15 +1296,12 @@ def audit_topology_schedule_plan(
                     )
                 peak_link = max(peak_link, count)
 
-            pairs_have_two_endpoints = all(len(pair) == 2 for pair in rnd.qpu_pairs)
-            valid_qpus = pairs_have_two_endpoints and all(
+            valid_qpus = all(
                 type(qpu) is int and 0 <= qpu < n_qpus
                 for pair in rnd.qpu_pairs
                 for qpu in pair
             )
-            if not pairs_have_two_endpoints:
-                problems.append(f"{spot}: each remote operation must name two QPUs")
-            elif not valid_qpus:
+            if not valid_qpus:
                 # Checked first, for penalty rounds as well: nothing else about
                 # a round can be judged once it names a QPU that does not exist.
                 problems.append(
@@ -1359,7 +1398,21 @@ def audit_topology_schedule_plan(
             seen_rounds += 1
             seen_remote += rnd.unschedulable_ops or len(rnd.qpu_pairs)
 
-        if not close(layer.duration, max(layer.local_duration, rounds_time)):
+        expected_duration = max(layer.local_duration, rounds_time)
+        legacy_layer_boundary = (
+            previous_round_has_legacy_end
+            and layer.end_time == layer.start_time + expected_duration
+        )
+        if (
+            layer.remote_rounds
+            and previous_round_end > layer.end_time
+            and not legacy_layer_boundary
+        ):
+            problems.append(
+                f"{where}: its last round ends at {previous_round_end}, "
+                f"after the layer ends at {layer.end_time}"
+            )
+        if not close(layer.duration, expected_duration):
             problems.append(
                 f"{where}: lasts {layer.duration}, not max(local {layer.local_duration},"
                 f" rounds {rounds_time})"
@@ -1373,13 +1426,19 @@ def audit_topology_schedule_plan(
                 f"{counted}"
             )
         elapsed += layer.duration
+        previous_layer_end = layer.end_time
 
     if summary.layers != len(plan.layers):
         problems.append(
             f"summary: claims {summary.layers} layers, the trace has "
             f"{len(plan.layers)}"
         )
-    if not close(summary.makespan, elapsed):
+    if summary.makespan != previous_layer_end:
+        problems.append(
+            f"summary: makespan {summary.makespan}, but the trace ends at "
+            f"{previous_layer_end}"
+        )
+    elif not close(summary.makespan, elapsed):
         problems.append(
             f"summary: makespan {summary.makespan}, layer durations sum to {elapsed}"
         )
@@ -2061,6 +2120,8 @@ def audit_entanglement_schedule(
     """
     lat = _validate_schedule_inputs(arch, model)
     # A summary rebuilt from entanglement_plan.json holds each edge as a list.
+    if not _is_pair_sequence(summary.link_busy_time):
+        return ("each link_busy_time entry must contain an edge and busy time",)
     links = tuple(
         (tuple(edge) if isinstance(edge, list) else edge, busy)
         for edge, busy in summary.link_busy_time

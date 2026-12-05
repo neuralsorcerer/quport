@@ -413,7 +413,9 @@ The estimator builds the summary and the trace in one pass, so nothing in it
 cross-checks the two or checks either against the budgets the plan claims to
 respect. This checks that:
 
-- layer and round intervals chain, and each `end_time` is `start_time + duration`;
+- adjacent layer and round intervals share an exact boundary in newly
+  generated traces. The audit also recognizes earlier traces that rounded
+  each round's `start_time + duration` separately;
 - a layer lasts `max(local_duration, sum of its round durations)`;
 - each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
   `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`;
@@ -573,6 +575,9 @@ Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
   for the whole circuit. `cost.total <= stationary_cost <= static_cost` holds by
   construction, and a plan that moves qubits is strictly cheaper than every
   placement it contains.
+
+With refinement enabled, a circuit that fits on one QPU can reach zero cost
+with a stationary placement on that QPU.
 
 With one window, or the same assignment in every window, `temporal_ebit_cost`
 returns exactly `ebit_cost` for that assignment.

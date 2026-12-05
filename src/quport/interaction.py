@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from numbers import Integral
 from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
 
@@ -141,6 +141,14 @@ def extract_twoq_weights(
     return dict(weights)
 
 
+def _sum_weights(weights: Iterable[float]) -> float:
+    """Round a sum of nonnegative edge weights once."""
+    try:
+        return math.fsum(weights)
+    except OverflowError:
+        return math.inf
+
+
 def degree(weights: Mapping[tuple[int, int], WeightValue], n: int) -> list[float]:
     """Weighted degree of each node.
 
@@ -149,11 +157,14 @@ def degree(weights: Mapping[tuple[int, int], WeightValue], n: int) -> list[float
     messages instead of accidental ``IndexError``/``TypeError`` exceptions.
     """
     n_value = validate_nonnegative_integral(n, label="n")
-    deg = [0.0] * n_value
+    incident: dict[int, list[float]] = defaultdict(list)
     for i, j, weight in _iter_validated_weights(weights, n_value):
-        deg[i] += weight
-        deg[j] += weight
-    return deg
+        incident[i].append(weight)
+        incident[j].append(weight)
+    degrees = [0.0] * n_value
+    for node, weights_at_node in incident.items():
+        degrees[node] = _sum_weights(weights_at_node)
+    return degrees
 
 
 def cut_weight(
@@ -168,14 +179,11 @@ def cut_weight(
         if int(qpu) < 0:
             raise ValueError(f"part[{idx}] must be non-negative")
 
-    try:
-        cut = math.fsum(
-            weight
-            for i, j, weight in _iter_validated_weights(weights, len(part))
-            if int(part[i]) != int(part[j])
-        )
-    except OverflowError:
-        cut = math.inf
+    cut = _sum_weights(
+        weight
+        for i, j, weight in _iter_validated_weights(weights, len(part))
+        if int(part[i]) != int(part[j])
+    )
     return validate_finite_result(cut, label="cut weight")
 
 

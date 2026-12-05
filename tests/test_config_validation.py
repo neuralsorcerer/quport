@@ -372,6 +372,26 @@ def test_dump_config_writes_decimal_values_as_numbers(tmp_path, suffix: str) -> 
     assert loaded.switch_reconfig_delay == 2.5
 
 
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_round_trips_a_coercible_switch_delay(
+    tmp_path: Path, suffix: str
+) -> None:
+    from quport.config import dump_config, load_config
+    from quport.schedule import validate_network_limits
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+
+    config = MultiQPUConfig(switch_reconfig_delay=b"2.5")  # type: ignore[arg-type]
+    path = tmp_path / f"config{suffix}"
+    validate_network_limits(config)
+    dump_config(config, path)
+    reloaded = load_config(path)
+
+    validate_network_limits(reloaded)
+    assert reloaded.switch_reconfig_delay == 2.5
+
+
 def test_transpiler_method_names_are_stored_stripped() -> None:
     """Basis gate names were stripped but plugin names were not, so Qiskit later
     refused 'sabre ' -- after partitioning."""

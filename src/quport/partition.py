@@ -988,6 +988,17 @@ def _tpccap_partition_from_normalized(
         if not improved:
             break
 
+    if max_passes and n <= capacity and best_obj > 0.0:
+        # Every objective term is nonnegative and vanishes when all qubits
+        # share a QPU. A sequence of improving single-qubit moves may be
+        # unable to reach that placement from the balanced seed.
+        qpu = part[0]
+        return (
+            [qpu] * n,
+            [n if i == qpu else 0 for i in range(n_qpus)],
+            _zero_partition_diagnostics(),
+        )
+
     return part, loads, best_diag
 
 
@@ -1071,6 +1082,8 @@ def tpccap_partition(
     This method is dependency-free. For extremely large circuits, consider
     coupling it with external hypergraph partitioners; for NISQ-scale studies
     (tens to low-hundreds of qubits), this is typically sufficient.
+    Refinement considers a zero-cost single-QPU placement when the entire
+    circuit fits.
     """
     _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1489,7 +1502,13 @@ def tpccap_sa_partition(
                 refresh_free_qpu(old_q)
                 refresh_free_qpu(new_q)
 
-    # finalize
+    # The annealing congestion coefficient may activate an objective term
+    # that was disabled when TPCCAP selected its initial placement.
+    if steps and n <= capacity and best_obj > 0.0:
+        best_part = [best_part[0]] * n
+        best_obj = 0.0
+        best_diag = _zero_partition_diagnostics()
+
     part = best_part
     loads = [0] * n_qpus
     for x in part:

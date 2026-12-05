@@ -361,7 +361,16 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     The directory the path names is created, as ``write_remote_ops_json`` does,
     so writing a config into a fresh results directory does not fail.
     """
-    data = {key: _plain_value(value) for key, value in asdict(cfg).items()}
+    values = asdict(cfg)
+    try:
+        values["switch_reconfig_delay"] = validate_nonnegative_finite_float(
+            values["switch_reconfig_delay"], label="switch_reconfig_delay"
+        )
+    except ValueError:
+        # Keep settings for topologies that ignore this field. A valid delay,
+        # including a float-convertible value such as bytes, is saved as a number.
+        pass
+    data = {key: _plain_value(value) for key, value in values.items()}
     # Serialize before opening the target: a value the encoder rejects must
     # not leave the file that was there truncated or empty.
     if _is_yaml_path(path):

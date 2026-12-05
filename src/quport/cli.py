@@ -139,7 +139,7 @@ def _qasm_version(source: str) -> int | None:
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
 _QASM2_DECLARATION_RE = re.compile(
     r'\binclude\s+"(?P<include>[^"]+)"\s*;|"[^"]*"|'
-    r"\bgate\s+(?P<gate>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"\b(?P<kind>gate|qreg|creg)\s+(?P<defined>[A-Za-z_][A-Za-z0-9_]*)|"
     r"\bopaque\s+(?P<opaque>[A-Za-z_][A-Za-z0-9_]*)\s*"
     r"(?:\((?P<params>[^)]*)\))?\s*(?P<qubits>[^;]*);"
 )
@@ -147,8 +147,8 @@ _QASM2_DECLARATION_RE = re.compile(
 
 def _qasm2_declarations(
     source: str, include_path: tuple[str, ...], includes: dict[str, Path]
-) -> tuple[set[str], dict[str, tuple[int, int]]]:
-    """Names an OpenQASM 2 program defines with ``gate``, and its ``opaque`` ones.
+) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
+    """Return defined OpenQASM 2 name kinds and opaque gate signatures.
 
     The opaque declarations come with their signatures, as ``(parameters,
     qubits)``. Declarations in the files the program includes count too, found
@@ -163,7 +163,7 @@ def _qasm2_declarations(
         )
         return _QASM2_DECLARATION_RE.finditer(code)
 
-    names: set[str] = set()
+    names: dict[str, str] = {}
     opaque: dict[str, tuple[int, int]] = {}
     pending = [scan(source)]
     while pending:
@@ -171,8 +171,8 @@ def _qasm2_declarations(
         if declaration is None:
             pending.pop()
             continue
-        if name := declaration["gate"]:
-            names.add(name)
+        if name := declaration["defined"]:
+            names[name] = declaration["kind"]
         if name := declaration["opaque"]:
             opaque[name] = (
                 _count_qasm2_names(declaration["params"] or ""),
@@ -202,16 +202,15 @@ def _count_qasm2_names(text: str) -> int:
 
 
 def _qasm2_custom_instructions(
-    defined: set[str], opaque: Mapping[str, tuple[int, int]]
+    defined: Mapping[str, str], opaque: Mapping[str, tuple[int, int]]
 ) -> list[qasm2.CustomInstruction]:
     """The custom instructions an OpenQASM 2 program is read with.
 
     Qiskit's own exporter writes gates such as ``sx``, ``swap`` and ``cp`` that
     the paper-era ``qelib1.inc`` lacks; ``QuantumCircuit.from_qasm_file`` reads
-    them through the legacy definitions, and so does this. A program's own
-    ``gate`` definition of such a name wins, though: the legacy table would
-    otherwise replace it with Qiskit's gate, or reject it when the signatures
-    differ.
+    them through the legacy definitions, and so does this. A program can use
+    one of those names for its own gate or register. Leave the name available
+    so the parser can read the declaration as written.
 
     An ``opaque`` declaration supplies no definition to keep -- it is how a
     program declares a native gate -- so a standard gate's name declared opaque
@@ -285,7 +284,7 @@ def _load_qasm_circuit(
                 except qasm2.QASM2ParseError:
                     raise without_legacy_math from None
         except IndexError as exc:
-            if "store" in defined or "store" in opaque:
+            if defined.get("store") == "gate" or "store" in opaque:
                 raise ValueError(
                     "Qiskit could not load a custom gate named 'store'; rename the "
                     "gate and its uses in the OpenQASM 2 input"

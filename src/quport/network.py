@@ -185,7 +185,8 @@ def build_qpu_graph(cfg: MultiQPUConfig) -> list[list[int]]:
     return [sorted(neighbors) for neighbors in adj_sets]
 
 
-def _validate_partition_assignments(part: list[int], n_qpus: int) -> None:
+def _validate_partition_assignments(part: list[int], n_qpus: int) -> int:
+    n_qpus = _coerce_int(n_qpus, label="n_qpus")
     if n_qpus <= 0:
         raise ValueError("n_qpus must be positive")
     for idx, qpu in enumerate(part):
@@ -197,6 +198,7 @@ def _validate_partition_assignments(part: list[int], n_qpus: int) -> None:
             raise ValueError(
                 f"partition assignment out of range at logical qubit {idx}: {qpu}"
             )
+    return n_qpus
 
 
 def _iter_validated_positive_weight_edges(
@@ -398,7 +400,7 @@ def compute_traffic_matrix(
     traffic[a][b] is the total 2Q interaction weight between logical qubits
     assigned to QPU a and those assigned to QPU b (a != b). Diagonal is 0.
     """
-    _validate_partition_assignments(part, n_qpus)
+    n_qpus = _validate_partition_assignments(part, n_qpus)
     traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
     if not weights:
         return traffic
@@ -446,7 +448,7 @@ def compute_boundary_counts(
     A logical qubit is a boundary qubit for its QPU if it has at least one
     interaction edge to a qubit in another QPU.
     """
-    _validate_partition_assignments(part, n_qpus)
+    n_qpus = _validate_partition_assignments(part, n_qpus)
     if not weights:
         return [0] * n_qpus
 
@@ -664,6 +666,7 @@ def prepare_routing_tables(
     """
     if mode not in ("single_path", "ecmp"):
         raise ValueError("routing mode must be 'single_path' or 'ecmp'")
+    n = _require_nonnegative_int(n, label="routing table size")
 
     if mode == "ecmp":
         dist_matrix = _validate_ecmp_distance_matrix(sp.dist, n=n)

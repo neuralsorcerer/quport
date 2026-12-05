@@ -235,6 +235,16 @@ def test_partition_validation_rejects_non_positive_qpu_count() -> None:
         compute_traffic_matrix(weights, part, n_qpus=0)
 
 
+@pytest.mark.parametrize("invalid_count", [True, 1.0, "1"])
+def test_network_matrix_sizes_require_integer_counts(invalid_count: object) -> None:
+    with pytest.raises(ValueError, match="n_qpus must be an integer"):
+        compute_traffic_matrix({}, [], n_qpus=invalid_count)
+    with pytest.raises(ValueError, match="n_qpus must be an integer"):
+        compute_boundary_counts({}, [], n_qpus=invalid_count)
+    with pytest.raises(ValueError, match="routing table size must be an integer"):
+        prepare_routing_tables(all_pairs_shortest_paths([[]]), invalid_count)
+
+
 def test_partition_validation_rejects_negative_logical_index() -> None:
     weights = {(-1, 0): 1.0}
     part = [0]

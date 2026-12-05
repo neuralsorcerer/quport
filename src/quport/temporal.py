@@ -496,6 +496,8 @@ def optimize_temporal_partition(
 
     Seeded with ``part`` held across every window -- which costs exactly the
     static e-bit count -- then improved by first-improvement local search.
+    When every qubit fits on one QPU, the optimizer can reach zero cost by
+    keeping the circuit there throughout.
 
     The neighbourhood
     -----------------
@@ -578,7 +580,19 @@ def optimize_temporal_partition(
                 f"part places more than {capacity_value} qubits on QPU {qpu}"
             )
 
-    static_cost = ebit_cost(decomposition, list(part), n_qpus_value)
+    seed_assignment = seed_partition.assignments[0]
+    static_cost = ebit_cost(decomposition, seed_assignment, n_qpus_value)
+    if passes_allowed and static_cost and n_qubits <= capacity_value:
+        # Co-location makes all gates local and avoids migrations. The local
+        # move and swap neighborhoods may be unable to reach it from the seed.
+        colocated = (seed_assignment[0],) * n_qubits
+        return TemporalResult(
+            partition=static_temporal_partition(colocated, seed_partition.windows),
+            cost=TemporalCost(0, 0, 0, 0),
+            static_cost=static_cost,
+            stationary_cost=0,
+            passes=0,
+        )
     touched = _qubits_per_window(decomposition, starts, last_stop, len(windows))
 
     # Phase one: improve the placement without any migration, by searching a
@@ -590,7 +604,7 @@ def optimize_temporal_partition(
     # a saving at all.
     stationary_assignment, stationary_cost, stationary_passes = _descend(
         decomposition=decomposition,
-        assignments=[list(seed_partition.assignments[0])],
+        assignments=[list(seed_assignment)],
         starts=[0],
         last_stop=last_stop,
         touched=[set().union(*touched) if touched else set()],

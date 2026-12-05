@@ -472,6 +472,50 @@ def test_tpccap_sa_partition_zero_qubits() -> None:
     assert anneal.best_objective == pytest.approx(0.0)
 
 
+def test_topology_aware_strategies_find_zero_cost_when_one_qpu_fits() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.partition import ebit_partition
+
+    # Neither cluster can cross the weak bridge through improving individual
+    # moves, even though the two clusters fit together on one QPU.
+    weights = {(0, 1): 8.0, (1, 2): 3.0, (3, 4): 8.0, (4, 5): 3.0, (2, 5): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    circuit = QuantumCircuit(6)
+    for pair, weight in weights.items():
+        for _ in range(int(weight)):
+            circuit.swap(*pair)
+    packets = build_distributable_packets(circuit)
+
+    seed, _ = tpccap_partition(6, weights, 2, 6, 1, paths, seed=0, max_passes=0)
+    assert seed.cut == 1.0
+
+    for result, diagnostics, *_ in (
+        tpccap_partition(6, weights, 2, 6, 1, paths, seed=0),
+        tpccap_sa_partition(6, weights, 2, 6, 1, paths, seed=0, steps=0),
+        ebit_partition(6, weights, 2, 6, 1, paths, packets, seed=0),
+    ):
+        assert sorted(result.loads) == [0, 6]
+        assert result.cut == diagnostics.weighted_cut_distance == 0.0
+        assert diagnostics.congestion_l2 == diagnostics.ebits == 0
+
+
+def test_annealing_can_activate_congestion_after_an_unweighted_seed() -> None:
+    weights = {(0, 1): 8.0, (1, 2): 3.0, (3, 4): 8.0, (4, 5): 3.0, (2, 5): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    parameters = dict(seed=0, w_dist=0.0, w_port=0.0, w_cong=0.0, anneal_w_cong=0.2)
+
+    seed, _, _ = tpccap_sa_partition(6, weights, 2, 6, 1, paths, steps=0, **parameters)
+    result, diagnostics, anneal = tpccap_sa_partition(
+        6, weights, 2, 6, 1, paths, steps=1, **parameters
+    )
+
+    assert seed.cut == 1.0
+    assert sorted(result.loads) == [0, 6]
+    assert diagnostics.congestion_l2 == anneal.best_objective == 0.0
+
+
 def test_tpccap_sa_partition_preserves_capacity_invariants() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     res, _diag, _anneal = tpccap_sa_partition(

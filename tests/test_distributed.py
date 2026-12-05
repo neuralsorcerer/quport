@@ -1582,6 +1582,48 @@ def test_remap_validates_its_inputs() -> None:
         remap_remote_ops_to_routed([], {0: object()})  # type: ignore[dict-item]
 
 
+@pytest.mark.parametrize(
+    ("qpu", "ordinal", "qubits", "message"),
+    [
+        (0, 1, [0], "unknown remote operation"),
+        (2, 0, [6], "markers on unexpected QPUs"),
+        (0, 0, [0, 1, 2], "more than the operation uses"),
+    ],
+)
+def test_remap_rejects_markers_that_do_not_describe_remote_ops(
+    qpu: int, ordinal: int, qubits: list[int], message: str
+) -> None:
+    from quport.distributed import remap_remote_ops_to_routed, remote_barrier_label
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    edited = program.local_circuits[qpu]
+    if len(qubits) > 1:
+        edited.data.clear()
+    edited.barrier(*qubits, label=remote_barrier_label(ordinal))
+
+    with pytest.raises(ValueError, match=message):
+        remap_remote_ops_to_routed(program.remote_ops, program.local_circuits)
+
+
+def test_remap_preserves_endpoint_only_records_for_wide_operations() -> None:
+    from dataclasses import replace
+
+    from quport.distributed import remap_remote_ops_to_routed
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.ccx(0, 3, 6)
+    program = split_into_qpus(mapped, arch)
+    old_record = replace(program.remote_ops[0], operands=(), markers=())
+
+    remapped = remap_remote_ops_to_routed([old_record], program.local_circuits)
+
+    assert remapped == [old_record]
+
+
 def test_compile_distributed_ships_a_manifest_matching_its_routed_programs() -> None:
     """End to end: the bundle `compile-dist` writes must be self-consistent."""
     from quport.compiler import compile_distributed
@@ -3354,6 +3396,39 @@ def test_bundle_preserves_originals_when_restoration_is_blocked(
 
     backup = tmp_path / ".quport-write" / "previous" / "qpu_0.qasm"
     assert backup.read_bytes() == previous_qasm
+
+
+@pytest.mark.parametrize("phase", ["backup", "publish"])
+def test_bundle_restores_previous_files_after_interrupt_during_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    replacement = DistributedProgram({0: QuantumCircuit(1), 1: QuantumCircuit(1)}, [])
+    original_replace = Path.replace
+
+    def interrupt_after_rename(source: Path, target: Path) -> Path:
+        result = original_replace(source, target)
+        if phase == "backup" and source == tmp_path / "qpu_0.qasm":
+            raise KeyboardInterrupt
+        if (
+            phase == "publish"
+            and source.parent.name == "new"
+            and target.name == "qpu_1.qasm"
+        ):
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupt_after_rename)
+
+    with pytest.raises(KeyboardInterrupt):
+        write_distributed_program(replacement, tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 def test_bundle_refuses_an_overlapping_writer(
