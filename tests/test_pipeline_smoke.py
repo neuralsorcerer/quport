@@ -1604,7 +1604,7 @@ def test_out_csv_reports_windows_invalid_path_even_when_errno_is_enoent(
 
 @pytest.mark.parametrize(
     "kind",
-    ["dangling", "loop", "broken file", "directory spelling", "missing traversal"],
+    ["dangling", "loop", "broken file", "directory spelling"],
 )
 def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) -> None:
     """mkdir could not create a directory where a broken link stood, and every
@@ -1623,19 +1623,36 @@ def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) 
     elif kind == "broken file":
         os.symlink(tmp_path / "missing" / "x.csv", tmp_path / "out.csv")
         path = tmp_path / "out.csv"
-    elif kind == "directory spelling":
+    else:
         os.symlink("missing/", tmp_path / "inner")
         os.symlink("inner", tmp_path / "out.csv")
         path = tmp_path / "out.csv"
-    else:
-        path = tmp_path / "out.csv"
-        os.symlink("missing/../target.csv", path)
 
     with pytest.raises(ValueError, match="cannot be created"):
         _validate_out_csv(str(path))
 
     os.symlink(tmp_path / "target.csv", tmp_path / "fine.csv")
     assert _validate_out_csv(str(tmp_path / "fine.csv"))
+
+
+def test_out_csv_link_with_missing_traversal_matches_file_open(tmp_path: Path) -> None:
+    from quport.pipeline import _validate_out_csv
+
+    link = tmp_path / "out.csv"
+    target = tmp_path / "target.csv"
+    link.symlink_to("missing/../target.csv")
+
+    # Platforms can normalize '..' before the filesystem checks the missing
+    # directory. Try the actual write to determine which behavior applies.
+    try:
+        link.write_bytes(b"probe")
+    except FileNotFoundError:
+        with pytest.raises(ValueError, match="cannot be created"):
+            _validate_out_csv(str(link))
+    else:
+        assert target.read_bytes() == b"probe"
+        target.unlink()
+        assert _validate_out_csv(str(link)) == str(link)
 
 
 @pytest.mark.parametrize("level", [2, 3])

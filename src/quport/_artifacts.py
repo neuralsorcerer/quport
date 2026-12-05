@@ -30,10 +30,10 @@ def open_text_output(path: Path, *, newline: str | None = None) -> Iterator[Text
     Symlinks, hard links, and special files keep normal open semantics so an
     explicitly selected alias or stream still receives the data.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     windows_null = is_windows_null(path)
     existing = None
     if not windows_null:
+        path.parent.mkdir(parents=True, exist_ok=True)
         try:
             existing = path.lstat()
         except FileNotFoundError:

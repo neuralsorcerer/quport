@@ -313,6 +313,17 @@ def test_dump_config_updates_an_explicit_link_target(
     assert load_config(config).n_qpus == 3
 
 
+def test_dump_config_accepts_the_windows_null_device_path() -> None:
+    import os
+
+    from quport.config import dump_config
+
+    if os.name != "nt":
+        pytest.skip("requires Windows device paths")
+
+    dump_config(MultiQPUConfig(), Path(r"\\.\NUL"))
+
+
 @pytest.mark.parametrize(
     "call",
     [

@@ -95,8 +95,8 @@ def _lstat_if_present(path: Path) -> os.stat_result | None:
 
 def _link_target_unwritable(link: Path) -> bool:
     """Whether a file output cannot be created through a dangling symlink."""
-    # Follow each link as spelled. The filesystem still needs to traverse a
-    # missing directory followed by '..', even though realpath drops it.
+    # Follow each link as spelled and let the OS resolve its parent. On POSIX
+    # a missing directory blocks traversal even when '..' follows it.
     for _ in range(40):
         name = os.readlink(link)
         if _names_a_directory(name):
@@ -127,12 +127,12 @@ def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
         raise ValueError(f"{label} must be a non-empty path")
     if "\x00" in path:
         raise ValueError(f"{label} must not contain a NUL character")
+    if is_windows_null(path):
+        return path
     # Path() drops a trailing separator and a final ".", so look at the text:
     # either names a directory however the rest of the path turns out.
     if _names_a_directory(path):
         raise ValueError(f"{label} {path!r} names a directory, not a file")
-    if is_windows_null(path):
-        return path
     target = Path(path)
     try:
         if target.is_dir():
