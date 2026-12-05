@@ -7,6 +7,7 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 from collections import OrderedDict
+from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -1490,6 +1491,128 @@ def test_disabled_congestion_term_does_not_poison_annealing_objective() -> None:
 
     assert diagnostics.congestion_l2 == float("inf")
     assert anneal.best_objective == 1e180
+
+
+def test_weighted_distance_can_remain_finite_when_diagnostic_overflows() -> None:
+    weight = 1e308
+    coefficient = 1e-308
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): weight},
+        2,
+        1,
+        1,
+        _disconnected_two_qpu_paths(),
+        seed=0,
+        steps=0,
+        w_dist=coefficient,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert diagnostics.weighted_cut_distance == float("inf")
+    assert anneal.best_objective == float(
+        Fraction(weight) * Fraction(coefficient) * UNREACHABLE_DISTANCE
+    )
+
+
+def test_tpccap_keeps_improvements_when_the_objective_is_scaled_down() -> None:
+    weights = {
+        (0, 1): 4.0,
+        (0, 2): 3.0,
+        (1, 3): 4.0,
+        (1, 5): 7.0,
+        (2, 5): 8.0,
+        (3, 4): 4.0,
+        (3, 5): 6.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    common = dict(seed=0, w_port=0.0, w_cong=0.0)
+    original, original_diag = tpccap_partition(6, weights, 3, 3, 1, paths, **common)
+    scaled, scaled_diag = tpccap_partition(
+        6, weights, 3, 3, 1, paths, w_dist=2.0**-70, **common
+    )
+
+    assert scaled.part == original.part
+    assert scaled_diag.weighted_cut_distance == original_diag.weighted_cut_distance
+
+
+def test_annealing_records_small_objective_improvements() -> None:
+    weights = {
+        (0, 3): 4.0,
+        (0, 5): 6.0,
+        (1, 2): 6.0,
+        (1, 3): 8.0,
+        (1, 5): 2.0,
+        (2, 3): 10.0,
+        (3, 4): 2.0,
+        (4, 5): 4.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    scale = 2.0**-70
+    common = dict(
+        seed=0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+        steps=20,
+        p_swap=1.0,
+    )
+    original, _, original_anneal = tpccap_sa_partition(
+        6, weights, 3, 2, 1, paths, **common
+    )
+    scaled, _, scaled_anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        w_dist=scale,
+        temp0=scale,
+        temp_end=0.02 * scale,
+        **common,
+    )
+
+    assert original_anneal.improved > 0
+    assert scaled.part == original.part
+    assert scaled_anneal.best_objective == original_anneal.best_objective * scale
+
+
+@pytest.mark.parametrize(
+    ("weight", "coefficient", "disconnected", "unweighted"),
+    [
+        (1e200, 1e-200, False, float("inf")),
+        (1e-200, 1e300, False, 0.0),
+        (1e300, 5e-324, True, float("inf")),
+    ],
+)
+def test_congestion_term_applies_weight_before_rounding_extreme_loads(
+    weight: float, coefficient: float, disconnected: bool, unweighted: float
+) -> None:
+    paths = (
+        _disconnected_two_qpu_paths()
+        if disconnected
+        else all_pairs_shortest_paths([[1], [0]])
+    )
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): weight},
+        2,
+        1,
+        1,
+        paths,
+        seed=0,
+        steps=0,
+        w_dist=0.0,
+        w_cong=coefficient,
+        anneal_w_cong=None,
+    )
+
+    distance_penalty = UNREACHABLE_DISTANCE if disconnected else 1
+    expected = Fraction(coefficient) * (Fraction(weight) * distance_penalty) ** 2
+    assert diagnostics.congestion_l2 == unweighted
+    assert anneal.best_objective == float(expected)
 
 
 def test_dsu_union_merges_by_size_and_reports_new_joins() -> None:

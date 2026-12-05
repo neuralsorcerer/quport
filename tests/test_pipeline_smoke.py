@@ -348,6 +348,11 @@ def test_benchmark_rejects_non_string_strategy_entry() -> None:
             {"inter_topologies": ("switch", 3)},
             r"inter_topologies\[1\] must be a string",
         ),
+        ({"intra_topologies": ("typo",)}, r"Unknown intra_topologies\[0\]"),
+        (
+            {"n_logical": 3, "trials": 1, "inter_topologies": ("typo",)},
+            r"Unknown inter_topologies\[0\]",
+        ),
     ],
 )
 def test_sweep_rejects_invalid_api_inputs(
@@ -385,6 +390,31 @@ def test_mapping_entrypoints_reject_invalid_optional_seeds(seed: object) -> None
         map_and_transpile(qc, cfg, seed=seed)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="seed"):
         transpile_baseline(qc, cfg, seed=seed)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize(
+    ("strategy", "decay", "message"),
+    [
+        ("unknown", 1.0, "Unknown strategy"),
+        ([], 1.0, "Unknown strategy"),
+        ("tpccap", 1.5, "temporal_decay"),
+    ],
+)
+def test_mapping_strategies_are_validated_before_basis_translation(
+    distributed: bool, strategy: object, decay: float, message: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+
+    from quport.compiler import compile_distributed
+
+    qc = QuantumCircuit(1)
+    qc.append(Gate("opaque_unsupported", 1, []), [0])
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    run = compile_distributed if distributed else map_and_transpile
+    with pytest.raises(ValueError, match=message):
+        run(qc, cfg, strategy=strategy, temporal_decay=decay)  # type: ignore[arg-type]
 
 
 def test_benchmark_supports_tpccap_sa_strategy() -> None:

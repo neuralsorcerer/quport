@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from quport.config import LatencyModel, MultiQPUConfig
-from quport.pipeline import benchmark_random_circuits
+from quport.pipeline import BenchmarkRow, benchmark_random_circuits
 
 
 def run_bench(
@@ -17,7 +17,7 @@ def run_bench(
     trials: int,
     seed: int = 0,
     out_csv: str = "results.csv",
-) -> list[dict[str, float | str]]:
+) -> list[BenchmarkRow]:
     """Programmatic API for running benchmarks."""
     return benchmark_random_circuits(
         cfg,

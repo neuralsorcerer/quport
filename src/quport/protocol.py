@@ -531,23 +531,14 @@ def verify_distributed_program(
     remote gates are physically realised; it checks the splitting, the local
     routing, and the manifest that ties them together.
 
-    Terminating measurements are compared by what they record, not by the
-    state they read: each one is swapped into an ancilla standing for its
-    classical bit, and those ancillas are dephased before the comparison. The
-    pre-measurement state is not something the programs promise to keep --
-    from ``optimization_level`` 2 Qiskit drops diagonal gates right before a
-    measurement and re-targets the classical bit of a measurement that follows
-    a ``swap`` -- and either would fail a comparison of raw state vectors
-    although no outcome changes. Comparing outcomes per classical bit also
-    checks which bit each measurement writes, which dropping the measurements
-    could not. That model describes a measurement only when every qubit is
-    measured at most once and every classical bit written at most once, so a
-    mapped circuit outside that is refused rather than compared on it.
-
-    A measured qubit is left in a generic state chosen by the verification
-    seed. All measured qubits receive the same state for that seed, so routing
-    swaps can move them without changing the comparison. Operations that
-    change the state can expose artifacts that use a qubit after measuring it.
+    Each measurement copies the observed basis value into an ancilla for its
+    classical bit. For each outcome, verification compares its probability
+    and the conditional state of the unmeasured data qubits. Returning the
+    routed circuit to its logical layout lets the verifier discard the same
+    measured qubits from both circuits. This accepts readout-equivalent gate
+    and routing changes while catching changes to the distribution or to the
+    remaining data. The mapped circuit must measure each qubit and write each
+    classical bit at most once.
 
     Parameters
     ----------
@@ -599,9 +590,7 @@ def verify_distributed_program(
             "state-vector verification limit"
         )
 
-    preparation = _random_product_state(
-        width, seed, n_outcome_ancillas=len(outcome_slots)
-    )
+    preparation = _widen(_random_product_state(width, seed), total)
 
     actual = preparation.copy()
     actual.compose(
@@ -617,8 +606,16 @@ def verify_distributed_program(
         inplace=True,
     )
 
-    fidelity = _dephased_fidelity(
-        Statevector(actual).data, Statevector(expected).data, n_data=width
+    measured_qubits = {
+        mapped_active.find_bit(instruction.qubits[0]).index
+        for instruction in mapped_active.data
+        if isinstance(instruction.operation, Measure)
+    }
+    fidelity = _measurement_fidelity(
+        Statevector(actual).data,
+        Statevector(expected).data,
+        n_data=width,
+        measured_qubits=measured_qubits,
     )
     return bool(fidelity >= 1.0 - tolerance)
 
@@ -792,12 +789,9 @@ def _measurement_writes(circuit: QuantumCircuit) -> dict[Any, int]:
 def _single_measurement_writes(circuit: QuantumCircuit) -> dict[Any, int]:
     """Return the bits ``circuit`` measures into, refusing repeated measurement.
 
-    Verification moves each measured qubit into an ancilla for its bit, which
-    reproduces a measurement's outcome only when every qubit is measured once
-    and every bit is written once: a second measurement of the same qubit
-    would read the state left behind rather than an outcome, and a second
-    write to the same bit would bring the first value back into play. Either is refused rather than
-    compared on a model that does not describe it.
+    The reference comparison groups terminal measurements by the logical
+    qubits they discard and the classical bits they write. Each reference
+    readout must have one qubit and one distinct destination.
     """
     measured: set[Any] = set()
     for instruction in circuit.data:
@@ -862,29 +856,22 @@ def _on_qubits(circuit: QuantumCircuit, qubits: Sequence[int]) -> QuantumCircuit
     return out
 
 
-def _random_product_state(
-    n_qubits: int, seed: int, *, n_outcome_ancillas: int = 0
-) -> QuantumCircuit:
-    """Prepare generic data inputs and a common state for outcome ancillas.
+def _random_product_state(n_qubits: int, seed: int) -> QuantumCircuit:
+    """Prepare a generic product input state.
 
-    The angles are drawn independently for each data qubit, with nonzero
-    amplitudes on both basis vectors. When there are outcomes, all their
-    ancillas start in one additional sampled state. Two different circuits can
-    still agree on the sampled input and differ on others.
+    Each qubit has at least 45 percent probability on either basis value.
+    This keeps even the least likely basis state above the default fidelity
+    tolerance at the simulation width limit. The phase and probability are
+    sampled independently. Different circuits can still agree on this input.
     """
     if is_boolean(seed) or not isinstance(seed, Integral):
         raise ValueError("seed must be an integer")
     rng = random.Random(int(seed))
-    angles = [
-        (rng.uniform(math.pi / 6, 5 * math.pi / 6), rng.uniform(0, math.tau))
-        for _ in range(n_qubits + int(n_outcome_ancillas > 0))
-    ]
-    if n_outcome_ancillas:
-        angles.extend([angles[-1]] * (n_outcome_ancillas - 1))
-    circuit = QuantumCircuit(QuantumRegister(n_qubits + n_outcome_ancillas, "q"))
-    for qubit, (theta, phi) in enumerate(angles):
-        circuit.ry(theta, qubit)
-        circuit.rz(phi, qubit)
+    circuit = QuantumCircuit(QuantumRegister(n_qubits, "q"))
+    for qubit in range(n_qubits):
+        probability_one = rng.uniform(0.45, 0.55)
+        circuit.ry(2 * math.asin(math.sqrt(probability_one)), qubit)
+        circuit.rz(rng.uniform(0, math.tau), qubit)
     return circuit
 
 
@@ -913,26 +900,14 @@ def _outcome_slots(width: int, *circuits: QuantumCircuit) -> dict[Any, int]:
 def _measurements_into_ancillas(
     circuit: QuantumCircuit, total: int, outcome_slots: Mapping[Any, int]
 ) -> QuantumCircuit:
-    """Return ``circuit`` with each measurement swapped into its bit's ancilla.
-
-    A terminating measurement only records its qubit's computational-basis
-    value, so moving the qubit into an ancilla that is dephased afterwards
-    keeps exactly what the measurement observes and nothing it does not. The
-    qubit receives the ancilla's starting state, which
-    :func:`_random_product_state` makes the same for every bit, so moving
-    it afterwards -- the swaps undoing routing in a merged circuit, or a
-    measurement Qiskit re-targeted past a ``swap`` -- cannot make two
-    equivalent programs differ. The generic state lets the comparison catch
-    uses such as a controlled gate with that qubit as control, which would act
-    trivially if the left-behind state were ``|0>``.
-    """
+    """Defer each readout by copying its outcome into a zeroed ancilla."""
     out = QuantumCircuit(QuantumRegister(total, "q"))
     position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
     for instruction in circuit.data:
         operation = instruction.operation
         qubits = [position[qubit] for qubit in instruction.qubits]
         if isinstance(operation, Measure):
-            out.swap(qubits[0], outcome_slots[instruction.clbits[0]])
+            out.cx(qubits[0], outcome_slots[instruction.clbits[0]])
             continue
         non_unitary = _describe_non_unitary(operation)
         if (
@@ -948,23 +923,35 @@ def _measurements_into_ancillas(
     return out
 
 
-def _dephased_fidelity(actual: Any, expected: Any, *, n_data: int) -> float:
-    """Fidelity of two states once the qubits above ``n_data`` are measured.
-
-    Qubits are little-endian, so a row of the reshaped vector fixes the
-    measured ancillas and runs over the data qubits. Measuring the ancillas
-    leaves one conditional data state per outcome, and the fidelity of the
-    two resulting block-diagonal states is the squared sum of the conditional
-    overlaps' magnitudes: one exactly when every outcome is equally likely and
-    leaves the data in the same state, up to a phase per outcome.
-    """
+def _measurement_fidelity(
+    actual: Any, expected: Any, *, n_data: int, measured_qubits: set[int]
+) -> float:
+    """Compare outcome probabilities and conditional unmeasured states."""
     import numpy as np
 
+    if not measured_qubits:
+        return _normalized_fidelity(
+            float(abs(np.vdot(expected, actual))), actual, expected
+        )
+
     rows = actual.size >> n_data
-    by_outcome_actual = actual.reshape(rows, 2**n_data)
-    by_outcome_expected = expected.reshape(rows, 2**n_data)
-    overlaps = np.einsum("ij,ij->i", by_outcome_expected.conj(), by_outcome_actual)
-    return _normalized_fidelity(float(np.sum(np.abs(overlaps))), actual, expected)
+    shape = (rows,) + (2,) * n_data
+    axes = tuple(range(n_data + 1))
+    # Axis 0 is the classical outcome, and data-qubit axes are little endian.
+    discarded = tuple(sorted(n_data - qubit for qubit in measured_qubits))
+    retained = tuple(axis for axis in axes if axis not in discarded)
+    # In the reference, each outcome fixes all discarded qubits to one basis
+    # label. Summing over those labels picks out its unnormalized pure state
+    # on the remaining data, with the norm encoding the outcome probability.
+    expected_live = expected.reshape(shape).sum(axis=discarded)
+    # For each outcome, project the actual state onto that reference live state
+    # and take the norm over the discarded wires. This also applies when the
+    # actual live state is mixed after those wires are traced out.
+    projections = np.einsum(
+        expected_live.conj(), retained, actual.reshape(shape), axes, (0, *discarded)
+    )
+    overlaps = np.linalg.norm(projections.reshape(rows, -1), axis=1)
+    return _normalized_fidelity(float(np.sum(overlaps)), actual, expected)
 
 
 def _normalized_fidelity(overlap: float, actual: Any, expected: Any) -> float:

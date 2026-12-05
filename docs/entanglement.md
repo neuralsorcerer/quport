@@ -210,7 +210,9 @@ explicit resources:
 - one timeline per physical qubit, so QPUs sharing no qubits drift apart freely;
 - one timeline per classical bit, so feedforward waits for the measurement it
   reads even when that measurement ran on another QPU;
-- a pool of `comm_qubits_per_qpu` ports per QPU, each held for a **whole block**;
+- a pool of `comm_qubits_per_qpu` ports per QPU. The host holds its port
+  throughout the block. The root QPU also uses a port to receive each
+  operand teleported back to it;
 - `link_capacity` channels on each link along the routed path;
 - hop-scaled, probabilistic distribution: heralded entanglement needs `1 / p`
   attempts in expectation, so time scales as `hops * epr_gen / epr_success_prob`.

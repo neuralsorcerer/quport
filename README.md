@@ -640,21 +640,16 @@ than a runtime -- the point of distributed compilation is that these programs ru
 on separate devices.
 
 `verify_telegate_equivalence` skips terminating measurements and compares the
-state before readout. `verify_distributed_program` compares what those
-measurements record. Each readout is swapped into an ancilla for its classical
-bit, and the ancillas are dephased before the comparison. Local routing at
-`optimization_level` 2 or 3 may drop a diagonal gate
-right before a measurement, or re-target the classical bit of a measurement that
-follows a `swap`; neither changes an outcome, and neither now fails verification.
-Comparing per classical bit also checks which bit each measurement writes, and
-each measured bit and each active qubit count toward the 24-qubit simulation
-limit. For each seed, the comparison leaves measured qubits in one shared
-sampled state.
-Routing swaps can move that state, and later operations that change it affect
-the comparison. Both verifiers allow barriers and delays after a terminating
-measurement. They reject mid-circuit measurements, resets, and classical
-control. Checks use Qiskit operation classes and inspect custom definitions
-for nested measurement or reset.
+state before readout. `verify_distributed_program` checks the probability of
+each classical outcome and the corresponding state of the unmeasured data. It
+copies each observed basis value into an ancilla while preserving that value
+on the measured qubit for any later operations. This accommodates equivalent
+routing and readout changes, such as moving a measurement across a SWAP.
+Each measured bit and active qubit count toward the 24-qubit simulation limit.
+Both verifiers allow barriers and delays after a terminating measurement in
+the reference circuit. They reject reference circuits with mid-circuit
+measurement, reset, or classical control, including measurements and resets
+inside custom definitions.
 
 ### From plan to circuit, and proving it
 

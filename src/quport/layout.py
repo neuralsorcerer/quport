@@ -10,6 +10,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import chain
 from typing import SupportsFloat, SupportsIndex, cast
 
@@ -235,6 +236,13 @@ def choose_comm_logicals_diverse(
         {qpu: _sum_external_weights(terms) for qpu, terms in remote.items()}
         for remote in external_by_qpu
     ]
+    # A large finite penalty can overflow its product even when the final
+    # score is finite. Use exact arithmetic for ranking only in that case.
+    exact_penalty = (
+        Fraction(penalty)
+        if penalty > 1.0 and math.isinf(penalty * max(total_ext, default=0.0))
+        else None
+    )
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
@@ -265,7 +273,11 @@ def choose_comm_logicals_diverse(
                         default=0.0,
                     )
 
-                score = total_ext[i] - penalty * overlap
+                score = (
+                    total_ext[i] - penalty * overlap
+                    if exact_penalty is None
+                    else Fraction(total_ext[i]) - exact_penalty * Fraction(overlap)
+                )
                 # `nodes` is built in ascending logical order, so a tie is always
                 # reached with i > best. Requiring a strict improvement therefore
                 # already resolves ties toward the lowest logical index.

@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeAlias, TypeVar, cast
+from typing import Any, TypeAlias, TypeVar, cast, get_args
 
 from qiskit import QuantumCircuit, transpile
 from qiskit.circuit import (
@@ -76,6 +76,10 @@ _BENCHMARK_METHOD_IDS = {
 _BENCHMARK_METHOD_LABELS = {
     method_id: strategy for strategy, method_id in _BENCHMARK_METHOD_IDS.items()
 }
+_MAPPING_STRATEGIES = tuple(
+    name for name in _BENCHMARK_METHOD_IDS if name != "baseline"
+)
+_TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
 
 
 def _names_a_directory(name: str) -> bool:
@@ -184,6 +188,7 @@ def _validate_string_sequence(
     values: Sequence[_StringT],
     *,
     label: str,
+    allowed: Sequence[str] | None = None,
 ) -> tuple[_StringT, ...]:
     """Validate an API sequence of strings without treating a bare string as a sequence."""
     if isinstance(values, str | bytes | bytearray):
@@ -194,6 +199,10 @@ def _validate_string_sequence(
     for idx, value in enumerate(out):
         if not isinstance(value, str):
             raise ValueError(f"{label}[{idx}] must be a string")
+        if allowed is not None and value not in allowed:
+            raise ValueError(
+                f"Unknown {label}[{idx}] {value!r}. Choose one of {', '.join(allowed)}."
+            )
     return out
 
 
@@ -268,6 +277,12 @@ def _require_circuit_capacity(logical_qubits: int, arch: MultiQPUArchitecture) -
         raise ValueError(
             f"Logical qubits={logical_qubits} exceed physical qubits={arch.n_phys} in config."
         )
+
+
+def _require_mapping_strategy(strategy: object) -> None:
+    if not isinstance(strategy, str) or strategy not in _MAPPING_STRATEGIES:
+        choices = ", ".join(repr(name) for name in _MAPPING_STRATEGIES)
+        raise ValueError(f"Unknown strategy {strategy!r}. Choose one of {choices}.")
 
 
 def _translate_to_basis(
@@ -629,7 +644,15 @@ def map_and_transpile(
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
     _require_circuit_capacity(qc.num_qubits, arch)
+    _require_mapping_strategy(strategy)
 
+    effective_decay = None
+    if strategy in _TOPOLOGY_AWARE_STRATEGIES and temporal_decay is not None:
+        effective_decay = validate_temporal_decay(
+            temporal_decay, label="temporal_decay"
+        )
+    elif strategy in ("tpccap_sa", "ebit"):
+        effective_decay = 0.98
     coupling = arch.build_coupling_map()
 
     # Step 0: translate into basis (removes CY, etc.)
@@ -637,29 +660,12 @@ def map_and_transpile(
 
     # Step 1: extract interaction weights for partitioning
     t0 = time.perf_counter()
-    weights = extract_twoq_weights(qc_basis)
+    weights: Mapping[tuple[int, int], float]
+    if effective_decay is not None and effective_decay < 1.0:
+        weights = extract_temporal_twoq_weights(qc_basis, decay=effective_decay)
+    else:
+        weights = extract_twoq_weights(qc_basis)
     capacity = cfg.capacity_per_qpu()
-
-    def topology_weights(
-        default_decay: float | None,
-    ) -> Mapping[tuple[int, int], float]:
-        """Interaction weights for a topology-aware strategy.
-
-        ``temporal_decay=None`` keeps each strategy's default -- uniform counts
-        for tpccap, a decay of 0.98 for tpccap_sa and ebit; an explicit value is
-        applied to all three so they can be compared on equal terms.
-
-        Validation happens here rather than up front so that, exactly as in
-        :func:`quport.compiler.compile_distributed`, a decay supplied alongside a
-        strategy that does not use it is ignored rather than rejected.
-        """
-        effective = default_decay
-        if temporal_decay is not None:
-            effective = validate_temporal_decay(temporal_decay, label="temporal_decay")
-        # decay == 1.0 yields exactly the uniform counts, so skip recomputing them.
-        if effective is None or effective >= 1.0:
-            return weights
-        return extract_temporal_twoq_weights(qc_basis, decay=effective)
 
     partition_diag: PartitionDiagnostics | None = None
     comm_mode = "topk"
@@ -680,7 +686,7 @@ def map_and_transpile(
         sp = arch.qpu_shortest_paths()
         pres, diag = tpccap_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(None),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -697,7 +703,7 @@ def map_and_transpile(
         # time-decayed weights often improve early remote behavior on random circuits
         pres, diag, _anneal = tpccap_sa_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(0.98),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -716,7 +722,7 @@ def map_and_transpile(
         # measure the strategy the rest of QuPort calls by that name.
         pres, diag, _anneal = ebit_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(0.98),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -729,7 +735,7 @@ def map_and_transpile(
         partition_diag = diag
         comm_mode = "diverse"
 
-    elif strategy == "cluster":
+    else:  # cluster
         part = heavy_edge_clustering_partition(
             n=qc_basis.num_qubits,
             weights=weights,
@@ -741,12 +747,6 @@ def map_and_transpile(
             if part[i] != part[j]:
                 cut += w
         comm_mode = "topk"
-
-    else:
-        raise ValueError(
-            "Unknown strategy. Use 'balanced', 'cluster', 'ebit', 'tpccap', "
-            "or 'tpccap_sa'."
-        )
 
     hints = compute_layout_hints(qc_basis, arch, part, comm_mode=comm_mode)
     mapping_time = time.perf_counter() - t0
@@ -981,8 +981,12 @@ def sweep_topologies(
     inter_degree_value = validate_nonnegative_integral(
         inter_degree, label="inter_degree"
     )
-    intra_values = _validate_string_sequence(intra_topologies, label="intra_topologies")
-    inter_values = _validate_string_sequence(inter_topologies, label="inter_topologies")
+    intra_values = _validate_string_sequence(
+        intra_topologies, label="intra_topologies", allowed=get_args(IntraTopology)
+    )
+    inter_values = _validate_string_sequence(
+        inter_topologies, label="inter_topologies", allowed=get_args(InterTopology)
+    )
     comm_port_values = _validate_nonnegative_int_sequence(
         comm_ports, label="comm_ports"
     )

@@ -363,6 +363,12 @@ def test_compute_traffic_matrix_preserves_tiny_positive_weight() -> None:
     assert traffic[1][0] == pytest.approx(tiny)
 
 
+def test_compute_traffic_matrix_rejects_aggregate_overflow() -> None:
+    weights = {(0, 1): 1e308, (1, 0): 1e308}
+    with pytest.raises(ValueError, match="traffic between QPU .* must be finite"):
+        compute_traffic_matrix(weights, [0, 1], n_qpus=2)
+
+
 @pytest.mark.parametrize("mode", ["single_path", "ecmp"])
 def test_routing_preserves_tiny_positive_load(
     mode: Literal["single_path", "ecmp"],
@@ -375,6 +381,22 @@ def test_routing_preserves_tiny_positive_load(
     assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
         expected
     )
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_rejects_aggregate_link_overflow(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    traffic = [[0.0, 1e308, 1e308], [1e308, 0.0, 0.0], [1e308, 0.0, 0.0]]
+    with pytest.raises(
+        ValueError, match=r"routed load for link \(0, 1\) must be finite"
+    ):
+        route_link_loads(traffic, sp, mode)
+    with pytest.raises(
+        ValueError, match=r"routed load for link \(0, 1\) must be finite"
+    ):
+        route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode))
 
 
 def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:

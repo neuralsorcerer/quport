@@ -73,6 +73,17 @@ def test_comm_selection_preserves_small_external_weights(chooser: Chooser) -> No
     assert chooser(5, assignments, dict(reversed(weights.items())), 2, 1) == {1, 2}
 
 
+def test_diverse_comm_selection_orders_scores_with_overflowing_penalties() -> None:
+    assignments = [0, 0, 0, 1, 1, 1]
+    weights = {(0, 3): 1.5e308, (1, 4): 1.15e308, (2, 5): 1e308}
+
+    result = choose_comm_logicals_diverse(
+        6, assignments, weights, 2, 2, diversity_penalty=2.0
+    )
+
+    assert result == {0, 2, 3, 5}
+
+
 def test_diverse_comm_selection_prefers_remote_qpu_coverage() -> None:
     comm = choose_comm_logicals_diverse(
         5,

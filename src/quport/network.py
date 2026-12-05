@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Callable, Literal, SupportsFloat, SupportsIndex, cast, get_args
+from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
 
 from quport._validation import is_boolean
 from quport.config import InterTopology, MultiQPUConfig
@@ -431,8 +431,11 @@ def accumulate_traffic(
         a, b = part[i], part[j]
         if a == b:
             continue
-        traffic[a][b] += w
-        traffic[b][a] += w
+        forward = traffic[a][b] + w
+        backward = traffic[b][a] + w
+        if not math.isfinite(forward) or not math.isfinite(backward):
+            raise ValueError(f"traffic between QPU {a} and {b} must be finite")
+        traffic[a][b], traffic[b][a] = forward, backward
 
 
 def compute_boundary_counts(
@@ -527,6 +530,14 @@ def _validate_ecmp_distance_matrix(
     return dist_matrix
 
 
+def _add_link_load(loads: dict[QpuEdge, float], u: int, v: int, weight: float) -> None:
+    edge = (u, v) if u < v else (v, u)
+    total = loads.get(edge, 0.0) + weight
+    if not math.isfinite(total):
+        raise ValueError(f"routed load for link {edge} must be finite")
+    loads[edge] = total
+
+
 def route_link_loads(
     traffic: list[list[float]],
     sp: QpuShortestPaths,
@@ -558,10 +569,6 @@ def route_link_loads(
 
     zero_tol = 1e-12
     coerce_traffic = _coerce_traffic_value
-
-    def add_load(u: int, v: int, w: float) -> None:
-        e = (u, v) if u < v else (v, u)
-        loads[e] = loads.get(e, 0.0) + w
 
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
@@ -596,7 +603,7 @@ def route_link_loads(
             if dist_to_dst is None:
                 dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
                 dist_to_dst_cache[b] = dist_to_dst
-            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, add_load)
+            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, loads)
         return loads
 
     hop_matrix = tables.next_hop
@@ -610,7 +617,7 @@ def route_link_loads(
                 raise ValueError(
                     f"no path between QPU {a} and {b} for traffic load {w}"
                 )
-            add_load(cur, nxt, w)
+            _add_link_load(loads, cur, nxt, w)
             cur = nxt
             steps += 1
             if steps > n:
@@ -770,10 +777,6 @@ def route_prepared_link_loads(
     n = tables.n
     loads: dict[QpuEdge, float] = {}
 
-    def add_load(u: int, v: int, w: float) -> None:
-        e = (u, v) if u < v else (v, u)
-        loads[e] = loads.get(e, 0.0) + w
-
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
             row_a = traffic[a]
@@ -793,9 +796,7 @@ def route_prepared_link_loads(
             if dist_to_dst is None:
                 dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
                 dist_to_dst_cache[b] = dist_to_dst
-            _route_ecmp_pair(
-                a, b, w, dist_matrix, dist_to_dst, neighbors, add_load, dags
-            )
+            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, loads, dags)
         return loads
 
     hop_matrix = tables.next_hop
@@ -808,7 +809,7 @@ def route_prepared_link_loads(
                 raise ValueError(
                     f"no path between QPU {a} and {b} for traffic load {w}"
                 )
-            add_load(cur, nxt, w)
+            _add_link_load(loads, cur, nxt, w)
             cur = nxt
             steps += 1
             if steps > n:
@@ -933,7 +934,7 @@ def _route_ecmp_pair(
     dist: Sequence[Sequence[int]],
     dist_to_dst: Sequence[int],
     neighbors: list[tuple[int, ...]],
-    add_load: Callable[[int, int, float], None],
+    loads: dict[QpuEdge, float],
     dag_cache: dict[QpuEdge, EcmpDag | None] | None = None,
 ) -> None:
     """Split traffic equally across all shortest paths for a single pair.
@@ -952,7 +953,7 @@ def _route_ecmp_pair(
     if d <= 0:
         return
     if d == 1:
-        add_load(src, dst, weight)
+        _add_link_load(loads, src, dst, weight)
         return
 
     if dag_cache is None:
@@ -970,7 +971,7 @@ def _route_ecmp_pair(
     for u, v, fraction in built:
         share = weight * fraction
         if share:
-            add_load(u, v, share)
+            _add_link_load(loads, u, v, share)
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
@@ -156,12 +156,21 @@ def _qasm2_declarations(
     own and is skipped. Record the files found so an output cannot overwrite
     one of them. A file that cannot be read is left for the parser to report.
     """
-    code = _QASM2_COMMENT_OR_STRING_RE.sub(
-        lambda match: match[0] if match[0].startswith('"') else " ", source
-    )
+
+    def scan(text: str) -> Iterator[re.Match[str]]:
+        code = _QASM2_COMMENT_OR_STRING_RE.sub(
+            lambda match: match[0] if match[0].startswith('"') else " ", text
+        )
+        return _QASM2_DECLARATION_RE.finditer(code)
+
     names: set[str] = set()
     opaque: dict[str, tuple[int, int]] = {}
-    for declaration in _QASM2_DECLARATION_RE.finditer(code):
+    pending = [scan(source)]
+    while pending:
+        declaration = next(pending[-1], None)
+        if declaration is None:
+            pending.pop()
+            continue
         if name := declaration["gate"]:
             names.add(name)
         if name := declaration["opaque"]:
@@ -182,11 +191,7 @@ def _qasm2_declarations(
                     text = candidate.read_text(encoding="utf-8-sig")
                 except (OSError, UnicodeDecodeError):
                     break
-                more_names, more_opaque = _qasm2_declarations(
-                    text, include_path, includes
-                )
-                names |= more_names
-                opaque.update(more_opaque)
+                pending.append(scan(text))
                 break
     return names, opaque
 
@@ -464,6 +469,33 @@ def _names_bundle_file(path: Path) -> bool:
     return False
 
 
+def _input_uses_bundle_entry(source: Path, directory: Path) -> bool:
+    """Check the input spelling and the intermediate links it traverses."""
+    pending = [source]
+    checked: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        for part in (path, *path.parents):
+            # Resolve the parent only. An exact name in the bundle is replaced
+            # even when it currently links to a file or directory elsewhere.
+            entry = Path(os.path.realpath(part.parent)) / part.name
+            if entry in checked:
+                continue
+            checked.add(entry)
+            if _names_bundle_file(entry):
+                if entry.parent == directory:
+                    return True
+                try:
+                    # Windows can return a device-prefixed target from readlink.
+                    if entry.parent.samefile(directory):
+                        return True
+                except OSError:
+                    pass
+            if entry.is_symlink():
+                pending.append(entry.parent / os.readlink(entry))
+    return False
+
+
 def _refuse_input_in_bundle(
     input_option: str, input_path: str | None, out_dir: str
 ) -> None:
@@ -477,21 +509,9 @@ def _refuse_input_in_bundle(
         return
     source = Path(input_path)
     target = Path(os.path.realpath(out_dir))
-    # Check the given name, the files and directories it passes through, and
-    # the resolved input. One of the directory components may be a bundle
-    # entry that currently happens to be a symlink to a directory.
-    candidates = [Path(os.path.realpath(source))]
-    candidates.extend(
-        Path(os.path.realpath(part.parent)) / part.name
-        for part in (source, *source.parents)
-    )
-    named_like = any(
-        candidate.parent == target and _names_bundle_file(candidate)
-        for candidate in candidates
-    )
     # A bundle file already there that is the input, through a symlink or a
-    # hard link, would be written over it.
-    if named_like or (
+    # hard link, also counts as an alias of the input.
+    if _input_uses_bundle_entry(source, target) or (
         source.exists()
         and target.is_dir()
         and any(

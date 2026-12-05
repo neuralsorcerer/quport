@@ -812,7 +812,8 @@ def reassemble_distributed_program(
     local_routed:
         Per-QPU programs, routed or not. Both are accepted; an unrouted program
         simply has an identity layout. If OpenQASM omitted a barrier's label,
-        its manifest position identifies it.
+        its manifest position identifies it. Loose bits and renamed classical
+        registers from OpenQASM are matched in declaration order.
     remote_ops:
         The manifest matching ``local_routed``. Pass
         :attr:`~quport.compiler.DistributedCompileResult.routed_remote_ops` for
@@ -1013,6 +1014,8 @@ def reassemble_distributed_program(
             raise ValueError(f"local_routed[{qpu!r}] must be a QuantumCircuit")
         # Routing can unroll a custom instruction into a store of its own.
         reject_classical_storage(circuit, what="reassemble_distributed_program")
+        if any(bit not in clbit_at for bit in circuit.clbits):
+            circuit = _rebind_qasm_clbits(circuit, mapped)
         instructions = list(circuit.data)
         positions = {qubit: index for index, qubit in enumerate(circuit.qubits)}
         block = arch.block_of_qpu(qpu)
@@ -1200,6 +1203,47 @@ def reassemble_distributed_program(
     if restore_layout:
         _append_layout_restoration(out, local_routed, arch, width)
     return out
+
+
+def _rebind_qasm_clbits(
+    circuit: QuantumCircuit, mapped: QuantumCircuit
+) -> QuantumCircuit:
+    """Recover classical bit identities from the writer's declaration order."""
+    local_loose = [bit for bit in circuit.clbits if not circuit.find_bit(bit).registers]
+    mapped_loose = [bit for bit in mapped.clbits if not mapped.find_bit(bit).registers]
+    local_registered = set(circuit.clbits) - set(local_loose)
+    mapped_registered = set(mapped.clbits) - set(mapped_loose)
+    if len(local_loose) != len(mapped_loose):
+        raise ValueError(
+            "a per-QPU program uses classical bits the mapped circuit does not have"
+        )
+
+    # The exporter declares the loose bits in their circuit order, separate
+    # from registers. Registers keep their order even if their names collide
+    # with an OpenQASM keyword or standard gate and have to be changed.
+    targets = dict(zip(local_loose, mapped_loose))
+    if local_registered != mapped_registered:
+        local_sizes = tuple(map(len, circuit.cregs))
+        mapped_sizes = tuple(map(len, mapped.cregs))
+        if local_sizes != mapped_sizes or any(
+            len(program.find_bit(bit).registers) > 1
+            for program in (circuit, mapped)
+            for bit in program.clbits
+        ):
+            raise ValueError(
+                "a per-QPU program uses classical bits the mapped circuit does not have"
+            )
+        for local_register, mapped_register in zip(circuit.cregs, mapped.cregs):
+            targets.update(zip(local_register, mapped_register))
+
+    # Compose remaps condition expressions as well as instruction operands.
+    rebound = _new_local_circuit(mapped, circuit.num_qubits)
+    rebound.compose(
+        circuit,
+        clbits=[targets.get(bit, bit) for bit in circuit.clbits],
+        inplace=True,
+    )
+    return rebound
 
 
 def _check_manifest_describes(

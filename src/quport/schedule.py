@@ -1045,6 +1045,31 @@ def estimate_topology_schedule_plan(
     return _topology_schedule_plan(mapped, arch, model)
 
 
+def _audit_numeric_problems(
+    counts: Sequence[tuple[str, object]], durations: Sequence[tuple[str, object]]
+) -> list[str]:
+    """Check that values are safe to compare and use in schedule arithmetic."""
+    problems: list[str] = []
+    for label, count in counts:
+        if is_boolean(count) or not isinstance(count, Integral) or count < 0:
+            problems.append(f"{label} is {count!r}, not a non-negative integer")
+    for label, duration in durations:
+        try:
+            valid = (
+                not is_boolean(duration)
+                and isinstance(duration, Real)
+                and cast(float, duration) >= 0
+                and math.isfinite(duration)
+            )
+        except OverflowError:
+            valid = False
+        if not valid:
+            problems.append(
+                f"{label} is {duration!r}, not a finite non-negative number"
+            )
+    return problems
+
+
 def audit_topology_schedule_plan(
     plan: TopologySchedulePlan,
     arch: MultiQPUArchitecture,
@@ -1106,7 +1131,19 @@ def audit_topology_schedule_plan(
         or (limits.switch_like and limits.switch_parallel_links == 0)
     )
 
-    problems: list[str] = []
+    summary = plan.summary
+    problems = _audit_numeric_problems(
+        (
+            ("summary.layers", summary.layers),
+            ("summary.remote_ops", summary.remote_ops),
+            ("summary.remote_rounds", summary.remote_rounds),
+            ("summary.peak_link_util", summary.peak_link_util),
+            ("summary.peak_qpu_ports_used", summary.peak_qpu_ports_used),
+        ),
+        (("summary.makespan", summary.makespan),),
+    )
+    if problems:
+        return tuple(problems)
 
     def close(left: float, right: float) -> bool:
         if not math.isfinite(left) or not math.isfinite(right) or min(left, right) < 0:
@@ -1120,7 +1157,6 @@ def audit_topology_schedule_plan(
             max(left, right)
         )
 
-    summary = plan.summary
     elapsed = 0.0
     seen_rounds = 0
     seen_remote = 0
@@ -1130,12 +1166,24 @@ def audit_topology_schedule_plan(
 
     for index, layer in enumerate(plan.layers):
         where = f"layer {index}"
+        invalid = _audit_numeric_problems(
+            (
+                (f"{where}.layer_index", layer.layer_index),
+                (f"{where}.remote_ops", layer.remote_ops),
+            ),
+            (
+                (f"{where}.local_duration", layer.local_duration),
+                (f"{where}.duration", layer.duration),
+                (f"{where}.start_time", layer.start_time),
+                (f"{where}.end_time", layer.end_time),
+            ),
+        )
+        if invalid:
+            return tuple(problems + invalid)
         layer_pairs: Counter[QpuEdge] = Counter()
         traced_pairs.append(layer_pairs)
         if layer.layer_index != index:
             problems.append(f"{where}: layer_index is {layer.layer_index}")
-        if not math.isfinite(layer.local_duration) or layer.local_duration < 0.0:
-            problems.append(f"{where}: invalid local duration {layer.local_duration}")
         if not close(layer.start_time, elapsed):
             problems.append(
                 f"{where}: starts at {layer.start_time}, but the layers before it "
@@ -1150,6 +1198,28 @@ def audit_topology_schedule_plan(
         rounds_time = 0.0
         for r_index, rnd in enumerate(layer.remote_rounds):
             spot = f"{where} round {r_index}"
+            invalid = _audit_numeric_problems(
+                (
+                    (f"{spot}.layer_index", rnd.layer_index),
+                    (f"{spot}.round_index", rnd.round_index),
+                    (f"{spot}.unschedulable_ops", rnd.unschedulable_ops),
+                    *(
+                        (f"{spot}.qpu_ports_used[{qpu}]", used)
+                        for qpu, used in enumerate(rnd.qpu_ports_used)
+                    ),
+                    *(
+                        (f"{spot}.link_utilization[{edge}].count", count)
+                        for edge, count in rnd.link_utilization
+                    ),
+                ),
+                (
+                    (f"{spot}.duration", rnd.duration),
+                    (f"{spot}.start_time", rnd.start_time),
+                    (f"{spot}.end_time", rnd.end_time),
+                ),
+            )
+            if invalid:
+                return tuple(problems + invalid)
             if rnd.layer_index != index:
                 problems.append(f"{spot}: layer_index is {rnd.layer_index}")
             if rnd.round_index != r_index:
@@ -1542,9 +1612,9 @@ def estimate_entanglement_schedule(
     - one timeline per physical qubit, so independent QPUs drift apart freely;
     - one per classical bit, so feedforward waits for the measurement it reads
       even when that measurement ran on another QPU;
-    - a pool of ``comm_qubits_per_qpu`` ports per QPU, each **held for a whole
-      block** rather than for a single gate, which is what makes port scarcity
-      bite;
+    - a pool of ``comm_qubits_per_qpu`` ports per QPU. The host holds a port
+      for the full block, while the root QPU needs one for establishment and
+      for the return distribution of a teleport;
     - ``link_capacity`` channels on every inter-QPU link along the routed path;
     - hop-scaled, probabilistic entanglement distribution
       (:meth:`quport.config.LatencyModel.expected_epr_time`).
@@ -1614,9 +1684,9 @@ def estimate_entanglement_schedule(
 
     qubit_ready = [0.0] * n_phys
     classical_ready: dict[Any, float] = {}
-    # A pool never serves more than two acquisitions per block -- a port pool
-    # one per block it hosts or roots, a link pool one per distribution, of
-    # which a teleport makes two -- and an untouched server is always the
+    # A pool never serves more than two acquisitions per block: the host takes
+    # one port, the source uses one per trip, and each link one per distribution.
+    # A teleport makes two trips. An untouched server is always the
     # earliest free, so servers beyond that many are never reached. Capping
     # there keeps a huge budget, the documented way to remove a constraint,
     # from allocating one slot per server, and changes no result.
@@ -1637,6 +1707,11 @@ def estimate_entanglement_schedule(
             pool = _ResourcePool(min(link_cap, pool_cap))
             link_pools[edge] = pool
         return pool
+
+    def free_port(qpu: int, start: float, finish: float) -> None:
+        port_pools[qpu].release(finish)
+        port_intervals[qpu].append((start, finish))
+        port_busy[qpu] += finish - start
 
     def reserve_links(
         edges: tuple[QpuEdge, ...], earliest: float, duration: float
@@ -1700,10 +1775,7 @@ def estimate_entanglement_schedule(
         state.port_start = start
         state.holds_port = True
         open_blocks.setdefault(block.root_phys, set()).add(ordinal)
-        # The root's own port is only needed until the entangler completes.
-        port_pools[source].release(ready)
-        port_intervals[source].append((start, ready))
-        port_busy[source] += ready - start
+        free_port(source, start, ready)
         qubit_ready[block.root_phys] = ready
 
     def release(ordinal: int) -> None:
@@ -1719,20 +1791,24 @@ def estimate_entanglement_schedule(
             return
 
         if block.protocol == "teleport":
-            # The return trip is a second EPR pair back to the root's QPU.
-            _start, distributed = reserve_links(
-                state.edges, state.ready, model.expected_epr_time(state.hops)
+            # Keep the host port and take a receiver port on the root QPU for
+            # the second distribution, just as the outward trip needs both.
+            source = block.root_qpu
+            source_ready = port_pools[source].acquire()
+            start, distributed = reserve_links(
+                state.edges,
+                max(state.ready, source_ready),
+                model.expected_epr_time(state.hops),
             )
             finish = distributed + classical_eff
+            free_port(source, start, finish)
         else:
             # Cat-disentangler: an X-basis measurement plus one classical message.
             finish = state.ready + classical_eff
 
         qubit_ready[block.root_phys] = max(qubit_ready[block.root_phys], finish)
         if state.holds_port:
-            port_pools[host].release(finish)
-            port_intervals[host].append((state.port_start, finish))
-            port_busy[host] += finish - state.port_start
+            free_port(host, state.port_start, finish)
             state.holds_port = False
 
     for index, instruction in enumerate(mapped.data):
@@ -2122,10 +2198,6 @@ def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[
         (f"peak_ports_in_use[{index}]", peak)
         for index, peak in enumerate(summary.peak_ports_in_use)
     )
-    for label, count in counts:
-        if is_boolean(count) or not isinstance(count, Integral) or count < 0:
-            problems.append(f"{label} is {count!r}, not a non-negative integer")
-
     durations = [
         ("makespan", summary.makespan),
         ("entanglement_time", summary.entanglement_time),
@@ -2145,18 +2217,7 @@ def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[
         ):
             problems.append(f"link {edge!r} must contain two integer QPU indices")
         durations.append((f"link {edge}", busy))
-    for label, value in durations:
-        try:
-            valid = (
-                not is_boolean(value)
-                and isinstance(value, Real)
-                and value >= 0
-                and math.isfinite(value)
-            )
-        except OverflowError:
-            valid = False
-        if not valid:
-            problems.append(f"{label} is {value!r}, not a finite non-negative number")
+    problems.extend(_audit_numeric_problems(counts, durations))
     return problems
 
 
@@ -2215,11 +2276,11 @@ def _plan_derived_problems(
     A block runs when its two QPUs are connected and links have channels; it
     then puts one distribution on every link of its path (two for a teleport,
     whose return trip is a second pair). Its root's QPU holds a port for the
-    entangler, and its host holds one from the entangler through every gate
-    the copy serves, one after another, to the disentangler, so no schedule
-    ends before that hold does. A gate is unschedulable when the plan leaves
-    it unserved or a block it needs cannot run, and is then charged the
-    penalty on every operand; otherwise it runs on its first block's host,
+    entangler and any teleport return. Its host holds one from the entangler
+    through every gate the copy serves, one after another, to the disentangler,
+    so no schedule ends before that hold does. A gate is unschedulable if no
+    block serves it or a block it needs cannot run, and is then charged the
+    penalty on every operand. Otherwise it runs on its first block's host,
     where it occupies every operand but the roots whose cat copies stand in
     for them. A root waits for each of its blocks' entanglers and the complete
     round trip when its state is physically absent during a teleport.
@@ -2263,11 +2324,12 @@ def _plan_derived_problems(
         return_time = classical + (distribute if teleport else 0.0)
         hold = entangler + served + return_time
         steps = len(block.gate_indices) + 6
-        port_acquisitions[block.root_qpu] += 1
+        source_hold = entangler + (return_time if teleport else 0.0)
+        port_acquisitions[block.root_qpu] += 2 if teleport else 1
         port_acquisitions[block.remote_qpu] += 1
-        port_floor[block.root_qpu] += entangler
-        root_work[block.root_phys] += entangler + (return_time if teleport else 0.0)
-        port_steps[block.root_qpu] += 4
+        port_floor[block.root_qpu] += source_hold
+        root_work[block.root_phys] += source_hold
+        port_steps[block.root_qpu] += 8 if teleport else 4
         port_floor[block.remote_qpu] += hold
         port_steps[block.remote_qpu] += steps
         longest_hold = max(longest_hold, (hold, steps))
@@ -2418,7 +2480,9 @@ def _plan_port_shortfall(plan: AggregationPlan, ports: Sequence[int]) -> str | N
     :func:`estimate_entanglement_schedule` establishes every block starting at
     an instruction before running it, and releases the blocks ending there
     after. Establishing needs a free port on both ends: the host keeps its port
-    until the block is released, the root's QPU only while the entangler runs.
+    until the block is released. A one-gate teleport also takes a port back on
+    its root QPU before releasing the host; the source can use the same port
+    it used for the outward trip.
     A plan that ever asks for a port when none is free would drain a pool and be
     reported as unschedulable gates, so it is described here instead.
 

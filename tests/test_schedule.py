@@ -2043,6 +2043,44 @@ def test_topology_audit_detects_a_missing_small_nonzero_duration() -> None:
     assert any("summary: makespan" in problem for problem in problems)
 
 
+def test_topology_audit_reports_malformed_counts_and_times() -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+    cases = (
+        (
+            "summary.remote_ops is True",
+            replace(plan, summary=replace(plan.summary, remote_ops=True)),
+        ),
+        ("layer 0.start_time is '0'", _replace_layer(plan, 0, start_time="0")),
+        (
+            "layer 0 round 0.duration is False",
+            _replace_first_round(plan, 0, duration=False),
+        ),
+        (
+            "layer 0 round 0.qpu_ports_used[0] is True",
+            _replace_first_round(plan, 0, qpu_ports_used=(True, True)),
+        ),
+        (
+            "layer 0 round 0.link_utilization[(0, 1)].count is True",
+            _replace_first_round(plan, 0, link_utilization=(((0, 1), True),)),
+        ),
+    )
+    for description, forged in cases:
+        assert any(
+            description in problem
+            for problem in audit_topology_schedule_plan(forged, arch, model)
+        )
+
+
 def test_audit_accepts_a_plan_with_no_remote_operations():
     from quport.schedule import audit_topology_schedule_plan
 

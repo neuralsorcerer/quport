@@ -11,7 +11,9 @@ import math
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from numbers import Integral
+from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, cast
 
 # The unvalidated e-bit evaluator is used deliberately: the public
@@ -587,26 +589,18 @@ class PartitionDiagnostics:
 
 def _remove_unroutable_traffic(
     traffic: list[list[float]], sp: QpuShortestPaths
-) -> tuple[float, float]:
-    """Remove disconnected-pair traffic and return virtual congestion penalties.
+) -> list[float]:
+    """Remove disconnected-pair traffic and return the load of each pair.
 
     ``route_link_loads`` is intentionally strict and raises when asked to route
     positive traffic between disconnected QPUs.  TPCCAP evaluates many tentative
     partitions, so an unroutable cut should be represented as a very expensive
     objective value rather than as an exception.
 
-    Returns
-    -------
-    (max_penalty_load, l2_penalty_load)
-        Penalties in the same load units as routed congestion metrics.  Each
-        unreachable QPU pair contributes a virtual load of
-        ``traffic[src][dst] * UNREACHABLE_DISTANCE``.  The L2 penalty is summed
-        per unreachable pair, matching the way routed congestion sums squared
-        link loads without adding artificial cross terms between independent
-        QPU pairs.
+    Each unreachable QPU pair becomes its own virtual link with load
+    ``traffic[src][dst] * UNREACHABLE_DISTANCE``.
     """
-    max_penalty_load = 0.0
-    l2_penalty_load = 0.0
+    unroutable = []
 
     for src in range(len(traffic)):
         for dst in range(src + 1, len(traffic)):
@@ -614,13 +608,19 @@ def _remove_unroutable_traffic(
             if load <= 0.0 or sp.dist[src][dst] < UNREACHABLE_DISTANCE:
                 continue
 
-            penalty_load = load * float(UNREACHABLE_DISTANCE)
-            max_penalty_load = max(max_penalty_load, penalty_load)
-            l2_penalty_load += penalty_load * penalty_load
+            unroutable.append(load)
             traffic[src][dst] = 0.0
             traffic[dst][src] = 0.0
 
-    return max_penalty_load, l2_penalty_load
+    return unroutable
+
+
+def _objective_float(value: Fraction) -> float:
+    """Round an exact, nonnegative score and saturate it at infinity."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf
 
 
 @dataclass(frozen=True)
@@ -711,6 +711,15 @@ def _objective_tpccap(
             d = sp.dist[qi][qj]
             wcd += float(w) * float(d)
 
+    distance_term = w_dist * wcd if w_dist else 0.0
+    if 0.0 < w_dist < 1.0 and math.isinf(wcd):
+        exact_distance = sum(
+            Fraction(float(weight)) * int(sp.dist[part[i]][part[j]])
+            for (i, j), weight in weights.items()
+            if part[i] != part[j]
+        )
+        distance_term = _objective_float(Fraction(w_dist) * exact_distance)
+
     # Port pressure (boundary unique counts)
     if prepared is None:
         boundary = compute_boundary_counts(weights, part, n_qpus)
@@ -750,19 +759,38 @@ def _objective_tpccap(
     else:
         traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
         accumulate_traffic(prepared.edges, part, traffic)
-    unreachable_max, unreachable_l2 = _remove_unroutable_traffic(traffic, sp)
+    unroutable = _remove_unroutable_traffic(traffic, sp)
     if prepared is None:
         loads = route_link_loads(traffic, sp, mode=congestion_routing)
     else:
         loads = route_prepared_link_loads(traffic, prepared.tables)
     cong = congestion_metrics(loads)
-    congestion_l2 = cong.l2_load + unreachable_l2
-    congestion_max = max(cong.max_load, unreachable_max)
+    virtual_loads = [load * UNREACHABLE_DISTANCE for load in unroutable]
+    congestion_l2 = cong.l2_load + sum(load * load for load in virtual_loads)
+    congestion_max = max(cong.max_load, max(virtual_loads, default=0.0))
+
+    congestion_term = w_cong * congestion_l2 if w_cong else 0.0
+    # Apply the coefficient before rounding if a squared load underflowed
+    # or the unscaled diagnostic overflowed. An infinite diagnostic can
+    # coexist with a finite objective when the coefficient is small.
+    if (
+        w_cong
+        and (loads or unroutable)
+        and (
+            congestion_l2 < float_info.min
+            or (w_cong < 1.0 and math.isinf(congestion_l2))
+        )
+        and all(math.isfinite(load) for load in unroutable)
+    ):
+        exact_congestion = sum(Fraction(load) ** 2 for load in loads.values()) + sum(
+            (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
+        )
+        congestion_term = _objective_float(Fraction(w_cong) * exact_congestion)
 
     obj = (
-        (w_dist * wcd if w_dist else 0.0)
+        distance_term
         + (w_port * port_overflow_l2 if w_port else 0.0)
-        + (w_cong * congestion_l2 if w_cong else 0.0)
+        + congestion_term
         + (w_ebit * weighted_ebits if w_ebit else 0.0)
     )
     diag = PartitionDiagnostics(
@@ -944,7 +972,7 @@ def _tpccap_partition_from_normalized(
                 loads[old_q] += 1
                 part[v] = old_q
 
-                if obj < best_here_obj - 1e-9:
+                if obj < best_here_obj:
                     best_here_obj = obj
                     best_here_diag = diag
                     best_q = q
@@ -1441,7 +1469,7 @@ def tpccap_sa_partition(
         if accept:
             accepted += 1
             cur_obj = new_obj
-            if cur_obj < best_obj - 1e-9:
+            if cur_obj < best_obj:
                 best_obj = cur_obj
                 best_part = list(part)
                 best_diag = new_diag

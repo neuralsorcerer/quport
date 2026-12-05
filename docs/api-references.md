@@ -455,9 +455,9 @@ satisfy whatever the timing:
 - the summary describes the plan: its blocks and EPR pairs, the gates it leaves
   unserved or routes through a block no link can serve, the traffic its blocks put
   on every link, the gate time on each QPU, and at least the port time its blocks
-  hold — a host's port from the entangler through every gate its copy serves, in
-  turn, to the disentangler — which no makespan can be shorter than either, nor
-  than the gates and penalties the plan serialises on any one qubit.
+  hold. This includes the host's port throughout each block and the root QPU's
+  receiver port for a teleport return. Serial work and penalties on each qubit
+  also set a lower bound on the makespan.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -597,18 +597,17 @@ survive the round trip. Each remote operation runs as the mapped circuit has it,
 and a manifest entry naming another gate, other parameters, other classical bits,
 or a marker position other than where its marker sits is refused with
 `ValueError` (a branch body or a matrix in a manifest read back from JSON, written
-as unstable text, is checked by its type). `verify_distributed_program` compares
-terminating measurement outcomes per classical bit using dephased ancillas. This
-allows Qiskit's measurement-aware optimizations, such as dropping a diagonal
-gate before measurement or moving a measurement across a SWAP, and checks which
-bit receives each outcome. A later gate that changes a measured qubit's prepared
-state can affect the comparison.
+as unstable text, is checked by its type). `verify_distributed_program` records
+each measured basis value in an ancilla for its classical bit. It compares
+the probability of each outcome and the conditional state of the unmeasured
+data. This allows Qiskit's measurement-aware optimizations, such as dropping
+a diagonal gate before measurement or moving a measurement across a SWAP.
 
 Each measured bit and each active qubit count toward the 24-qubit simulation
 limit. Barriers and delays may follow a terminating measurement. The verifier
-raises `ValueError` for mid-circuit measurement, reset, and classical control,
-including measurements and resets inside custom definitions. It identifies
-these operations by their Qiskit classes.
+raises `ValueError` for mid-circuit measurement, reset, and classical control
+in the mapped reference, including measurements and resets inside custom
+definitions. It identifies these operations by their Qiskit classes.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
 qubit, so instructions on disjoint qubits may run in either order, and two QPUs
@@ -623,9 +622,11 @@ genuinely contradict each other.
 
 Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
 `program.local_circuits`. For programs read back from OpenQASM, reassembly
-uses the manifest's marker positions when the barriers have no labels. The
-initial and final layouts are separate artifacts because OpenQASM omits the
-routing permutation.
+uses the manifest's marker positions when the barriers have no labels. It
+matches unregistered classical bits in declaration order. Register widths and
+declaration order identify registered bits when the exporter renames their
+registers. The initial and final layouts are separate artifacts because
+OpenQASM omits the routing permutation.
 
 ### Protocol emission and verification
 

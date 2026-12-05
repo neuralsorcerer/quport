@@ -1651,6 +1651,27 @@ def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
     assert Operator(loaded).equiv(Operator(expected))
 
 
+def test_qasm2_scans_deep_include_chains(tmp_path: Path) -> None:
+    from quport.cli import _qasm2_declarations
+
+    for index in range(1049):
+        (tmp_path / f"{index}.inc").write_text(
+            f'include "{index + 1}.inc";\n', encoding="utf-8"
+        )
+    (tmp_path / "1049.inc").write_text(
+        "gate sx a { U(0,0,0) a; }\nopaque ecr a,b;\n", encoding="utf-8"
+    )
+    includes: dict[str, Path] = {}
+
+    defined, opaque = _qasm2_declarations(
+        'OPENQASM 2.0; include "0.inc";', (str(tmp_path),), includes
+    )
+
+    assert defined == {"sx"}
+    assert opaque == {"ecr": (0, 2)}
+    assert len(includes) == 1050
+
+
 def test_qasm2_reader_preserves_legacy_math_functions(tmp_path: Path) -> None:
     source = tmp_path / "functions.qasm"
     program = (
@@ -2221,8 +2242,9 @@ def test_cli_writers_protect_nested_qasm2_includes(
     assert list(bundle.iterdir()) == [gate]
 
 
+@pytest.mark.parametrize("use_alias", [False, True], ids=["direct", "through-alias"])
 def test_a_bundle_protects_an_input_reached_through_an_artifact_link(
-    tmp_path: Path,
+    tmp_path: Path, use_alias: bool
 ) -> None:
     data = tmp_path / "data"
     data.mkdir()
@@ -2232,15 +2254,20 @@ def test_a_bundle_protects_an_input_reached_through_an_artifact_link(
     out_dir.mkdir()
     link = out_dir / "qpu_0.qasm"
     link.symlink_to(data, target_is_directory=True)
+    path = link / source.name
+    if use_alias:
+        alias = tmp_path / "alias"
+        alias.symlink_to(link, target_is_directory=True)
+        path = alias / source.name
 
     result = CliRunner().invoke(
         app,
-        ["split", "--input-qasm", str(link / source.name), "--out-dir", str(out_dir)],
+        ["split", "--input-qasm", str(path), "--out-dir", str(out_dir)],
     )
 
     assert result.exit_code == 2, result.output
     assert link.is_symlink()
-    assert (link / source.name).read_bytes() == source.read_bytes()
+    assert path.read_bytes() == source.read_bytes()
 
 
 @pytest.mark.parametrize("command", ["split", "compile-dist"])

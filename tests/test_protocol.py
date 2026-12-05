@@ -953,12 +953,7 @@ def test_telegate_verification_removes_norm_drift_from_long_circuits() -> None:
 
 
 def test_verification_refuses_a_qubit_measured_twice() -> None:
-    """Moving a measured qubit into its bit's ancilla describes one measurement.
-
-    A second measurement of the same qubit would read the ``|0>`` left behind,
-    so a program that dropped it would have verified, and one that measured in
-    the other order would not. The circuit is refused instead.
-    """
+    """The reference circuit must measure each qubit at most once."""
     from quport.distributed import split_into_qpus
     from quport.protocol import verify_distributed_program
 
@@ -1172,11 +1167,7 @@ def test_a_numeric_tolerance_below_one_is_accepted() -> None:
 
 
 def test_a_program_that_uses_a_qubit_after_measuring_it_fails() -> None:
-    """A measured qubit left in ``|0>`` hid any gate it controls afterwards.
-
-    The edited program applies ``cx(0, 1)`` after measuring qubit 0, which
-    flips qubit 1 whenever the outcome is one; the mapped circuit does not.
-    """
+    """Later gates still see the measured qubit's projected value."""
     from quport.distributed import split_into_qpus
     from quport.protocol import verify_distributed_program
 
@@ -1197,9 +1188,7 @@ def test_a_program_that_uses_a_qubit_after_measuring_it_fails() -> None:
     )
 
 
-def test_verification_does_not_always_leave_a_measured_qubit_in_one_probe_state() -> (
-    None
-):
+def test_verification_preserves_observed_state_when_a_measured_qubit_is_used() -> None:
     from quport.distributed import split_into_qpus
     from quport.protocol import verify_distributed_program
 
@@ -1221,6 +1210,56 @@ def test_verification_does_not_always_leave_a_measured_qubit_in_one_probe_state(
     assert not verify_distributed_program(
         mapped, {0: edited, 1: program.local_circuits[1]}, program.remote_ops, arch
     )
+
+
+@pytest.mark.parametrize("gate", ["x", "z"])
+def test_verification_ignores_changes_to_a_discarded_readout_wire(gate: str) -> None:
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.cx(0, 1)
+    mapped.measure(0, 0)
+    program = split_into_qpus(mapped, arch)
+    edited = program.local_circuits.copy()
+    edited[0] = edited[0].copy()
+    getattr(edited[0], gate)(0)
+
+    assert verify_distributed_program(mapped, edited, program.remote_ops, arch)
+
+
+def test_repeated_artifact_readout_preserves_correlation_between_its_outcomes() -> None:
+    import math
+    import random
+
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=2)
+    rng = random.Random(0)
+    _, input_angles, old_placeholder = [
+        (rng.uniform(math.pi / 6, 5 * math.pi / 6), rng.uniform(0, math.tau))
+        for _ in range(3)
+    ]
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    mapped.h(0)
+    mapped.rz(-input_angles[1], 1)
+    mapped.ry(-input_angles[0], 1)
+    mapped.ry(old_placeholder[0], 1)
+    mapped.rz(old_placeholder[1], 1)
+    mapped.measure([0, 1], [0, 1])
+    program = split_into_qpus(mapped, arch)
+
+    # Two reads of qubit 0 agree in every shot. Substituting the old
+    # placeholder after the first read made the second look independent.
+    edited = program.local_circuits.copy()
+    edited[0] = edited[0].copy()
+    edited[0].data.pop()
+    edited[0].measure(0, 1)
+
+    assert not verify_distributed_program(mapped, edited, program.remote_ops, arch)
 
 
 @pytest.mark.parametrize("directive", ["barrier", "delay"])
@@ -1651,6 +1690,24 @@ def test_distributed_verification_detects_a_swap_of_distant_qubits() -> None:
 
     # The old probe prepared these two qubits identically for every seed.
     assert not verify_distributed_program(mapped, {0: edited}, program.remote_ops, arch)
+
+
+def test_verification_probe_can_detect_a_phase_flip_on_one_basis_state() -> None:
+    import math
+
+    from quport.protocol import _random_product_state
+
+    probe = _random_product_state(MAX_VERIFIABLE_QUBITS, seed=0)
+    probabilities_one = [
+        math.sin(instruction.operation.params[0] / 2) ** 2
+        for instruction in probe.data
+        if instruction.operation.name == "ry"
+    ]
+    assert len(probabilities_one) == MAX_VERIFIABLE_QUBITS
+    least_likely = math.prod(min(p, 1 - p) for p in probabilities_one)
+
+    # Flipping only that basis state's sign changes fidelity by 4p(1-p).
+    assert 4 * least_likely * (1 - least_likely) > 1e-9
 
 
 @pytest.mark.parametrize("mapped", [None, "qc"])

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.1.5"
 description = "Research-grade multi-QPU mapping, routing, and benchmarking toolkit for NISQ circuit partitioning in Qiskit."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
     { name = "Soumyadip Sarkar", email = "soumyadip@soumyadipsarkar.com" }
 ]
@@ -25,6 +26,7 @@ docs = [
   "myst-parser>=2.0",
   "furo>=2024.1.29",
   "sphinx-copybutton>=0.5.2",
+  "tomli>=1.1.0; python_version < '3.11'",
 ]
 viz = ["pandas>=2.0", "matplotlib>=3.7", "tqdm>=4.66"]
 yaml = ["pyyaml>=6.0"]

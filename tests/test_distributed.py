@@ -1981,6 +1981,44 @@ def test_unlabelled_markers_count_preceding_control_flow_barriers() -> None:
     assert _instruction_trace(merged) == _instruction_trace(mapped)
 
 
+@pytest.mark.parametrize("register_name", ["c", "measure"])
+def test_reassembly_rebinds_classical_bits_from_openqasm(register_name: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    c = ClassicalRegister(2, register_name)
+    control, measured = Clbit(), Clbit()
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"))
+    # The exporter declares loose bits ahead of register members, so directly
+    # matching the reloaded bits by their overall positions would be wrong.
+    mapped.add_bits([c[0], control, c[1], measured])
+    mapped.add_register(c)
+    mapped.measure(0, control)
+    mapped.measure(0, c[0])
+    with mapped.if_test((control, 1)):
+        mapped.x(3)
+        mapped.measure(3, measured)
+    with mapped.if_test((c, 0)):
+        mapped.x(3)
+    mapped.cx(0, 3)
+    mapped.measure(3, measured)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
+    assert merged.cregs == mapped.cregs
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+    assert qasm3.dumps(merged) == qasm3.dumps(mapped)
+
+
 def test_remap_counts_barriers_and_not_every_directive() -> None:
     """A classical store is a directive too, but it is not a barrier."""
     from qiskit.circuit.classical import expr
@@ -2435,6 +2473,7 @@ def test_a_gate_named_store_compiles_as_a_gate() -> None:
 
     res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
 
+    assert "store" not in res.basis_circuit.count_ops()
     assert verify_distributed_program(
         res.physical_circuit,
         res.local_routed,

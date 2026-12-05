@@ -235,6 +235,28 @@ def test_teleport_block_pays_for_the_return_trip() -> None:
     assert summary.entanglement_time == pytest.approx(400.0)
 
 
+def test_teleport_return_reserves_the_receiver_port() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=2, link_capacity=1)
+    model = LatencyModel(
+        swap=5.0, twoq=10.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.swap(arch.block_of_qpu(1).compute[0], arch.block_of_qpu(0).compute[0])
+    qc.cx(arch.block_of_qpu(0).compute[1], arch.block_of_qpu(2).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+
+    # QPU 0's only port is needed for the outward distribution at t=0..10
+    # and the return at t=15..25. The ten-unit distribution for the CX cannot
+    # fit between them, even though it uses a different link.
+    assert summary.makespan == 45.0
+    assert summary.port_busy_time == (30.0, 25.0, 20.0)
+    assert summary.peak_ports_in_use == (1, 1, 1)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_port_budget_is_never_exceeded(seed: int) -> None:
     from quport.compiler import compile_distributed

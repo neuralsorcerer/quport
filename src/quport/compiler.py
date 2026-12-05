@@ -74,8 +74,10 @@ from quport.partition import (
     tpccap_sa_partition,
 )
 from quport.pipeline import (
+    _TOPOLOGY_AWARE_STRATEGIES,
     _refuse_classical_register_named_q,
     _require_circuit_capacity,
+    _require_mapping_strategy,
     _translate_to_basis,
     _transpiler_seed,
 )
@@ -184,12 +186,9 @@ def compile_distributed(
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
     _require_circuit_capacity(qc.num_qubits, arch)
+    _require_mapping_strategy(strategy)
 
-    supported_strategies = {"balanced", "cluster", "tpccap", "tpccap_sa", "ebit"}
-    if strategy not in supported_strategies:
-        raise ValueError("Unknown strategy.")
-
-    is_tpccap = strategy in ("tpccap", "tpccap_sa", "ebit")
+    is_tpccap = strategy in _TOPOLOGY_AWARE_STRATEGIES
     temporal_decay_value = (
         validate_temporal_decay(temporal_decay, label="temporal_decay")
         if is_tpccap
@@ -279,7 +278,7 @@ def compile_distributed(
         part_diag = diag
         anneal_diag = ad
 
-    elif strategy == "ebit":
+    else:  # ebit
         sp = arch.qpu_shortest_paths()
         pres, diag, ad = ebit_partition(
             n=qc_basis.num_qubits,
@@ -295,9 +294,6 @@ def compile_distributed(
         cut = pres.cut
         part_diag = diag
         anneal_diag = ad
-
-    else:
-        raise ValueError("Unknown strategy.")
 
     # 2) Compute layout hints (comm qubit selection is diversity-aware for tpccap*)
     comm_mode = "diverse" if is_tpccap else "topk"
