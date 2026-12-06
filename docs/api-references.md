@@ -388,7 +388,8 @@ estimate_topology_schedule_plan(mapped, arch, model) -> TopologySchedulePlan
 Returns the topology-aware summary plus a detailed trace of layers and remote rounds.
 Each layer and each remote round carries absolute `start_time` and `end_time` offsets,
 so callers can render timelines or feed simulators without recomputing cumulative
-durations. This is the most useful API when diagnosing why a makespan increased.
+durations. The `duration` field retains the modeled duration when two offsets round
+to the same value.
 
 ### `estimate_entanglement_schedule`
 
@@ -421,20 +422,18 @@ See [Entanglement model](entanglement.md).
 audit_topology_schedule_plan(plan, arch, model, mapped=None) -> tuple[str, ...]
 ```
 
-Re-derives a `TopologySchedulePlan`'s numbers from the outside and returns one
-description per inconsistency; an empty tuple means every figure was reproduced.
-The estimator builds the summary and the trace in one pass, so nothing in it
-cross-checks the two or checks either against the budgets the plan claims to
-respect. This checks that:
+Re-derives a `TopologySchedulePlan`'s numbers and returns one description per
+inconsistency. An empty tuple means every figure was reproduced. The audit checks
+whether the summary, trace, and resource budgets agree.
 
-- adjacent layer and round intervals share an exact boundary in newly
-  generated traces. The audit also recognizes earlier traces that rounded
-  each round's `start_time + duration` separately;
-- a layer lasts `max(local_duration, sum of its round durations)`;
-- each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
-  `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`;
-- each round lasts as long as its slowest placed operation;
-- the six summary fields agree with the trace they summarise.
+- Adjacent layer and round intervals share a published boundary in newly
+  generated traces. The audit checks cumulative timing and also recognizes
+  earlier traces that rounded each round's `start_time + duration` separately.
+- A layer lasts `max(local_duration, sum of its round durations)`.
+- Each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
+  `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`.
+- Each round lasts as long as its slowest placed operation.
+- The six summary fields agree with the trace.
 
 Passing `mapped` also checks the local duration and required QPU pairs for each
 layer. The audit checks feasibility under the supplied architecture and latency
@@ -454,10 +453,13 @@ The counterpart for `estimate_entanglement_schedule`, which returns aggregates a
 no trace — so instead of replaying events, this checks what the aggregates must
 satisfy whatever the timing:
 
-- a QPU with `P` ports can use at most `P` simultaneously. Its port-busy time
-  is bounded by the reported peak usage times the makespan. A link with `C`
-  channels can accrue at most `C * makespan` of link-busy time;
-- `entanglement_time` equals the sum of `link_busy_time`, by definition;
+- A QPU with `P` ports can use at most `P` simultaneously. Its port-busy time
+  is bounded by peak usage times the makespan. A link with `C` channels can
+  accrue at most `C * makespan` of link-busy time. The audit accounts for
+  rounding in the reported times.
+- `entanglement_time` is the total occupation of all links before rounding
+  the link totals for `link_busy_time`. The audit verifies both against the
+  plan's link traffic.
 - every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -484,6 +486,10 @@ that widening a resource never lengthens a schedule — is a property of the
 estimator rather than of one result, so it is obtained by scheduling one fixed
 `plan` twice and comparing; `tests/test_entanglement_schedule.py` does exactly
 that for ports, link channels, `epr_gen`, and `epr_success_prob`.
+
+Earlier summaries can contain small rounding differences. The audit allows
+for this drift. Regenerate a summary if its earlier clock rounded a positive
+port reservation all the way to zero.
 
 `quport compile-dist` and `quport ebits --out` both run this before writing
 `entanglement_plan.json`.
@@ -711,14 +717,20 @@ serialization details. The serializers also revalidate manifest fields and rejec
 non-finite timings, negative counts, booleans in integer fields, malformed QPU/link
 pairs, and self-loop pairs before emitting payloads.
 
-`LayerScheduleTrace.start_time` is the absolute offset at which the DAG layer begins,
-and `LayerScheduleTrace.end_time` is `start_time + duration`. Remote rounds are
-serialized from the containing layer's `start_time`; each `RemoteRoundTrace.start_time`
-is the previous round's `end_time` (or the layer start for the first round), and
-`RemoteRoundTrace.end_time` is the layer start plus the cumulative duration through
-that round. If local work is longer than
-the cumulative remote rounds, the layer end can be later than the final remote-round
-end because local work occupies the full layer interval.
+The schedulers accumulate modeled durations exactly using the binary values of
+the latency inputs. Derived inputs such as the effective classical RTT and
+the expected EPR distribution time enter the clock at their modeled float values.
+Public timing fields round to the nearest Python float. The same fields and JSON
+number types carry these timings in saved schedules.
+
+`LayerScheduleTrace.start_time` and `end_time` are the absolute offsets of the
+DAG layer. Remote rounds are serialized from the layer start, with each round's
+published `start_time` equal to the previous round's `end_time` or the layer
+start for the first round. The layer ends when both local work and its remote
+rounds have finished. Each offset rounds from its cumulative time independently
+of the reported `duration`, so `end_time - start_time` can differ from `duration`
+and may be zero for a positive duration at a large offset. Use `duration` when
+measuring the work in an individual layer or round.
 
 ## Interaction and metrics helpers
 

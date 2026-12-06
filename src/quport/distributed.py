@@ -466,13 +466,28 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
         ) from exc
 
 
-def _render_remote_ops_json(remote_ops: Iterable[RemoteOp]) -> str:
+def _render_remote_ops_json(
+    remote_ops: Iterable[RemoteOp],
+    *,
+    circuits: Mapping[int, QuantumCircuit] | None = None,
+) -> str:
     """Validate remote operations and return their manifest's text."""
+    operations: list[RemoteOp] = []
     payload: list[dict[str, Any]] = []
     for idx, op in enumerate(remote_ops):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{idx}] must be a RemoteOp")
         payload.append(op.to_dict())
+        if circuits is not None:
+            operations.append(op)
+    if circuits is not None:
+        for ordinal, positions in _check_bundle_markers(circuits, operations).items():
+            record = payload[ordinal]
+            record["qpu0_marker"] = positions[record["qpu0"]]
+            record["qpu1_marker"] = positions[record["qpu1"]]
+            record["markers"] = [
+                {"qpu": qpu, "marker": position} for qpu, position in positions.items()
+            ]
     return _encodable(
         json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         label="the remote-operation manifest",
@@ -494,8 +509,9 @@ def write_distributed_program(
     an earlier bundle left in the directory -- a ``qpu_<id>.qasm`` for a QPU
     this one does not write, or a routed ``qpu_<id>_routed.qasm`` -- is removed,
     as are the ``layout.json`` and schedule summaries a CLI run left: the
-    directory holds one bundle. A circuit :func:`qasm3_text` cannot write is
-    refused before any file is.
+    directory holds one bundle. The writer records missing marker positions
+    from unique barrier labels, since OpenQASM 3 omits those labels. Every
+    artifact must be representable before any file is written.
     """
     if not isinstance(program, DistributedProgram):
         raise ValueError("program must be a DistributedProgram")
@@ -524,9 +540,9 @@ def write_distributed_program(
         for qpu_id, circuit in sorted(entries.items())
     }
     files = {f"{key}.qasm": text for key, text in rendered.items()}
-    remote_ops = list(program.remote_ops)
-    files["remote_ops.json"] = _render_remote_ops_json(remote_ops)
-    _check_bundle_markers(entries, remote_ops)
+    files["remote_ops.json"] = _render_remote_ops_json(
+        program.remote_ops, circuits=entries
+    )
     _write_bundle_files(out_dir, files)
     written = {key: out_dir / f"{key}.qasm" for key in rendered}
     written["remote_ops"] = out_dir / "remote_ops.json"
@@ -738,11 +754,24 @@ def _positioned_barriers(
 
 def _check_bundle_markers(
     circuits: Mapping[int, QuantumCircuit], remote_ops: Sequence[RemoteOp]
-) -> None:
-    """Check manifest references against the circuits this bundle will write."""
-    sites: dict[int, dict[int, CircuitInstruction]] = {}
+) -> dict[int, dict[int, int]]:
+    """Validate marker references and recover positions supplied only by labels."""
+    if not remote_ops:
+        return {}
+    sites = {
+        qpu: dict(_positioned_barriers(circuit)) for qpu, circuit in circuits.items()
+    }
+    labels: dict[int, dict[int, list[int]]] = {}
+    for qpu, barriers in sites.items():
+        for barrier_position, barrier in barriers.items():
+            ordinal = _remote_barrier_ordinal(barrier.operation)
+            if ordinal is not None:
+                labels.setdefault(ordinal, {}).setdefault(qpu, []).append(
+                    barrier_position
+                )
     claimed: set[tuple[int, int]] = set()
     source_indices: set[int] = set()
+    recovered: dict[int, dict[int, int]] = {}
     for ordinal, operation in enumerate(remote_ops):
         if operation.index in source_indices:
             raise ValueError(
@@ -762,6 +791,13 @@ def _check_bundle_markers(
             dict.fromkeys([*qubits, *(qpu for qpu, _ in operation.markers)])
         )
         marker_at = _manifest_marker_positions(ordinal, operation, involved)
+        labeled = labels.get(ordinal, {})
+        if extra := labeled.keys() - involved:
+            raise ValueError(
+                f"remote operation {ordinal} has marker labels on unlisted "
+                f"QPUs {sorted(extra)}; record all operands and markers"
+            )
+        inferred = False
         for qpu in involved:
             circuit = circuits.get(qpu)
             if circuit is None:
@@ -771,14 +807,19 @@ def _check_bundle_markers(
                 )
             position = marker_at.get(qpu)
             if position is None:
-                continue
+                matches = labeled.get(qpu, [])
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"remote operation {ordinal} on QPU {qpu} has no marker "
+                        "position or uniquely labeled marker"
+                    )
+                position = marker_at[qpu] = matches[0]
+                inferred = True
             if (qpu, position) in claimed:
                 raise ValueError(
                     f"multiple remote operations reference barrier {position} on QPU {qpu}"
                 )
             claimed.add((qpu, position))
-            if qpu not in sites:
-                sites[qpu] = dict(_positioned_barriers(circuit))
             marker = sites[qpu].get(position)
             if marker is None:
                 raise ValueError(
@@ -800,6 +841,9 @@ def _check_bundle_markers(
                     f"barrier {position} on QPU {qpu} does not mark the operands "
                     f"of remote operation {ordinal}"
                 )
+        if inferred:
+            recovered[ordinal] = {qpu: marker_at[qpu] for qpu in involved}
+    return recovered
 
 
 def remap_remote_ops_to_routed(

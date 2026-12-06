@@ -27,7 +27,7 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
-from qiskit.circuit.library import PauliEvolutionGate
+from qiskit.circuit.library import PauliEvolutionGate, UnitaryGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
 from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
@@ -390,6 +390,7 @@ def _needs_operation_expansion(operation: Any) -> bool:
         operation.name in CONTROL_FLOW_OP_NAMES
         or (operation.name == "barrier" and not isinstance(operation, Barrier))
         or (operation.name == "store" and not isinstance(operation, Store))
+        or (operation.name == "unitary" and not isinstance(operation, UnitaryGate))
         or operation.name == "snapshot"
     ):
         return True

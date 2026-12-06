@@ -1341,6 +1341,30 @@ def test_basis_translation_expands_directive_and_control_flow_namesakes(
     assert Operator(translated).equiv(Operator(expected))
 
 
+def test_compilation_inlines_a_custom_gate_named_unitary() -> None:
+    """Qiskit 2.0's synthesis expects a matrix for every gate named unitary."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    body = QuantumCircuit(2, name="unitary")
+    body.x(0)
+    circuit = QuantumCircuit(2)
+    circuit.append(body.to_gate(), [1, 0])
+    expected = QuantumCircuit(2)
+    expected.x(1)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    compiled = compile_distributed(circuit, cfg, seed=0, strategy="balanced")
+    assert compiled.routed_remote_ops == []
+    assert Operator(compiled.basis_circuit).equiv(Operator(expected))
+    for run in (map_and_transpile, transpile_baseline):
+        mapped = run(circuit, cfg, seed=0).mapped_circuit
+        assert Operator.from_circuit(mapped).equiv(Operator(expected))
+
+
 @pytest.mark.parametrize("customize", ["synthesis", "atomic_evolution"])
 def test_basis_translation_normalizes_gates_from_a_custom_pauli_synthesis(
     customize: str,

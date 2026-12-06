@@ -1699,19 +1699,24 @@ transpiled exactly as before.
 
 Schedule artifacts are written with `allow_nan=False`, so non-finite values are
 rejected instead of being emitted as Python-specific `NaN`/`Infinity` tokens.
+The schedulers accumulate modeled durations without rounding at each timestamp.
+Schedule summaries and traces still publish floating-point timings as JSON
+numbers. Absolute offsets and durations round independently, so a positive
+duration can have equal published start and end offsets at a large timestamp.
 
 `schedule_trace.json` is audited before it is written. The estimator produces the
 summary and the trace in one pass, so nothing inside it cross-checks the two, and a
 consumer of the manifest cannot tell a sound one from a self-consistent-looking
 wrong one. `quport.schedule.audit_topology_schedule_plan` rebuilds every figure
-from the outside — layer and round intervals chain and each `end_time` is its
-`start_time` plus its duration; a layer lasts $\max(\text{local}, \sum \text{round
-durations})$; each round's port and link usage is exactly what routing its pairs
-consumes, and neither exceeds `comm_qubits_per_qpu` or `link_capacity`; each round
-lasts as long as its slowest placed operation; and all six summary fields agree
-with the trace. With the mapped circuit, the audit also derives the local duration
-and required cross-QPU operations for each layer. It uses the supplied latency
-model and checks whether the reported packing fits the architecture's budgets.
+from the outside. Adjacent layer and round intervals share the same published
+boundary, and the offsets follow from the cumulative durations after rounding.
+A layer lasts $\max(\text{local}, \sum \text{round durations})$. Each round lasts
+as long as its slowest placed operation. Routing its pairs determines its port
+and link usage, which must fit `comm_qubits_per_qpu` and `link_capacity`. All six
+summary fields must agree with the trace. With the mapped circuit, the audit
+also derives the local duration and required cross-QPU operations for each
+layer. It uses the supplied latency model and checks whether the reported
+packing fits the architecture's budgets.
 `compile-dist` refuses to write a manifest that does not add up.
 
 `entanglement_plan.json` gets the same treatment from
@@ -1720,15 +1725,14 @@ model and checks whether the reported packing fits the architecture's budgets.
 events to replay -- but its outputs are related to each other by *theorem* rather
 than by convention, and those are checkable: a QPU with $P$ ports cannot hold more
 than $P$ cat copies at once nor accrue more than $P \cdot T$ of port-busy time over
-a makespan $T$, and a link with $C$ channels likewise; `entanglement_time` is by
-definition the sum of per-link busy time; every gate on a qubit occupies that
-qubit's timeline, so the busiest qubit's own work is a lower bound on $T$;
-`remote_gates` is the circuit's own count of operations spanning more than one QPU;
-and no more gates can be unschedulable than there are remote ones, each charged a
-penalty the makespan cannot undercut. The plan fixes more than the timing does:
-which gates go unserved, the traffic its blocks put on every link, the gate time on
-each QPU, and a floor on each QPU's port time, so those are recomputed from it and
-compared.
+a makespan $T$, and a link with $C$ channels likewise. `entanglement_time` sums
+all link occupancy before the individual link totals round. Every gate on a
+qubit occupies that qubit's timeline, so the busiest qubit's own work is a
+lower bound on $T$. `remote_gates` counts the circuit operations spanning more
+than one QPU. At most that many gates can be unschedulable, and each incurs a
+penalty that sets a lower bound on the makespan. The audit uses the plan to
+recompute which gates go unserved, the traffic on every link, the gate time on
+each QPU, and a lower bound on each QPU's port time.
 
 Monotonicity is checked too, but it belongs to the estimator rather than to any one
 result, so it is obtained by scheduling one fixed plan twice: widening ports or link

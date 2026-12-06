@@ -722,6 +722,61 @@ def test_write_distributed_program_exports_qasm_and_remote_manifest(
     assert payload == [program.remote_ops[0].to_dict()]
 
 
+def test_bundle_recovers_legacy_marker_positions_before_export(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(3, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(4)
+    mapped.barrier(0, 4)
+    mapped.ccx(4, 0, 2)
+    mapped.cx(0, 4)
+    program = split_into_qpus(mapped, arch)
+    wide, narrow = program.remote_ops
+    legacy_wide = replace(wide, qpu0_marker=None, markers=())
+    legacy_narrow = replace(
+        narrow, qpu0_marker=None, qpu1_marker=None, operands=(), markers=()
+    )
+    program.remote_ops[:] = [legacy_wide, legacy_narrow]
+
+    files = write_distributed_program(program, tmp_path)
+    records = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert records == [wide.to_dict(), replace(narrow, operands=()).to_dict()]
+    assert program.remote_ops[0] is legacy_wide
+    assert program.remote_ops[1] is legacy_narrow
+    # The OpenQASM files have no labels, so only the written positions can
+    # identify the barriers when reconstructing the circuit.
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    restored = reassemble_distributed_program(
+        mapped,
+        local,
+        [
+            replace(
+                op,
+                qpu0_marker=record["qpu0_marker"],
+                qpu1_marker=record["qpu1_marker"],
+                markers=tuple((m["qpu"], m["marker"]) for m in record["markers"]),
+            )
+            for op, record in zip(program.remote_ops, records, strict=True)
+        ],
+        arch,
+    )
+    assert Operator(restored).equiv(Operator(mapped))
+
+
 def test_write_distributed_program_can_skip_empty_local_circuits(
     tmp_path: Path,
 ) -> None:
@@ -2706,7 +2761,9 @@ def test_an_unencodable_manifest_leaves_an_existing_bundle_untouched(
     tmp_path: Path, field: str
 ) -> None:
     """A lone surrogate passes every check on a str and fails only on encoding."""
-    from quport.distributed import RemoteOp, write_distributed_program
+    from dataclasses import replace
+
+    from quport.distributed import write_distributed_program
 
     bundle = tmp_path / "bundle"
     write_distributed_program(
@@ -2715,22 +2772,20 @@ def test_an_unencodable_manifest_leaves_an_existing_bundle_untouched(
     )
     before = {path.name: path.read_text() for path in bundle.iterdir()}
 
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
     changed = QuantumCircuit(2)
     changed.h(0)
-    op = RemoteOp(
-        name="\ud800" if field == "name" else "cx",
-        q0_phys=0,
-        q1_phys=1,
-        qpu0=0,
-        qpu1=1,
-        params=("\ud800",) if field == "params" else (),
-        clbits=(),
-        index=0,
-    )
+    changed.cx(0, 1)
+    program = split_into_qpus(changed, arch)
+    op = program.remote_ops[0]
+    if field == "name":
+        program.remote_ops[0] = replace(op, name="\ud800")
+    else:
+        program.remote_ops[0] = replace(op, params=("\ud800",))
     with pytest.raises(ValueError, match="cannot be encoded as UTF-8"):
-        write_distributed_program(
-            DistributedProgram(local_circuits={0: changed}, remote_ops=[op]), bundle
-        )
+        write_distributed_program(program, bundle)
 
     assert {path.name: path.read_text() for path in bundle.iterdir()} == before
 
@@ -3715,7 +3770,15 @@ def test_bundle_checks_every_destination_before_replacing_artifacts(
 
 
 @pytest.mark.parametrize(
-    "damage", ["missing-qpu", "missing-marker", "wrong-wire", "duplicate-index"]
+    "damage",
+    [
+        "missing-qpu",
+        "missing-marker",
+        "ambiguous-label",
+        "missing-label",
+        "wrong-wire",
+        "duplicate-index",
+    ],
 )
 def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
     tmp_path: Path, damage: str
@@ -3739,6 +3802,15 @@ def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
         op = program.remote_ops[0]
         program.remote_ops[0] = replace(op, qpu0_marker=2, markers=((0, 2), (1, 0)))
         message = "references missing marker"
+    elif damage in ("ambiguous-label", "missing-label"):
+        op = program.remote_ops[0]
+        program.remote_ops[0] = replace(op, qpu0_marker=None, markers=())
+        circuit = program.local_circuits[0]
+        if damage == "ambiguous-label":
+            circuit.barrier(0, label=remote_barrier_label(0))
+        else:
+            del circuit.data[0]
+        message = "no marker position or uniquely labeled marker"
     elif damage == "duplicate-index":
         first, second = program.remote_ops
         program.remote_ops[1] = replace(second, index=first.index)

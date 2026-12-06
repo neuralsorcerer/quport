@@ -56,6 +56,47 @@ def test_unschedulable_penalty_matches_unreachable_distance() -> None:
 
 
 @pytest.mark.parametrize(
+    "estimate", (estimate_parallel_makespan, estimate_parallel_makespan_layered)
+)
+def test_parallel_schedules_accumulate_small_remote_latency_at_late_times(estimate):
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    source, target = [arch.block_of_qpu(qpu).compute[0] for qpu in range(2)]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(source)
+    for _ in range(4):
+        mapped.cx(source, target)
+    model = LatencyModel(
+        oneq=float(2**53), epr_gen=1.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+
+    summary = estimate(mapped, arch, model)
+    assert summary.remote_ops == 4
+    assert summary.makespan == float(2**53 + 4)
+
+
+@pytest.mark.parametrize(
+    "estimate", (estimate_parallel_makespan, estimate_parallel_makespan_layered)
+)
+def test_parallel_schedules_scale_remote_rounds_before_rounding(estimate):
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=5, comm_qubits_per_qpu=1)
+    )
+    source, target = [arch.block_of_qpu(qpu).compute for qpu in range(2)]
+    mapped = QuantumCircuit(arch.n_phys)
+    for a, b in zip(source, target, strict=True):
+        mapped.cx(a, b)
+    model = LatencyModel(
+        epr_gen=float(2**53), classical_rtt=1.0, remote_gate_overhead=0.0
+    )
+
+    summary = estimate(mapped, arch, model)
+    assert summary.remote_ops == 5
+    assert summary.makespan == float(5 * (2**53 + 1))
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("oneq", -1.0),
@@ -1918,9 +1959,7 @@ def test_audit_catches_a_plan_that_does_not_add_up():
 
     cases = {
         "starts at": _replace_layer(plan, index, start_time=layer.start_time + 1.0),
-        "not start + duration": _replace_layer(
-            plan, index, duration=layer.duration + 5.0
-        ),
+        "not max(local": _replace_layer(plan, index, duration=layer.duration + 5.0),
         "makespan": dataclasses.replace(
             plan, summary=dataclasses.replace(summary, makespan=summary.makespan + 1.0)
         ),
@@ -2042,6 +2081,84 @@ def test_topology_audit_detects_a_missing_small_nonzero_duration() -> None:
 
     problems = audit_topology_schedule_plan(forged, arch, model)
     assert any("summary: makespan" in problem for problem in problems)
+
+
+def test_topology_audit_replays_all_small_durations_before_rounding() -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(
+        oneq=1e16, epr_gen=1.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    for _ in range(3):
+        mapped.cx(0, 2)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+
+    assert tuple(layer.end_time for layer in plan.layers) == (
+        1e16,
+        1e16,
+        1e16 + 2,
+        1e16 + 4,
+    )
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+    # An older plan rounded each layer before starting the next, losing all
+    # three remote durations at this timestamp.
+    legacy_layers = (
+        plan.layers[0],
+        *(
+            replace(
+                layer,
+                start_time=1e16,
+                end_time=1e16,
+                remote_rounds=(
+                    replace(layer.remote_rounds[0], start_time=1e16, end_time=1e16),
+                ),
+            )
+            for layer in plan.layers[1:]
+        ),
+    )
+    legacy = replace(
+        plan, layers=legacy_layers, summary=replace(plan.summary, makespan=1e16)
+    )
+    assert audit_topology_schedule_plan(legacy, arch, model, mapped) == ()
+
+    # This plan advances one timestamp, but omits the last advance. It matches
+    # neither rounding sequence even though all intervals still join.
+    last = plan.layers[-1]
+    forged = _replace_layer(
+        plan,
+        len(plan.layers) - 1,
+        end_time=last.start_time,
+        remote_rounds=(replace(last.remote_rounds[0], end_time=last.start_time),),
+    )
+    forged = replace(forged, summary=replace(plan.summary, makespan=last.start_time))
+    problems = audit_topology_schedule_plan(forged, arch, model, mapped)
+    assert any("layer 3 round 0: ends at" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("index", [False, 0.0])
+def test_topology_audit_rejects_non_integer_link_endpoints(index: object) -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+
+    rebuilt = _replace_first_round(plan, 0, link_utilization=(([0, 1], 1),))
+    assert audit_topology_schedule_plan(rebuilt, arch, model, mapped) == ()
+
+    forged = _replace_first_round(plan, 0, link_utilization=(((index, 1), 1),))
+    problems = audit_topology_schedule_plan(forged, arch, model, mapped)
+    assert any(
+        "must contain two integer QPU indices" in problem for problem in problems
+    )
 
 
 @pytest.mark.parametrize("latency", [1e-12, 1e-300, ulp(0.0)])
@@ -2912,6 +3029,96 @@ def test_topology_cost_keeps_small_switch_reconfiguration() -> None:
     plan = estimate_topology_schedule_plan(qc, arch, model)
     assert plan.layers[0].remote_rounds[0].duration == large + 2.0
     assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+
+def test_topology_clock_keeps_small_reconfigurations_across_layers() -> None:
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="switch",
+            switch_reconfig_delay=1.0,
+        )
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    a, b = (arch.block_of_qpu(qpu).compute[0] for qpu in range(2))
+    qc.h(a)
+    for _ in range(4):
+        qc.cx(a, b)
+    model = LatencyModel(
+        oneq=large, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    assert plan.summary.makespan == large + 4.0
+    assert [layer.end_time for layer in plan.layers] == [
+        large,
+        large,
+        large + 2.0,
+        large + 4.0,
+        large + 4.0,
+    ]
+    assert all(layer.duration == 1.0 for layer in plan.layers[1:])
+
+
+def test_topology_round_clock_keeps_unrounded_switch_reconfigurations() -> None:
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=5,
+            comm_qubits_per_qpu=1,
+            inter_topology="switch",
+            switch_reconfig_delay=1.0,
+        )
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    left, right = (arch.block_of_qpu(qpu).compute for qpu in range(2))
+    for a, b in zip(left, right, strict=True):
+        qc.cx(a, b)
+    model = LatencyModel(epr_gen=large, classical_rtt=0.0, remote_gate_overhead=0.0)
+
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    (layer,) = plan.layers
+    assert len(layer.remote_rounds) == 5
+    assert all(rnd.duration == large for rnd in layer.remote_rounds)
+    assert all(
+        a.end_time == b.start_time
+        for a, b in zip(layer.remote_rounds[:-1], layer.remote_rounds[1:], strict=True)
+    )
+    assert layer.remote_rounds[-1].end_time == layer.end_time == 5 * large + 8.0
+    assert plan.summary.makespan == layer.duration == layer.end_time
+
+
+def test_topology_hop_scaling_does_not_round_before_adding_classical_latency() -> None:
+    from sys import float_info
+
+    hops = 11
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2 * hops,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="ring",
+            async_classical=False,
+        )
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(arch.block_of_qpu(0).compute[0], arch.block_of_qpu(hops).compute[0])
+    maximum = float_info.max
+    model = LatencyModel(
+        epr_gen=maximum / hops,
+        classical_rtt=ulp(maximum) / 2.0,
+        remote_gate_overhead=0.0,
+    )
+
+    # Hop scaling rounds the EPR term up to max. Adding another half ULP
+    # then overflows, although rounding the complete latency gives max.
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    (rnd,) = plan.layers[0].remote_rounds
+    assert rnd.duration == plan.summary.makespan == maximum
 
 
 def test_layered_schedule_keeps_small_serial_layers() -> None:
