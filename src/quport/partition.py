@@ -27,6 +27,7 @@ from quport.network import (
     UNREACHABLE_DISTANCE,
     QpuShortestPaths,
     RoutingTables,
+    _route_exact_link_pairs,
     accumulate_boundary_counts,
     accumulate_traffic,
     compute_boundary_counts,
@@ -666,12 +667,47 @@ def _round_nonnegative_ratio(numerator: int, denominator: int) -> float:
 
 
 def _exact_congestion(
-    loads: Iterable[float], unroutable: list[float], divisor: int
+    loads: Iterable[float | Fraction], unroutable: Iterable[float | Fraction]
 ) -> Fraction:
-    squared = sum((Fraction(load) ** 2 for load in loads), Fraction()) + sum(
+    return sum((Fraction(load) ** 2 for load in loads), Fraction()) + sum(
         (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
     )
-    return squared * divisor * divisor
+
+
+def _exact_gate_congestion(
+    edges: Iterable[tuple[int, int, float]],
+    part: list[int],
+    sp: QpuShortestPaths,
+    tables: RoutingTables,
+) -> tuple[Fraction, Fraction]:
+    """Keep the demands unrounded through all routing and squaring."""
+    routed: list[tuple[int, int, float]] = []
+    virtual: dict[tuple[int, int], Fraction] = {}
+    for i, j, weight in edges:
+        a, b = part[i], part[j]
+        if a == b or not weight:
+            continue
+        src, dst = (a, b) if a < b else (b, a)
+        if sp.dist[src][dst] >= UNREACHABLE_DISTANCE:
+            key = (src, dst)
+            virtual[key] = virtual.get(key, Fraction()) + Fraction(weight)
+        else:
+            routed.append((src, dst, weight))
+    loads = _route_exact_link_pairs(routed, tables).values()
+    peak = max(
+        max(loads, default=Fraction()),
+        max(virtual.values(), default=Fraction()) * UNREACHABLE_DISTANCE,
+    )
+    return _exact_congestion(loads, virtual.values()), peak
+
+
+def _congestion_can_erase_demand(weights: Mapping[tuple[int, int], float]) -> bool:
+    """Detect a weight range wide enough to lose demand before squaring loads."""
+    largest = max(weights.values(), default=0.0)
+    if not largest:
+        return False
+    smallest = min(weight for weight in weights.values() if weight > 0)
+    return math.frexp(largest)[1] - math.frexp(smallest)[1] >= float_info.mant_dig - 1
 
 
 def _search_score(
@@ -700,6 +736,12 @@ def _search_precision(
     congestion_source: CongestionSource,
 ) -> Literal["auto", "exact"]:
     """Choose one score representation for the search's objective term scales."""
+    if (
+        w_cong
+        and congestion_source == "gates"
+        and _congestion_can_erase_demand(weights)
+    ):
+        return "exact"
     # Congestion squares the total traffic on each routed link. A tiny edge
     # in an otherwise ordinary graph does not set that term's scale.
     largest_weight = max(weights.values(), default=0.0)
@@ -753,6 +795,7 @@ class _ObjectiveInputs:
     distances: list[list[int]]
     n_logical: int
     tables: RoutingTables
+    congestion_can_erase_demand: bool
 
 
 def _prepare_objective_inputs(
@@ -781,6 +824,7 @@ def _prepare_objective_inputs(
         distances=[list(map(int, row)) for row in sp.dist],
         n_logical=n,
         tables=prepare_routing_tables(sp, n_qpus, congestion_routing),
+        congestion_can_erase_demand=_congestion_can_erase_demand(normalized_weights),
     )
 
 
@@ -882,67 +926,70 @@ def _objective_tpccap(
     # can make some candidate cuts unroutable; remove that traffic before
     # invoking strict shortest-path routing and add virtual high-cost loads to
     # the diagnostics/objective instead.
-    traffic: list[list[float]]
-    # When the cut distance is close to float range, summing traffic from
-    # several edges can overflow a pair or link load. Scaling by a power of
-    # two keeps every routed load finite, including those of trial placements.
-    divisor = (
-        1 << len(weights).bit_length()
-        if ebit_traffic is None and wcd > float_info.max / 2
-        else 1
-    )
-    if ebit_traffic is not None:
-        traffic = ebit_traffic
-    elif prepared is None:
-        traffic = compute_traffic_matrix(
-            (
-                weights
-                if divisor == 1
-                else {edge: w / divisor for edge, w in weights.items()}
-            ),
-            part,
-            n_qpus,
-        )
-    else:
-        traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
-        edges = (
-            prepared.edges
-            if divisor == 1
-            else ((i, j, w / divisor) for i, j, w in prepared.edges)
-        )
-        accumulate_traffic(edges, part, traffic)
-    unroutable = _remove_unroutable_traffic(traffic, sp)
-    if prepared is None:
-        loads = route_link_loads(traffic, sp, mode=congestion_routing)
-    else:
-        loads = route_prepared_link_loads(traffic, prepared.tables)
     unrounded_congestion = None
-    if unroutable or divisor != 1:
-        # Combine physical and virtual link squares before rounding. Several
-        # individually subnormal squares can add up to a representable load.
-        unrounded_congestion = _exact_congestion(loads.values(), unroutable, divisor)
-        peak = max(
-            Fraction(max(loads.values(), default=0.0)),
-            Fraction(max(unroutable, default=0.0)) * UNREACHABLE_DISTANCE,
+    wide_weights = (
+        _congestion_can_erase_demand(weights)
+        if prepared is None
+        else prepared.congestion_can_erase_demand
+    )
+    if ebit_traffic is None and (
+        wide_weights or wcd > float_info.max / 2 or (precision == "exact" and w_cong)
+    ):
+        # No QPU pair or link is rounded before an exact score uses it.
+        # This also avoids overflow in either intermediate load.
+        edges = (
+            ((i, j, float(w)) for (i, j), w in weights.items())
+            if prepared is None
+            else prepared.edges
         )
-        congestion_max = _objective_float(peak * divisor)
+        tables = (
+            prepare_routing_tables(sp, n_qpus, congestion_routing)
+            if prepared is None
+            else prepared.tables
+        )
+        unrounded_congestion, peak = _exact_gate_congestion(edges, part, sp, tables)
+        congestion_max = _objective_float(peak)
         congestion_l2 = _objective_float(unrounded_congestion)
         congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
     else:
-        cong = congestion_metrics(loads)
-        congestion_l2, congestion_max = cong.l2_load, cong.max_load
-        congestion_term = w_cong * congestion_l2 if w_cong else 0.0
+        if ebit_traffic is not None:
+            traffic = ebit_traffic
+        elif prepared is None:
+            traffic = compute_traffic_matrix(weights, part, n_qpus)
+        else:
+            traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
+            accumulate_traffic(prepared.edges, part, traffic)
+        unroutable = _remove_unroutable_traffic(traffic, sp)
+        if prepared is None:
+            loads = route_link_loads(traffic, sp, mode=congestion_routing)
+        else:
+            loads = route_prepared_link_loads(traffic, prepared.tables)
+        if unroutable:
+            # Combine physical and virtual link squares before rounding.
+            unrounded_congestion = _exact_congestion(loads.values(), unroutable)
+            peak = max(
+                Fraction(max(loads.values(), default=0.0)),
+                Fraction(max(unroutable)) * UNREACHABLE_DISTANCE,
+            )
+            congestion_max = _objective_float(peak)
+            congestion_l2 = _objective_float(unrounded_congestion)
+            congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
+        else:
+            cong = congestion_metrics(loads)
+            congestion_l2, congestion_max = cong.l2_load, cong.max_load
+            congestion_term = w_cong * congestion_l2 if w_cong else 0.0
         # A small coefficient can bring an overflowing diagnostic back into
         # range, and a large one can recover squares lost in a subnormal sum.
         if (
-            w_cong
+            unrounded_congestion is None
+            and w_cong
             and loads
             and (
                 congestion_l2 < float_info.min
                 or (w_cong < 1.0 and math.isinf(congestion_l2))
             )
         ):
-            unrounded_congestion = _exact_congestion(loads.values(), [], 1)
+            unrounded_congestion = _exact_congestion(loads.values(), ())
             congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
 
     obj: float | Fraction = (
@@ -960,7 +1007,7 @@ def _objective_tpccap(
             congestion = (
                 unrounded_congestion
                 if unrounded_congestion is not None
-                else _exact_congestion(loads.values(), unroutable, divisor)
+                else _exact_congestion(loads.values(), unroutable)
             )
         obj = (
             distance

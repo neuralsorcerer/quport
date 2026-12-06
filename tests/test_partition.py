@@ -2026,6 +2026,41 @@ def test_congestion_term_applies_weight_before_rounding_extreme_loads(
     assert anneal.best_objective == float(expected)
 
 
+@pytest.mark.parametrize("routing", ["single_path", "ecmp"])
+def test_large_congestion_loads_retain_small_demands(routing: str) -> None:
+    from collections import defaultdict
+
+    from quport.network import path_edges
+
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    big = 2**53
+    weights = {(0, 1): float(big), (0, 2): float(big), (0, 3): 1.0}
+    options = dict(
+        seed=0,
+        w_dist=0.0,
+        w_port=0.0,
+        w_cong=1.0,
+        congestion_routing=routing,
+    )
+
+    def squared_load(part: list[int]) -> Fraction:
+        loads = defaultdict(Fraction)
+        for (a, b), weight in weights.items():
+            for link in path_edges(sp, part[a], part[b]):
+                loads[link] += Fraction(weight)
+        return sum((load**2 for load in loads.values()), Fraction())
+
+    seed, seed_diagnostics = tpccap_partition(
+        4, weights, 3, 2, 1, sp, max_passes=0, **options
+    )
+    result, diagnostics = tpccap_partition(4, weights, 3, 2, 1, sp, **options)
+
+    assert squared_load(seed.part) == (big + 1) ** 2 + 1
+    assert seed_diagnostics.congestion_l2 == float(squared_load(seed.part))
+    assert squared_load(result.part) < squared_load(seed.part)
+    assert diagnostics.congestion_l2 == float(squared_load(result.part))
+
+
 def test_dsu_union_merges_by_size_and_reports_new_joins() -> None:
     """`DSU.union` is the public entry point; only `union_roots` had coverage.
 

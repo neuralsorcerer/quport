@@ -831,6 +831,23 @@ def route_prepared_link_loads(
 def _route_link_pairs(
     pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
 ) -> dict[QpuEdge, float]:
+    return _round_link_loads(*_link_load_terms(pairs, tables))
+
+
+def _route_exact_link_pairs(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> dict[QpuEdge, Fraction]:
+    """Route individual demands without rounding before scores use the loads."""
+    loads, exact_shares = _link_load_terms(pairs, tables)
+    return {
+        edge: sum(map(Fraction, terms), exact_shares.get(edge, Fraction()))
+        for edge, terms in loads.items()
+    }
+
+
+def _link_load_terms(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> tuple[dict[QpuEdge, list[float]], dict[QpuEdge, Fraction]]:
     loads: dict[QpuEdge, list[float]] = {}
     exact_shares: dict[QpuEdge, Fraction] = {}
     if tables.mode == "ecmp":
@@ -858,7 +875,7 @@ def _route_link_pairs(
                 exact_shares,
                 dags,
             )
-        return _round_link_loads(loads, exact_shares)
+        return loads, exact_shares
 
     hop_matrix = tables.next_hop
     for a, b, w in pairs:
@@ -876,7 +893,7 @@ def _route_link_pairs(
             steps += 1
             if steps > tables.n:
                 raise ValueError("shortest-path routing contains a cycle")
-    return _round_link_loads(loads, exact_shares)
+    return loads, exact_shares
 
 
 def _require_graph_distances(
