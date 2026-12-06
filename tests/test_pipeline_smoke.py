@@ -1230,6 +1230,47 @@ def test_global_routing_explains_a_gate_inside_a_block_it_cannot_route() -> None
         transpile_baseline(qc, _disconnected_cfg(), seed=0)
 
 
+@pytest.mark.parametrize("entry", ["baseline", "map"])
+@pytest.mark.parametrize("loop_exit", [None, "break_loop", "continue_loop"])
+def test_global_routing_rejects_a_disconnected_gate_left_in_a_loop(
+    entry: str, loop_exit: str | None
+) -> None:
+    """A loop can survive Qiskit's routing with a gate on isolated qubits."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2, 1)
+    with qc.for_loop(range(1)):
+        qc.cx(0, 1)
+        qc.measure(0, 0)
+        if loop_exit is not None:
+            getattr(qc, loop_exit)()
+
+    cfg = _disconnected_cfg(compute_qubits_per_qpu=1, optimization_level=0)
+    transpile = transpile_baseline if entry == "baseline" else map_and_transpile
+    with pytest.raises(ValueError, match=r"cannot connect QPUs \[0, 1\]"):
+        transpile(qc, cfg, seed=0)
+
+
+def test_global_routing_allows_an_early_exit_on_both_isolated_qubits() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2)
+    with qc.for_loop(range(1)):
+        qc.x(0)
+        qc.x(1)
+        qc.break_loop()
+
+    cfg = _disconnected_cfg(compute_qubits_per_qpu=1, optimization_level=0)
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    (loop,) = mapped.data
+    (body,) = loop.operation.blocks
+    assert body.count_ops() == {"x": 2, "break_loop": 1}
+
+
 def test_global_routing_explains_a_box_qiskit_panics_on() -> None:
     """Qiskit's SABRE router panics, rather than raising, on a box whose gates
     span disconnected QPUs, and the Rust panic reached the caller as is."""

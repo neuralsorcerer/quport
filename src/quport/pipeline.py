@@ -545,12 +545,12 @@ def _route_globally(
     Global routing can only move state along coupling-map edges, so a gate
     whose operands sit in parts of the machine no path joins -- with no comm
     ports, or an interconnect that leaves QPUs unreachable -- cannot be routed,
-    and Qiskit fails deep inside routing. Qiskit is still the judge of that:
-    a gate it optimizes away, or a control-flow block that only applies
-    single-qubit gates on both sides, routes fine. Only when routing fails
-    because operands sit in disconnected components is the reason looked for,
-    and reported as a ``ValueError`` naming the QPUs. A known SABRE failure
-    on Qiskit 2.0 releases before 2.0.3 also gets a version-specific diagnostic.
+    and Qiskit usually raises an error. It can also return a circuit with an
+    unrouted gate inside a control-flow block. Check the emitted physical
+    operands after optimization, so a gate Qiskit removed or a block that
+    acts on each side independently is accepted. Disconnected gates raise
+    ``ValueError`` naming the QPUs. A known SABRE failure on Qiskit 2.0
+    releases before 2.0.3 also gets a version-specific diagnostic.
     The distributed compiler handles the same machine: it schedules such
     operations as unschedulable rather than routing them.
     """
@@ -575,6 +575,7 @@ def _route_globally(
 
     # Qiskit's routing stage can swap two final measurements into one bit.
     held, order_label = _hold_measurement_order(qc)
+    cause: BaseException | None
     try:
         routed = _route_keeping_order(
             held,
@@ -603,13 +604,20 @@ def _route_globally(
         qpus = _unreachable_interaction(qc, initial_layout, arch, coupling)
         if qpus is None:
             raise
-        raise ValueError(
-            f"global routing cannot connect QPUs {qpus}: no inter-QPU path "
-            "joins them (comm_qubits_per_qpu=0 or a disconnected "
-            "inter_topology); compile_distributed schedules such operations "
-            "as unschedulable instead"
-        ) from exc
-    return _release_order_barriers(routed, order_label)
+        cause = exc
+    else:
+        qpus = _unreachable_interaction(
+            routed, range(routed.num_qubits), arch, coupling
+        )
+        if qpus is None:
+            return _release_order_barriers(routed, order_label)
+        cause = None
+    raise ValueError(
+        f"global routing cannot connect QPUs {qpus}: no inter-QPU path "
+        "joins them (comm_qubits_per_qpu=0 or a disconnected "
+        "inter_topology); compile_distributed schedules such operations "
+        "as unschedulable instead"
+    ) from cause
 
 
 def _is_rust_panic(exc: BaseException) -> bool:
@@ -658,6 +666,9 @@ def _unreachable_interaction(
     Gates inside control-flow blocks count too, on the qubits their block
     is applied to; a block itself is not an interaction.
     """
+    if coupling.is_connected():
+        return None
+
     parent = list(range(arch.n_phys))
 
     def find(node: int) -> int:
