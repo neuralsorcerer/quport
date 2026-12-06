@@ -14,8 +14,10 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from traceback import walk_tb
 from typing import Any, TypeAlias, TypeVar, cast, get_args
 
+import qiskit
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
@@ -547,8 +549,8 @@ def _route_globally(
     a gate it optimizes away, or a control-flow block that only applies
     single-qubit gates on both sides, routes fine. Only when routing fails
     because operands sit in disconnected components is the reason looked for,
-    and reported as a ``ValueError`` naming the QPUs; any other failure, such
-    as a routing method that cannot handle control flow, is Qiskit's to report.
+    and reported as a ``ValueError`` naming the QPUs. A known SABRE failure
+    on Qiskit 2.0 releases before 2.0.3 also gets a version-specific diagnostic.
     The distributed compiler handles the same machine: it schedules such
     operations as unschedulable rather than routing them.
     """
@@ -592,6 +594,12 @@ def _route_globally(
         disconnected = isinstance(exc, TranspilerError) and "disconnected" in str(exc)
         if not (disconnected or _is_rust_panic(exc)):
             raise
+        if _is_legacy_sabre_scope_panic(qc, cfg.routing_method, exc):
+            raise ValueError(
+                f"Qiskit {qiskit.__version__} SABRE cannot route classical variables "
+                "inside control-flow blocks. Use Qiskit 2.0.3 or newer to route "
+                "this circuit."
+            ) from exc
         qpus = _unreachable_interaction(qc, initial_layout, arch, coupling)
         if qpus is None:
             raise
@@ -608,6 +616,35 @@ def _is_rust_panic(exc: BaseException) -> bool:
     """True for the exception a panic in Qiskit's Rust core surfaces as."""
     kind = type(exc)
     return kind.__name__ == "PanicException" and kind.__module__ == "pyo3_runtime"
+
+
+def _is_legacy_sabre_scope_panic(
+    qc: QuantumCircuit, routing_method: str, exc: BaseException
+) -> bool:
+    """Recognize SABRE releases that lost variable wires rebuilding blocks."""
+    if (
+        routing_method not in {"default", "sabre"}
+        or qiskit.__version__.partition("+")[0] not in {"2.0.0", "2.0.1", "2.0.2"}
+        or not _is_rust_panic(exc)
+        or str(exc) != "called `Option::unwrap()` on a `None` value"
+        or not any(
+            frame.f_code.co_name == "_apply_sabre_result"
+            and frame.f_globals.get("__name__")
+            == "qiskit.transpiler.passes.routing.sabre_swap"
+            for frame, _ in walk_tb(exc.__traceback__)
+        )
+    ):
+        return False
+    pending = [qc]
+    while pending:
+        circuit = pending.pop()
+        for instruction in circuit.data:
+            if isinstance(instruction.operation, ControlFlowOp):
+                for block in instruction.operation.blocks:
+                    if block.num_vars or block.num_stretches:
+                        return True
+                    pending.append(block)
+    return False
 
 
 def _unreachable_interaction(

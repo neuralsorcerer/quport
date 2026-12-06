@@ -1764,6 +1764,63 @@ def test_global_routing_reports_a_failure_that_is_not_disconnection() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "routing_method, target", [("sabre", 3), ("sabre", 1), ("none", 1)]
+)
+def test_global_routing_preserves_or_diagnoses_nested_classical_scope(
+    routing_method: str, target: int
+) -> None:
+    import qiskit
+    from qiskit.circuit.classical import types
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import transpile_baseline
+
+    qc = qiskit.QuantumCircuit(4)
+    flag = qc.add_input("flag", types.Bool())
+    with qc.for_loop(range(1)):
+        with qc.if_test(flag):
+            qc.h(0)
+            qc.cx(0, target)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        routing_method=routing_method,
+        optimization_level=0,
+    )
+    version = qiskit.__version__.partition("+")[0]
+    if target == 3 and version in {"2.0.0", "2.0.1", "2.0.2"}:
+        with pytest.raises(ValueError, match=r"SABRE.*control-flow.*Qiskit 2\.0\.3"):
+            transpile_baseline(qc, cfg, seed=0)
+        return
+
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    (loop,) = mapped.data
+    (body,) = loop.operation.blocks
+    (conditional,) = body.data
+    (branch,) = conditional.operation.blocks
+    assert tuple(mapped.iter_input_vars()) == (flag,)
+    assert tuple(body.iter_captured_vars()) == (flag,)
+    assert conditional.operation.condition == flag
+
+    physical_operands = {
+        bit: mapped.find_bit(loop.qubits[body.find_bit(outer).index]).index
+        for bit, outer in zip(branch.qubits, conditional.qubits, strict=True)
+    }
+    actual = qiskit.QuantumCircuit(4, global_phase=branch.global_phase)
+    for instruction in branch.data:
+        positions = [physical_operands[bit] for bit in instruction.qubits]
+        if len(positions) == 2:
+            assert abs(positions[0] - positions[1]) == 1
+        actual.append(instruction.operation, positions)
+    expected = qiskit.QuantumCircuit(4)
+    expected.h(0)
+    expected.cx(0, target)
+    assert Operator(actual).equiv(Operator(expected))
+
+
 @pytest.mark.parametrize("optimization_level", range(4))
 @pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
 def test_routing_restores_the_layout_before_leaving_a_loop_body(

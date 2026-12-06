@@ -214,6 +214,10 @@ routing swaps within a loop body restore the wire order before an early exit can
 skip the rest of the body. OpenQASM import still depends on the syntax supported
 by the installed Qiskit parser.
 
+On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
+nested classical variables. QuPort reports that case as a routing diagnostic.
+Qiskit 2.0.3 fixes the scope-handling error.
+
 `DistributedCompileResult` fields:
 
 | Field | Meaning |
@@ -349,6 +353,11 @@ A local program without a routing layout must store loose qubits first, then
 registered qubits in register declaration order. Qiskit emits qubit declarations
 in that order. The writer checks that the declarations preserve the physical
 qubit indices used by the manifest. `split_into_qpus` produces that order.
+
+The writer preserves `for` loop iteration values, including descending ranges
+and empty index sets. A nested operandless barrier is written over the qubits
+of its own block. A block with no qubits cannot represent that barrier in
+OpenQASM, so the writer refuses it before publication.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
