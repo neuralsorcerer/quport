@@ -63,6 +63,23 @@ def test_timings_match_the_protocol_by_hand() -> None:
     assert summary.qpu_busy_time == pytest.approx((0.0, 20.0))
 
 
+def test_qpu_busy_time_keeps_small_parallel_gate_durations() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    large = 2.0**53
+    arch = _arch(n_qpus=1, compute_qubits_per_qpu=3, comm_qubits_per_qpu=0)
+    model = LatencyModel(oneq=large, twoq=1.0)
+    qc = QuantumCircuit(3)
+    qc.h(0)
+    qc.cx(1, 2)
+    qc.cx(1, 2)
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == large
+    assert summary.qpu_busy_time == (large + 2.0,)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
 def test_aggregation_beats_one_transaction_per_gate() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)
@@ -1266,9 +1283,11 @@ def test_audit_holds_the_makespan_to_a_cat_copy_serving_its_gates_in_turn():
 
 
 def test_audit_allows_latencies_lost_to_rounding_far_out_on_a_timeline():
-    """Eighteen penalties push the root's timeline to 1.8e10, where microsecond
-    latencies round away entirely; the estimator's port time is then honestly
-    zero, and an exact floor refused it."""
+    """The setup and release are too short to advance the late timestamp.
+
+    Eighteen penalties move the first remote gate to 1.8e10. Even its combined
+    setup latency rounds away, so the audit has to accept zero port time.
+    """
     from quport.schedule import audit_entanglement_schedule
 
     arch = _arch(n_qpus=3, compute_qubits_per_qpu=1, async_classical=False)
@@ -1276,9 +1295,9 @@ def test_audit_allows_latencies_lost_to_rounding_far_out_on_a_timeline():
         oneq=1e-8,
         twoq=1e-7,
         swap=3e-7,
-        epr_gen=1.8e-6,
-        classical_rtt=1.8e-6,
-        remote_gate_overhead=1.8e-6,
+        epr_gen=5e-7,
+        classical_rtt=5e-7,
+        remote_gate_overhead=5e-7,
     )
     first, second, third = (arch.block_of_qpu(qpu).compute[0] for qpu in range(3))
     mapped = QuantumCircuit(arch.n_phys)

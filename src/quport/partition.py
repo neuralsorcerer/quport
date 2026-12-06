@@ -1066,17 +1066,31 @@ def _tpccap_partition_from_normalized(
     best_score = _search_score(best_obj, best_diag, report_weights, part)
 
     topk = min(max_candidate_qpus, n_qpus)
+    exact_affinity = [False] * n
+    for vertex, neighbors in enumerate(nbrs):
+        if len(neighbors) < 2:
+            continue
+        largest = max(weight for _, weight in neighbors)
+        smallest = min(weight for _, weight in neighbors)
+        exact_affinity[vertex] = largest > float_info.max / len(
+            neighbors
+        ) or smallest < largest * (float_info.epsilon * len(neighbors))
 
     def candidate_qpus(v: int) -> list[int]:
-        aff = [0.0] * n_qpus
-        for u, w in nbrs[v]:
-            q = part[u]
-            if q >= 0:
-                aff[q] += w
-
         cur = part[v]
         available = (q for q in range(n_qpus) if q != cur and loads[q] < capacity)
-        return heapq.nlargest(topk, available, key=aff.__getitem__)
+        if exact_affinity[v]:
+            # A rounded tie at the shortlist cutoff can hide the strongest
+            # destination before the optimizer scores its placement.
+            precise = [Fraction()] * n_qpus
+            for u, weight in nbrs[v]:
+                precise[part[u]] += Fraction(weight)
+            return heapq.nlargest(topk, available, key=precise.__getitem__)
+
+        affinity = [0.0] * n_qpus
+        for u, weight in nbrs[v]:
+            affinity[part[u]] += weight
+        return heapq.nlargest(topk, available, key=affinity.__getitem__)
 
     order = list(range(n))
     for _pass in range(max_passes):

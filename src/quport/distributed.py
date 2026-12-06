@@ -533,6 +533,23 @@ def write_distributed_program(
     return written
 
 
+def _preflight_bundle_output(out_dir: _PathLike) -> None:
+    """Check an existing destination before spending time building its artifacts."""
+    directory = Path(out_dir)
+    if not directory.is_dir():
+        return
+    staging = directory / ".quport-write"
+    try:
+        staging.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise OSError(
+            f"bundle write already in progress or pending recovery: {staging}"
+        )
+    _existing_bundle_files(directory, {})
+
+
 def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     """Publish a bundle, restoring its previous entries if publication fails."""
     directory = Path(out_dir)
@@ -725,7 +742,13 @@ def _check_bundle_markers(
     """Check manifest references against the circuits this bundle will write."""
     sites: dict[int, dict[int, CircuitInstruction]] = {}
     claimed: set[tuple[int, int]] = set()
+    source_indices: set[int] = set()
     for ordinal, operation in enumerate(remote_ops):
+        if operation.index in source_indices:
+            raise ValueError(
+                f"multiple remote operations name source instruction {operation.index}"
+            )
+        source_indices.add(operation.index)
         qubits: dict[int, list[int]] = {}
         if operation.operands:
             for qpu, phys in operation.operands:
@@ -1665,7 +1688,13 @@ def _check_manifest_describes(
     if op.control is not None:
         positions = {bit: position for position, bit in enumerate(mapped.clbits)}
         control = _control_record(source.operation, positions)
-        if not _param_matches(op.control, control):
+        # Classical control is a typed JSON record. In particular, the
+        # boolean true is not the wire index 1.
+        declared, expected = (
+            json.dumps(_json_safe_value(record), sort_keys=True, allow_nan=False)
+            for record in (op.control, control)
+        )
+        if declared != expected:
             raise ValueError(
                 f"remote_ops[{entry}] gives different classical control from "
                 f"instruction {index}"

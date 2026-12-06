@@ -39,6 +39,7 @@ from quport.config import (
     optional_module_available,
 )
 from quport.distributed import (
+    _preflight_bundle_output,
     _render_remote_ops_json,
     _write_bundle_files,
     is_bundle_file,
@@ -1157,6 +1158,7 @@ def split(
         cfg=cfg,
         out_dir=out_dir,
     )
+    _preflight_bundle_output(out_dir)
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
     arch = MultiQPUArchitecture(cfg)
     prog = split_into_qpus(res.mapped_circuit, arch)
@@ -1603,6 +1605,7 @@ def compile_dist(
         cfg=cfg,
         out_dir=out_dir,
     )
+    _preflight_bundle_output(out_dir)
 
     res = compile_distributed(
         qc,

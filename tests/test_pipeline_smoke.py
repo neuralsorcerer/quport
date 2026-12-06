@@ -1396,6 +1396,44 @@ def test_basis_translation_normalizes_gates_from_a_custom_pauli_synthesis(
         assert circuit.count_ops() == {"x": 2}
 
 
+def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import EvolutionSynthesis
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class ExactXSynthesis(EvolutionSynthesis):
+        def synthesize(self, evolution: PauliEvolutionGate) -> QuantumCircuit:
+            circuit = QuantumCircuit(1)
+            circuit.rx(2 * evolution.time, 0)
+            return circuit
+
+    evolution = PauliEvolutionGate(SparsePauliOp("X"), 0.2, synthesis=ExactXSynthesis())
+    assert evolution.definition.data[0].operation.params == [0.4]
+    duration = Parameter("duration")
+    evolution.time = duration
+    qc = QuantumCircuit(1)
+    qc.append(evolution, [0])
+    expected = QuantumCircuit(1)
+    expected.rx(1.8, 0)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        compile_distributed(qc, cfg, seed=0).basis_circuit,
+    ):
+        assert list(circuit.parameters) == [duration]
+        bound = circuit.assign_parameters({duration: 0.9})
+        assert Operator.from_circuit(bound).data == pytest.approx(
+            Operator(expected).data
+        )
+
+
 def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import Instruction
@@ -1431,6 +1469,22 @@ def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> Non
             run(wrapped, cfg, seed=0).mapped_circuit
             == run(explicit, cfg, seed=0).mapped_circuit
         )
+
+
+def test_an_opaque_snapshot_instruction_is_rejected_before_splitting() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2)
+    qc.append(Instruction("snapshot", 2, 0, []), [0, 1])
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    for run in (transpile_baseline, map_and_transpile, compile_distributed):
+        with pytest.raises(ValueError, match="snapshot.*has no definition"):
+            run(qc, cfg, seed=0)
 
 
 @pytest.mark.parametrize("instruction_name", ["measure", "custom_wrapper"])

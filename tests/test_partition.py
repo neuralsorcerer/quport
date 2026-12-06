@@ -1385,6 +1385,39 @@ def test_tpccap_candidate_budget_counts_only_feasible_destinations() -> None:
     assert result.loads == [1, 2, 2]
 
 
+def test_tpccap_shortlist_preserves_small_affinity_contributions() -> None:
+    weights = {
+        (0, 1): 2.0,
+        (0, 4): 1e16,
+        (0, 7): 1.0,
+        (1, 2): 3.0,
+        (3, 7): 1.0,
+        (4, 5): 1e16,
+        (4, 6): 2.0,
+        (5, 6): 1.0,
+        (5, 7): 1e16,
+    }
+    paths = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
+
+    result, diagnostics = tpccap_partition(
+        8,
+        weights,
+        4,
+        3,
+        1,
+        paths,
+        seed=0,
+        max_candidate_qpus=1,
+        max_passes=2,
+        w_dist=0.0,
+        w_port=1.0,
+        w_cong=0.0,
+    )
+
+    assert result.part[4] == result.part[5] == result.part[6]
+    assert diagnostics.port_overflow_l2 == 1.0
+
+
 def test_heavy_edge_clustering_keeps_the_heaviest_edge_local() -> None:
     """Clusters must be merged in descending weight order.
 

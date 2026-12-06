@@ -58,7 +58,9 @@ LatencyModel(oneq=1.0, twoq=10.0, swap=30.0, epr_gen=200.0,
 Cost model used by mapping costs and schedule estimators. `estimate_latency(...)`
 returns a finite non-negative scalar latency proxy. It uses the same component
 calculation as `estimate_cost`, which also reports the local, remote, and depth
-costs separately. Use consistent units for coefficients within a study.
+costs separately. The remote component rounds after multiplying the combined
+per-operation latency by the number of remote operations. Use consistent units
+for coefficients within a study.
 
 `epr_success_prob` is the heralded entanglement success probability per attempt, in
 `(0, 1]`. `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the
@@ -342,6 +344,9 @@ Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-proc
 outputs without re-deriving file names.
 
 ## Scheduling API
+
+Schedule times are floats. In the linear, topology-aware, and entanglement
+schedulers, an increment smaller than the current time's spacing can round away.
 
 ### `estimate_parallel_makespan`
 

@@ -27,7 +27,12 @@ from quport.aggregation import (
     aggregate_remote_operations,
 )
 from quport.architecture import MultiQPUArchitecture
-from quport.config import LatencyModel, MultiQPUConfig, validate_epr_success_prob
+from quport.config import (
+    LatencyModel,
+    MultiQPUConfig,
+    _sum_latency_terms,
+    validate_epr_success_prob,
+)
 from quport.entanglement import is_directive, is_standard_gate
 from quport.network import UNREACHABLE_DISTANCE, QpuEdge, path_edges
 
@@ -89,9 +94,20 @@ class _ValidatedLatencyValues:
     classical_rtt: float
     remote_gate_overhead: float
 
-    @property
-    def remote_cost(self) -> float:
-        return self.epr_gen + self.classical_rtt + self.remote_gate_overhead
+    def remote_cost(
+        self,
+        *,
+        hops: int = 1,
+        classical_rtt: float | None = None,
+        reconfiguration: float = 0.0,
+    ) -> float:
+        return _sum_latency_terms(
+            hops * self.epr_gen,
+            self.classical_rtt if classical_rtt is None else classical_rtt,
+            self.remote_gate_overhead,
+            reconfiguration,
+            label="schedule makespan",
+        )
 
 
 def _validated_latency_values(model: LatencyModel) -> _ValidatedLatencyValues:
@@ -282,7 +298,6 @@ def estimate_parallel_makespan(
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
 
     t = [0.0] * arch.cfg.n_qpus
-    remote_cost = lat.remote_cost
 
     # Build a simplified linear scan over original circuit instructions, applying costs.
 
@@ -291,6 +306,7 @@ def estimate_parallel_makespan(
     # classical variables cannot be turned into, but which every estimator
     # here can schedule.
     remote_indices = _cross_qpu_operation_indices(mapped, arch)
+    remote_cost = lat.remote_cost() if remote_indices else 0.0
     steps = 0
     # When each classical bit and variable was last touched. A measurement on
     # one QPU and the conditional on another that reads it share no qubit, so
@@ -401,9 +417,7 @@ def estimate_parallel_makespan_layered(
         arch.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
     )
 
-    remote_cost = lat.remote_cost
-
-    total_time = 0.0
+    layer_times: list[float] = []
     total_remote = 0
     steps = 0
 
@@ -426,11 +440,11 @@ def estimate_parallel_makespan_layered(
                     deg[b] += 1
                 max_deg = max(deg, default=0)
                 rounds = (max_deg + comm_ports - 1) // comm_ports
-                layer_time = max(layer_local, float(rounds) * remote_cost)
+                layer_time = max(layer_local, rounds * lat.remote_cost())
 
-        total_time += layer_time
+        layer_times.append(layer_time)
 
-    makespan = validate_finite_result(total_time, label="schedule makespan")
+    makespan = _sum_latency_terms(*layer_times, label="schedule makespan")
     return ScheduleSummary(makespan=makespan, steps=steps, remote_ops=total_remote)
 
 
@@ -751,13 +765,13 @@ def _topology_schedule_plan(
     layer_traces: list[LayerScheduleTrace] = []
 
     edge_cache: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
-    hop_cache: dict[tuple[int, int], float] = {}
+    hop_cache: dict[tuple[int, int], int] = {}
     cost_cache: dict[tuple[int, int], float] = {}
 
     def pair_key(a: int, b: int) -> tuple[int, int]:
         return (a, b) if a < b else (b, a)
 
-    def hops_for(a: int, b: int) -> float:
+    def hops_for(a: int, b: int) -> int:
         key = pair_key(a, b)
         if key not in hop_cache:
             hop_cache[key] = sp.dist[a][b]
@@ -791,8 +805,8 @@ def _topology_schedule_plan(
                 cost_cache[key] = UNSCHEDULABLE_PENALTY
             else:
                 # EPR generation cost grows with hops (entanglement swapping / path loss proxy)
-                cost_cache[key] = (
-                    hops * lat.epr_gen + classical_eff + lat.remote_gate_overhead
+                cost_cache[key] = lat.remote_cost(
+                    hops=hops, classical_rtt=classical_eff, reconfiguration=sw_reconf
                 )
         return cost_cache[key]
 
@@ -1000,9 +1014,6 @@ def _topology_schedule_plan(
 
             remaining = next_remaining
 
-            # Round duration is the max remote cost in this round + optional reconfig
-            if is_switch_like and sw_reconf > 0.0:
-                round_max_cost += sw_reconf
             # Use one rounded absolute boundary for this round's end and the
             # next round's start, even when summing durations loses precision.
             round_start = layer_start + rounds_time
@@ -1388,12 +1399,15 @@ def audit_topology_schedule_plan(
                     expected_ports[b] += 1
                     for edge in path_edges(sp, min(a, b), max(a, b)):
                         expected_link[edge] = expected_link.get(edge, 0) + 1
-                    worst = max(
-                        worst,
-                        sp.dist[a][b] * lat.epr_gen
-                        + classical_eff
-                        + lat.remote_gate_overhead,
-                    )
+                    try:
+                        cost = lat.remote_cost(
+                            hops=sp.dist[a][b],
+                            classical_rtt=classical_eff,
+                            reconfiguration=reconfig,
+                        )
+                    except ValueError:
+                        cost = math.inf
+                    worst = max(worst, cost)
                 if tuple(expected_ports) != tuple(rnd.qpu_ports_used):
                     problems.append(
                         f"{spot}: reports ports {list(rnd.qpu_ports_used)}, but its "
@@ -1404,10 +1418,10 @@ def audit_topology_schedule_plan(
                         f"{spot}: reports links {list(rnd.link_utilization)}, but its "
                         f"pairs consume {sorted(expected_link.items())}"
                     )
-                if not close(rnd.duration, worst + reconfig):
+                if not close(rnd.duration, worst):
                     problems.append(
                         f"{spot}: lasts {rnd.duration}, but its slowest operation "
-                        f"takes {worst + reconfig}"
+                        f"takes {worst}"
                     )
 
             if valid_qpus and mapped is not None:
@@ -1772,9 +1786,7 @@ def estimate_entanglement_schedule(
     link_pools: dict[QpuEdge, _ResourcePool] = {}
     link_busy: dict[QpuEdge, float] = {}
     port_intervals: list[list[tuple[float, float]]] = [[] for _ in range(n_qpus)]
-    port_busy = [0.0] * n_qpus
-    qpu_busy = [0.0] * n_qpus
-    entanglement_time = 0.0
+    qpu_work: list[list[float]] = [[] for _ in range(n_qpus)]
     unschedulable = 0
     remote_gates = 0
 
@@ -1792,17 +1804,15 @@ def estimate_entanglement_schedule(
         # when this zero-width reservation needed to wait for a late gate.
         port_pools[qpu].release(finish if finish > start else available_at)
         port_intervals[qpu].append((start, finish))
-        port_busy[qpu] += finish - start
 
     def reserve_links(
         edges: tuple[QpuEdge, ...], earliest: float, duration: float
-    ) -> tuple[float, float]:
+    ) -> float:
         """Occupy one channel per edge for ``duration``.
 
-        Returns the ``(start, finish)`` window actually granted, which can begin
-        later than ``earliest`` when a link along the path is saturated.
+        Returns the actual start, which can be later than ``earliest`` when
+        a link along the path is saturated.
         """
-        nonlocal entanglement_time
         held: list[tuple[QpuEdge, _ResourcePool, float]] = []
         start = earliest
         for edge in edges:
@@ -1814,8 +1824,7 @@ def estimate_entanglement_schedule(
         for edge, pool, available in held:
             pool.release(finish if duration else available)
             link_busy[edge] = link_busy.get(edge, 0.0) + duration
-            entanglement_time += duration
-        return start, finish
+        return start
 
     def establish(ordinal: int) -> None:
         block = blocks[ordinal]
@@ -1850,8 +1859,14 @@ def estimate_entanglement_schedule(
         # Distribute the pair, then run the entangler (a local CX, a Z-basis
         # measurement, and one classical message) plus the protocol overhead.
         distribute = model.expected_epr_time(hops)
-        start, distributed = reserve_links(state.edges, earliest, distribute)
-        ready = distributed + classical_eff + lat.remote_gate_overhead
+        start = reserve_links(state.edges, earliest, distribute)
+        ready = _sum_latency_terms(
+            start,
+            distribute,
+            classical_eff,
+            lat.remote_gate_overhead,
+            label="schedule makespan",
+        )
 
         state.ready = ready
         state.port_start = start
@@ -1878,12 +1893,13 @@ def estimate_entanglement_schedule(
             # the second distribution, just as the outward trip needs both.
             source = block.root_qpu
             source_ready = port_pools[source].acquire()
-            start, distributed = reserve_links(
-                state.edges,
-                max(state.ready, source_ready),
-                model.expected_epr_time(state.hops),
+            distribute = model.expected_epr_time(state.hops)
+            start = reserve_links(
+                state.edges, max(state.ready, source_ready), distribute
             )
-            finish = distributed + classical_eff
+            finish = _sum_latency_terms(
+                start, distribute, classical_eff, label="schedule makespan"
+            )
             free_port(source, start, finish, available_at=source_ready)
         else:
             # Cat-disentangler: an X-basis measurement plus one classical message.
@@ -1968,7 +1984,7 @@ def estimate_entanglement_schedule(
                     qubit_ready[qubit] = finish
             for wire in wires:
                 classical_ready[wire] = finish
-            qpu_busy[host] += duration
+            qpu_work[host].append(duration)
 
             for ordinal in ends.get(index, ()):
                 release(ordinal)
@@ -2000,7 +2016,7 @@ def estimate_entanglement_schedule(
             qubit_ready[qubit] = finish
         for wire in wires:
             classical_ready[wire] = finish
-        qpu_busy[qpu] += duration
+        qpu_work[qpu].append(duration)
 
     # Any block still holding a port ran past the end of the instruction list.
     for ordinal, state in enumerate(runtime):
@@ -2019,17 +2035,20 @@ def estimate_entanglement_schedule(
         epr_pairs=plan.epr_pairs,
         remote_gates=remote_gates,
         unschedulable_gates=unschedulable,
-        entanglement_time=validate_finite_result(
-            entanglement_time, label="entanglement time"
+        entanglement_time=_sum_latency_terms(
+            *link_busy.values(), label="entanglement time"
         ),
         peak_ports_in_use=tuple(
             _peak_overlap(intervals) for intervals in port_intervals
         ),
         port_busy_time=tuple(
-            validate_finite_result(busy, label="port busy time") for busy in port_busy
+            _sum_latency_terms(
+                *(finish - start for start, finish in intervals), label="port busy time"
+            )
+            for intervals in port_intervals
         ),
         qpu_busy_time=tuple(
-            validate_finite_result(busy, label="QPU busy time") for busy in qpu_busy
+            _sum_latency_terms(*work, label="QPU busy time") for work in qpu_work
         ),
         link_busy_time=tuple(sorted(link_busy.items())),
     )

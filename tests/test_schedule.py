@@ -2869,6 +2869,67 @@ def test_schedule_rejects_makespan_overflow(estimate: object) -> None:
         estimate(qc, arch, LatencyModel(oneq=1e308))  # type: ignore[operator]
 
 
+def test_remote_schedulers_keep_small_latency_components() -> None:
+    from quport.schedule import estimate_entanglement_schedule
+
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            async_classical=False,
+        )
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 2)
+    model = LatencyModel(
+        twoq=0.0, epr_gen=large, classical_rtt=1.0, remote_gate_overhead=1.0
+    )
+    assert estimate_parallel_makespan(qc, arch, model).makespan == large + 2.0
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == large + 2.0
+    trace = estimate_topology_schedule_plan(qc, arch, model)
+    assert trace.summary.makespan == large + 2.0
+    assert audit_topology_schedule_plan(trace, arch, model) == ()
+    assert estimate_entanglement_schedule(qc, arch, model).makespan == large + 4.0
+
+
+def test_topology_cost_keeps_small_switch_reconfiguration() -> None:
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="switch",
+            async_classical=False,
+            switch_reconfig_delay=1.0,
+        )
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 2)
+    model = LatencyModel(epr_gen=large, classical_rtt=1.0, remote_gate_overhead=0.0)
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    assert plan.layers[0].remote_rounds[0].duration == large + 2.0
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+
+def test_layered_schedule_keeps_small_serial_layers() -> None:
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    qc = QuantumCircuit(2)
+    qc.h(0)
+    qc.cx(0, 1)
+    qc.cx(0, 1)
+
+    # Overflow in unused remote components must not make a local schedule fail.
+    model = LatencyModel(oneq=large, twoq=1.0, epr_gen=1e308, classical_rtt=1e308)
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == large + 2.0
+    assert estimate_parallel_makespan(qc, arch, model).remote_ops == 0
+
+
 def test_audit_rejects_a_penalty_round_naming_only_one_qpu() -> None:
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)

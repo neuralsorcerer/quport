@@ -567,10 +567,14 @@ def aggregate_remote_operations(
         destination = qpus[1 - position]
         if ports[destination] <= 0 or ports[source] <= 0:
             return (4, root)
-        if can_extend((root, destination)):
+        key = (root, destination)
+        if can_extend(key):
             # Reusing a live copy needs neither a new EPR pair nor a new port.
             return (0, root)
-        free = (len(qpu_index[destination]) < ports[destination]) + (
+        # A capped copy of this root will close before opening its successor,
+        # freeing its destination slot without evicting another root's copy.
+        occupied_destination = len(qpu_index[destination]) - (key in open_blocks)
+        free = (occupied_destination < ports[destination]) + (
             len(qpu_index[source]) < ports[source]
         )
         # Rank 1 when neither end has to evict, 2 when one does, 3 when both do.

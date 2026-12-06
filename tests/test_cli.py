@@ -2518,6 +2518,45 @@ def test_a_bundle_protects_an_input_reached_through_an_artifact_link(
     assert path.read_bytes() == source.read_bytes()
 
 
+@pytest.mark.parametrize(
+    ("command", "compiler"),
+    [("split", "map_and_transpile"), ("compile-dist", "compile_distributed")],
+)
+@pytest.mark.parametrize(
+    ("blocked_name", "message"),
+    [
+        (".quport-write", "pending recovery"),
+        ("layout.json", "bundle artifact path is not a regular file"),
+    ],
+)
+def test_cli_rejects_blocked_bundle_destinations_before_compiling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    compiler: str,
+    blocked_name: str,
+    message: str,
+) -> None:
+    out = tmp_path / "bundle"
+    blocker = out / blocked_name
+    blocker.mkdir(parents=True)
+    saved = blocker / "saved.txt"
+    saved.write_bytes(b"keep this data")
+
+    def unexpected_compile(*args: object, **kwargs: object) -> None:
+        pytest.fail("the command should discover the output blocker before compiling")
+
+    monkeypatch.setattr(f"quport.cli.{compiler}", unexpected_compile)
+    result = CliRunner().invoke(
+        app, [command, "--n-logical", "1", "--out-dir", str(out)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert message in " ".join(result.output.split())
+    assert list(out.iterdir()) == [blocker]
+    assert saved.read_bytes() == b"keep this data"
+
+
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
 def test_a_config_named_like_a_bundle_file_is_refused(
     tmp_path: Path, command: str

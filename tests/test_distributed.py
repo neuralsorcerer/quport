@@ -2055,6 +2055,26 @@ def test_persisted_manifest_detects_changed_remote_control(kind: str) -> None:
     )
 
 
+def test_persisted_control_rejects_a_boolean_wire_index() -> None:
+    import json
+    from dataclasses import replace
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    with mapped.if_test((mapped.clbits[1], 1)):
+        mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    op = program.remote_ops[0]
+    saved = json.loads(json.dumps(op.to_dict()))
+    saved["control"]["condition"]["index"] = True
+    invalid = replace(op, params=tuple(saved["params"]), control=saved["control"])
+
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(mapped, program.local_circuits, [invalid], arch)
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 
@@ -3694,7 +3714,9 @@ def test_bundle_checks_every_destination_before_replacing_artifacts(
     assert target.read_text(encoding="utf-8") == "previous program"
 
 
-@pytest.mark.parametrize("damage", ["missing-qpu", "missing-marker", "wrong-wire"])
+@pytest.mark.parametrize(
+    "damage", ["missing-qpu", "missing-marker", "wrong-wire", "duplicate-index"]
+)
 def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
     tmp_path: Path, damage: str
 ) -> None:
@@ -3705,6 +3727,7 @@ def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
     arch = _wide_gate_arch(2, 2)
     mapped = QuantumCircuit(arch.n_phys)
     mapped.cx(0, 3)
+    mapped.cz(1, 4)
     program = split_into_qpus(mapped, arch)
     write_distributed_program(program, tmp_path)
     before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
@@ -3714,8 +3737,12 @@ def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
         message = "bundle has no program"
     elif damage == "missing-marker":
         op = program.remote_ops[0]
-        program.remote_ops[0] = replace(op, qpu0_marker=1, markers=((0, 1), (1, 0)))
+        program.remote_ops[0] = replace(op, qpu0_marker=2, markers=((0, 2), (1, 0)))
         message = "references missing marker"
+    elif damage == "duplicate-index":
+        first, second = program.remote_ops
+        program.remote_ops[1] = replace(second, index=first.index)
+        message = "multiple remote operations name source instruction"
     else:
         program.local_circuits[0].data.clear()
         program.local_circuits[0].barrier(1, label=remote_barrier_label(0))

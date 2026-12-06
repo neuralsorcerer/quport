@@ -80,6 +80,14 @@ def _sum_latency_terms(*terms: float, label: str) -> float:
     return validate_finite_result(total, label=label)
 
 
+def _round_latency(value: Fraction, *, label: str) -> float:
+    """Round a latency formula after its exact arithmetic is complete."""
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"{label} must be finite") from None
+
+
 def _normalize_basis_gates(value: object) -> tuple[str, ...]:
     """Validate and normalize transpiler basis gate names.
 
@@ -252,10 +260,9 @@ class LatencyModel:
             )
         # Round the final duration once. Rounding the hop product first can
         # make the division overflow even when the expected time fits.
-        try:
-            return float(count * Fraction(epr_gen) / Fraction(success))
-        except OverflowError:
-            raise ValueError("expected EPR time must be finite") from None
+        return _round_latency(
+            count * Fraction(epr_gen) / Fraction(success), label="expected EPR time"
+        )
 
     def estimate_latency(
         self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int | None = None
@@ -297,12 +304,11 @@ class LatencyModel:
         # individually finite latency coefficients would overflow.
         remote = 0.0
         if remote_2q_value:
-            per_remote = _sum_latency_terms(
-                epr_gen, classical_rtt, remote_gate_overhead, label="remote cost"
-            )
-            remote = validate_finite_result(
-                remote_2q_value * per_remote, label="remote cost"
-            )
+            # Round after scaling by the number of operations. Rounding the
+            # per-operation sum first can make a finite remote cost overflow.
+            per_remote = Fraction(epr_gen) + Fraction(classical_rtt)
+            per_remote += Fraction(remote_gate_overhead)
+            remote = _round_latency(int(remote_2q) * per_remote, label="remote cost")
         depth_penalty = validate_finite_result(
             0.1 * depth_value * twoq, label="depth penalty"
         )

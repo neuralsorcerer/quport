@@ -257,3 +257,25 @@ def test_expected_epr_time_rounds_after_dividing_by_success_probability() -> Non
     model = LatencyModel(epr_gen=larger_delay, epr_success_prob=0.05)
     with pytest.raises(ValueError, match="expected EPR time must be finite"):
         model.expected_epr_time(3)
+
+
+def test_remote_cost_rounds_after_scaling_combined_latency() -> None:
+    from dataclasses import replace
+    from sys import float_info
+
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=5.692694927063999e307,
+        classical_rtt=2.996155224770532e306,
+        remote_gate_overhead=0.0,
+    )
+    metrics = CircuitMetrics(swaps=0, depth=3, size=3, n_1q=0, n_2q=3, remote_2q=3)
+
+    cost = estimate_cost(metrics, model)
+    assert cost.remote == cost.total == float_info.max
+    assert model.estimate_latency(0, 3, 0, 3, depth=3) == cost.total
+
+    overflow = replace(model, epr_gen=math.nextafter(model.epr_gen, math.inf))
+    with pytest.raises(ValueError, match="remote cost must be finite"):
+        estimate_cost(metrics, overflow)

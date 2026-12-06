@@ -34,6 +34,8 @@ custom workflows, use the Python API documented in [API reference](api-reference
   Both commands prepare all artifacts before replacing any file in the bundle.
   `compile-dist` audits both schedules before replacement. Existing links at
   artifact names are replaced as directory entries, leaving their targets intact.
+  Before compiling, both commands check for pending recovery and artifact paths
+  that would block publication.
   Only one command can publish to a directory at a time. It restores the
   previous artifacts if a replacement fails. If restoration also fails, the
   error identifies the staging directory containing the saved originals.

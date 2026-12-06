@@ -390,13 +390,12 @@ def _needs_operation_expansion(operation: Any) -> bool:
         operation.name in CONTROL_FLOW_OP_NAMES
         or (operation.name == "barrier" and not isinstance(operation, Barrier))
         or (operation.name == "store" and not isinstance(operation, Store))
-        or (operation.name == "snapshot" and isinstance(operation, Gate))
+        or operation.name == "snapshot"
     ):
         return True
     definition = _user_definition(operation)
-    return definition is not None and (
-        operation.name == "snapshot"
-        or _needs_basis_normalization(definition, in_definition=True)
+    return definition is not None and _needs_basis_normalization(
+        definition, in_definition=True
     )
 
 
@@ -446,12 +445,17 @@ def _append_expanded(
 
 def _definition_to_expand(operation: Any) -> QuantumCircuit:
     """The definition a namesake, or a gate holding one, is replaced by."""
-    definition = operation.definition
+    if isinstance(operation, PauliEvolutionGate):
+        # Match Qiskit's high-level synthesis. The definition property can
+        # still hold a circuit built before the public time or synthesis changed.
+        evolution = operation.copy()
+        definition = evolution.synthesis.synthesize(evolution)
+    else:
+        definition = getattr(operation, "definition", None)
     if definition is None:
         raise ValueError(
-            f"operation {operation.name!r} shares the name of a Qiskit standard "
-            "operation without being it, and has no definition to translate it "
-            "by; rename it"
+            f"operation {operation.name!r} uses a name reserved by Qiskit and has "
+            "no definition for basis translation. Supply a definition or rename it."
         )
     return definition
 
