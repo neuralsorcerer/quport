@@ -9,7 +9,10 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from fractions import Fraction
+from itertools import chain
 from numbers import Integral
+from sys import float_info
 from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
 
 from qiskit import QuantumCircuit
@@ -202,6 +205,72 @@ def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
     return decay_value
 
 
+def _subnormal_temporal_weights(
+    steps: Iterable[tuple[tuple[int, int], ...]],
+    first_index: int,
+    decay: float,
+    contributions: dict[tuple[int, int], list[float]],
+) -> dict[tuple[int, int], float]:
+    """Combine the tail in integer units until each edge's result is rounded."""
+    numerator, denominator = decay.as_integer_ratio()
+    shift_per_step = denominator.bit_length() - 1
+    # 2**tail_growth bounds 1 / (1 - decay) from above.
+    tail_growth = denominator.bit_length() - (denominator - numerator).bit_length()
+    power = numerator**first_index
+    shift = shift_per_step * first_index
+    totals: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def sum_at_common_scale(
+        prior: int, prior_shift: int, extra: int
+    ) -> tuple[int, int]:
+        common_shift = max(prior_shift, shift)
+        total = (prior << (common_shift - prior_shift)) + (
+            extra << (common_shift - shift)
+        )
+        return total, common_shift
+
+    def combined_prefix(edge: tuple[int, int]) -> tuple[int, int]:
+        if edge not in totals:
+            earlier = sum(map(Fraction, contributions.get(edge, [])), Fraction())
+            contributions[edge] = []
+            totals[edge] = earlier.numerator, earlier.denominator.bit_length() - 1
+        return totals[edge]
+
+    def tail_can_change_a_weight() -> bool:
+        bound = power << tail_growth
+        if bound / (1 << shift):
+            # A new edge could still gain a representable weight.
+            return True
+        for edge in contributions:
+            prior, prior_shift = combined_prefix(edge)
+            upper, upper_shift = sum_at_common_scale(prior, prior_shift, bound)
+            if prior / (1 << prior_shift) != upper / (1 << upper_shift):
+                return True
+        return False
+
+    for index, step in enumerate(steps):
+        # Batch checks of the remaining geometric tail. Once even its upper
+        # bound cannot move a rounded weight, no later interaction can do so.
+        if index % 64 == 0 and not tail_can_change_a_weight():
+            break
+        for edge in step:
+            prior, prior_shift = combined_prefix(edge)
+            totals[edge] = sum_at_common_scale(prior, prior_shift, power)
+        power *= numerator
+        shift += shift_per_step
+
+    weights = {}
+    for edge, terms in contributions.items():
+        if edge in totals:
+            total, total_shift = totals[edge]
+            rounded = total / (1 << total_shift)
+        else:
+            rounded = math.fsum(terms)
+        if rounded:
+            weights[edge] = rounded
+    return weights
+
+
 def extract_temporal_twoq_weights(
     qc: QuantumCircuit,
     decay: object = 0.98,
@@ -237,7 +306,8 @@ def extract_temporal_twoq_weights(
     Returns
     -------
     dict[(i,j)] -> float
-        Accumulated time-decayed weights.
+        Accumulated time-decayed weights. Individually subnormal terms are
+        retained until each edge's total rounds to a float.
     """
     decay_value = validate_temporal_decay(decay)
 
@@ -249,9 +319,10 @@ def extract_temporal_twoq_weights(
     steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
     for t, step in enumerate(steps):
         weight = decay_value**t
-        if not weight:
-            # All later powers also underflow, so they add no interactions.
-            break
+        if weight <= float_info.min:
+            return _subnormal_temporal_weights(
+                chain((step,), steps), t, decay_value, contributions
+            )
         for edge in step:
             contributions[edge].append(weight)
     return {edge: math.fsum(terms) for edge, terms in contributions.items()}

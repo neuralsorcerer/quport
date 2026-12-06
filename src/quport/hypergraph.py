@@ -403,7 +403,8 @@ def ebit_objective(
     dist:
         All-pairs QPU distances, typically ``arch.qpu_shortest_paths().dist``.
         When omitted every pair is charged one hop. A teleport round trip
-        charges the distance in each direction.
+        charges the distance in each direction. Integer distances are kept
+        exact until the selected hops have been summed for the report.
     """
     n_qpus_value = _validate_n_qpus(n_qpus)
     assignments = _validate_part(
@@ -439,7 +440,6 @@ def _validate_distances(
             value = int(entry)
             if value < 0:
                 raise ValueError("dist must contain non-negative distances")
-            float_count(value, label="dist entry")
             values.append(value)
         out.append(values)
     return out

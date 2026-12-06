@@ -258,8 +258,7 @@ def test_temporal_extraction_does_not_round_a_decayed_edge_back_to_uniform() -> 
 def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
     """README names the exact step where gamma**t stops being representable.
 
-    Past it an edge contributes exactly zero and drops out of the interaction
-    graph, which is a real modelling limit rather than a rounding detail.
+    A single later contribution may round to zero and drop out of the graph.
     """
     from qiskit import QuantumCircuit
 
@@ -282,6 +281,41 @@ def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
 
     assert (2, 3) not in weights  # it was kept as a zero-weight edge
     assert weights[(0, 1)] > 0.0
+
+
+def test_temporal_weights_round_subnormal_terms_after_combining_by_edge() -> None:
+    from math import ulp
+
+    circuit = QuantumCircuit(6)
+    for _ in range(1074):
+        circuit.cx(0, 1)
+    circuit.cx(2, 3)  # One least subnormal.
+    circuit.cx(4, 5)  # Half a least subnormal.
+    circuit.cx(4, 5)  # A quarter, for a combined representable weight.
+    circuit.cx(2, 3)
+
+    assert extract_temporal_twoq_weights(circuit, decay=0.5) == {
+        (0, 1): 2.0,
+        (2, 3): ulp(0.0),
+        (4, 5): ulp(0.0),
+    }
+
+
+def test_temporal_weight_keeps_a_tiny_term_that_breaks_a_rounding_tie() -> None:
+    from math import inf, nextafter
+
+    circuit = QuantumCircuit(4)
+    for index in range(1201):
+        if index in (0, 53, 1200):
+            circuit.cx(0, 1)
+        else:
+            circuit.cx(2, 3)
+
+    # The first two terms make exactly 1 + 2**-53. The third term still
+    # controls the rounding direction even though the term rounds to zero.
+    assert extract_temporal_twoq_weights(circuit, decay=0.5)[(0, 1)] == nextafter(
+        1.0, inf
+    )
 
 
 def test_every_temporal_decay_default_is_the_documented_one() -> None:

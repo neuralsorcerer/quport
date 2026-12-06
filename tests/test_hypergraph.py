@@ -241,7 +241,7 @@ def test_hop_weighted_objective_rejects_unrepresentable_costs() -> None:
     circuit.swap(0, 1)
     packets = build_distributable_packets(circuit)
 
-    with pytest.raises(ValueError, match="dist entry is too large"):
+    with pytest.raises(ValueError, match="hop-weighted e-bit cost is too large"):
         ebit_objective(packets, [0, 1], 2, [[0, 10**400], [10**400, 0]])
     with pytest.raises(ValueError, match="hop-weighted e-bit cost is too large"):
         ebit_objective(packets, [0, 1], 2, [[0, 10**308], [10**308, 0]])
@@ -259,6 +259,21 @@ def test_hop_weighted_objective_rounds_only_the_final_total() -> None:
     dist = [[0, long_hop, 1], [long_hop, 0, long_hop], [1, long_hop, 0]]
 
     assert ebit_objective(packets, [0, 1, 2], 3, dist) == (3, float(long_hop + 2))
+
+
+def test_hop_weighted_objective_accepts_unused_large_integer_distances() -> None:
+    circuit = QuantumCircuit(2)
+    circuit.swap(0, 1)
+    packets = build_distributable_packets(circuit)
+    unavailable = 10**400
+    distances = [
+        [0, 3, unavailable],
+        [2, 0, unavailable],
+        [unavailable, unavailable, 0],
+    ]
+
+    assert ebit_objective(packets, [0, 1], 3, distances) == (2, 5.0)
+    assert ebit_objective(packets, [2, 2], 3, distances) == (0, 0.0)
 
 
 def test_traffic_matrix_is_symmetric_and_matches_the_ebit_count() -> None:

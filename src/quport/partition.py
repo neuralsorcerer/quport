@@ -706,9 +706,11 @@ def _search_precision(
     edge_scales = (math.frexp(largest_weight)[1],) if largest_weight else ()
     max_distance = int(max(map(max, sp.dist)))
     hop_scale = max_distance.bit_length() - 1
+    # Candidate cuts can differ on a small edge while retaining their large
+    # edges. Include that smaller scale even with a distance-only objective.
     distance_scales = (
-        (edge_scales[0], edge_scales[-1] + hop_scale)
-        if edge_scales and max_distance
+        (math.frexp(min(weights.values()))[1], edge_scales[-1] + hop_scale)
+        if w_dist and edge_scales and max_distance
         else ()
     )
     congestion_scales = (
@@ -914,34 +916,34 @@ def _objective_tpccap(
         loads = route_link_loads(traffic, sp, mode=congestion_routing)
     else:
         loads = route_prepared_link_loads(traffic, prepared.tables)
-    cong = congestion_metrics(loads)
-    virtual_loads = [load * UNREACHABLE_DISTANCE for load in unroutable]
-    congestion_l2 = cong.l2_load + sum(load * load for load in virtual_loads)
-    congestion_max = max(cong.max_load, max(virtual_loads, default=0.0))
-
-    congestion_term = w_cong * congestion_l2 if w_cong else 0.0
-    # Apply the coefficient before rounding if a squared load underflowed
-    # or the unscaled diagnostic overflowed. An infinite diagnostic can
-    # coexist with a finite objective when the coefficient is small.
     unrounded_congestion = None
-    if divisor != 1 or (
-        w_cong
-        and (loads or unroutable)
-        and (
-            congestion_l2 < float_info.min
-            or (w_cong < 1.0 and math.isinf(congestion_l2))
-        )
-        and all(math.isfinite(load) for load in unroutable)
-    ):
+    if unroutable or divisor != 1:
+        # Combine physical and virtual link squares before rounding. Several
+        # individually subnormal squares can add up to a representable load.
         unrounded_congestion = _exact_congestion(loads.values(), unroutable, divisor)
-        if divisor != 1:
-            peak = max(
-                Fraction(cong.max_load),
-                Fraction(max(unroutable, default=0.0)) * UNREACHABLE_DISTANCE,
-            )
-            congestion_max = _objective_float(peak * divisor)
-            congestion_l2 = _objective_float(unrounded_congestion)
+        peak = max(
+            Fraction(max(loads.values(), default=0.0)),
+            Fraction(max(unroutable, default=0.0)) * UNREACHABLE_DISTANCE,
+        )
+        congestion_max = _objective_float(peak * divisor)
+        congestion_l2 = _objective_float(unrounded_congestion)
         congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
+    else:
+        cong = congestion_metrics(loads)
+        congestion_l2, congestion_max = cong.l2_load, cong.max_load
+        congestion_term = w_cong * congestion_l2 if w_cong else 0.0
+        # A small coefficient can bring an overflowing diagnostic back into
+        # range, and a large one can recover squares lost in a subnormal sum.
+        if (
+            w_cong
+            and loads
+            and (
+                congestion_l2 < float_info.min
+                or (w_cong < 1.0 and math.isinf(congestion_l2))
+            )
+        ):
+            unrounded_congestion = _exact_congestion(loads.values(), [], 1)
+            congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
 
     obj: float | Fraction = (
         distance_term

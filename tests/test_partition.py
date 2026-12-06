@@ -1307,6 +1307,43 @@ def test_tpccap_partition_sums_unroutable_l2_per_qpu_pair() -> None:
     )
 
 
+@pytest.mark.parametrize("w_cong", [0.0, 1.0])
+def test_tpccap_keeps_combined_subnormal_virtual_link_squares(w_cong: float) -> None:
+    weight = 2.0**-538 / UNREACHABLE_DISTANCE
+    _, diagnostics = tpccap_partition(
+        4,
+        {(0, 1): weight, (0, 2): weight, (0, 3): weight},
+        4,
+        1,
+        1,
+        all_pairs_shortest_paths([[], [], [], []]),
+        w_dist=0.0,
+        w_port=0.0,
+        w_cong=w_cong,
+        max_passes=0,
+    )
+
+    assert diagnostics.congestion_l2 == ulp(0.0)
+
+
+def test_tpccap_distance_search_compares_small_edges_alongside_large_ones() -> None:
+    large_weight = 2**54
+    weights = {(0, 1): 1.0, (0, 2): float(large_weight), (0, 3): float(large_weight)}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    result, _ = tpccap_partition(
+        4, weights, 3, 2, 1, paths, seed=0, w_dist=1.0, w_port=0.0, w_cong=0.0
+    )
+
+    # The feasible move shortens the unit-weight edge by one hop without
+    # changing the total distance of the two large edges. For either
+    # placement the weighted distance rounds to large_weight as a float.
+    score = sum(
+        int(weight) * paths.dist[result.part[first]][result.part[second]]
+        for (first, second), weight in weights.items()
+    )
+    assert score == large_weight + 1
+
+
 def test_heavy_edge_clustering_splits_a_cluster_that_cannot_be_placed_whole() -> None:
     """First-fit leaves fragments; the last cluster must then be placed per vertex.
 
