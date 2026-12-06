@@ -117,6 +117,140 @@ def test_epr_success_probability_scales_distribution_time() -> None:
     )
 
 
+def test_entanglement_rounds_expected_distribution_after_accumulating() -> None:
+    from dataclasses import replace
+    from fractions import Fraction
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=1.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+        epr_success_prob=0.9,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        qc.cx(0, arch.block_of_qpu(1).compute[0])
+        qc.h(0)
+
+    expected = float(3 / Fraction(model.epr_success_prob))
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == summary.entanglement_time == expected
+    assert summary.port_busy_time == (expected, expected)
+    assert summary.link_busy_time == (((0, 1), expected),)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+    legacy_time = 3 * model.expected_epr_time()
+    assert legacy_time != expected
+    legacy = replace(
+        summary,
+        makespan=legacy_time,
+        entanglement_time=legacy_time,
+        port_busy_time=(legacy_time, legacy_time),
+        link_busy_time=(((0, 1), legacy_time),),
+    )
+    assert audit_entanglement_schedule(legacy, qc, arch, model) == ()
+
+
+def test_entanglement_keeps_finite_setup_with_probabilistic_distribution() -> None:
+    from sys import float_info
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=float.fromhex("0x1.9999999999998p+1021"),
+        classical_rtt=0.0,
+        remote_gate_overhead=float.fromhex("0x1.8p+971"),
+        epr_success_prob=0.2,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == float_info.max
+    assert summary.port_busy_time == (float_info.max, float_info.max)
+    assert summary.entanglement_time == model.expected_epr_time()
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+def test_entanglement_uses_a_custom_distribution_model() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return 13.0 if hops == 2 else 3.0
+
+    arch = _arch(n_qpus=4, inter_topology="ring", async_classical=False)
+    model = CustomLatency(
+        epr_gen=1.0,
+        epr_success_prob=0.9,
+        twoq=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(2).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == 13.0
+    assert summary.entanglement_time == 26.0
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+def test_entanglement_keeps_finite_setup_with_partly_hidden_messages() -> None:
+    from sys import float_info
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=True, async_overlap=2.0**-54)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=float_info.max / 2,
+        remote_gate_overhead=2.0**970,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == summary.port_busy_time[1] == float_info.max
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+@pytest.mark.parametrize(("overlap", "busy"), [(0.5, ulp(0.0)), (0.75, 0.0)])
+def test_entanglement_counts_ports_whose_busy_time_rounds_to_zero(
+    overlap: float, busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=True, async_overlap=overlap)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=ulp(0.0),
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == busy
+    assert summary.port_busy_time == (0.0, busy)
+    assert summary.peak_ports_in_use == (1, 1)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+    forged = replace(summary, peak_ports_in_use=(0, 1))
+    problems = audit_entanglement_schedule(forged, qc, arch, model)
+    assert any("QPU 0 reports no occupied ports" in problem for problem in problems)
+
+
 @pytest.mark.parametrize("probability", [0.0, -0.5, 1.5])
 def test_invalid_success_probability_is_rejected(probability: float) -> None:
     arch = _arch()
@@ -728,6 +862,30 @@ def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
     forged = replace(summary, peak_ports_in_use=(3, 3))
     problems = audit_entanglement_schedule(forged, mapped, arch, model)
     assert any("only 2 port acquisitions" in problem for problem in problems)
+
+
+def test_audit_bounds_rounding_of_large_link_and_gate_totals() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        twoq=1e16, epr_gen=1e16, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    forged = replace(
+        summary,
+        entanglement_time=summary.entanglement_time + 5e6,
+        link_busy_time=(((0, 1), 1e16 - 5e6),),
+        qpu_busy_time=(0.0, 1e16 + 5e6),
+    )
+    problems = audit_entanglement_schedule(forged, qc, arch, model)
+    assert any("per-link busy times sum to" in problem for problem in problems)
+    assert any("plan's blocks put" in problem for problem in problems)
+    assert any("gates take" in problem for problem in problems)
 
 
 @pytest.mark.parametrize("dependency", ["barrier", "classical"])

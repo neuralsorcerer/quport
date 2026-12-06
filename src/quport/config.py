@@ -21,7 +21,6 @@ from typing import Any, Literal
 
 from quport._artifacts import open_text_output
 from quport._validation import (
-    float_count,
     validate_finite_result,
     validate_nonnegative_finite_float,
     validate_nonnegative_integral,
@@ -251,15 +250,12 @@ class LatencyModel:
         attempt count ``1 / epr_success_prob``.
         """
         count = validate_nonnegative_integral(hops, label="hops")
-        hops_value = float_count(count, label="hops")
         epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
         success = validate_epr_success_prob(self.epr_success_prob)
-        if success == 1.0 and hops_value == count:
-            return validate_finite_result(
-                hops_value * epr_gen, label="expected EPR time"
-            )
-        # Round the final duration once. Rounding the hop product first can
-        # make the division overflow even when the expected time fits.
+        if success == 1.0 and count <= 2**53:
+            return validate_finite_result(count * epr_gen, label="expected EPR time")
+        # Keep the integer count and hop product exact until the final
+        # expectation is rounded.
         return _round_latency(
             count * Fraction(epr_gen) / Fraction(success), label="expected EPR time"
         )
@@ -267,16 +263,29 @@ class LatencyModel:
     def estimate_latency(
         self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int | None = None
     ) -> float:
-        costs = self._latency_components(
-            n_1q, n_2q, swaps, remote_2q, 0 if depth is None else depth
+        total, _, _, _ = self._latency_breakdown(
+            n_1q,
+            n_2q,
+            swaps,
+            remote_2q,
+            0 if depth is None else depth,
+            total_label="estimated latency",
         )
-        return _sum_latency_terms(*costs, label="estimated latency")
+        return total
 
-    def _latency_components(
-        self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int
-    ) -> tuple[float, float, float]:
-        n_1q_value, n_2q_value, swaps_value, remote_2q_value, depth_value = (
-            float_count(validate_nonnegative_integral(value, label=label), label=label)
+    def _latency_breakdown(
+        self,
+        n_1q: int,
+        n_2q: int,
+        swaps: int,
+        remote_2q: int,
+        depth: int,
+        *,
+        total_label: str,
+    ) -> tuple[float, float, float, float]:
+        """Compute the total and its components before rounding each result."""
+        n_1q, n_2q, swaps, remote_2q, depth = (
+            validate_nonnegative_integral(value, label=label)
             for value, label in (
                 (n_1q, "n_1q"),
                 (n_2q, "n_2q"),
@@ -287,7 +296,7 @@ class LatencyModel:
         )
 
         oneq = validate_nonnegative_finite_float(self.oneq, label="oneq")
-        twoq = validate_nonnegative_finite_float(self.twoq, label="twoq")
+        twoq = Fraction(validate_nonnegative_finite_float(self.twoq, label="twoq"))
         swap = validate_nonnegative_finite_float(self.swap, label="swap")
         epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
         classical_rtt = validate_nonnegative_finite_float(
@@ -297,22 +306,20 @@ class LatencyModel:
             self.remote_gate_overhead, label="remote_gate_overhead"
         )
 
-        local = _sum_latency_terms(
-            oneq * n_1q_value, twoq * n_2q_value, swap * swaps_value, label="local cost"
+        local = n_1q * Fraction(oneq) + n_2q * twoq + swaps * Fraction(swap)
+        remote = remote_2q * (
+            Fraction(epr_gen) + Fraction(classical_rtt) + Fraction(remote_gate_overhead)
         )
-        # An unused remote operation contributes zero even when the sum of its
-        # individually finite latency coefficients would overflow.
-        remote = 0.0
-        if remote_2q_value:
-            # Round after scaling by the number of operations. Rounding the
-            # per-operation sum first can make a finite remote cost overflow.
-            per_remote = Fraction(epr_gen) + Fraction(classical_rtt)
-            per_remote += Fraction(remote_gate_overhead)
-            remote = _round_latency(int(remote_2q) * per_remote, label="remote cost")
-        depth_penalty = validate_finite_result(
-            0.1 * depth_value * twoq, label="depth penalty"
+        depth_penalty = depth * twoq / 10
+        rounded_local = _round_latency(local, label="local cost")
+        rounded_remote = _round_latency(remote, label="remote cost")
+        rounded_depth = _round_latency(depth_penalty, label="depth penalty")
+        return (
+            _round_latency(local + remote + depth_penalty, label=total_label),
+            rounded_local,
+            rounded_remote,
+            rounded_depth,
         )
-        return local, remote, depth_penalty
 
 
 def _validate_config_data(data: Any, path: str) -> dict[str, Any]:

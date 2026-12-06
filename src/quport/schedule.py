@@ -50,17 +50,19 @@ def _time_ticks(value: float) -> int:
     return numerator << (_TICKS_PER_UNIT.bit_length() - denominator.bit_length())
 
 
-def _float_time(ticks: int, *, label: str = "schedule makespan") -> float:
+def _float_time(
+    ticks: int, *, label: str = "schedule makespan", scale: int = 1
+) -> float:
     try:
-        return ticks / _TICKS_PER_UNIT
+        return ticks / (_TICKS_PER_UNIT * scale)
     except OverflowError:
         raise ValueError(f"{label} must be finite") from None
 
 
-def _audit_time(ticks: int) -> float:
+def _audit_time(ticks: int, *, scale: int = 1) -> float:
     """Round an audit bound, which may exceed any finite report."""
     try:
-        return _float_time(ticks)
+        return _float_time(ticks, scale=scale)
     except ValueError:
         return math.inf
 
@@ -127,14 +129,14 @@ class _ValidatedLatencyValues:
         self,
         *,
         hops: int = 1,
-        classical_rtt: float | None = None,
+        classical_ticks: int | None = None,
         reconfiguration: float = 0.0,
+        scale: int = 1,
     ) -> int:
-        return (
+        if classical_ticks is None:
+            classical_ticks = _time_ticks(self.classical_rtt) * scale
+        return classical_ticks + scale * (
             hops * _time_ticks(self.epr_gen)
-            + _time_ticks(
-                self.classical_rtt if classical_rtt is None else classical_rtt
-            )
             + _time_ticks(self.remote_gate_overhead)
             + _time_ticks(reconfiguration)
         )
@@ -748,10 +750,7 @@ def validate_network_limits(cfg: MultiQPUConfig) -> None:
     _network_limits(cfg)
 
 
-def _effective_classical_rtt(
-    cfg: MultiQPUConfig, lat: _ValidatedLatencyValues
-) -> float:
-    """Compute effective classical RTT under optional overlap (latency hiding)."""
+def _classical_overlap(cfg: MultiQPUConfig) -> float:
     async_classical = _validated_bool(
         getattr(cfg, "async_classical", False), label="async_classical"
     )
@@ -759,9 +758,25 @@ def _effective_classical_rtt(
         overlap = _validated_nonnegative_finite(
             getattr(cfg, "async_overlap", 0.0), label="async_overlap"
         )
-        overlap = min(1.0, overlap)
-        return lat.classical_rtt * (1.0 - overlap)
-    return lat.classical_rtt
+        return min(1.0, overlap)
+    return 0.0
+
+
+def _effective_classical_rtt(
+    cfg: MultiQPUConfig, lat: _ValidatedLatencyValues
+) -> float:
+    """Compute classical RTT in the historical floating-point model."""
+    return lat.classical_rtt * (1.0 - _classical_overlap(cfg))
+
+
+def _effective_classical_rtt_tick_ratio(
+    cfg: MultiQPUConfig, lat: _ValidatedLatencyValues
+) -> tuple[int, int]:
+    """Return the exact classical RTT as a ratio of base clock ticks."""
+    overlap, scale = _classical_overlap(cfg).as_integer_ratio()
+    numerator = _time_ticks(lat.classical_rtt) * (scale - overlap)
+    divisor = math.gcd(numerator, scale)
+    return numerator // divisor, scale // divisor
 
 
 def _topology_schedule_plan(
@@ -803,7 +818,8 @@ def _topology_schedule_plan(
     sw_reconf = limits.switch_reconfig_delay
 
     sp = arch.qpu_shortest_paths()
-    classical_eff = _effective_classical_rtt(cfg, lat)
+    classical_ticks, scale = _effective_classical_rtt_tick_ratio(cfg, lat)
+    penalty = _PENALTY_TICKS * scale
 
     total_ticks = 0
     layers = 0
@@ -850,8 +866,9 @@ def _topology_schedule_plan(
             # entanglement swapping). Only reachable pairs enter the packer.
             cost_cache[key] = lat.remote_ticks(
                 hops=hops_for(a, b),
-                classical_rtt=classical_eff,
+                classical_ticks=classical_ticks,
                 reconfiguration=sw_reconf,
+                scale=scale,
             )
         return cost_cache[key]
 
@@ -866,7 +883,7 @@ def _topology_schedule_plan(
     ) -> int:
         """Append one penalty round and return updated remote-round elapsed time."""
         round_start_ticks = layer_start_ticks + elapsed_round_ticks
-        elapsed_round_ticks += _PENALTY_TICKS
+        elapsed_round_ticks += penalty
         round_traces.append(
             RemoteRoundTrace(
                 layer_index=layers - 1,
@@ -876,8 +893,10 @@ def _topology_schedule_plan(
                 qpu_ports_used=qpu_ports_used or (0,) * n_qpus,
                 link_utilization=(),
                 unschedulable_ops=1,
-                start_time=_float_time(round_start_ticks),
-                end_time=_float_time(layer_start_ticks + elapsed_round_ticks),
+                start_time=_float_time(round_start_ticks, scale=scale),
+                end_time=_float_time(
+                    layer_start_ticks + elapsed_round_ticks, scale=scale
+                ),
             )
         )
         return elapsed_round_ticks
@@ -896,15 +915,15 @@ def _topology_schedule_plan(
                 local_duration=local_duration,
                 remote_ops=remote_ops,
                 remote_rounds=tuple(remote_rounds),
-                duration=_float_time(duration_ticks),
-                start_time=_float_time(layer_start_ticks),
-                end_time=_float_time(layer_start_ticks + duration_ticks),
+                duration=_float_time(duration_ticks, scale=scale),
+                start_time=_float_time(layer_start_ticks, scale=scale),
+                end_time=_float_time(layer_start_ticks + duration_ticks, scale=scale),
             )
         )
 
     for layer_local, remote_pairs in _dag_layer_work(mapped, arch, lat):
         layer_start_ticks = total_ticks
-        local_ticks = _time_ticks(layer_local)
+        local_ticks = _time_ticks(layer_local) * scale
         layers += 1
 
         if not remote_pairs:
@@ -1069,11 +1088,11 @@ def _topology_schedule_plan(
                     layer_index=layers - 1,
                     round_index=len(round_traces),
                     qpu_pairs=tuple(placed_pairs),
-                    duration=_float_time(round_max_ticks),
+                    duration=_float_time(round_max_ticks, scale=scale),
                     qpu_ports_used=tuple(used_ports),
                     link_utilization=tuple(sorted(used_link.items())),
-                    start_time=_float_time(round_start_ticks),
-                    end_time=_float_time(layer_start_ticks + rounds_ticks),
+                    start_time=_float_time(round_start_ticks, scale=scale),
+                    end_time=_float_time(layer_start_ticks + rounds_ticks, scale=scale),
                 )
             )
 
@@ -1089,7 +1108,7 @@ def _topology_schedule_plan(
         )
 
     summary = TopologyScheduleSummary(
-        makespan=_float_time(total_ticks),
+        makespan=_float_time(total_ticks, scale=scale),
         layers=layers,
         remote_ops=total_remote,
         remote_rounds=total_rounds,
@@ -1154,15 +1173,18 @@ def _audit_numeric_problems(
 
 
 def _topology_timing_problems(
-    plan: TopologySchedulePlan, round_ticks: Sequence[Sequence[int]]
+    plan: TopologySchedulePlan, round_ticks: Sequence[Sequence[int]], *, scale: int = 1
 ) -> list[str]:
     """Check the independently rounded clocks of the layers and rounds."""
+
+    def boundary(ticks: int) -> float:
+        return _audit_time(ticks, scale=scale)
 
     problems: list[str] = []
     elapsed = 0
     for index, (layer, durations) in enumerate(zip(plan.layers, round_ticks)):
         where = f"layer {index}"
-        start = _audit_time(elapsed)
+        start = boundary(elapsed)
         if layer.start_time != start:
             problems.append(
                 f"{where}: starts at {layer.start_time}, but the layers before it "
@@ -1171,10 +1193,10 @@ def _topology_timing_problems(
         rounds_time = 0
         for r_index, (rnd, ticks) in enumerate(zip(layer.remote_rounds, durations)):
             spot = f"{where} round {r_index}"
-            start = _audit_time(elapsed + rounds_time)
+            start = boundary(elapsed + rounds_time)
             rounds_time += ticks
-            end = _audit_time(elapsed + rounds_time)
-            duration = _audit_time(ticks)
+            end = boundary(elapsed + rounds_time)
+            duration = boundary(ticks)
             if rnd.start_time != start:
                 problems.append(
                     f"{spot}: starts at {rnd.start_time}, but the rounds before it "
@@ -1195,14 +1217,14 @@ def _topology_timing_problems(
                         f"takes {duration}"
                     )
 
-        layer_ticks = max(_time_ticks(float(layer.local_duration)), rounds_time)
+        layer_ticks = max(_time_ticks(float(layer.local_duration)) * scale, rounds_time)
         elapsed += layer_ticks
-        duration = _audit_time(layer_ticks)
-        end = _audit_time(elapsed)
+        duration = boundary(layer_ticks)
+        end = boundary(elapsed)
         if layer.duration != duration:
             problems.append(
                 f"{where}: lasts {layer.duration}, not max(local {layer.local_duration},"
-                f" rounds {_audit_time(rounds_time)})"
+                f" rounds {boundary(rounds_time)})"
             )
         if layer.end_time != end:
             problems.append(
@@ -1219,10 +1241,10 @@ def _topology_timing_problems(
         problems.append(
             f"summary: makespan {plan.summary.makespan}, but the trace ends at {trace_end}"
         )
-    elif plan.summary.makespan != _audit_time(elapsed):
+    elif plan.summary.makespan != boundary(elapsed):
         problems.append(
             f"summary: makespan {plan.summary.makespan}, but the scheduled work "
-            f"takes {_audit_time(elapsed)}"
+            f"takes {boundary(elapsed)}"
         )
     return problems
 
@@ -1297,6 +1319,13 @@ def audit_topology_schedule_plan(
         One description per inconsistency, in the order found. Empty means every
         figure was reproduced.
     """
+    if not isinstance(plan, TopologySchedulePlan):
+        return ("plan must be a TopologySchedulePlan",)
+    if not isinstance(plan.summary, TopologyScheduleSummary):
+        return ("plan.summary must be a TopologyScheduleSummary",)
+    if not isinstance(plan.layers, (tuple, list)):
+        return ("plan.layers must be a sequence of layer records",)
+
     lat = _validate_schedule_inputs(arch, model)
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
@@ -1307,7 +1336,10 @@ def audit_topology_schedule_plan(
     limits = _network_limits(cfg)
     link_cap = limits.link_capacity
     reconfig = limits.switch_reconfig_delay
+    classical_ticks, scale = _effective_classical_rtt_tick_ratio(cfg, lat)
     classical_eff = _effective_classical_rtt(cfg, lat)
+    legacy_classical_ticks = _time_ticks(classical_eff)
+    penalty = _PENALTY_TICKS * scale
     # The estimator places a remote operation unless one of these holds; only
     # then does it charge a penalty round instead.
     nothing_serves = (
@@ -1336,12 +1368,17 @@ def audit_topology_schedule_plan(
     peak_ports = 0
     traced_pairs: list[Counter[QpuEdge]] = []
     round_ticks: list[list[int]] = []
+    previous_round_ticks: list[list[int]] = []
     historical_costs_match = True
     older_costs_match = True
-    costs_by_hops: dict[int, tuple[int, float, float]] = {}
+    costs_by_hops: dict[int, tuple[int, int, float, float]] = {}
 
     for index, layer in enumerate(plan.layers):
         where = f"layer {index}"
+        if not isinstance(layer, LayerScheduleTrace):
+            return (*problems, f"{where}: expected a LayerScheduleTrace")
+        if not isinstance(layer.remote_rounds, (tuple, list)):
+            return (*problems, f"{where}: remote_rounds must be a sequence of rounds")
         invalid = _audit_numeric_problems(
             (
                 (f"{where}.layer_index", layer.layer_index),
@@ -1362,8 +1399,12 @@ def audit_topology_schedule_plan(
             problems.append(f"{where}: layer_index is {layer.layer_index}")
         durations: list[int] = []
         round_ticks.append(durations)
+        previous_durations: list[int] = []
+        previous_round_ticks.append(previous_durations)
         for r_index, rnd in enumerate(layer.remote_rounds):
             spot = f"{where} round {r_index}"
+            if not isinstance(rnd, RemoteRoundTrace):
+                return (*problems, f"{spot}: expected a RemoteRoundTrace")
             if not _is_pair_sequence(rnd.qpu_pairs):
                 return (*problems, f"{spot}: each remote operation must name two QPUs")
             if not _is_pair_sequence(rnd.link_utilization):
@@ -1402,7 +1443,8 @@ def audit_topology_schedule_plan(
                 problems.append(f"{spot}: layer_index is {rnd.layer_index}")
             if rnd.round_index != r_index:
                 problems.append(f"{spot}: round_index is {rnd.round_index}")
-            exact_duration = _time_ticks(float(rnd.duration))
+            previous_duration = _time_ticks(float(rnd.duration))
+            exact_duration = previous_duration * scale
             historical_duration = older_duration = float(rnd.duration)
 
             if len(rnd.qpu_ports_used) != n_qpus:
@@ -1456,7 +1498,8 @@ def audit_topology_schedule_plan(
                 # placed, and is charged one penalty. It still lists the pair it
                 # was going to serve, for diagnostics, so its operands are named
                 # twice and count once.
-                exact_duration = _PENALTY_TICKS
+                exact_duration = penalty
+                previous_duration = _PENALTY_TICKS
                 historical_duration = older_duration = UNSCHEDULABLE_PENALTY
                 if rnd.unschedulable_ops != 1 or len(rnd.qpu_pairs) != 1:
                     # Folding operations into one penalty round charges one
@@ -1500,7 +1543,7 @@ def audit_topology_schedule_plan(
                     )
                 expected_ports = [0] * n_qpus
                 expected_link: dict[QpuEdge, int] = {}
-                exact_duration = 0
+                exact_duration = previous_duration = 0
                 historical_duration = older_duration = 0.0
                 for a, b in rnd.qpu_pairs:
                     expected_ports[a] += 1
@@ -1511,7 +1554,13 @@ def audit_topology_schedule_plan(
                     if hops not in costs_by_hops:
                         exact = lat.remote_ticks(
                             hops=hops,
-                            classical_rtt=classical_eff,
+                            classical_ticks=classical_ticks,
+                            reconfiguration=reconfig,
+                            scale=scale,
+                        )
+                        previous = lat.remote_ticks(
+                            hops=hops,
+                            classical_ticks=legacy_classical_ticks,
                             reconfiguration=reconfig,
                         )
                         try:
@@ -1528,9 +1577,10 @@ def audit_topology_schedule_plan(
                             + lat.remote_gate_overhead
                             + reconfig
                         )
-                        costs_by_hops[hops] = exact, historical, older
-                    exact, historical, older = costs_by_hops[hops]
+                        costs_by_hops[hops] = exact, previous, historical, older
+                    exact, previous, historical, older = costs_by_hops[hops]
                     exact_duration = max(exact_duration, exact)
+                    previous_duration = max(previous_duration, previous)
                     historical_duration = max(historical_duration, historical)
                     older_duration = max(older_duration, older)
                 if tuple(expected_ports) != tuple(rnd.qpu_ports_used):
@@ -1544,6 +1594,7 @@ def audit_topology_schedule_plan(
                         f"pairs consume {sorted(expected_link.items())}"
                     )
             durations.append(exact_duration)
+            previous_durations.append(previous_duration)
             historical_costs_match &= rnd.duration == historical_duration
             older_costs_match &= rnd.duration == older_duration
             if valid_qpus and mapped is not None:
@@ -1612,11 +1663,21 @@ def audit_topology_schedule_plan(
                     f"the circuit's local gates take {local}"
                 )
 
-    timing_problems = _topology_timing_problems(plan, round_ticks)
+    timing_problems = _topology_timing_problems(plan, round_ticks, scale=scale)
+    # The first exact-clock traces accumulated an effective RTT that had
+    # already been rounded. Replay that clock separately from float clocks.
+    matches_previous = (
+        bool(timing_problems)
+        and legacy_classical_ticks * scale != classical_ticks
+        and not _topology_timing_problems(plan, previous_round_ticks)
+    )
     if timing_problems and not (
-        (historical_costs_match or older_costs_match)
-        and _matches_historical_topology_timing(
-            plan, allow_separately_rounded_ends=older_costs_match
+        matches_previous
+        or (
+            (historical_costs_match or older_costs_match)
+            and _matches_historical_topology_timing(
+                plan, allow_separately_rounded_ends=older_costs_match
+            )
         )
     ):
         problems.extend(timing_problems)
@@ -1736,6 +1797,49 @@ class EntanglementScheduleSummary:
         }
 
 
+_STANDARD_EXPECTED_EPR_TIME = LatencyModel.expected_epr_time
+
+
+class _EntanglementClock:
+    """An integer grid shared by gate, expected distribution, and message times."""
+
+    def __init__(
+        self, cfg: MultiQPUConfig, model: LatencyModel, lat: _ValidatedLatencyValues
+    ) -> None:
+        probability = validate_epr_success_prob(model.epr_success_prob)
+        expected_epr = model.expected_epr_time
+        if getattr(expected_epr, "__func__", None) is _STANDARD_EXPECTED_EPR_TIME:
+            self._custom_distribution = None
+            success, attempt_scale = probability.as_integer_ratio()
+            distribution = _time_ticks(lat.epr_gen) * attempt_scale
+        else:
+            self._custom_distribution = expected_epr
+            distribution, success = 0, 1
+        divisor = math.gcd(distribution, success)
+        epr_scale = success // divisor
+        classical, classical_scale = _effective_classical_rtt_tick_ratio(cfg, lat)
+        self.scale = math.lcm(epr_scale, classical_scale)
+        self.distribute_per_hop = distribution // divisor * (self.scale // epr_scale)
+        self.classical = classical * (self.scale // classical_scale)
+
+    def distribution(self, hops: int) -> int:
+        if self._custom_distribution is None:
+            return hops * self.distribute_per_hop
+        modeled = _validated_nonnegative_finite(
+            self._custom_distribution(hops), label="expected EPR time"
+        )
+        return self.ticks(modeled)
+
+    def ticks(self, duration: float) -> int:
+        return _time_ticks(duration) * self.scale
+
+    def time(self, ticks: int, *, label: str = "schedule makespan") -> float:
+        return _float_time(ticks, label=label, scale=self.scale)
+
+    def audit_time(self, ticks: int) -> float:
+        return _audit_time(ticks, scale=self.scale)
+
+
 class _ResourcePool:
     """A fixed set of interchangeable servers tracked by next-free time.
 
@@ -1771,7 +1875,7 @@ class _BlockRuntime:
     ready: int = 0
     port_start: int = 0
     host_available_at: int = 0
-    hops: int = 0
+    distribution: int = 0
     edges: tuple[QpuEdge, ...] = ()
     holds_port: bool = False
     feasible: bool = True
@@ -1837,9 +1941,8 @@ def estimate_entanglement_schedule(
     EntanglementScheduleSummary
     """
     lat = _validate_schedule_inputs(arch, model)
-    validate_epr_success_prob(model.epr_success_prob)
-
     cfg = arch.cfg
+    clock = _EntanglementClock(cfg, model, lat)
     n_qpus = cfg.n_qpus
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     n_phys = len(mapped.qubits)
@@ -1855,11 +1958,11 @@ def estimate_entanglement_schedule(
         _require_schedule_plan_for(plan, mapped, arch, ports)
 
     sp = arch.qpu_shortest_paths()
-    classical_eff = _time_ticks(_effective_classical_rtt(cfg, lat))
-    oneq = _time_ticks(lat.oneq)
-    twoq = _time_ticks(lat.twoq)
-    swap = _time_ticks(lat.swap)
-    overhead = _time_ticks(lat.remote_gate_overhead)
+    oneq = clock.ticks(lat.oneq)
+    twoq = clock.ticks(lat.twoq)
+    swap = clock.ticks(lat.swap)
+    overhead = clock.ticks(lat.remote_gate_overhead)
+    penalty = _PENALTY_TICKS * clock.scale
 
     blocks = plan.blocks
     runtime = [_BlockRuntime() for _ in blocks]
@@ -1948,7 +2051,7 @@ def estimate_entanglement_schedule(
             # operand -- counts once, not once per block.
             return
 
-        state.hops = hops
+        state.distribution = clock.distribution(hops)
         state.edges = tuple(path_edges(sp, source, host))
 
         host_port = port_pools[host].acquire()
@@ -1957,9 +2060,9 @@ def estimate_entanglement_schedule(
 
         # Distribute the pair, then run the entangler (a local CX, a Z-basis
         # measurement, and one classical message) plus the protocol overhead.
-        distribute = _time_ticks(model.expected_epr_time(hops))
+        distribute = state.distribution
         start = reserve_links(state.edges, earliest, distribute)
-        ready = start + distribute + classical_eff + overhead
+        ready = start + distribute + clock.classical + overhead
 
         state.ready = ready
         state.port_start = start
@@ -1986,15 +2089,15 @@ def estimate_entanglement_schedule(
             # the second distribution, just as the outward trip needs both.
             source = block.root_qpu
             source_ready = port_pools[source].acquire()
-            distribute = _time_ticks(model.expected_epr_time(state.hops))
+            distribute = state.distribution
             start = reserve_links(
                 state.edges, max(state.ready, source_ready), distribute
             )
-            finish = start + distribute + classical_eff
+            finish = start + distribute + clock.classical
             free_port(source, start, finish, available_at=source_ready)
         else:
             # Cat-disentangler: an X-basis measurement plus one classical message.
-            finish = state.ready + classical_eff
+            finish = state.ready + clock.classical
 
         qubit_ready[block.root_phys] = max(qubit_ready[block.root_phys], finish)
         if state.holds_port:
@@ -2050,7 +2153,7 @@ def estimate_entanglement_schedule(
                     + [qubit_ready[qubit] for qubit in qubits]
                     + [after]
                 )
-                finish = start + _PENALTY_TICKS
+                finish = start + penalty
                 for ordinal in ordinals:
                     runtime[ordinal].ready = finish
                 for qubit in qubits:
@@ -2087,7 +2190,7 @@ def estimate_entanglement_schedule(
             remote_gates += 1
             unschedulable += 1
             start = max([qubit_ready[qubit] for qubit in qubits] + [after])
-            finish = start + _PENALTY_TICKS
+            finish = start + penalty
             for qubit in qubits:
                 qubit_ready[qubit] = finish
             for wire in wires:
@@ -2121,29 +2224,29 @@ def estimate_entanglement_schedule(
         makespan = max(makespan, pool.horizon())
 
     return EntanglementScheduleSummary(
-        makespan=_float_time(makespan),
+        makespan=clock.time(makespan),
         blocks=len(blocks),
         epr_pairs=plan.epr_pairs,
         remote_gates=remote_gates,
         unschedulable_gates=unschedulable,
-        entanglement_time=_float_time(
+        entanglement_time=clock.time(
             sum(link_busy.values()), label="entanglement time"
         ),
         peak_ports_in_use=tuple(
             _peak_overlap(intervals) for intervals in port_intervals
         ),
         port_busy_time=tuple(
-            _float_time(
+            clock.time(
                 sum(finish - start for start, finish in intervals),
                 label="port busy time",
             )
             for intervals in port_intervals
         ),
         qpu_busy_time=tuple(
-            _float_time(work, label="QPU busy time") for work in qpu_work
+            clock.time(work, label="QPU busy time") for work in qpu_work
         ),
         link_busy_time=tuple(
-            (edge, _float_time(busy, label="link busy time"))
+            (edge, clock.time(busy, label="link busy time"))
             for edge, busy in sorted(link_busy.items())
         ),
     )
@@ -2154,11 +2257,12 @@ def _local_work(
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
     plan: AggregationPlan,
-) -> tuple[list[int], list[int], list[tuple[int, list[int]]], int]:
+) -> tuple[list[int], list[int], list[int], list[tuple[int, list[int]]], int]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
-    Returns per-qubit work, per-QPU work, cross-QPU ``(index, qubits)`` pairs,
-    and the longest dependency chain counting only local work. Remote gates
+    Returns per-qubit work, per-QPU work and gate counts, cross-QPU
+    ``(index, qubits)`` pairs, and the longest dependency chain counting only
+    local work. Remote gates
     propagate readiness without adding time. A live cat copy has a timeline
     separate from the root from the block's opening through its release.
     """
@@ -2170,6 +2274,7 @@ def _local_work(
     )
     load = [0] * mapped.num_qubits
     work = [0] * arch.cfg.n_qpus
+    counts = [0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
     copy_starts: dict[int, list[tuple[int, int]]] = {}
@@ -2231,11 +2336,13 @@ def _local_work(
         if not is_remote and qpus:
             for qubit in qubits:
                 load[qubit] += duration
-            work[qpus.pop()] += duration
+            qpu = qpus.pop()
+            work[qpu] += duration
+            counts[qpu] += int(duration > 0)
         for root, copy in copy_ends.get(index, ()):
             ready[root] = max(ready[root], ready[copy])
             open_copies[root].remove(copy)
-    return load, work, remote, max(ready, default=0)
+    return load, work, counts, remote, max(ready, default=0)
 
 
 def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
@@ -2245,7 +2352,7 @@ def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
     return floor - reported > steps * math.ulp(floor)
 
 
-def _budget_over(count: int, makespan: float) -> float:
+def _budget_over(count: int, makespan: float, *, scale: int = 1) -> float:
     """Bound occupancy using the upper edge of the reported makespan's rounding bin."""
     makespan = float(makespan)
     ticks = _time_ticks(makespan)
@@ -2256,8 +2363,9 @@ def _budget_over(count: int, makespan: float) -> float:
         spacing = ticks - _time_ticks(math.nextafter(makespan, 0.0))
     # True durations and timestamps are whole ticks. At the midpoint, only
     # an even significand can round down to the reported makespan.
-    upper = ticks + (spacing - int(bool(ticks & spacing))) // 2
-    return _audit_time(int(count) * upper)
+    odd_significand = int(bool(ticks & spacing))
+    upper = ticks * scale + (spacing * scale - odd_significand) // 2
+    return _audit_time(int(count) * upper, scale=scale)
 
 
 def audit_entanglement_schedule(
@@ -2290,8 +2398,8 @@ def audit_entanglement_schedule(
     - every unschedulable gate is charged :data:`UNSCHEDULABLE_PENALTY`, so a
       summary with any cannot finish sooner;
     - times and counts are finite and non-negative, links are links of the
-      interconnect, listed once each, and a QPU accrues port-busy time exactly
-      when it holds a port at some instant;
+      interconnect, listed once each. A QPU with positive busy time must hold
+      a port at some instant, and a positive interval can round to zero;
     - the summary describes the plan: its blocks and EPR pairs, the gates it
       leaves unserved or routes through a block no link can serve, the traffic
       its blocks put on every link, the gate time on each QPU, and at least the
@@ -2317,7 +2425,7 @@ def audit_entanglement_schedule(
         the summary is consistent and feasible.
     """
     lat = _validate_schedule_inputs(arch, model)
-    validate_epr_success_prob(model.epr_success_prob)
+    clock = _EntanglementClock(arch.cfg, model, lat)
     # A summary rebuilt from entanglement_plan.json holds each edge as a list.
     if not _is_pair_sequence(summary.link_busy_time):
         return ("each link_busy_time entry must contain an edge and busy time",)
@@ -2354,14 +2462,14 @@ def audit_entanglement_schedule(
         simultaneous = ports[qpu]
         if qpu < len(summary.peak_ports_in_use):
             simultaneous = min(simultaneous, summary.peak_ports_in_use[qpu])
-        allowed = _budget_over(simultaneous, makespan)
+        allowed = _budget_over(simultaneous, makespan, scale=clock.scale)
         if busy > allowed:
             problems.append(
                 f"QPU {qpu} accrues {busy} port-busy time, but {simultaneous} "
                 f"simultaneously occupied ports over a {makespan} makespan "
                 f"allow at most {allowed}"
             )
-    link_budget = _budget_over(link_cap, makespan)
+    link_budget = _budget_over(link_cap, makespan, scale=clock.scale)
     for edge, busy in summary.link_busy_time:
         if busy > link_budget:
             problems.append(
@@ -2378,7 +2486,9 @@ def audit_entanglement_schedule(
             problems.append(str(error))
             return tuple(problems)
 
-    load, local_work, remote, dependency_floor = _local_work(mapped, arch, lat, plan)
+    load, local_work, work_counts, remote, dependency_floor = _local_work(
+        mapped, arch, lat, plan
+    )
     load_floor = max(load, default=0)
     floor = _audit_time(load_floor)
     steps = len(mapped.data)
@@ -2418,7 +2528,12 @@ def audit_entanglement_schedule(
             f"{actual} operations spanning more than one QPU"
         )
 
-    problems.extend(_entanglement_field_problems(summary, arch))
+    may_round_busy_to_zero = (
+        clock.distribute_per_hop == 0
+        and lat.remote_gate_overhead == 0
+        and 0 < clock.classical * 2 <= clock.scale
+    )
+    problems.extend(_entanglement_field_problems(summary, arch, may_round_busy_to_zero))
 
     if summary.blocks != len(plan.blocks):
         problems.append(
@@ -2434,11 +2549,11 @@ def audit_entanglement_schedule(
             summary,
             mapped,
             arch,
-            model,
+            clock,
             lat,
             plan,
             link_cap,
-            (load, local_work, remote),
+            (load, local_work, work_counts, remote),
         )
     )
 
@@ -2488,7 +2603,9 @@ def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[
 
 
 def _entanglement_field_problems(
-    summary: EntanglementScheduleSummary, arch: MultiQPUArchitecture
+    summary: EntanglementScheduleSummary,
+    arch: MultiQPUArchitecture,
+    may_round_busy_to_zero: bool,
 ) -> list[str]:
     """Check that links and port holds describe the known architecture."""
     problems: list[str] = []
@@ -2505,9 +2622,11 @@ def _entanglement_field_problems(
     for qpu, (peak, busy) in enumerate(
         zip(summary.peak_ports_in_use, summary.port_busy_time)
     ):
-        # A port held for any time is in use at some instant, and one in use at
-        # some instant is held for a positive time.
-        if (busy > 0) != (peak > 0):
+        # A positive peak implies an occupied interval. A positive interval
+        # can report zero when the only work is a fraction of the least float.
+        if (busy > 0 and peak == 0) or (
+            peak > 0 and busy == 0 and not may_round_busy_to_zero
+        ):
             problems.append(
                 f"QPU {qpu} accrues {busy} port-busy time but holds at most "
                 f"{peak} ports at once"
@@ -2519,11 +2638,11 @@ def _plan_derived_problems(
     summary: EntanglementScheduleSummary,
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
-    model: LatencyModel,
+    clock: _EntanglementClock,
     lat: _ValidatedLatencyValues,
     plan: AggregationPlan,
     link_cap: int,
-    serialised: tuple[list[int], list[int], list[tuple[int, list[int]]]],
+    serialised: tuple[list[int], list[int], list[int], list[tuple[int, list[int]]]],
 ) -> list[str]:
     """Check what the plan fixes whatever the timing: traffic, gate time, holds.
 
@@ -2539,12 +2658,13 @@ def _plan_derived_problems(
     for them. A root waits for each of its blocks' entanglers and the complete
     round trip when its state is physically absent during a teleport.
     """
-    load, local_work, remote = serialised
+    load, local_work, work_counts, remote = serialised
     n_qpus = arch.cfg.n_qpus
     sp = arch.qpu_shortest_paths()
-    classical = _time_ticks(_effective_classical_rtt(arch.cfg, lat))
-    overhead = _time_ticks(lat.remote_gate_overhead)
-    twoq, swap = _time_ticks(lat.twoq), _time_ticks(lat.swap)
+    classical = clock.classical
+    overhead = clock.ticks(lat.remote_gate_overhead)
+    twoq, swap = clock.ticks(lat.twoq), clock.ticks(lat.swap)
+    penalty = _PENALTY_TICKS * clock.scale
     failed: set[int] = set()
     host_of: dict[int, int] = {}
     for block in plan.blocks:
@@ -2559,6 +2679,7 @@ def _plan_derived_problems(
         return swap if is_standard_gate(operation, "swap") else twoq
 
     links: dict[QpuEdge, int] = {}
+    link_terms: Counter[QpuEdge] = Counter()
     port_floor = [0] * n_qpus
     port_acquisitions = [0] * n_qpus
     root_work = [0] * len(load)
@@ -2567,13 +2688,16 @@ def _plan_derived_problems(
         hops = sp.dist[block.root_qpu][block.remote_qpu]
         if hops >= UNREACHABLE_DISTANCE or link_cap == 0:
             continue
-        distribute = _time_ticks(model.expected_epr_time(hops))
+        distribute = clock.distribution(hops)
         teleport = block.protocol == "teleport"
+        trips = 2 if teleport else 1
         for edge in path_edges(sp, block.root_qpu, block.remote_qpu):
-            links[edge] = links.get(edge, 0) + distribute * (2 if teleport else 1)
+            links[edge] = links.get(edge, 0) + distribute * trips
+            if distribute:
+                link_terms[edge] += trips
         entangler = distribute + classical + overhead
         served = sum(
-            _PENALTY_TICKS if gate in failed else gate_duration(gate)
+            penalty if gate in failed else gate_duration(gate)
             for gate in block.gate_indices
         )
         return_time = classical + (distribute if teleport else 0)
@@ -2594,32 +2718,50 @@ def _plan_derived_problems(
             f"leaves {expected} unserved"
         )
 
-    def close(left: float, right: float) -> bool:
-        return math.isclose(left, right, rel_tol=1e-9)
+    def matches_work(reported: float, expected: float, terms: int) -> bool:
+        # Earlier versions rounded each distribution before accumulating link
+        # usage. A small error per modeled term covers that and older sums.
+        return reported == expected or (
+            terms > 1
+            and reported > 0
+            and expected > 0
+            and math.isfinite(expected)
+            and abs(reported - expected) <= terms * math.ulp(expected)
+        )
 
     reported = dict(summary.link_busy_time)
     for edge in sorted(links.keys() | reported.keys()):
-        busy = _audit_time(links.get(edge, 0))
-        if edge not in links or edge not in reported or not close(reported[edge], busy):
+        busy = clock.audit_time(links.get(edge, 0))
+        if (
+            edge not in links
+            or edge not in reported
+            or not matches_work(reported[edge], busy, link_terms[edge])
+        ):
             problems.append(
                 f"link {edge} accrues {reported.get(edge, 0.0)} busy time, the "
                 f"plan's blocks put {busy} on it"
             )
 
-    total_link = _audit_time(sum(links.values()))
-    if not close(summary.entanglement_time, total_link):
+    total_link = clock.audit_time(sum(links.values()))
+    if not matches_work(
+        summary.entanglement_time,
+        total_link,
+        sum(link_terms.values()) + max(0, len(link_terms) - 1),
+    ):
         problems.append(
             f"entanglement_time is {summary.entanglement_time}, but the plan's "
             f"per-link busy times sum to {total_link}"
         )
 
-    gate_time = list(local_work)
+    gate_time = [work * clock.scale for work in local_work]
     for gate_index, host in host_of.items():
         if gate_index not in failed:
-            gate_time[host] += gate_duration(gate_index)
+            gate_ticks = gate_duration(gate_index)
+            gate_time[host] += gate_ticks
+            work_counts[host] += int(gate_ticks > 0)
     for qpu, (busy, work) in enumerate(zip(summary.qpu_busy_time, gate_time)):
-        duration = _audit_time(work)
-        if not close(busy, duration):
+        duration = clock.audit_time(work)
+        if not matches_work(busy, duration, work_counts[qpu]):
             problems.append(
                 f"QPU {qpu} accrues {busy} gate time, its gates take {duration}"
             )
@@ -2634,19 +2776,30 @@ def _plan_derived_problems(
                 f"only {acquisitions} port acquisitions"
             )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):
-        duration = _audit_time(held)
+        duration = clock.audit_time(held)
+        if (
+            held > 0
+            and duration == 0
+            and qpu < len(summary.peak_ports_in_use)
+            and summary.peak_ports_in_use[qpu] == 0
+        ):
+            problems.append(
+                f"QPU {qpu} reports no occupied ports, but its blocks hold ports "
+                "for a positive time that rounds to zero"
+            )
         # Historical summaries subtracted rounded absolute times to measure a
         # hold. Allow slight drift at the hold's scale, including far into a
         # schedule, where a tolerance tied to makespan could hide a missing hold.
         if busy < duration and (
-            math.ulp(duration) == math.ulp(0.0) or not close(busy, duration)
+            math.ulp(duration) == math.ulp(0.0)
+            or not math.isclose(busy, duration, rel_tol=1e-9)
         ):
             problems.append(
                 f"QPU {qpu} accrues {busy} port-busy time, its blocks hold ports "
                 f"for at least {duration}"
             )
     hold, hold_steps = longest_hold
-    hold_duration = _audit_time(hold)
+    hold_duration = clock.audit_time(hold)
     if _below_makespan_floor(makespan, hold_duration, hold_steps):
         problems.append(
             f"makespan is {makespan}, shorter than the {hold_duration} one block "
@@ -2658,18 +2811,18 @@ def _plan_derived_problems(
         if block.protocol == "cat":
             for gate_index in block.gate_indices:
                 cat_roots_of.setdefault(gate_index, set()).add(block.root_phys)
-    chain = [work + held for work, held in zip(load, root_work)]
+    chain = [work * clock.scale + held for work, held in zip(load, root_work)]
     for gate_index, qubits in remote:
         if gate_index not in host_of or gate_index in failed:
             for qubit in qubits:
-                chain[qubit] += _PENALTY_TICKS
+                chain[qubit] += penalty
             continue
         duration = gate_duration(gate_index)
         cat_roots = cat_roots_of.get(gate_index, ())
         for qubit in qubits:
             if qubit not in cat_roots:
                 chain[qubit] += duration
-    busiest = _audit_time(max(chain, default=0))
+    busiest = clock.audit_time(max(chain, default=0))
     steps = len(mapped.data) + 8 * len(plan.blocks)
     if _below_makespan_floor(makespan, busiest, steps):
         problems.append(

@@ -55,6 +55,75 @@ def test_unschedulable_penalty_matches_unreachable_distance() -> None:
     assert UNSCHEDULABLE_PENALTY == float(UNREACHABLE_DISTANCE)
 
 
+def test_topology_keeps_finite_latency_after_exact_classical_overlap() -> None:
+    from sys import float_info
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        async_classical=True,
+        async_overlap=2.0**-54,
+    )
+    arch = MultiQPUArchitecture(cfg)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    model = LatencyModel(
+        epr_gen=float_info.max / 2,
+        classical_rtt=float_info.max / 2,
+        remote_gate_overhead=2.0**970,
+    )
+
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert plan.summary.makespan == float_info.max
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+
+def test_topology_audits_a_trace_with_previously_rounded_classical_overlap() -> None:
+    from dataclasses import replace
+
+    large = 2.0**53
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            async_classical=True,
+            async_overlap=2.0**-54,
+        )
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    for _ in range(3):
+        mapped.cx(0, 2)
+    model = LatencyModel(
+        oneq=large, epr_gen=0.0, classical_rtt=1.0, remote_gate_overhead=0.0
+    )
+
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert plan.summary.makespan == large + 2
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+    # The original exact clock accumulated rounded RTTs of exactly 1.0.
+    # The final offset rounded up at the midpoint, while the current one
+    # is based on a time just below that midpoint.
+    last = plan.layers[-1]
+    (last_round,) = last.remote_rounds
+    historical = replace(
+        plan,
+        layers=(
+            *plan.layers[:-1],
+            replace(
+                last,
+                end_time=large + 4,
+                remote_rounds=(replace(last_round, end_time=large + 4),),
+            ),
+        ),
+        summary=replace(plan.summary, makespan=large + 4),
+    )
+    assert audit_topology_schedule_plan(historical, arch, model, mapped) == ()
+
+
 @pytest.mark.parametrize(
     "estimate", (estimate_parallel_makespan, estimate_parallel_makespan_layered)
 )
@@ -2240,7 +2309,7 @@ def test_fractional_topology_round_boundaries(round_count: int) -> None:
     assert any("but the trace ends at" in problem for problem in problems)
 
 
-def test_topology_audit_reports_malformed_round_fields() -> None:
+def test_topology_audit_reports_malformed_nested_fields() -> None:
     from dataclasses import replace
 
     arch = MultiQPUArchitecture(
@@ -2253,6 +2322,18 @@ def test_topology_audit_reports_malformed_round_fields() -> None:
     assert audit_topology_schedule_plan(plan, arch, model) == ()
 
     cases = (
+        ("plan must be a TopologySchedulePlan", None),
+        ("plan.summary must be a TopologyScheduleSummary", replace(plan, summary=None)),
+        ("plan.layers must be a sequence", replace(plan, layers=None)),
+        ("layer 0: expected a LayerScheduleTrace", replace(plan, layers=(None,))),
+        (
+            "layer 0: remote_rounds must be a sequence",
+            _replace_layer(plan, 0, remote_rounds=None),
+        ),
+        (
+            "layer 0 round 0: expected a RemoteRoundTrace",
+            _replace_layer(plan, 0, remote_rounds=(None,)),
+        ),
         (
             "summary.remote_ops is True",
             replace(plan, summary=replace(plan.summary, remote_ops=True)),
@@ -2284,6 +2365,15 @@ def test_topology_audit_reports_malformed_round_fields() -> None:
             description in problem
             for problem in audit_topology_schedule_plan(forged, arch, model)
         )
+
+    rebuilt = replace(
+        plan,
+        layers=[
+            replace(layer, remote_rounds=list(layer.remote_rounds))
+            for layer in plan.layers
+        ],
+    )
+    assert audit_topology_schedule_plan(rebuilt, arch, model) == ()
 
 
 def test_audit_accepts_a_plan_with_no_remote_operations():

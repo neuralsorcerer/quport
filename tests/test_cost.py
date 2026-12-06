@@ -196,19 +196,23 @@ def test_swap_is_charged_as_an_increment_over_the_two_qubit_cost() -> None:
     assert swap_cost.local - cx_cost.local == pytest.approx(model.swap)
 
 
-def test_a_count_beyond_float_range_is_a_value_error() -> None:
-    """The finiteness check never ran: converting the count overflowed first."""
-    from quport.config import LatencyModel
-    from quport.cost import estimate_cost
-    from quport.metrics import CircuitMetrics
+def test_a_count_beyond_float_range_can_have_a_finite_cost() -> None:
+    from fractions import Fraction
 
     huge = 10**400
     metrics = CircuitMetrics(swaps=0, depth=0, size=0, n_1q=huge, n_2q=0, remote_2q=0)
-    with pytest.raises(ValueError, match="n_1q is too large"):
+    delay = math.ulp(0.0)
+    model = LatencyModel(oneq=delay, epr_gen=delay, epr_success_prob=0.5)
+    expected = huge * Fraction(delay)
+
+    assert estimate_cost(metrics, model).local == float(expected)
+    assert model.estimate_latency(huge, 0, 0, 0) == float(expected)
+    assert model.expected_epr_time(huge) == float(2 * expected)
+    assert LatencyModel(oneq=0.0).estimate_latency(huge, 0, 0, 0) == 0.0
+
+    with pytest.raises(ValueError, match="local cost must be finite"):
         estimate_cost(metrics, LatencyModel())
-    with pytest.raises(ValueError, match="n_1q is too large"):
-        LatencyModel().estimate_latency(huge, 0, 0, 0)
-    with pytest.raises(ValueError, match="hops is too large"):
+    with pytest.raises(ValueError, match="expected EPR time must be finite"):
         LatencyModel().expected_epr_time(huge)
 
 
@@ -219,6 +223,38 @@ def test_unused_remote_latency_does_not_overflow_local_cost() -> None:
     cost = estimate_cost(metrics, model)
     assert cost.remote == 0.0
     assert cost.total == model.estimate_latency(1, 0, 0, 0) == 1.0
+
+
+def test_cost_apis_multiply_operation_counts_before_rounding() -> None:
+    from fractions import Fraction
+
+    count = 2**53 + 1
+    model = LatencyModel(
+        oneq=1.5, twoq=15.0, epr_gen=1.5, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    metrics = _metrics(n_1q=count, n_2q=0, swaps=0, remote_2q=count, depth=count)
+
+    cost = estimate_cost(metrics, model)
+    expected_component = float(Fraction(3 * count, 2))
+    assert cost.local == cost.remote == cost.depth_penalty == expected_component
+    assert cost.total == model.estimate_latency(count, 0, 0, count, depth=count)
+    assert cost.total == float(Fraction(9 * count, 2))
+
+
+def test_cost_apis_round_total_independently_of_components() -> None:
+    model = LatencyModel(
+        oneq=float(2**53),
+        twoq=1.0,
+        epr_gen=1.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    metrics = _metrics(n_1q=1, n_2q=1, swaps=0, remote_2q=1, depth=0)
+
+    cost = estimate_cost(metrics, model)
+    assert cost.local == float(2**53)
+    assert cost.remote == 1.0
+    assert cost.total == model.estimate_latency(1, 1, 0, 1) == float(2**53 + 2)
 
 
 def test_cost_apis_keep_small_components_at_large_latency_scale() -> None:
