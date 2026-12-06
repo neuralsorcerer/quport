@@ -55,8 +55,8 @@ which an operation commutes with `Z`. It uses the following rules.
 4. For custom gates, including custom controlled gates, QuPort inspects the unitary
    when it can build a matrix of at most six qubits. Otherwise it analyzes their
    definitions recursively. An operand is diagonal if each gate acting on it in
-   the definition is diagonal there. Explicit unitary gates of at most six qubits
-   are checked directly.
+   the definition is diagonal there. When a gate stores its unitary explicitly,
+   QuPort checks that matrix directly at any width.
 
 An operand whose diagonality remains unproven closes a cat copy on that operand.
 `tests/test_entanglement.py` checks the standard gate classifications against their
@@ -137,8 +137,8 @@ follows:
 | | Before | After |
 |---|---|---|
 | EPR pairs actually spent | 54.8 | **52.6** |
-| Port evictions | 5.82 | 5.74 |
-| Entanglement-aware makespan | 9878 | **9279** |
+| Port evictions | 5.76 | 5.74 |
+| Entanglement-aware makespan | 9878 | **9281** |
 | Peak link busy time | 3783 | **3464** |
 
 Fewer EPR pairs, a shorter schedule and less peak link load, with evictions holding

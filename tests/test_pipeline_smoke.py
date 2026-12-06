@@ -1341,6 +1341,43 @@ def test_basis_translation_expands_directive_and_control_flow_namesakes(
     assert Operator(translated).equiv(Operator(expected))
 
 
+def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(3, 1)
+    definition.x(0)
+    definition.measure(0, 0)
+    instruction = Instruction("snapshot", 3, 1, [])
+    instruction.definition = definition
+    wrapped = QuantumCircuit(3, 1)
+    wrapped.append(instruction, [2, 0, 1], [0])
+    explicit = QuantumCircuit(3, 1)
+    explicit.x(2)
+    explicit.measure(2, 0)
+
+    # The wrapper has more operands than fit on one QPU, but its definition
+    # acts on only one. Normalize before interpreting it as a remote gate.
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=0,
+    )
+    distributed = compile_distributed(wrapped, cfg, seed=0, strategy="balanced")
+    assert distributed.basis_circuit == explicit
+    assert distributed.routed_remote_ops == []
+    assert distributed.aggregation.remote_gates == 0
+    for run in (map_and_transpile, transpile_baseline):
+        assert (
+            run(wrapped, cfg, seed=0).mapped_circuit
+            == run(explicit, cfg, seed=0).mapped_circuit
+        )
+
+
 @pytest.mark.parametrize("condition_kind", ["bit", "register", "expression"])
 def test_namesake_inlining_remaps_classical_conditions(condition_kind: str) -> None:
     from qiskit import QuantumCircuit
@@ -1653,6 +1690,62 @@ def test_global_routing_keeps_a_user_barrier_with_the_default_order_label() -> N
         and (instruction.operation.label or "").startswith("quport_order")
     ]
     assert order_labels == ["quport_order"]
+
+
+def test_basis_preparation_materializes_zero_operand_global_barriers() -> None:
+    from qiskit import QuantumCircuit, qasm3
+    from qiskit.circuit import Barrier
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, global_phase=0.125)
+    qc.h(0)
+    qc.append(Barrier(0, label="global"), [])
+    qc.x(3)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+
+    distributed = compile_distributed(qc, cfg, seed=0)
+    for mapped in (
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+    ):
+        (barrier,) = [
+            item for item in mapped.data if isinstance(item.operation, Barrier)
+        ]
+        assert set(barrier.qubits) == set(mapped.qubits)
+        assert barrier.operation.label == "global"
+        assert "barrier ;" not in qasm3.dumps(mapped)
+
+    assert len(qc.data) == 3
+    assert not qc.data[1].qubits
+    assert qc.global_phase == 0.125
+
+
+def test_basis_preparation_scopes_empty_barriers_to_their_containing_circuit() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier, Instruction
+
+    from quport.pipeline import _translate_to_basis
+
+    qc = QuantumCircuit(3)
+    with qc.box():
+        qc.x(0)
+        qc.append(Barrier(0), [])
+        qc.x(2)
+
+    wrapped = Instruction("wrapped", 2, 0, [])
+    wrapped.definition = QuantumCircuit(2)
+    wrapped.definition.append(Barrier(0), [])
+    qc.append(wrapped, [1, 2])
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    body = translated.data[0].operation.blocks[0]
+    assert set(body.data[1].qubits) == set(body.qubits)
+    assert len(body.qubits) == 2
+    assert translated.data[-1].qubits == tuple(translated.qubits[1:])
 
 
 @pytest.mark.parametrize("wrap", ["control", "power", "inverse"])

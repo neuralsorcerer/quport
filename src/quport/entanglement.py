@@ -125,7 +125,7 @@ DIAGONAL_QARG_POSITIONS: dict[str, tuple[int, ...]] = {
     "initialize": (),
 }
 
-#: Widest gate whose matrix is inspected for diagonal operands.
+#: Widest gate whose matrix is synthesized to inspect diagonal operands.
 _MAX_UNITARY_QUBITS = 6
 
 
@@ -246,7 +246,7 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        parameters, otherwise gate by gate through its definition.
     4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
     5. User-defined gates are checked by their matrix or recursively through
-       their definition. Small explicit unitary matrices are inspected directly.
+       their definition. Explicit unitary matrices are inspected directly.
 
     Anything else is reported as non-diagonal on every operand.
     """
@@ -313,28 +313,32 @@ def _is_qiskit_operation(operation: Any) -> bool:
 
 
 def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
-    """Check a small unitary for basis-label changes, if it can be built."""
+    """Check a stored or small unitary for basis-label changes."""
     num_qubits = _num_qubits(operation)
-    if num_qubits > _MAX_UNITARY_QUBITS:
+    explicit = isinstance(operation, UnitaryGate)
+    if not explicit and num_qubits > _MAX_UNITARY_QUBITS:
         return None
     from qiskit.quantum_info import Operator
 
     try:
-        unitary = Operator(operation).data
+        unitary = operation.to_matrix() if explicit else Operator(operation).data
     except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
         return None
     width = 2**num_qubits
     if unitary.shape != (width, width):
         return None
-    labels = np.arange(width)
-    positions = set()
-    for position in range(num_qubits):
-        bit = (labels >> position) & 1
-        # Even a small nonzero amplitude can flip a live cat copy's label.
-        # Roundoff can therefore conservatively cost an extra copy.
-        if not np.any(unitary[bit[:, None] != bit[None, :]]):
-            positions.add(position)
-    return frozenset(positions)
+    # Each nonzero amplitude maps its input column to its output row. XOR
+    # identifies the operand labels it changes. Inspect one row at a time
+    # so even a wide stored matrix needs only one row of temporary memory.
+    disturbed = 0
+    for row_index, row in enumerate(unitary):
+        columns = np.flatnonzero(row)
+        disturbed |= int(np.bitwise_or.reduce(columns ^ row_index))
+        if disturbed == width - 1:
+            return frozenset()
+    return frozenset(
+        position for position in range(num_qubits) if not disturbed & (1 << position)
+    )
 
 
 def _definition_diagonal_positions(operation: Any) -> frozenset[int]:

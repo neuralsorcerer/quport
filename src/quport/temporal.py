@@ -535,8 +535,8 @@ def optimize_temporal_partition(
     capacity:
         Qubits per QPU, enforced in every window.
     max_passes:
-        Improvement sweeps before giving up. The search also stops early as soon
-        as a sweep finds nothing.
+        Maximum sweeps in each search phase. A sweep without improvement ends
+        its phase early.
     seed:
         Orders the candidates within a sweep. Results are deterministic given a
         seed; a different one explores a different local optimum.

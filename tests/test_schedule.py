@@ -330,7 +330,7 @@ def test_schedule_estimators_handle_zero_and_multi_qubit_ops_consistently() -> N
     arch = MultiQPUArchitecture(cfg)
 
     qc = QuantumCircuit(cfg.total_physical_qubits(), 1)
-    qc.barrier()  # zero-qubit op: should be ignored by estimators
+    qc.barrier()  # full-width directive: no gate time
     qc.ccx(0, 1, 2)  # multi-qubit op: modeled conservatively on first-qpu only
     qc.measure(0, 0)
 
@@ -2437,6 +2437,31 @@ def test_linear_makespan_synchronises_the_qpus_a_barrier_spans() -> None:
     summary = estimate_parallel_makespan(circuit, arch, latency)
 
     assert summary.makespan == pytest.approx(2 * latency.twoq)
+
+
+def test_zero_operand_barrier_synchronizes_the_dag_estimators() -> None:
+    from qiskit.circuit import Barrier
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        mapped.x(0)
+    mapped.append(Barrier(0), [], [])
+    mapped.x(arch.block_of_qpu(1).compute[0])
+    full_width = mapped.copy()
+    full_width.data[3] = full_width.data[3].replace(
+        operation=Barrier(full_width.num_qubits), qubits=tuple(full_width.qubits)
+    )
+
+    assert estimate_parallel_makespan_layered(mapped, arch, model).makespan == 4.0
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert plan.summary.makespan == 4.0
+    assert plan == estimate_topology_schedule_plan(full_width, arch, model)
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+    assert not mapped.data[3].qubits
 
 
 def _critical_path_floor(

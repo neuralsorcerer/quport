@@ -124,8 +124,11 @@ def test_verification_fails_when_a_block_spans_a_non_diagonal_root_gate() -> Non
             build_telegate_circuit(qc, arch, forced, coherent=coherent)
 
 
-def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
+@pytest.mark.parametrize("global_barrier", [False, True])
+def test_diagonal_root_gates_inside_a_block_are_safe(global_barrier: bool) -> None:
     """Rz/T/S/CZ-control traffic on the root must not disturb the copy."""
+    from qiskit.circuit import Barrier
+
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)
     qc.h(0)
@@ -134,7 +137,10 @@ def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
     qc.rz(0.7, 0)
     qc.t(0)
     qc.cz(0, 1)  # the root acts as a control: still diagonal
-    qc.barrier(0, label="sync root")
+    if global_barrier:
+        qc.append(Barrier(0, label="sync root"), [])
+    else:
+        qc.barrier(0, label="sync root")
     qc.cx(0, 5)
 
     plan = aggregate_remote_operations(qc, arch)
@@ -146,10 +152,17 @@ def test_diagonal_root_gates_inside_a_block_are_safe() -> None:
     expanded = build_telegate_circuit(qc, arch, plan).circuit
     barrier = next(inst for inst in expanded.data if inst.operation.name == "barrier")
     assert barrier.operation.label == "sync root"
+    data_operands = list(range(arch.n_phys)) if global_barrier else [0]
     assert [expanded.find_bit(qubit).index for qubit in barrier.qubits] == [
-        0,
+        *data_operands,
         arch.n_phys,
     ]
+    written_barrier = next(
+        line
+        for line in qasm3.dumps(expanded).splitlines()
+        if line.startswith("barrier ")
+    )
+    assert "cat[0]" in written_barrier
 
 
 def test_teleport_block_round_trips_the_operand() -> None:
@@ -1111,6 +1124,48 @@ def test_a_wide_gate_acting_diagonally_on_a_root_keeps_its_cat_copy() -> None:
     target.cx(0, 4)
     assert aggregate_remote_operations(target, arch).epr_pairs == 2
     assert verify_telegate_equivalence(target, arch)
+
+
+@pytest.mark.parametrize("flips_root", [False, True])
+def test_a_wide_explicit_unitary_controls_cat_copy_lifetime(
+    flips_root: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit.library import UnitaryGate
+
+    from quport.entanglement import diagonal_positions
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+
+    def unexpected_synthesis(_gate: UnitaryGate) -> None:
+        pytest.fail("A stored unitary matrix does not need gate synthesis")
+
+    monkeypatch.setattr(UnitaryGate, "_define", unexpected_synthesis)
+    width = 7
+    arch = _arch(compute=width)
+    basis = np.arange(2**width)
+    matrix = np.diag(np.exp(0.007j * basis))
+    if flips_root:
+        matrix = matrix[basis ^ 1]
+    gate = UnitaryGate(matrix, label="wide unitary")
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+    mapped.append(gate, range(width))
+    mapped.cx(0, arch.block)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    part = [arch.qpu_of_phys(index) for index in range(arch.n_phys)]
+    expected = 2 if flips_root else 1
+    assert diagonal_positions(gate) == frozenset(range(int(flips_root), width))
+    assert (
+        plan.epr_pairs
+        == ebit_cost(build_distributable_packets(mapped), part, 2)
+        == expected
+    )
+    assert verify_telegate_equivalence(mapped, arch, plan)
+    expanded = build_telegate_circuit(mapped, arch, plan).circuit
+    assert any(
+        instruction.operation.label == "wide unitary" for instruction in expanded.data
+    )
 
 
 @pytest.mark.parametrize(

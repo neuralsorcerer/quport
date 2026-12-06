@@ -648,6 +648,40 @@ def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
     assert any("only 2 port acquisitions" in problem for problem in problems)
 
 
+@pytest.mark.parametrize("dependency", ["barrier", "classical"])
+def test_audit_checks_local_dependency_chains_between_qpus(dependency: str) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(oneq=1.0)
+    target = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(3):
+        mapped.x(0)
+    if dependency == "barrier":
+        mapped.append(Barrier(0), [], [])
+        mapped.x(target)
+        expected = 4.0
+    else:
+        mapped.measure(0, 0)
+        mapped.store(mapped.clbits[1], mapped.clbits[0])
+        with mapped.if_test((mapped.clbits[1], 1)):
+            mapped.x(target)
+        expected = 5.0
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, makespan=expected - 1.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("along a local dependency chain" in problem for problem in problems)
+
+
 def test_audit_checks_the_full_time_a_teleported_root_is_unavailable() -> None:
     from dataclasses import replace
 

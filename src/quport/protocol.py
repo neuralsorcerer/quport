@@ -76,7 +76,7 @@ from qiskit.circuit import (
     Reset,
     Store,
 )
-from qiskit.circuit.library import Initialize
+from qiskit.circuit.library import Initialize, UnitaryGate
 
 from quport._validation import is_boolean
 from quport.aggregation import (
@@ -376,6 +376,8 @@ def _build_telegate_circuit(
 
         if isinstance(operation, Barrier):
             # A barrier on a root also orders gates that use its live copy.
+            # A barrier with no operands spans all data qubits.
+            qubits = qubits or list(range(n_data))
             roots = set(qubits)
             copies = [
                 copy
@@ -641,7 +643,9 @@ def _non_unitary_kind(operation: Any) -> str | None:
             return name
     if isinstance(operation, (ControlFlowOp, Store, *_STATE_NEUTRAL_OPERATIONS)):
         return None
-    if is_standard_gate(operation):
+    # A stored unitary runs directly from its matrix. Reading its definition
+    # would synthesize a decomposition that the simulator does not use.
+    if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
         return None
     definition = getattr(operation, "definition", None)
     if not isinstance(definition, QuantumCircuit):

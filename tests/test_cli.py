@@ -295,6 +295,38 @@ def test_gen_config_falls_back_when_sticky_directory_blocks_replacement(
         assert list(directory.iterdir()) == [out]
 
 
+@pytest.mark.parametrize("change", ["created", "replaced", "linked"])
+def test_staged_output_preserves_a_destination_changed_during_rendering(
+    tmp_path: Path, change: str
+) -> None:
+    from quport._artifacts import stage_output
+
+    path = tmp_path / "result.txt"
+    if change != "created":
+        path.write_text("previous", encoding="utf-8")
+    alias = tmp_path / "alias.txt"
+
+    with pytest.raises(OSError, match="output file changed"):
+        with stage_output(path) as staged:
+            staged.write_text("prepared output", encoding="utf-8")
+            if change == "linked":
+                alias.hardlink_to(path)
+            else:
+                if change == "replaced":
+                    path.rename(alias)
+                path.write_text("other writer", encoding="utf-8")
+
+    expected = "previous" if change == "linked" else "other writer"
+    assert path.read_text(encoding="utf-8") == expected
+    assert not list(tmp_path.glob(".quport-file-*"))
+
+    with stage_output(path) as staged:
+        staged.write_text("retried output", encoding="utf-8")
+    assert path.read_text(encoding="utf-8") == "retried output"
+    if change == "linked":
+        assert path.samefile(alias)
+
+
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
     """Rich wraps at 80 columns when stdout is not a terminal, which used to
     split long output paths across lines and break copy/paste.
@@ -722,8 +754,9 @@ def test_sweep_preserves_csv_when_plot_format_is_unsupported(tmp_path: Path) -> 
     assert plt.get_fignums() == figures
 
 
+@pytest.mark.parametrize("link_kind", [None, "symlink", "hardlink"])
 def test_sweep_preserves_previous_plot_if_saving_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str | None
 ) -> None:
     pytest.importorskip("matplotlib")
     pytest.importorskip("pandas")
@@ -733,8 +766,13 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
     from matplotlib.figure import Figure
 
     plot = tmp_path / "previous.png"
+    target = tmp_path / "target.png" if link_kind else plot
     original = b"previous plot"
-    plot.write_bytes(original)
+    target.write_bytes(original)
+    if link_kind == "symlink":
+        plot.symlink_to(target)
+    elif link_kind == "hardlink":
+        plot.hardlink_to(target)
     save = Figure.savefig
 
     def interrupted_save(figure: Figure, path: Path, **options: object) -> None:
@@ -746,25 +784,28 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
     monkeypatch.setattr(Figure, "savefig", interrupted_save)
 
     csv = tmp_path / "sweep.csv"
-    result = CliRunner().invoke(
-        app,
-        [
-            "sweep",
-            "--n-logical",
-            "2",
-            "--trials",
-            "0",
-            "--out",
-            str(csv),
-            "--plot",
-            str(plot),
-        ],
-    )
+    args = [
+        "sweep",
+        "--n-logical",
+        "2",
+        "--trials",
+        "0",
+        "--out",
+        str(csv),
+        "--plot",
+        str(plot),
+    ]
+    result = CliRunner().invoke(app, args)
 
     assert result.exit_code == 1, result.output
     assert "plot save interrupted" in result.output
-    assert plot.read_bytes() == original
-    assert set(tmp_path.iterdir()) == {csv, plot}
+    assert plot.read_bytes() == target.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {csv, plot, target}
+    if link_kind:
+        monkeypatch.setattr(Figure, "savefig", save)
+        _run(args)
+        assert plot.samefile(target)
+        assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_module_entry_point_runs_the_cli() -> None:

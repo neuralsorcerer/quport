@@ -1840,6 +1840,120 @@ def test_reassembly_keeps_classical_feedforward_across_qpus_in_order() -> None:
     assert _instruction_trace(merged) == _instruction_trace(mapped)
 
 
+@pytest.mark.parametrize("representation", ["split", "routed", "openqasm"])
+def test_reassembly_keeps_implicit_condition_after_its_measurement(
+    representation: str,
+) -> None:
+    from qiskit.circuit import IfElseOp
+
+    from quport.distributed import (
+        _hold_cross_qpu_order,
+        _release_order_barriers,
+        _route_local_program,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.x(3)
+    mapped.measure(3, 0)
+    mapped.reset(3)
+    body = QuantumCircuit(1)
+    body.x(0)
+    mapped.append(IfElseOp((mapped.clbits[0], 1), body), [0])
+    mapped.cx(0, 3)
+    mapped.measure(0, 0)
+    assert not mapped.data[3].clbits
+    program = split_into_qpus(mapped, arch)
+    circuits, remote_ops = program.local_circuits, program.remote_ops
+
+    if representation == "routed":
+        circuits = {}
+        for qpu, (local, label) in _hold_cross_qpu_order(program, mapped, arch).items():
+            block = arch.block_of_qpu(qpu)
+            routed = _route_local_program(
+                local,
+                arch.build_intra_coupling_map(qpu),
+                block.compute + block.comm,
+                order_label=label,
+                basis_gates=["cx", "rz", "sx", "x"],
+                optimization_level=0,
+                layout_method="trivial",
+                routing_method="sabre",
+                seed_transpiler=0,
+            )
+            circuits[qpu] = _release_order_barriers(routed, label)
+        remote_ops = remap_remote_ops_to_routed(remote_ops, circuits)
+    elif representation == "openqasm":
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        circuits = {
+            qpu: qasm3.loads(qasm3.dumps(circuit)) for qpu, circuit in circuits.items()
+        }
+
+    merged = reassemble_distributed_program(mapped, circuits, remote_ops, arch)
+    order = [instruction.operation.name for instruction in merged.data]
+    measurements = [index for index, name in enumerate(order) if name == "measure"]
+    assert measurements[0] < order.index("if_else") < measurements[1]
+    assert measurements[0] < order.index("reset") < order.index("cx")
+
+
+@pytest.mark.parametrize("kind", ["expression", "switch", "while"])
+def test_reassembly_keeps_implicit_remote_reads_before_overwrites(kind: str) -> None:
+    from qiskit.circuit import BreakLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    bit = mapped.clbits[0]
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    if kind == "expression":
+        operation = IfElseOp(expr.logic_not(bit), body)
+    elif kind == "switch":
+        operation = SwitchCaseOp(mapped.cregs[0], [(0, body)])
+    else:
+        body.append(BreakLoopOp(2, 0), body.qubits)
+        operation = WhileLoopOp((bit, 0), body)
+    mapped.append(operation, [0, 3])
+    mapped.x(6)
+    mapped.measure(6, 0)
+    program = split_into_qpus(mapped, arch)
+    assert not program.remote_ops[0].clbits
+
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+    order = [instruction.operation.name for instruction in merged.data]
+    assert order.index(operation.name) < order.index("measure")
+
+
+def test_reassembly_rejects_a_condition_reading_an_unknown_classical_bit() -> None:
+    from qiskit.circuit import Clbit, IfElseOp
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    body = QuantumCircuit(1)
+    body.x(0)
+    mapped.append(IfElseOp((mapped.clbits[0], 1), body), [0])
+    program = split_into_qpus(mapped, arch)
+    local = program.local_circuits[0]
+    local.data[0] = local.data[0].replace(operation=IfElseOp((Clbit(), 1), body))
+
+    with pytest.raises(
+        ValueError, match="classical bits the mapped circuit does not have"
+    ):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 

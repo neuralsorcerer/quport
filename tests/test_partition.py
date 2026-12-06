@@ -1604,6 +1604,72 @@ def test_weighted_distance_can_remain_finite_when_diagnostic_overflows() -> None
     )
 
 
+@pytest.mark.parametrize("routing", ["single_path", "ecmp"])
+def test_tpccap_can_score_a_trial_whose_aggregated_traffic_overflows(
+    routing: str,
+) -> None:
+    weight = 1e308
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    result, diagnostics = tpccap_partition(
+        3,
+        weights,
+        2,
+        2,
+        1,
+        paths,
+        seed=0,
+        congestion_routing=routing,
+        w_dist=1e-308,
+        w_cong=5e-324,
+    )
+
+    assert result.cut == diagnostics.congestion_max == weight
+    assert diagnostics.congestion_l2 == float("inf")
+    assert sorted(result.loads) == [1, 2]
+
+
+def test_annealing_can_weight_traffic_when_trial_link_load_overflows() -> None:
+    weight = 1e308
+    coefficient = 5e-324
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        3,
+        weights,
+        2,
+        2,
+        1,
+        paths,
+        seed=0,
+        steps=12,
+        w_dist=0.0,
+        w_cong=coefficient,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == diagnostics.congestion_max == weight
+    assert anneal.best_objective == float(Fraction(coefficient) * Fraction(weight) ** 2)
+
+
+def test_congestion_weights_finite_pair_traffic_on_an_overflowing_shared_link() -> None:
+    from quport.partition import _objective_tpccap
+
+    weight = 1e308
+    coefficient = 5e-324
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    objective, diagnostics = _objective_tpccap(
+        weights, [0, 1, 2], 3, 1, paths, 0.0, 0.0, coefficient, "ecmp"
+    )
+
+    assert diagnostics.congestion_max == diagnostics.congestion_l2 == float("inf")
+    assert objective == float(5 * Fraction(coefficient) * Fraction(weight) ** 2)
+
+
 def test_tpccap_keeps_improvements_when_the_objective_is_scaled_down() -> None:
     weights = {
         (0, 1): 4.0,

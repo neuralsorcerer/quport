@@ -8,10 +8,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain
 from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
@@ -119,10 +118,10 @@ def _iter_validated_layout_weights(
         yield i, j, weight
 
 
-def _sum_external_weights(weights: Iterable[float]) -> float:
-    """Round a qubit's traffic once, regardless of edge insertion order."""
+def _require_finite_external_weight(total: Fraction) -> None:
+    """Keep the finite traffic range of the layout APIs."""
     try:
-        return math.fsum(weights)
+        float(total)
     except OverflowError:
         raise ValueError("external traffic weight must be finite") from None
 
@@ -146,9 +145,7 @@ def choose_comm_logicals(
     Heuristic: for each logical qubit, compute the total interaction weight to qubits
     assigned to *other* QPUs ("external score"). In each QPU, select top-K logicals.
     """
-    n_logical_value, n_qpus_value = _validate_layout_inputs(
-        n_logical, qpu_of_logical, n_qpus
-    )
+    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
 
     if slots == 0:
@@ -156,20 +153,21 @@ def choose_comm_logicals(
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    external_terms: list[list[float]] = [[] for _ in range(n_logical_value)]
+    external = [Fraction()] * n_logical_value
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         if qpu_of_logical[i] != qpu_of_logical[j]:
-            external_terms[i].append(weight)
-            external_terms[j].append(weight)
-    external = [_sum_external_weights(terms) for terms in external_terms]
+            exact = Fraction(weight)
+            external[i] += exact
+            external[j] += exact
+    for total in external:
+        _require_finite_external_weight(total)
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
         per_qpu[q].append(i)
 
     comm: set[int] = set()
-    for q in range(n_qpus_value):
-        nodes = per_qpu.get(q, [])
+    for nodes in per_qpu.values():
         nodes.sort(key=lambda i: (external[i], -i), reverse=True)
         for i in nodes[:slots]:
             comm.add(i)
@@ -208,52 +206,37 @@ def choose_comm_logicals_diverse(
     mapped globally with two or three ports per QPU it does not consistently
     beat :func:`choose_comm_logicals`.
     """
-    n_logical_value, n_qpus_value = _validate_layout_inputs(
-        n_logical, qpu_of_logical, n_qpus
-    )
+    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
-    penalty = _validate_nonnegative_float(diversity_penalty, label="diversity_penalty")
+    penalty = Fraction(
+        _validate_nonnegative_float(diversity_penalty, label="diversity_penalty")
+    )
 
     if slots == 0:
         # Still validate weights so invalid public inputs are rejected consistently.
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    external_by_qpu: list[dict[int, list[float]]] = [
-        defaultdict(list) for _ in range(n_logical_value)
+    ext_by_qpu: list[dict[int, Fraction]] = [
+        defaultdict(Fraction) for _ in range(n_logical_value)
     ]
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         qi, qj = qpu_of_logical[i], qpu_of_logical[j]
         if qi != qj:
-            external_by_qpu[i][qj].append(weight)
-            external_by_qpu[j][qi].append(weight)
+            exact = Fraction(weight)
+            ext_by_qpu[i][qj] += exact
+            ext_by_qpu[j][qi] += exact
 
-    total_ext = [
-        _sum_external_weights(chain.from_iterable(remote.values()))
-        for remote in external_by_qpu
-    ]
-    ext_by_qpu = [
-        {qpu: _sum_external_weights(terms) for qpu, terms in remote.items()}
-        for remote in external_by_qpu
-    ]
-    # A large finite penalty can overflow its product even when the final
-    # score is finite. Use exact arithmetic for ranking only in that case.
-    exact_penalty = (
-        Fraction(penalty)
-        if penalty > 1.0 and math.isinf(penalty * max(total_ext, default=0.0))
-        else None
-    )
+    total_ext = [sum(remote.values(), Fraction()) for remote in ext_by_qpu]
+    for total in total_ext:
+        _require_finite_external_weight(total)
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
         per_qpu[q].append(i)
 
     comm: set[int] = set()
-    for q in range(n_qpus_value):
-        nodes = per_qpu.get(q, [])
-        if not nodes:
-            continue
-
+    for nodes in per_qpu.values():
         selected: list[int] = []
         covered_remote: set[int] = set()
 
@@ -266,18 +249,17 @@ def choose_comm_logicals_diverse(
                 if total_ext[i] <= 0.0:
                     continue
 
-                overlap = 0.0
-                if covered_remote:
-                    overlap = max(
-                        (ext_by_qpu[i].get(r, 0.0) for r in covered_remote),
-                        default=0.0,
-                    )
-
-                score = (
-                    total_ext[i] - penalty * overlap
-                    if exact_penalty is None
-                    else Fraction(total_ext[i]) - exact_penalty * Fraction(overlap)
+                overlap = max(
+                    (
+                        value
+                        for remote, value in ext_by_qpu[i].items()
+                        if remote in covered_remote
+                    ),
+                    default=0,
                 )
+                # Cancel the overlapping traffic exactly. An ordinary float
+                # subtraction can erase small traffic to an uncovered QPU.
+                score = total_ext[i] - penalty * overlap
                 # `nodes` is built in ascending logical order, so a tie is always
                 # reached with i > best. Requiring a strict improvement therefore
                 # already resolves ties toward the lowest logical index.

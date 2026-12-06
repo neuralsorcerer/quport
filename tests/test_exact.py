@@ -334,6 +334,22 @@ def test_a_zero_cost_heuristic_proves_optimality_even_on_a_small_budget() -> Non
     assert gap == PartitionGap(heuristic=0.0, optimal=0.0, proved_optimal=True)
 
 
+@pytest.mark.parametrize("crossing_weight", [0.0, 1.0])
+def test_gap_seeds_search_when_first_fit_cut_exceeds_float_range(
+    crossing_weight: float,
+) -> None:
+    weights = {(0, 2): 1e308, (1, 3): 1e308, (0, 1): crossing_weight}
+    part = [0, 1, 0, 1]
+
+    gap = partition_gap(part, 2, 2, weights=weights, max_nodes=1)
+
+    assert gap == PartitionGap(
+        heuristic=crossing_weight,
+        optimal=crossing_weight,
+        proved_optimal=(crossing_weight == 0.0),
+    )
+
+
 @pytest.mark.parametrize(("objective", "expected"), [("cut", 3.0), ("ebits", 1.0)])
 def test_exact_costs_allow_sparse_qpu_labels(objective, expected):
     n_qpus = 10**400

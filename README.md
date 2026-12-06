@@ -463,10 +463,10 @@ first.
 positions commute with $Z$. It uses tables for standard gates and the structure of
 controlled and annotated operations. Every control operand is diagonal regardless
 of `ctrl_state`, and diagonal base operands stay diagonal once controlled. For a
-custom gate it can inspect a small bound unitary or analyze the component gates in
-its definition, including nested symbolic gates. When it cannot establish
-diagonality, it closes the cat copy. `tests/test_entanglement.py` checks the standard
-gate classifications against their unitaries.
+custom gate it can inspect a stored unitary, build a small bound matrix, or analyze
+the component gates in its definition, including nested symbolic gates. When it
+cannot establish diagonality, it closes the cat copy. `tests/test_entanglement.py`
+checks the standard gate classifications against their unitaries.
 
 ### Distributable packets and the $\lambda-1$ metric
 
@@ -559,10 +559,9 @@ gate-traffic scale.
 Over 72 instances -- 9 qubits on 3 QPUs, 12 on 3, 16 on 4 and 20 on 5, across
 `ring`, `switch` and `mesh` interconnects, six depth-20 random circuits each, two
 comm ports per QPU -- the rescaling takes the mean EPR pairs actually spent from
-$54.8$ to $52.6$, the entanglement-aware makespan from $9878$ to $9279$, and peak
-link busy time from $3783$ to $3464$, while port evictions hold at $5.8$ ($5.82$ to
-$5.74$). Dropping the port penalty therefore did not buy its savings with port
-pressure: minimising e-bits concentrates traffic into fewer, longer-lived cat
+$54.8$ to $52.6$, the entanglement-aware makespan from $9878$ to $9281$, and peak
+link busy time from $3783$ to $3464$. Mean port evictions went from $5.76$ to $5.74$.
+Minimising e-bits concentrates traffic into fewer, longer-lived cat
 copies, and those need no more simultaneous ports than the many short copies a
 boundary-minimising partition scatters around. `congestion_source` defaults to
 `"gates"`, so no other strategy moves. Reproduce with

@@ -23,7 +23,20 @@ from typing import Any, TypeAlias
 
 import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
-from qiskit.circuit import Barrier, ControlFlowOp, Measure, Parameter, Store
+from qiskit.circuit import (
+    Barrier,
+    CircuitInstruction,
+    Clbit,
+    ControlFlowOp,
+    IfElseOp,
+    Measure,
+    Parameter,
+    Store,
+    SwitchCaseOp,
+    WhileLoopOp,
+)
+from qiskit.circuit.classical import expr
+from qiskit.circuit.controlflow import condition_resources, node_resources
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
 from quport._artifacts import open_text_output
@@ -961,6 +974,7 @@ def reassemble_distributed_program(
     # Per QPU, each classical bit's accesses in program order, like ``queues``
     # for qubits.
     clbit_queues: dict[int, dict[int, deque[int]]] = {}
+    classical_at: dict[int, list[list[int]]] = {}
     retired: dict[int, list[bool]] = {}
     marker_at: dict[tuple[int, int], int] = {}
     marker_qubits: dict[tuple[int, int], list[int]] = {}
@@ -992,7 +1006,8 @@ def reassemble_distributed_program(
     ordinal_at = {op.index: ordinal for ordinal, op in enumerate(remote_ops)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     for position, instruction in enumerate(mapped.data):
-        if not instruction.clbits:
+        clbits = _classical_accesses(instruction)
+        if not clbits:
             continue
         ordinal = ordinal_at.get(position)
         accesses: list[int] | None = None
@@ -1007,7 +1022,7 @@ def reassemble_distributed_program(
                 accesses = _accesses_once_decomposed(instruction.operation)
         else:
             owner = ("remote", ordinal)
-        for slot, clbit in enumerate(instruction.clbits):
+        for slot, clbit in enumerate(clbits):
             count = 1 if accesses is None else accesses[slot]
             clbit_owners[clbit_at[clbit]].extend([owner] * count)
     clbit_cursor = [0] * len(clbit_owners)
@@ -1057,6 +1072,7 @@ def reassemble_distributed_program(
         owned = set(block.compute + block.comm)
         per_qubit: dict[int, deque[int]] = {}
         per_clbit: dict[int, deque[int]] = {}
+        classical_at[qpu] = []
         barriers_before = 0
         for index, instruction in enumerate(instructions):
             operation = instruction.operation
@@ -1089,8 +1105,12 @@ def reassemble_distributed_program(
             barriers_before += _barrier_statements(operation)
             for qubit in qubits:
                 per_qubit.setdefault(qubit, deque()).append(index)
-            for clbit in instruction.clbits:
-                per_clbit.setdefault(clbit_index(clbit), deque()).append(index)
+            clbit_indices = [
+                clbit_index(clbit) for clbit in _classical_accesses(instruction)
+            ]
+            classical_at[qpu].append(clbit_indices)
+            for clbit in clbit_indices:
+                per_clbit.setdefault(clbit, deque()).append(index)
         data[qpu] = instructions
         index_of[qpu] = positions
         queues[qpu] = per_qubit
@@ -1124,7 +1144,7 @@ def reassemble_distributed_program(
             for qubit in instruction.qubits
         ):
             return False
-        clbits = [clbit_index(clbit) for clbit in instruction.clbits]
+        clbits = classical_at[qpu][index]
         return all(
             clbit_queues[qpu][clbit][0] == index for clbit in clbits
         ) and owns_next(("local", qpu), clbits)
@@ -1153,7 +1173,7 @@ def reassemble_distributed_program(
         instruction = data[qpu][index]
         for qubit in instruction.qubits:
             queues[qpu][index_of[qpu][qubit]].popleft()
-        clbits = [clbit_index(clbit) for clbit in instruction.clbits]
+        clbits = classical_at[qpu][index]
         for clbit in clbits:
             clbit_queues[qpu][clbit].popleft()
         advance_local(qpu, clbits)
@@ -1212,7 +1232,7 @@ def reassemble_distributed_program(
                 retired[qpu][marker] or not leads(qpu, marker) for qpu, marker in sides
             ):
                 continue
-            source_clbits = [clbit_at[clbit] for clbit in source.clbits]
+            source_clbits = [clbit_at[clbit] for clbit in _classical_accesses(source)]
             if not owns_next(("remote", ordinal), source_clbits):
                 continue
             operands = _remote_operands(ordinal, op, source_qpus, marker_qubits)
@@ -1238,6 +1258,25 @@ def reassemble_distributed_program(
     if restore_layout:
         _append_layout_restoration(out, local_routed, arch, width)
     return out
+
+
+def _classical_accesses(instruction: CircuitInstruction) -> tuple[Clbit, ...]:
+    """Include control reads even when they are absent from explicit operands."""
+    clbits: tuple[Clbit, ...] = instruction.clbits
+    operation = instruction.operation
+    if isinstance(operation, IfElseOp | WhileLoopOp):
+        reads = condition_resources(operation.condition).clbits
+    elif isinstance(operation, SwitchCaseOp):
+        target = operation.target
+        if isinstance(target, expr.Expr):
+            reads = node_resources(target).clbits
+        elif isinstance(target, Clbit):
+            reads = (target,)
+        else:
+            reads = tuple(target)
+    else:
+        return clbits
+    return clbits + tuple(bit for bit in reads if bit not in clbits)
 
 
 def _rebind_qasm_clbits(
@@ -1721,7 +1760,7 @@ def _accesses_once_decomposed(operation: Any) -> list[int] | None:
     counts = [0] * len(definition.clbits)
     for inner in definition.data:
         nested = _accesses_once_decomposed(inner.operation)
-        for slot, clbit in enumerate(inner.clbits):
+        for slot, clbit in enumerate(_classical_accesses(inner)):
             counts[slot_of[clbit]] += 1 if nested is None else nested[slot]
     return counts
 
@@ -2167,7 +2206,8 @@ def _shared_clbits(mapped: QuantumCircuit, arch: MultiQPUArchitecture) -> set[An
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     owners: dict[Any, set[tuple[str, int]]] = {}
     for position, instruction in enumerate(mapped.data):
-        if not instruction.clbits:
+        clbits = _classical_accesses(instruction)
+        if not clbits:
             continue
         qpus = {arch.qpu_of_phys(qindex[qubit]) for qubit in instruction.qubits}
         if not qpus:
@@ -2176,7 +2216,7 @@ def _shared_clbits(mapped: QuantumCircuit, arch: MultiQPUArchitecture) -> set[An
             owner = ("local", qpus.pop())
         else:
             owner = ("remote", position)
-        for clbit in instruction.clbits:
+        for clbit in clbits:
             owners.setdefault(clbit, set()).add(owner)
     return {
         clbit
@@ -2206,7 +2246,7 @@ def _hold_cross_qpu_order(
 
     def meets_others(instruction: Any) -> bool:
         return _remote_barrier_ordinal(instruction.operation) is not None or (
-            not shared.isdisjoint(instruction.clbits)
+            not shared.isdisjoint(_classical_accesses(instruction))
         )
 
     return {
@@ -2288,7 +2328,7 @@ def _with_order_ties(
             )
             out.append(Barrier(len(tied), label=order_label), tied)
             ties_added = True
-        for clbit in instruction.clbits:
+        for clbit in _classical_accesses(instruction):
             last_access[clbit] = instruction
         out.append(instruction)
     return out, order_label if ties_added else None

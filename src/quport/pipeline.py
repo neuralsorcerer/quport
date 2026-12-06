@@ -294,7 +294,7 @@ def _translate_to_basis(
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
     """
     return transpile(
-        _expand_standard_namesakes(qc),
+        _normalize_basis_input(qc),
         basis_gates=list(basis_gates),
         optimization_level=0,
         seed_transpiler=_transpiler_seed(seed),
@@ -316,18 +316,20 @@ def _refuse_classical_register_named_q(qc: QuantumCircuit) -> None:
         )
 
 
-def _expand_standard_namesakes(circuit: QuantumCircuit) -> QuantumCircuit:
-    """Replace each gate named like a Qiskit standard gate, but not one, by its definition.
+def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Inline standard namesakes and give global barriers explicit operands.
 
     Qiskit's basis translation finds a gate's decomposition by its name, so a
     custom ``swap`` defined as a single CX is translated as a real SWAP, and a
     parameterless custom ``rzz`` as Qiskit's ``rzz(theta)`` with ``theta``
     left unbound -- neither computes the circuit. Inlining the definition
     first keeps what the circuit says; an OpenQASM 2 program that defines its
-    own ``swap`` loads as exactly such a gate. Circuits without one are
-    returned unchanged.
+    own ``swap`` loads as exactly such a gate. A zero-operand barrier needs
+    explicit wires for Qiskit's dependency graph and physical-address QASM,
+    so it names every wire of its containing circuit. A scope containing no
+    quantum wires needs no barrier expansion.
     """
-    if not _has_standard_namesake(circuit):
+    if not _needs_basis_normalization(circuit):
         return circuit
     out = circuit.copy_empty_like()
     for instruction in circuit.data:
@@ -340,12 +342,20 @@ def _expand_standard_namesakes(circuit: QuantumCircuit) -> QuantumCircuit:
     return out
 
 
-def _has_standard_namesake(circuit: QuantumCircuit) -> bool:
-    return any(_holds_namesake(i.operation) for i in circuit.data)
+def _needs_basis_normalization(circuit: QuantumCircuit) -> bool:
+    return any(
+        (
+            isinstance(instruction.operation, Barrier)
+            and not instruction.qubits
+            and circuit.num_qubits > 0
+        )
+        or _needs_operation_expansion(instruction.operation)
+        for instruction in circuit.data
+    )
 
 
-def _holds_namesake(operation: Any) -> bool:
-    """True when ``operation`` is a namesake or contains one, at any depth.
+def _needs_operation_expansion(operation: Any) -> bool:
+    """Whether an operation is a namesake or has a definition requiring normalization.
 
     Qiskit unrolls a custom gate before translating what it contains, so a
     namesake used inside another custom gate reaches the name-keyed lookup
@@ -354,10 +364,10 @@ def _holds_namesake(operation: Any) -> bool:
     if is_standard_namesake(operation):
         return True
     if isinstance(operation, ControlFlowOp):
-        return any(_has_standard_namesake(block) for block in operation.blocks)
+        return any(_needs_basis_normalization(block) for block in operation.blocks)
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
-        return _holds_namesake(operation.base_op)
+        return _needs_operation_expansion(operation.base_op)
     # Qiskit's transpiler also reserves instruction and control-flow names
     # outside its standard gate mapping.
     if (
@@ -368,7 +378,9 @@ def _holds_namesake(operation: Any) -> bool:
     ):
         return True
     definition = _user_definition(operation)
-    return definition is not None and _has_standard_namesake(definition)
+    return definition is not None and (
+        operation.name == "snapshot" or _needs_basis_normalization(definition)
+    )
 
 
 def _user_definition(operation: Any) -> QuantumCircuit | None:
@@ -391,16 +403,19 @@ def _user_definition(operation: Any) -> QuantumCircuit | None:
 def _append_expanded(
     out: QuantumCircuit, operation: Any, qubits: list[Any], clbits: list[Any]
 ) -> None:
-    """Append ``operation``, inlining it -- recursively -- if it holds a namesake."""
+    """Append an operation after normalizing its definition and global barriers."""
+    if isinstance(operation, Barrier) and not qubits and out.num_qubits:
+        out.barrier(*out.qubits, label=operation.label)
+        return
     if isinstance(operation, ControlFlowOp):
         operation = operation.replace_blocks(
-            [_expand_standard_namesakes(block) for block in operation.blocks]
+            [_normalize_basis_input(block) for block in operation.blocks]
         )
     elif isinstance(operation, AnnotatedOperation):
-        if _holds_namesake(operation):
+        if _needs_operation_expansion(operation):
             operation = _without_namesakes(operation)
-    elif _holds_namesake(operation):
-        definition = _expand_standard_namesakes(_definition_to_expand(operation))
+    elif _needs_operation_expansion(operation):
+        definition = _normalize_basis_input(_definition_to_expand(operation))
         # Compose also remaps classical resources referenced by each operation,
         # including registers or expressions used in control-flow conditions.
         out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
@@ -433,7 +448,7 @@ def _without_namesakes(operation: Any) -> Any:
             _without_namesakes(operation.base_op), operation.modifiers
         )
     # A copy: the expansion hands back a definition with nothing to expand.
-    expanded = _expand_standard_namesakes(_definition_to_expand(operation)).copy(
+    expanded = _normalize_basis_input(_definition_to_expand(operation)).copy(
         name=f"{operation.name}_expanded"
     )
     if isinstance(operation, Gate):

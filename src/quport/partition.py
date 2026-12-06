@@ -757,13 +757,34 @@ def _objective_tpccap(
     # invoking strict shortest-path routing and add virtual high-cost loads to
     # the diagnostics/objective instead.
     traffic: list[list[float]]
+    # When the cut distance is close to float range, summing traffic from
+    # several edges can overflow a pair or link load. Scaling by a power of
+    # two keeps every routed load finite, including those of trial placements.
+    divisor = (
+        1 << len(weights).bit_length()
+        if ebit_traffic is None and wcd > float_info.max / 2
+        else 1
+    )
     if ebit_traffic is not None:
         traffic = ebit_traffic
     elif prepared is None:
-        traffic = compute_traffic_matrix(weights, part, n_qpus)
+        traffic = compute_traffic_matrix(
+            (
+                weights
+                if divisor == 1
+                else {edge: w / divisor for edge, w in weights.items()}
+            ),
+            part,
+            n_qpus,
+        )
     else:
         traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
-        accumulate_traffic(prepared.edges, part, traffic)
+        edges = (
+            prepared.edges
+            if divisor == 1
+            else ((i, j, w / divisor) for i, j, w in prepared.edges)
+        )
+        accumulate_traffic(edges, part, traffic)
     unroutable = _remove_unroutable_traffic(traffic, sp)
     if prepared is None:
         loads = route_link_loads(traffic, sp, mode=congestion_routing)
@@ -778,7 +799,7 @@ def _objective_tpccap(
     # Apply the coefficient before rounding if a squared load underflowed
     # or the unscaled diagnostic overflowed. An infinite diagnostic can
     # coexist with a finite objective when the coefficient is small.
-    if (
+    if divisor != 1 or (
         w_cong
         and (loads or unroutable)
         and (
@@ -790,6 +811,14 @@ def _objective_tpccap(
         exact_congestion = sum(Fraction(load) ** 2 for load in loads.values()) + sum(
             (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
         )
+        if divisor != 1:
+            exact_congestion *= divisor * divisor
+            peak = max(
+                Fraction(cong.max_load),
+                Fraction(max(unroutable, default=0.0)) * UNREACHABLE_DISTANCE,
+            )
+            congestion_max = _objective_float(peak * divisor)
+            congestion_l2 = _objective_float(Fraction(exact_congestion))
         congestion_term = _objective_float(Fraction(w_cong) * exact_congestion)
 
     obj = (

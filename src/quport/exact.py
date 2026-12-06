@@ -420,6 +420,28 @@ def optimal_partition(
     compiling. Use it to measure how much a heuristic leaves behind, then trust
     the heuristic at scale.
     """
+    return _solve_partition(
+        n,
+        n_qpus,
+        capacity,
+        objective=objective,
+        weights=weights,
+        packets=packets,
+        max_nodes=max_nodes,
+    )
+
+
+def _solve_partition(
+    n: int,
+    n_qpus: int,
+    capacity: int,
+    *,
+    objective: Objective,
+    weights: Mapping[tuple[int, int], WeightValue] | None,
+    packets: PacketDecomposition | None,
+    max_nodes: int,
+    incumbent: list[int] | None = None,
+) -> ExactPartition:
     n_value = _validate_nonnegative_int(n, label="n")
     n_qpus_value = _validate_positive_int(n_qpus, label="n_qpus")
     capacity_value = _validate_nonnegative_int(capacity, label="capacity")
@@ -451,14 +473,20 @@ def optimal_partition(
     order = _search_order(n_value, edges, packets if objective == "ebits" else None)
     max_blocks = min(n_value, n_qpus_value)
 
-    # Seed the incumbent with first-fit, so the very first node has something to
-    # be bounded against and `best_part` is never empty however small the budget.
+    def score(candidate: list[int]) -> int:
+        total = sum(cost.assign(qubit, candidate[qubit]) for qubit in order)
+        for qubit in reversed(order):
+            cost.undo(qubit, candidate[qubit])
+        return total
+
+    # First-fit and a supplied feasible assignment are available even if the
+    # search runs out of nodes before reaching its first complete placement.
     best_part = _first_fit(order, capacity_value)
-    best_cost = 0
-    for qubit in order:
-        best_cost += cost.assign(qubit, best_part[qubit])
-    for qubit in reversed(order):
-        cost.undo(qubit, best_part[qubit])
+    best_cost = score(best_part)
+    if incumbent is not None:
+        incumbent_cost = score(incumbent)
+        if incumbent_cost < best_cost:
+            best_part, best_cost = incumbent, incumbent_cost
 
     assignment = [0] * n_value
     loads = [0] * max_blocks
@@ -556,6 +584,8 @@ def partition_gap(
 ) -> PartitionGap:
     """Score a heuristic partition against the exact optimum.
 
+    The supplied feasible placement also gives the search an initial bound.
+
     Raises
     ------
     ValueError
@@ -569,8 +599,12 @@ def partition_gap(
     n_qpus_value = _validate_positive_int(n_qpus, label="n_qpus")
     capacity_value = _validate_nonnegative_int(capacity, label="capacity")
     assignments = _validate_feasible(part, n_qpus_value, capacity_value)
+    # Both objectives are invariant under renumbering QPUs. Compact occupied
+    # labels before scoring or using this placement to bound the search.
+    labels: dict[int, int] = {}
+    compact = [labels.setdefault(qpu, len(labels)) for qpu in assignments]
 
-    exact = optimal_partition(
+    exact = _solve_partition(
         len(assignments),
         n_qpus_value,
         capacity_value,
@@ -578,6 +612,7 @@ def partition_gap(
         weights=weights,
         packets=packets,
         max_nodes=max_nodes,
+        incumbent=compact,
     )
 
     if objective == "cut":
@@ -585,10 +620,6 @@ def partition_gap(
         heuristic = cut_weight(weights, assignments)
     else:
         assert packets is not None
-        # The e-bit objective is invariant to QPU labels. Compact the occupied
-        # labels so cost evaluation only tracks QPUs used by this placement.
-        labels: dict[int, int] = {}
-        compact = [labels.setdefault(qpu, len(labels)) for qpu in assignments]
         heuristic = float(ebit_cost(packets, compact, max(1, len(labels))))
 
     if exact.proved_optimal and heuristic < exact.objective:

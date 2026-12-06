@@ -94,6 +94,41 @@ def test_load_config_rejects_a_non_mapping_document(tmp_path: Path) -> None:
         load_config(str(config))
 
 
+@pytest.mark.parametrize(
+    ("suffix", "contents"),
+    [
+        (".json", r'{"n_qpus": 2, "n_\u0071pus": 3}'),
+        (".yaml", 'n_qpus: 2\n"n_qpus": 3\n'),
+    ],
+)
+def test_load_config_rejects_explicit_duplicate_fields(
+    tmp_path: Path, suffix: str, contents: str
+) -> None:
+    from quport.config import load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    path = tmp_path / f"config{suffix}"
+    path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="config.* repeats field 'n_qpus'"):
+        load_config(path)
+
+
+def test_load_yaml_allows_an_explicit_override_of_merged_defaults(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "<<: {n_qpus: 2, inter_topology: ring}\nn_qpus: 3\n", encoding="utf-8"
+    )
+
+    assert load_config(path) == MultiQPUConfig(n_qpus=3, inter_topology="ring")
+
+
 def test_yaml_config_round_trips_through_dump_and_load(tmp_path: Path) -> None:
     """The YAML branches of `dump_config`/`load_config` had no round-trip test.
 

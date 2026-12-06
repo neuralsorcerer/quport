@@ -11,7 +11,7 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from decimal import Decimal
 from numbers import Integral, Real
@@ -334,22 +334,53 @@ def _is_yaml_path(path: str | os.PathLike[str]) -> bool:
     return os.fspath(path).lower().endswith((".yaml", ".yml"))
 
 
+def _reject_duplicate_fields(keys: Iterable[str], path: str) -> None:
+    seen: set[str] = set()
+    for key in keys:
+        if key in seen:
+            raise ValueError(f"Config file {path!r} repeats field {key!r}")
+        seen.add(key)
+
+
 def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
     """Load MultiQPUConfig from JSON or YAML.
+
+    Explicit config fields must be unique. A YAML merge may supply defaults
+    that an explicit field overrides.
 
     Files are decoded as ``utf-8-sig`` so a leading byte-order mark is dropped
     rather than parsed. Editors on Windows write one by default, and the JSON
     parser rejects it outright; PyYAML already strips it, so reading both this
     way keeps a config usable in whichever format it was saved.
     """
-    if _is_yaml_path(path):
-        yaml = _load_yaml_module()
-        with open(path, encoding="utf-8-sig") as handle:
-            data = yaml.safe_load(handle)
-    else:
-        with open(path, encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    return MultiQPUConfig(**_validate_config_data(data, os.fspath(path)))
+    filename = os.fspath(path)
+    yaml = _load_yaml_module() if _is_yaml_path(filename) else None
+
+    def json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        _reject_duplicate_fields((key for key, _ in pairs), filename)
+        return dict(pairs)
+
+    with open(path, encoding="utf-8-sig") as handle:
+        if yaml is not None:
+            loader = yaml.SafeLoader(handle)
+            try:
+                node = loader.get_single_node()
+                if isinstance(node, yaml.MappingNode):
+                    # Inspect explicit keys before the loader expands merges.
+                    _reject_duplicate_fields(
+                        (
+                            key.value
+                            for key, _ in node.value
+                            if key.tag == "tag:yaml.org,2002:str"
+                        ),
+                        filename,
+                    )
+                data = None if node is None else loader.construct_document(node)
+            finally:
+                loader.dispose()
+        else:
+            data = json.load(handle, object_pairs_hook=json_object)
+    return MultiQPUConfig(**_validate_config_data(data, filename))
 
 
 def _plain_value(value: object) -> object:

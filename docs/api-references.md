@@ -447,7 +447,8 @@ satisfy whatever the timing:
 - `entanglement_time` equals the sum of `link_busy_time`, by definition;
 - every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
-  own work is a lower bound on the makespan;
+  own work and local dependency chains through barriers and classical accesses
+  set lower bounds on the makespan;
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
@@ -623,8 +624,9 @@ can list the same remote operations in opposite orders. Merging follows qubit
 dataflow: an instruction runs once it leads on every qubit it touches, and a
 remote operation once its marker leads on every QPU in `markers`. Classical bits are shared
 across the programs, and the order of their accesses across QPUs is taken from
-`mapped`: an instruction that touches a classical bit also waits for every
-earlier access to that bit, on any QPU. Reading each program strictly linearly
+`mapped`. An instruction that reads or writes a classical bit waits for every
+earlier access to that bit, including accesses through control-flow conditions
+and switch targets. Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
 
@@ -696,7 +698,8 @@ pairs, and self-loop pairs before emitting payloads.
 and `LayerScheduleTrace.end_time` is `start_time + duration`. Remote rounds are
 serialized from the containing layer's `start_time`; each `RemoteRoundTrace.start_time`
 is the previous round's `end_time` (or the layer start for the first round), and
-`RemoteRoundTrace.end_time` is `start_time + duration`. If local work is longer than
+`RemoteRoundTrace.end_time` is the layer start plus the cumulative duration through
+that round. If local work is longer than
 the cumulative remote rounds, the layer end can be later than the final remote-round
 end because local work occupies the full layer interval.
 

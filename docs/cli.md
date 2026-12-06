@@ -8,7 +8,9 @@ custom workflows, use the Python API documented in [API reference](api-reference
 
 - Command names use hyphens, for example `gen-config` and `compile-dist`.
 - Strategy values use the Python strategy names, for example `tpccap_sa`.
-- Config paths may be JSON or YAML; YAML requires the `yaml` extra.
+- Config paths may be JSON or YAML. YAML requires the `yaml` extra.
+  Explicit config fields must be unique. YAML merges can supply defaults that
+  explicit fields override.
 - Output directories are created when possible by artifact-writing commands.
 - A bad option value is a usage error, exit code 2, naming the option. That
   includes an output path that is checked before any work and found unusable:

@@ -177,6 +177,23 @@ def _dag_layer_work(
     """Yield the longest local gate and the remote pairs in each DAG layer."""
     from qiskit.converters import circuit_to_dag
 
+    global_barriers = [
+        index
+        for index, instruction in enumerate(mapped.data)
+        if isinstance(instruction.operation, Barrier) and not instruction.qubits
+    ]
+    if global_barriers and mapped.num_qubits:
+        # Qiskit's layer iterator drops zero-wire barriers. QuPort treats
+        # them as global synchronizations, so put them on the quantum wires.
+        mapped = mapped.copy()
+        qubits = tuple(mapped.qubits)
+        for index in global_barriers:
+            instruction = mapped.data[index]
+            mapped.data[index] = instruction.replace(
+                operation=Barrier(len(qubits), label=instruction.operation.label),
+                qubits=qubits,
+            )
+
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     for layer in circuit_to_dag(mapped).layers():
         local_duration = 0.0
@@ -2013,41 +2030,54 @@ def _local_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
-) -> tuple[list[float], list[float], list[tuple[int, list[int]]]]:
+) -> tuple[list[float], list[float], list[tuple[int, list[int]]], float]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
-    Returns the work per qubit and per QPU, with the durations the estimator
-    charges, and each cross-QPU operation as ``(index, qubits)``. Every gate
-    touching a qubit occupies that qubit's timeline, so no schedule can finish
-    sooner than the busiest qubit's own work. A cross-QPU gate is left to the
-    caller: it runs against a cat copy on the host QPU, on that copy's
-    timeline rather than the root's, which is exactly the parallelism the
-    entanglement model buys, and where it runs depends on the plan.
+    Returns per-qubit work, per-QPU work, cross-QPU ``(index, qubits)`` pairs,
+    and the longest dependency chain of local work. Cross-QPU operations are
+    excluded from that chain because a cat copy and its root can run in
+    parallel, and which qubit runs the operation depends on the plan.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     load = [0.0] * len(mapped.qubits)
     work = [0.0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
+    ready = [0.0] * len(mapped.qubits)
+    classical_ready: dict[Any, float] = {}
     for index, instruction in enumerate(mapped.data):
-        if is_directive(instruction.operation):
-            continue
+        operation = instruction.operation
         qubits = [qindex[qubit] for qubit in instruction.qubits]
-        if not qubits:
+        if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
+            targets = qubits if qubits else range(len(ready))
+            sync = max((ready[qubit] for qubit in targets), default=0.0)
+            for qubit in targets:
+                ready[qubit] = sync
             continue
         qpus = {phys_to_qpu[qubit] for qubit in qubits}
         if len(qpus) > 1:
             remote.append((index, qubits))
             continue
-        if len(qubits) == 1:
+        if not qubits:
+            duration = 0.0
+        elif len(qubits) == 1:
             duration = lat.oneq
-        elif is_standard_gate(instruction.operation, "swap"):
+        elif is_standard_gate(operation, "swap"):
             duration = lat.swap
         else:
             duration = lat.twoq
+
+        wires = _classical_wires(instruction)
+        after = max((classical_ready.get(wire, 0.0) for wire in wires), default=0.0)
+        after_qubits = max((ready[qubit] for qubit in qubits), default=0.0)
+        finish = max(after_qubits, after) + duration
         for qubit in qubits:
             load[qubit] += duration
-        work[qpus.pop()] += duration
-    return load, work, remote
+            ready[qubit] = finish
+        for wire in wires:
+            classical_ready[wire] = finish
+        if qpus:
+            work[qpus.pop()] += duration
+    return load, work, remote, max(ready, default=0.0)
 
 
 def _budget_over(count: int, makespan: float) -> float:
@@ -2085,8 +2115,8 @@ def audit_entanglement_schedule(
       ``C`` channels cannot accrue more than ``C * makespan``;
     - ``entanglement_time`` is by definition the total link occupancy, so it
       equals the sum of ``link_busy_time``;
-    - every gate on a qubit occupies that qubit's timeline, so the busiest
-      qubit's own work is a lower bound on the makespan;
+    - local gates, barriers, and classical accesses form dependency chains
+      whose local work is a lower bound on the makespan;
     - ``remote_gates`` is the number of operations in the circuit that span more
       than one QPU, counted as :func:`quport.distributed.split_into_qpus` counts
       them, and no more gates can be unschedulable than there are remote ones;
@@ -2183,12 +2213,19 @@ def audit_entanglement_schedule(
             f"busy times sum to {total_link}"
         )
 
-    load, local_work, remote = _local_work(mapped, arch, lat)
+    load, local_work, remote, dependency_floor = _local_work(mapped, arch, lat)
     floor = max(load, default=0.0)
     if makespan < floor - _rounding_slack(max(makespan, floor), len(mapped.data)):
         problems.append(
             f"makespan is {makespan}, below the {floor} of work serialised on the "
             f"busiest single qubit"
+        )
+    if dependency_floor > floor and makespan < dependency_floor - _rounding_slack(
+        max(makespan, dependency_floor), len(mapped.data)
+    ):
+        problems.append(
+            f"makespan is {makespan}, below the {dependency_floor} of work "
+            "along a local dependency chain"
         )
 
     if summary.unschedulable_gates > summary.remote_gates:
