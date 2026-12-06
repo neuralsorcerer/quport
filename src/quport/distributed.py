@@ -40,6 +40,7 @@ from qiskit.circuit import (
     Measure,
     Parameter,
     ParameterExpression,
+    Qubit,
     Store,
     SwitchCaseOp,
     WhileLoopOp,
@@ -458,6 +459,8 @@ _QASM3_EMPTY_LOOP = re.compile(r"^([ \t]*for [^\n]+ in )\{\}(?= \{)", re.MULTILI
 _QASM3_DESCENDING_LOOP = re.compile(
     r"^([ \t]*for [^\n]+ in \[-?[0-9]+:-[0-9]+:)(-?[0-9]+)(?=\] \{)", re.MULTILINE
 )
+_QASM3_IDENTIFIER = re.compile(r"[a-zA-Z_\u0370-\u03ff][a-zA-Z_0-9\u0370-\u03ff]*")
+_QASM3_NON_IDENTIFIER = re.compile(r"[^a-zA-Z_0-9\u0370-\u03ff]")
 
 
 @cache
@@ -471,11 +474,18 @@ def _qasm3_has_descending_stop_bug() -> bool:
     return " in [1:-1:-1] {" in qasm3.dumps(probe)
 
 
-def _scope_qasm3_barriers(
-    circuit: QuantumCircuit, *, nested: bool = False
-) -> QuantumCircuit:
-    """Spell out a nested global barrier's wires before exporting it."""
+def _scope_qasm3_wires(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Preserve the wire scope of nested barriers and boxes when exporting."""
+    scoped, _ = _scope_qasm3_block(circuit, nested=False)
+    return scoped
+
+
+def _scope_qasm3_block(
+    circuit: QuantumCircuit, *, nested: bool, pad_box_wires: bool = False
+) -> tuple[QuantumCircuit, set[Qubit]]:
+    """Normalize one scope and report which wires appear in its emitted body."""
     replacements: dict[int, CircuitInstruction] = {}
+    referenced: set[Qubit] = set()
     for index, item in enumerate(circuit.data):
         operation = item.operation
         if nested and isinstance(operation, Barrier) and not item.qubits:
@@ -488,11 +498,20 @@ def _scope_qasm3_barriers(
                 operation=Barrier(circuit.num_qubits, label=operation.label),
                 qubits=tuple(circuit.qubits),
             )
+            referenced.update(circuit.qubits)
         elif isinstance(operation, ControlFlowOp):
             blocks = operation.blocks
-            scoped = tuple(
-                _scope_qasm3_barriers(block, nested=True) for block in blocks
-            )
+            scoped = []
+            for block in blocks:
+                scoped_block, used = _scope_qasm3_block(
+                    block, nested=True, pad_box_wires=isinstance(operation, BoxOp)
+                )
+                scoped.append(scoped_block)
+                referenced.update(
+                    outer
+                    for inner, outer in zip(block.qubits, item.qubits, strict=True)
+                    if inner in used
+                )
             if any(
                 before is not after
                 for before, after in zip(blocks, scoped, strict=True)
@@ -500,15 +519,174 @@ def _scope_qasm3_barriers(
                 updated = operation.replace_blocks(scoped)
                 updated.label = operation.label
                 replacements[index] = item.replace(operation=updated)
-    if not replacements:
-        return circuit
+        elif not isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            referenced.update(item.qubits)
+
+    # OpenQASM assigns an atomic box the wires referenced by its body. A
+    # zero-length delay keeps each otherwise idle formal wire in that scope
+    # without changing its duration or adding a new barrier ordinal.
+    idle = (
+        [qubit for qubit in circuit.qubits if qubit not in referenced]
+        if pad_box_wires
+        else []
+    )
+    if not replacements and not idle:
+        return circuit, referenced
 
     # Appending to a fresh instruction list keeps Qiskit's block references
     # consistent when an instruction's nested circuits are replaced.
     out = circuit.copy_empty_like()
     for index, item in enumerate(circuit.data):
         out.append(replacements.get(index, item))
-    return out
+    for qubit in idle:
+        out.delay(0, qubit)
+    referenced.update(idle)
+    return out, referenced
+
+
+def _qasm3_name_stems(name: str) -> set[str]:
+    """Include the escaped spellings used by older and newer Qiskit exporters."""
+    old = name if re.fullmatch(r"\w+", name) else "_" + re.sub(r"[^\w]", "_", name)
+    new = (
+        name
+        if _QASM3_IDENTIFIER.fullmatch(name)
+        else "_" + _QASM3_NON_IDENTIFIER.sub("_", name)
+    )
+    return {old, new}
+
+
+def _qasm3_name_conflicts(stems: set[str], taken: set[str]) -> bool:
+    """Allow for Qiskit's numbered suffixes when a declaration is renamed."""
+
+    def numbered_variant(name: str, names: set[str]) -> bool:
+        stem, _, suffix = name.rpartition("_")
+        return suffix.isascii() and suffix.isdecimal() and stem in names
+
+    return bool(stems & taken) or any(
+        numbered_variant(name, other)
+        for group, other in ((stems, taken), (taken, stems))
+        for name in group
+    )
+
+
+def _qasm3_resource_stems(circuit: QuantumCircuit) -> set[str]:
+    names = {
+        *(register.name for register in circuit.qregs),
+        *(register.name for register in circuit.cregs),
+        *(variable.name for variable in circuit.iter_vars()),
+        *(stretch.name for stretch in circuit.iter_stretches()),
+    }
+    names.update(
+        f"_qubit{i}"
+        for i, bit in enumerate(circuit.qubits)
+        if not circuit.find_bit(bit).registers
+    )
+    names.update(
+        f"_bit{i}"
+        for i, bit in enumerate(circuit.clbits)
+        if not circuit.find_bit(bit).registers
+    )
+    return {stem for name in names for stem in _qasm3_name_stems(name)}
+
+
+def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Make lexical loop binders unambiguous in a temporary export circuit."""
+    pending = [circuit]
+    blocks_to_reserve: list[QuantumCircuit] = []
+    reserved: set[str] = set()
+    has_loop = False
+    while pending:
+        block = pending.pop()
+        blocks_to_reserve.append(block)
+        for item in block.data:
+            operation = item.operation
+            if isinstance(operation, ForLoopOp):
+                has_loop = True
+                index = operation.params[1]
+                reserved.update(_qasm3_name_stems("_" if index is None else index.name))
+            if isinstance(operation, ControlFlowOp):
+                pending.extend(operation.blocks)
+
+    if not has_loop:
+        return circuit
+
+    for block in blocks_to_reserve:
+        reserved.update(_qasm3_resource_stems(block))
+
+    inputs = {
+        stem
+        for parameter in _qasm_free_parameters(circuit)
+        for stem in _qasm3_name_stems(parameter.name)
+    }
+    reserved.update(inputs)
+    next_index = 0
+
+    def fresh_name() -> str:
+        nonlocal next_index
+        while True:
+            name = f"quport_loop_index{next_index}"
+            next_index += 1
+            if not _qasm3_name_conflicts({name}, reserved):
+                reserved.add(name)
+                return name
+
+    def scope(block: QuantumCircuit, visible: set[str]) -> QuantumCircuit:
+        visible = visible | _qasm3_resource_stems(block)
+        replacements: dict[int, CircuitInstruction] = {}
+        for position, item in enumerate(block.data):
+            original = operation = item.operation
+            if isinstance(operation, ForLoopOp):
+                values, index, body = operation.params
+                name = "_" if index is None else index.name
+                stems = _qasm3_name_stems(name)
+                # Even a binder reusing the same Parameter object as a free
+                # input must get a distinct identity before old Qiskit hoists it.
+                conflict = _qasm3_name_conflicts(stems, visible) or name[:1].isdigit()
+                updated_body = scope(
+                    body, visible | stems if index is not None else visible
+                )
+                if conflict:
+                    replacement_name = fresh_name()
+                    new_index: Parameter | expr.Var
+                    if isinstance(index, expr.Var):
+                        new_index = expr.Var.new(replacement_name, index.type)
+                        renamed = updated_body.copy_empty_like(vars_mode="drop")
+                        renamed.global_phase = 0
+                        renamed.compose(
+                            updated_body, inplace=True, var_remap={index: new_index}
+                        )
+                        updated_body = renamed
+                    else:
+                        new_index = Parameter(replacement_name)
+                        if index is not None:
+                            updated_body = updated_body.assign_parameters(
+                                {index: new_index}, strict=False
+                            )
+                    operation = ForLoopOp(
+                        values, new_index, updated_body, label=operation.label
+                    )
+                elif updated_body is not body:
+                    operation = operation.replace_blocks((updated_body,))
+            elif isinstance(operation, ControlFlowOp):
+                blocks = operation.blocks
+                updated = tuple(scope(child, visible) for child in blocks)
+                if any(
+                    old is not new for old, new in zip(blocks, updated, strict=True)
+                ):
+                    label = operation.label
+                    operation = operation.replace_blocks(updated)
+                    operation.label = label
+            if operation is not original:
+                replacements[position] = item.replace(operation=operation)
+
+        if not replacements:
+            return block
+        out = block.copy_empty_like()
+        for position, item in enumerate(block.data):
+            out.append(replacements.get(position, item))
+        return out
+
+    return scope(circuit, inputs)
 
 
 def qasm3_text(circuit: QuantumCircuit) -> str:
@@ -516,6 +694,8 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
 
     Add missing integer loop types and correct descending range endpoints on
     older exporters. Preserve empty index sets as empty ranges.
+    Give loop indices fresh identifiers if an exporter would let them shadow
+    another declaration.
 
     List each nested barrier's qubits explicitly to keep it inside its scope.
 
@@ -529,7 +709,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
     try:
-        source = str(qasm3.dumps(_scope_qasm3_barriers(circuit)))
+        source = str(qasm3.dumps(_scope_qasm3_wires(_qasm_export_view(circuit))))
     except QASM3ExporterError as exc:
         if "classical registers" not in str(exc) or "alias" not in str(exc):
             raise
@@ -1242,7 +1422,7 @@ def reassemble_distributed_program(
             ) from None
 
     qpus = sorted(local_routed)
-    data: dict[int, list[Any]] = {}
+    data: dict[int, list[CircuitInstruction]] = {}
     index_of: dict[int, dict[Any, int]] = {}
     queues: dict[int, dict[int, deque[int]]] = {}
     # Per QPU, each classical bit's accesses in program order, like ``queues``
@@ -1260,71 +1440,6 @@ def reassemble_distributed_program(
     def carried_clbits(instruction: Any) -> list[Any]:
         """Map an instruction's classical arguments onto the merged circuit."""
         return [out.clbits[clbit_index(clbit)] for clbit in instruction.clbits]
-
-    # Who touches each classical bit, in the mapped circuit's order: a QPU for
-    # a local instruction, a manifest ordinal for a remote one. An instruction
-    # without qubits belongs to the QPU `split_into_qpus` gives it; one that
-    # routing emptied of qubits stays with the QPU whose program holds it.
-    #
-    # A decomposed custom instruction stands for each access its definition
-    # makes, including repeated reads or writes of the same bit. A primitive
-    # operation in the program can share the custom instruction's name.
-    program_operations: dict[int, Set[_OperationSignature]] = {
-        qpu: {
-            _operation_signature(instruction.operation)
-            for instruction in circuit.data
-            if instruction.clbits
-        }
-        for qpu, circuit in local_routed.items()
-        if isinstance(circuit, QuantumCircuit)
-    }
-    ordinal_at = {op.index: ordinal for ordinal, op in enumerate(remote_ops)}
-    clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
-    for position, instruction in enumerate(mapped.data):
-        clbits = _classical_accesses(instruction, include_idle=False)
-        if not clbits:
-            continue
-        ordinal = ordinal_at.get(position)
-        accesses: list[int] | None = None
-        if ordinal is None:
-            qpu = (
-                arch.qpu_of_phys(mapped_at[instruction.qubits[0]])
-                if instruction.qubits
-                else _QPU_WITHOUT_QUBITS
-            )
-            owner = ("local", qpu)
-            accesses = _accesses_once_decomposed(
-                instruction.operation, program_operations.get(qpu, frozenset())
-            )
-        else:
-            owner = ("remote", ordinal)
-        for slot, clbit in enumerate(clbits):
-            count = 1 if accesses is None else accesses[slot]
-            clbit_owners[clbit_at[clbit]].extend([owner] * count)
-    clbit_cursor = [0] * len(clbit_owners)
-    # How many separate runs of accesses each QPU makes to each bit. Routing
-    # can decompose one instruction into several that all access its bits, so
-    # a QPU's program may hold more accesses than ``mapped`` lists for it; with
-    # a single run they all belong to it, and the order moves on only once the
-    # program has no access to the bit left.
-    local_runs: list[dict[int, int]] = []
-    for owners in clbit_owners:
-        runs: dict[int, int] = {}
-        previous: tuple[str, int] | None = None
-        for owner in owners:
-            if owner != previous and owner[0] == "local":
-                runs[owner[1]] = runs.get(owner[1], 0) + 1
-            previous = owner
-        local_runs.append(runs)
-
-    def owns_next(owner: tuple[str, int], clbits: Iterable[int]) -> bool:
-        """True when ``owner`` makes the next access to each of these bits."""
-        for clbit in clbits:
-            owners = clbit_owners[clbit]
-            cursor = clbit_cursor[clbit]
-            if cursor >= len(owners) or owners[cursor] != owner:
-                return False
-        return True
 
     mapped_parameters = set(mapped.parameters)
     original_program: DistributedProgram | None = None
@@ -1406,6 +1521,64 @@ def reassemble_distributed_program(
                 "manifest does not match these programs"
             )
     marker_instructions = {(qpu, index) for (_, qpu), index in marker_at.items()}
+
+    # Derive classical ownership in source order. A local instruction that
+    # routing decomposed accounts for every access its definition makes. Match
+    # surviving occurrences against a copy of the routed queues so that two
+    # instances of the same instruction can be treated differently.
+    unmatched = {
+        qpu: {bit: deque(indices) for bit, indices in bit_queues.items()}
+        for qpu, bit_queues in clbit_queues.items()
+    }
+    ordinal_at = {op.index: ordinal for ordinal, op in enumerate(remote_ops)}
+    clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
+    for position, instruction in enumerate(mapped.data):
+        accesses = [
+            clbit_at[bit]
+            for bit in _classical_accesses(instruction, include_idle=False)
+        ]
+        if not accesses:
+            continue
+        ordinal = ordinal_at.get(position)
+        if ordinal is None:
+            qpu = (
+                arch.qpu_of_phys(mapped_at[instruction.qubits[0]])
+                if instruction.qubits
+                else _QPU_WITHOUT_QUBITS
+            )
+            owner = ("local", qpu)
+            accesses = _routed_classical_accesses(
+                instruction.operation,
+                accesses,
+                data.get(qpu, []),
+                unmatched.get(qpu, {}),
+            )
+        else:
+            owner = ("remote", ordinal)
+        for bit in accesses:
+            clbit_owners[bit].append(owner)
+    clbit_cursor = [0] * len(clbit_owners)
+
+    # When a QPU has a single run of accesses, it can keep the bit until its
+    # program finishes those accesses even if routing changed their count.
+    local_runs: list[dict[int, int]] = []
+    for owners in clbit_owners:
+        runs: dict[int, int] = {}
+        previous: tuple[str, int] | None = None
+        for owner in owners:
+            if owner != previous and owner[0] == "local":
+                runs[owner[1]] = runs.get(owner[1], 0) + 1
+            previous = owner
+        local_runs.append(runs)
+
+    def owns_next(owner: tuple[str, int], clbits: Iterable[int]) -> bool:
+        """True when ``owner`` makes the next access to each of these bits."""
+        for clbit in clbits:
+            owners = clbit_owners[clbit]
+            cursor = clbit_cursor[clbit]
+            if cursor >= len(owners) or owners[cursor] != owner:
+                return False
+        return True
 
     def leads(qpu: int, index: int) -> bool:
         """True when this instruction is first in line on every bit it uses.
@@ -1768,10 +1941,10 @@ def _qasm_parameter_names(parameters: Sequence[Parameter]) -> dict[str, Paramete
     return dict(zip(names, template.parameters, strict=True))
 
 
-def _qasm_free_parameters(circuit: QuantumCircuit) -> list[Parameter]:
-    """Exclude loop-local indices that older Qiskit includes in parameters."""
-    if not circuit.parameters:
-        return []
+def _qasm_parameter_scopes(
+    circuit: QuantumCircuit,
+) -> tuple[list[Parameter], set[Parameter]]:
+    """Find free inputs and lexical indices, including indices hidden by Qiskit."""
     used_as_inputs: set[Parameter] = set()
     loop_indices: set[Parameter] = set()
     pending: list[tuple[QuantumCircuit, frozenset[Parameter]]] = [
@@ -1796,9 +1969,15 @@ def _qasm_free_parameters(circuit: QuantumCircuit) -> list[Parameter]:
                 if isinstance(value, ParameterExpression):
                     used_as_inputs.update(value.parameters - scope)
     local_only = loop_indices - used_as_inputs
-    return [
+    free = [
         parameter for parameter in circuit.parameters if parameter not in local_only
     ]
+    return free, loop_indices
+
+
+def _qasm_free_parameters(circuit: QuantumCircuit) -> list[Parameter]:
+    """Exclude loop-local indices that older Qiskit includes in parameters."""
+    return _qasm_parameter_scopes(circuit)[0] if circuit.parameters else []
 
 
 def _rebind_qasm_parameters(
@@ -1808,22 +1987,41 @@ def _rebind_qasm_parameters(
     imported_parameters = _qasm_free_parameters(circuit)
     if not imported_parameters:
         return circuit
-    source_parameters = _qasm_free_parameters(source)
-    # Older exporters allocate names for loop indices before suppressing their
-    # input declarations, so include them when reconstructing name suffixes.
-    exported = {
-        name: parameter
-        for name, parameter in _qasm_parameter_names(list(source.parameters)).items()
-        if parameter in source_parameters
-    }
+    free, source_indices = _qasm_parameter_scopes(source)
+    source_parameters = set(free)
+    export_view = _qasm_export_view(source)
+    parameter_lists = [list(export_view.parameters)]
+    if list(source.parameters) != parameter_lists[0]:
+        parameter_lists.append(list(source.parameters))
+    # Old exporters reserved global names for bound indices before suppressing
+    # their declarations. Recreate those slots when loading an older bundle
+    # on a newer Qiskit, whose circuit parameter table omits lexical indices.
+    historical = set(source.parameters) | source_indices
+    if len(historical) > len(source.parameters) and len(
+        {parameter.name for parameter in historical}
+    ) == len(historical):
+        parameter_lists.append(list(historical))
+    exported = [
+        {
+            name: parameter
+            for name, parameter in _qasm_parameter_names(parameters).items()
+            if parameter in source_parameters
+        }
+        for parameters in parameter_lists
+    ]
     imported_names = {parameter.name for parameter in imported_parameters}
-    candidates = {name: [parameter] for name, parameter in exported.items()}
-    if imported_names != exported.keys() and any(
-        name != parameter.name for name, parameter in exported.items()
+    complete = [names for names in exported if imported_names == names.keys()]
+    candidates: dict[str, set[Parameter]] = {name: set() for name in imported_names}
+    for names in complete or exported:
+        for name in candidates.keys() & names.keys():
+            candidates[name].add(names[name])
+    if not complete and any(
+        name != parameter.name
+        for names in exported
+        for name, parameter in names.items()
     ):
         # Dropping an unused symbol can change later collision suffixes. With
         # a partial list, allow only names that identify one possible source.
-        candidates = {name: [] for name in imported_names}
         for parameter in source_parameters:
             alone = next(iter(_qasm_parameter_names([parameter])))
             stem = parameter.name if alone == f"{parameter.name}_0" else alone
@@ -1833,22 +2031,23 @@ def _rebind_qasm_parameters(
                 if name == alone or (
                     name.startswith(prefix) and suffix.isascii() and suffix.isdecimal()
                 ):
-                    candidates[name].append(parameter)
+                    candidates[name].add(parameter)
     bindings: dict[Parameter, Parameter] = {}
     for parameter in imported_parameters:
         if parameter in source_parameters:
             continue
-        matches = candidates.get(parameter.name, [])
+        matches = candidates[parameter.name]
         if len(matches) != 1:
             raise ValueError(
                 f"cannot uniquely identify the source parameter for {parameter.name!r}"
             )
-        bindings[parameter] = matches[0]
+        bindings[parameter] = next(iter(matches))
     restored = [bindings.get(parameter, parameter) for parameter in imported_parameters]
     if len(set(restored)) != len(restored):
         raise ValueError("multiple OpenQASM inputs identify the same source parameter")
-    if bindings and not all(
-        exported.get(name.name) == parameter for name, parameter in bindings.items()
+    if bindings and not any(
+        all(names.get(name.name) == parameter for name, parameter in bindings.items())
+        for names in exported
     ):
         remaining_exports = _qasm_parameter_names(restored)
         if not all(
@@ -2247,37 +2446,58 @@ def _operation_signature(operation: Any) -> _OperationSignature:
     )
 
 
-def _accesses_once_decomposed(
-    operation: Any, surviving: Set[_OperationSignature]
-) -> list[int] | None:
-    """Accesses to each classical argument once ``operation`` is decomposed.
+def _routed_classical_accesses(
+    operation: Any,
+    clbits: list[int],
+    routed: Sequence[CircuitInstruction],
+    unmatched: Mapping[int, deque[int]],
+) -> list[int]:
+    """Account for the classical accesses of one source instruction occurrence."""
+    if not clbits:
+        return clbits
+    standard = (
+        operation.name in _standard_operation_names()
+        and not is_standard_namesake(operation)
+    )
+    if not (standard or isinstance(operation, ControlFlowOp)):
+        definition = getattr(operation, "definition", None)
+        if isinstance(definition, QuantumCircuit):
+            queues = [unmatched.get(bit) for bit in clbits]
+            first = queues[0]
+            survives = False
+            if first and all(queue and queue[0] == first[0] for queue in queues):
+                candidate = routed[first[0]].operation
+                survives = (
+                    _operation_signature(operation) == _operation_signature(candidate)
+                    and operation == candidate
+                )
+                if survives and operation.label != candidate.label:
+                    # A wrapper that only declares classical bits can disappear
+                    # entirely from these queues. Its label distinguishes it
+                    # from the same wrapper still present later in the program.
+                    survives = any(
+                        _classical_accesses(item, include_idle=False)
+                        for item in definition.data
+                    )
+            if not survives:
+                positions = dict(zip(definition.clbits, clbits, strict=True))
+                accesses: list[int] = []
+                for inner in definition.data:
+                    inner_bits = [
+                        positions[bit]
+                        for bit in _classical_accesses(inner, include_idle=False)
+                    ]
+                    accesses.extend(
+                        _routed_classical_accesses(
+                            inner.operation, inner_bits, routed, unmatched
+                        )
+                    )
+                return accesses
 
-    A standard operation, control-flow block, or surviving custom instruction
-    counts as one access to each of its bits, reported as ``None``. A custom
-    instruction absent from the program contributes the accesses of its definition.
-    """
-    if (
-        isinstance(operation, ControlFlowOp)
-        or _operation_signature(operation) in surviving
-        or (
-            operation.name in _standard_operation_names()
-            and not is_standard_namesake(operation)
-        )
-    ):
-        return None
-    definition = getattr(operation, "definition", None)
-    if not isinstance(definition, QuantumCircuit):
-        return None
-    slot_of = {clbit: slot for slot, clbit in enumerate(definition.clbits)}
-    counts = [0] * len(definition.clbits)
-    for inner in definition.data:
-        clbits = _classical_accesses(inner, include_idle=False)
-        if not clbits:
-            continue
-        nested = _accesses_once_decomposed(inner.operation, surviving)
-        for slot, clbit in enumerate(clbits):
-            counts[slot_of[clbit]] += 1 if nested is None else nested[slot]
-    return counts
+    for bit in clbits:
+        if queue := unmatched.get(bit):
+            queue.popleft()
+    return clbits
 
 
 @cache

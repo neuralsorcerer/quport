@@ -355,9 +355,14 @@ in that order. The writer checks that the declarations preserve the physical
 qubit indices used by the manifest. `split_into_qpus` produces that order.
 
 The writer preserves `for` loop iteration values, including descending ranges
-and empty index sets. A nested operandless barrier is written over the qubits
+and empty index sets. It gives loop indices distinct names whenever their
+OpenQASM names would collide with another symbol in scope. Reassembly binds
+free OpenQASM inputs back to the original circuit parameters.
+A nested operandless barrier is written over the qubits
 of its own block. A block with no qubits cannot represent that barrier in
 OpenQASM, so the writer refuses it before publication.
+An atomic `box` retains otherwise idle wires through zero-duration delays in
+its exported body.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
