@@ -1734,11 +1734,76 @@ def test_wide_controlled_powers_only_synthesize_a_matrix_for_the_base(
     )
 
 
+@pytest.mark.parametrize("kind", ["clifford", "pauli", "permutation"])
+def test_wide_builtin_operations_use_compact_statevector_synthesis(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit.library import PauliGate, PermutationGate
+    from qiskit.quantum_info import Clifford
+
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    primitive = QuantumCircuit(width)
+    if kind == "clifford":
+        primitive.h(0)
+        primitive.cx(0, width - 1)
+        primitive.s(2)
+        operation = Clifford(primitive)
+    elif kind == "pauli":
+        primitive.x(0)
+        primitive.y(2)
+        primitive.z(width - 1)
+        original = PauliGate("I" * width)
+        assert not original.definition.data
+        original.params = ["Z" + "I" * (width - 4) + "YIX"]
+        body = QuantumCircuit(width, global_phase=0.25)
+        body.append(original, body.qubits)
+        operation = body.to_gate()
+        primitive.global_phase = body.global_phase
+    else:
+        primitive.swap(0, 1)
+        primitive.swap(1, 2)
+        operation = PermutationGate([1, 2, 0, *range(3, width)])
+
+    mapped = QuantumCircuit(width)
+    operands = [*range(2, width), 0, 1]
+    mapped.append(operation, operands)
+    expected = QuantumCircuit(width)
+    expected.compose(primitive, qubits=operands, inplace=True)
+
+    def forbid_dense_matrix(self: object) -> None:
+        raise AssertionError(f"wide {type(self).__name__} matrix allocation")
+
+    for gate_type in (Clifford, PauliGate, PermutationGate):
+        monkeypatch.setattr(gate_type, "to_matrix", forbid_dense_matrix)
+
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
+def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
+    from qiskit.circuit.library import PermutationGate
+
+    from quport.protocol import _lower_for_statevector
+
+    class CustomPermutationGate(PermutationGate):
+        def to_matrix(self) -> None:
+            raise AssertionError("test only checks circuit rewriting")
+
+    width = 11
+    circuit = QuantumCircuit(width)
+    circuit.append(CustomPermutationGate(list(range(width))), circuit.qubits)
+
+    assert _lower_for_statevector(circuit) is circuit
+
+
 def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:
     import numpy as np
     from qiskit.circuit import AnnotatedOperation, Gate, PowerModifier
 
-    from quport.protocol import _lower_wide_annotations
+    from quport.protocol import _lower_for_statevector
 
     class MatrixOnlyGate(Gate):
         def to_matrix(self) -> np.ndarray:
@@ -1749,7 +1814,7 @@ def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None
     base = MatrixOnlyGate("matrix_only", width, [])
     circuit.append(AnnotatedOperation(base, PowerModifier(-2)), range(width))
 
-    assert _lower_wide_annotations(circuit) is circuit
+    assert _lower_for_statevector(circuit) is circuit
 
 
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:

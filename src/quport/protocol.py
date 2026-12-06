@@ -83,8 +83,9 @@ from qiskit.circuit import (
     Reset,
     Store,
 )
-from qiskit.circuit.library import Initialize, UnitaryGate
+from qiskit.circuit.library import Initialize, PauliGate, PermutationGate, UnitaryGate
 from qiskit.exceptions import QiskitError
+from qiskit.quantum_info import Clifford
 
 from quport._validation import is_boolean
 from quport.aggregation import (
@@ -113,9 +114,9 @@ __all__ = [
 #: holds a few at once.
 MAX_VERIFIABLE_QUBITS: int = 24
 
-# Large annotations need synthesis before Statevector expands them into a
-# dense operator. An eleven-qubit operator alone would take 64 MiB.
-_MAX_DENSE_ANNOTATION_QUBITS = 10
+# Wide operations with a compact synthesis need it before Statevector
+# constructs a dense operator. An eleven-qubit operator takes 64 MiB.
+_MAX_DENSE_SIMULATION_QUBITS = 10
 # Limit repetition so a large integer power does not expand into an unbounded
 # number of simulation steps. Controlled powers can use a small base matrix.
 _MAX_SPARSE_ANNOTATION_POWER = 32
@@ -517,8 +518,8 @@ def verify_telegate_equivalence(
 
     # Qubits are little-endian, and the ancillas follow the data. The first
     # data-sized slice is the part of the state with every ancilla in |0>.
-    actual = Statevector(_lower_wide_annotations(protocol)).data
-    expected = Statevector(_lower_wide_annotations(reference)).data
+    actual = Statevector(_lower_for_statevector(protocol)).data
+    expected = Statevector(_lower_for_statevector(reference)).data
     overlap = float(abs(np.vdot(expected, actual[: expected.size])))
     fidelity = _normalized_fidelity(overlap, actual, expected)
     return bool(fidelity >= 1.0 - tolerance)
@@ -629,8 +630,8 @@ def verify_distributed_program(
         if isinstance(instruction.operation, Measure)
     }
     fidelity = _measurement_fidelity(
-        Statevector(_lower_wide_annotations(actual)).data,
-        Statevector(_lower_wide_annotations(expected)).data,
+        Statevector(_lower_for_statevector(actual)).data,
+        Statevector(_lower_for_statevector(expected)).data,
         n_data=width,
         measured_qubits=measured_qubits,
     )
@@ -687,29 +688,49 @@ def _require_bound_parameters(circuit: QuantumCircuit) -> None:
         )
 
 
-def _lower_wide_annotations(circuit: QuantumCircuit) -> QuantumCircuit:
-    """Synthesize wide annotations without changing unrelated operations."""
+def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Use compact circuit implementations where Statevector would form a matrix."""
     lowered: QuantumCircuit | None = None
     for index, instruction in enumerate(circuit.data):
         operation = instruction.operation
+        wide = operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
         if isinstance(operation, AnnotatedOperation):
-            if operation.num_qubits <= _MAX_DENSE_ANNOTATION_QUBITS:
+            if not wide:
                 continue
             replacement = _synthesize_wide_annotation(operation)
             if replacement is None:
                 continue
+        # These compact implementations describe the same matrices that
+        # Statevector gets from these exact Qiskit classes. Custom subclasses
+        # can supply their own matrix semantics.
+        elif wide and type(operation) is Clifford:
+            replacement = operation.to_instruction()
+        elif wide and type(operation) is PauliGate:
+            # The matrix reads the current Pauli label even if its definition
+            # was evaluated before that label changed.
+            replacement = PauliGate(operation.params[0]).definition.to_gate()
+        elif wide and type(operation) is PermutationGate:
+            from qiskit.synthesis.permutation import synth_permutation_basic
+
+            pattern = PermutationGate(operation.pattern).pattern
+            replacement = synth_permutation_basic(pattern).to_gate()
         else:
             if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
                 continue
             definition = getattr(operation, "definition", None)
             if not isinstance(definition, QuantumCircuit):
                 continue
-            rewritten = _lower_wide_annotations(definition)
+            rewritten = _lower_for_statevector(definition)
             if rewritten is definition:
                 continue
             replacement = operation.copy()
             replacement.definition = rewritten
 
+        if replacement.num_qubits != operation.num_qubits:
+            raise ValueError(
+                f"cannot synthesize {operation.name} for verification: "
+                "its operands do not match the instruction width"
+            )
         if lowered is None:
             lowered = circuit.copy()
         lowered.data[index] = lowered.data[index].replace(operation=replacement)
@@ -749,7 +770,7 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
             return None
 
     if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
-        if not controls or base.num_qubits > _MAX_DENSE_ANNOTATION_QUBITS:
+        if not controls or base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
             return None
         # A controlled unitary is the identity on its inactive subspace.
         # Each inverse or principal power leaves that identity unchanged, so
@@ -790,7 +811,7 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
                 "cannot synthesize a wide annotated gate for verification"
             ) from exc
     else:
-        lowered = _lower_wide_annotations(lowered)
+        lowered = _lower_for_statevector(lowered)
     try:
         if exponent < 0:
             lowered = lowered.inverse()
