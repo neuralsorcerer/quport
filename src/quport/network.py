@@ -583,7 +583,8 @@ def route_link_loads(
 
     For each QPU pair ``(a, b)``, ``single_path`` follows one shortest path
     and ``ecmp`` splits traffic equally among all shortest paths. Loads are
-    accumulated on undirected edges.
+    accumulated on undirected edges. Near-equal mirrored traffic entries
+    are rounded to a shared midpoint before routing.
 
     Returns
     -------
@@ -603,27 +604,27 @@ def route_link_loads(
     if mode not in ("single_path", "ecmp"):
         raise ValueError("routing mode must be 'single_path' or 'ecmp'")
 
-    zero_tol = 1e-12
     coerce_traffic = _coerce_traffic_value
 
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
             row_a = traffic_matrix[a]
             diag = coerce_traffic(row_a[a])
-            if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+            if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError("traffic matrix diagonal must be zero")
             for b in range(a + 1, n):
                 w = coerce_traffic(row_a[b])
                 w_back = coerce_traffic(traffic_matrix[b][a])
                 if w < 0 or w_back < 0:
                     raise ValueError("traffic matrix must be non-negative")
-                if (w == 0.0) != (w_back == 0.0) or not math.isclose(
-                    w, w_back, rel_tol=0.0, abs_tol=zero_tol
-                ):
+                if not math.isclose(w, w_back, rel_tol=1e-12):
                     raise ValueError("traffic matrix must be symmetric")
                 if w == 0.0:
                     continue
-                yield a, b, w
+                # Compute the midpoint symmetrically, without summing two
+                # large numbers or halving tiny traffic before combining it.
+                lower, upper = (w, w_back) if w <= w_back else (w_back, w)
+                yield a, b, lower + (upper - lower) / 2
 
     tables = prepare_routing_tables(sp, n, mode)
 

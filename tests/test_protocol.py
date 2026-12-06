@@ -1608,6 +1608,94 @@ def test_wide_annotated_controls_verify_without_a_dense_operator(
     )
 
 
+@pytest.mark.parametrize("powers", [(2.0,), (2, -3), (0,)])
+def test_wide_integer_annotation_powers_match_an_independent_readout(
+    powers: tuple[int | float, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from math import prod
+
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+
+    from quport.distributed import split_into_qpus
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+    from quport.protocol import verify_distributed_program
+
+    def reject_dense_matrix(_gate: AnnotatedOperation) -> None:
+        pytest.fail(
+            "These exact integer powers can be simulated without a dense matrix"
+        )
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", reject_dense_matrix)
+    width = 11
+    arch = _arch(compute=width)
+    theta = 0.6
+    phase = 0.23
+    exponent = prod(powers)
+    base = QuantumCircuit(1, global_phase=phase)
+    base.ry(theta, 0)
+    annotation = AnnotatedOperation(base.to_gate(), [ControlModifier(width - 1, 0)])
+    for power in powers:
+        annotation = AnnotatedOperation(annotation, [PowerModifier(power)])
+
+    root = width - 1 if exponent == 0 else 0
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.cx(root, arch.block)
+    mapped.append(annotation, range(width))
+    mapped.cx(root, arch.block)
+    mapped.measure(width - 1, 0)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    part = [arch.qpu_of_phys(qubit) for qubit in range(arch.n_phys)]
+    assert (
+        plan.epr_pairs == ebit_cost(build_distributable_packets(mapped), part, 2) == 1
+    )
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+    # Powering the base scales its rotation and global phase by the exponent.
+    # On open controls, that phase becomes observable on the unmeasured data.
+    split = split_into_qpus(mapped, arch)
+    local = split.local_circuits[0]
+    equivalent = local.copy_empty_like()
+    controls = list(range(width - 1))
+    for instruction in local.data:
+        if isinstance(instruction.operation, AnnotatedOperation):
+            if exponent:
+                equivalent.x(controls)
+                equivalent.mcp(phase * exponent, controls[:-1], controls[-1])
+                equivalent.mcry(
+                    theta * exponent,
+                    controls,
+                    width - 1,
+                    mode="noancilla",
+                    use_basis_gates=True,
+                )
+                equivalent.x(controls)
+        else:
+            equivalent.append(instruction)
+
+    assert verify_distributed_program(
+        mapped, {**split.local_circuits, 0: equivalent}, split.remote_ops, arch
+    )
+
+
+def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, Gate, PowerModifier
+
+    from quport.protocol import _lower_wide_annotations
+
+    class MatrixOnlyGate(Gate):
+        def to_matrix(self) -> np.ndarray:
+            return np.diag(np.exp(0.001j * np.arange(2**self.num_qubits)))
+
+    width = 11
+    circuit = QuantumCircuit(width)
+    base = MatrixOnlyGate("matrix_only", width, [])
+    circuit.append(AnnotatedOperation(base, PowerModifier(-2)), range(width))
+
+    assert _lower_wide_annotations(circuit) is circuit
+
+
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:
     from qiskit.circuit import Parameter
 

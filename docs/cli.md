@@ -133,8 +133,8 @@ setting. The largest built-in configuration has 100 physical qubits. `--plot`
 requires `quport[viz]`. The plot's extension picks its format, and a name without
 one gets `.png` in place of any trailing dots, as matplotlib adds it. The command
 reports the file it wrote.
-The plot is drawn from the `--out` CSV read back, so with `--plot` that must be a
-regular file. The CSV contains one aggregate row per setting and strategy -- means, plus a
+The plot reads `--out` as a local UTF-8 CSV file. With `--plot`, that path must
+name a regular file. The CSV contains one aggregate row per setting and strategy -- means, plus a
 median of the cost -- rather than one row per random circuit. Use `bench` when
 you need raw per-trial rows.
 

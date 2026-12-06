@@ -243,3 +243,17 @@ def test_cost_apis_reject_overflow_when_adding_finite_components() -> None:
         estimate_cost(metrics, model)
     with pytest.raises(ValueError, match="estimated latency must be finite"):
         model.estimate_latency(1, 1, 0, 1)
+
+
+def test_expected_epr_time_rounds_after_dividing_by_success_probability() -> None:
+    from sys import float_info
+
+    delay = 2.9961552247705265e306
+    model = LatencyModel(epr_gen=delay, epr_success_prob=0.05)
+
+    assert model.expected_epr_time(3) == float_info.max
+
+    larger_delay = math.nextafter(delay, math.inf)
+    model = LatencyModel(epr_gen=larger_delay, epr_success_prob=0.05)
+    with pytest.raises(ValueError, match="expected EPR time must be finite"):
+        model.expected_epr_time(3)

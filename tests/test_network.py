@@ -415,6 +415,24 @@ def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:
         route_link_loads([[0.0, 1e-13], [0.0, 0.0]], sp)
 
 
+def test_routing_rejects_asymmetric_positive_traffic_at_small_scales() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    for forward, backward in ((1e-13, 1e-100), (1e-100, 1e-13)):
+        with pytest.raises(ValueError, match="symmetric"):
+            route_link_loads([[0.0, forward], [backward, 0.0]], sp)
+
+
+@pytest.mark.parametrize("weight", [1.0, 1e308])
+def test_routing_uses_the_same_load_for_nearly_symmetric_entries(weight: float) -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    neighbor = math.nextafter(weight, math.inf)
+    forward = route_link_loads([[0.0, weight], [neighbor, 0.0]], sp)
+    backward = route_link_loads([[0.0, neighbor], [weight, 0.0]], sp)
+
+    assert forward == backward
+    assert weight <= forward[(0, 1)] <= neighbor
+
+
 def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:
     # Every shortest path uses 0-1 before splitting evenly through 2 or 3.
     sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1, 4], [1, 4], [2, 3]])

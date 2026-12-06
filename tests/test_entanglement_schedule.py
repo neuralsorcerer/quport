@@ -733,6 +733,52 @@ def test_audit_checks_local_dependency_chains_between_qpus(dependency: str) -> N
     assert any("along a local dependency chain" in problem for problem in problems)
 
 
+def test_audit_follows_dependencies_through_a_remote_cat_gate() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(
+        oneq=100.0, twoq=10.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    root = arch.block_of_qpu(0).compute[0]
+    target = arch.block_of_qpu(1).compute[0]
+    serial = QuantumCircuit(arch.n_phys)
+    serial.x(root)
+    serial.cx(root, target)
+    serial.x(target)
+    summary = estimate_entanglement_schedule(serial, arch, model)
+    assert summary.makespan == 210.0
+
+    forged = replace(summary, makespan=110.0)
+    assert audit_entanglement_schedule(summary, serial, arch, model) == ()
+    problems = audit_entanglement_schedule(forged, serial, arch, model)
+    assert any("along a local dependency chain" in problem for problem in problems)
+
+    large = replace(model, oneq=1e308)
+    with pytest.raises(ValueError, match="makespan must be finite"):
+        estimate_entanglement_schedule(serial, arch, large)
+    clipped = replace(
+        summary,
+        makespan=1e308,
+        peak_ports_in_use=(0, 0),
+        port_busy_time=(0.0, 0.0),
+        qpu_busy_time=(1e308, 1e308),
+    )
+    problems = audit_entanglement_schedule(clipped, serial, arch, large)
+    assert any("exceeds finite makespan range" in problem for problem in problems)
+
+    overlap = QuantumCircuit(arch.n_phys)
+    overlap.h(target)
+    overlap.cx(root, target)
+    overlap.z(root)
+    overlap.cx(root, target)
+    summary = estimate_entanglement_schedule(overlap, arch, model)
+    assert summary.makespan == 120.0
+    assert audit_entanglement_schedule(summary, overlap, arch, model) == ()
+
+
 def test_audit_checks_the_full_time_a_teleported_root_is_unavailable() -> None:
     from dataclasses import replace
 

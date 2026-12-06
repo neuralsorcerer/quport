@@ -329,7 +329,9 @@ def test_compute_layout_hints_returns_consistent_layout_hints() -> None:
     qc.cx(1, 2)
     arch = _arch(n_qpus=2, compute=2, comm=1)
 
-    hints = compute_layout_hints(qc, arch, [0, 0, 1], comm_mode="topk")
+    assignments = [0, 0, 1]
+    hints = compute_layout_hints(qc, arch, assignments, comm_mode="topk")
+    assignments[:] = [1, 1, 0]
 
     assert hints.qpu_of_logical == [0, 0, 1]
     assert hints.comm_logicals == {0, 2}

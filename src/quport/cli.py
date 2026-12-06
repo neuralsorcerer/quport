@@ -1047,7 +1047,10 @@ def sweep(
 
         if plot:
             _refuse_replacing("--out", out, plot)
-            df = pd.read_csv(out)
+            # The sweep writes plain UTF-8 to a local path regardless of its
+            # spelling. Read it as a stream so pandas cannot infer a codec or URL.
+            with Path(out).open(encoding="utf-8", newline="") as csv_file:
+                df = pd.read_csv(csv_file)
             method_labels = benchmark_method_labels()
             for method, rows in df.groupby("method"):
                 plt.scatter(

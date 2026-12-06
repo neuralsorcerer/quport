@@ -366,6 +366,8 @@ def compute_layout_hints(
 ) -> LayoutHints:
     """Compute partition-aware layout hints.
 
+    The returned hints keep their own copy of the QPU assignments.
+
     Parameters
     ----------
     comm_mode:
@@ -395,5 +397,7 @@ def compute_layout_hints(
 
     init_layout = build_initial_layout(arch, qc.num_qubits, qpu_of_logical, comm)
     return LayoutHints(
-        qpu_of_logical=qpu_of_logical, comm_logicals=comm, initial_layout=init_layout
+        qpu_of_logical=qpu_of_logical.copy(),
+        comm_logicals=comm,
+        initial_layout=init_layout,
     )

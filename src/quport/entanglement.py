@@ -256,12 +256,16 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
 
     if isinstance(operation, AnnotatedOperation):
         annotated_positions = diagonal_positions(operation.base_op)
+        width = _num_qubits(operation.base_op)
         for modifier in operation.modifiers:
             if isinstance(modifier, ControlModifier):
                 controls = modifier.num_ctrl_qubits
                 annotated_positions = frozenset(range(controls)) | frozenset(
                     controls + position for position in annotated_positions
                 )
+                width += controls
+            elif isinstance(modifier, PowerModifier) and modifier.power == 0:
+                annotated_positions = frozenset(range(width))
             elif not isinstance(modifier, (InverseModifier, PowerModifier)):
                 return frozenset()
         return annotated_positions

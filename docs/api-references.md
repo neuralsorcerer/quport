@@ -62,7 +62,8 @@ costs separately. Use consistent units for coefficients within a study.
 
 `epr_success_prob` is the heralded entanglement success probability per attempt, in
 `(0, 1]`. `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the
-expected time to distribute one pair across `hops` links. Only
+expected time to distribute one pair across `hops` links. It rounds the final
+duration to a float. Only
 `estimate_entanglement_schedule` reads it; the default of `1.0` models a
 deterministic link, so `estimate_cost` and the older estimators are unaffected.
 
@@ -326,7 +327,8 @@ write_distributed_program(program, path, *, include_empty_circuits=True) -> dict
 
 `write_remote_ops_json` writes a standards-compliant JSON manifest with
 `allow_nan=False`. `write_distributed_program` writes `qpu_<id>.qasm` files and a
-`remote_ops.json` manifest to a directory, validating all artifact inputs before writing.
+`remote_ops.json` manifest to a directory. Before publication, it checks that
+referenced QPUs have programs and recorded markers agree with those programs.
 A program an earlier bundle left there -- a `qpu_<id>.qasm` for a QPU this one does
 not write, or a routed `qpu_<id>_routed.qasm` -- is removed, and so are the
 `layout.json` and schedule summaries a CLI run left, which describe its manifest; the
@@ -453,8 +455,9 @@ satisfy whatever the timing:
 - `entanglement_time` equals the sum of `link_busy_time`, by definition;
 - every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
-  own work and local dependency chains through barriers and classical accesses
-  set lower bounds on the makespan;
+  own work gives a lower bound on the makespan. A second bound follows
+  dependencies through barriers, classical accesses, and planned cat copies,
+  treating remote gate time as zero.
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
@@ -623,6 +626,9 @@ limit. Barriers and delays may follow a terminating measurement. The verifier
 raises `ValueError` for mid-circuit measurement, reset, and classical control
 in the mapped reference, including measurements and resets inside custom
 definitions. It identifies these operations by their Qiskit classes.
+The verifiers simulate wide annotations with controls, inverses, and small
+integer powers using synthesized circuits. Other powers can require a dense
+Qiskit operator within the same qubit limit.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
 qubit, so instructions on disjoint qubits may run in either order, and two QPUs

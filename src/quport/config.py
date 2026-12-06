@@ -14,6 +14,7 @@ import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from decimal import Decimal
+from fractions import Fraction
 from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Literal
@@ -241,14 +242,20 @@ class LatencyModel:
         elementary generation cost is charged per hop and scaled by the expected
         attempt count ``1 / epr_success_prob``.
         """
-        hops_value = float_count(
-            validate_nonnegative_integral(hops, label="hops"), label="hops"
-        )
+        count = validate_nonnegative_integral(hops, label="hops")
+        hops_value = float_count(count, label="hops")
         epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
         success = validate_epr_success_prob(self.epr_success_prob)
-        return validate_finite_result(
-            hops_value * epr_gen / success, label="expected EPR time"
-        )
+        if success == 1.0 and hops_value == count:
+            return validate_finite_result(
+                hops_value * epr_gen, label="expected EPR time"
+            )
+        # Round the final duration once. Rounding the hop product first can
+        # make the division overflow even when the expected time fits.
+        try:
+            return float(count * Fraction(epr_gen) / Fraction(success))
+        except OverflowError:
+            raise ValueError("expected EPR time must be finite") from None
 
     def estimate_latency(
         self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int | None = None

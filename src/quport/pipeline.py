@@ -27,8 +27,10 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
+from qiskit.circuit.library import PauliEvolutionGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
+from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
@@ -82,6 +84,7 @@ _MAPPING_STRATEGIES = tuple(
     name for name in _BENCHMARK_METHOD_IDS if name != "baseline"
 )
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
+_BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
 
 
 def _names_a_directory(name: str) -> bool:
@@ -372,6 +375,15 @@ def _needs_operation_expansion(operation: Any) -> bool:
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
         return _needs_operation_expansion(operation.base_op)
+    if isinstance(operation, PauliEvolutionGate):
+        synthesis = operation.synthesis
+        # A supplied synthesis can emit arbitrary gates, including namesakes.
+        # Normalize that result before Qiskit translates by gate name.
+        if (
+            type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
+            or getattr(synthesis, "atomic_evolution", None) is not None
+        ):
+            return True
     # Qiskit's transpiler also reserves instruction and control-flow names
     # outside its standard gate mapping.
     if (
@@ -391,9 +403,9 @@ def _needs_operation_expansion(operation: Any) -> bool:
 def _user_definition(operation: Any) -> QuantumCircuit | None:
     """The definition of a user-defined operation, or ``None``.
 
-    Qiskit's own gates -- standard ones and the library's -- are built from
-    Qiskit's gates and never contain a namesake, so their definitions, which
-    can be costly to synthesise, are not opened.
+    Trust Qiskit's standard gates and library synthesis after handling
+    operations with a user-supplied synthesis in the caller. Their definitions
+    can be costly to build.
     """
     if is_standard_gate(operation) or isinstance(operation, ControlFlowOp):
         return None

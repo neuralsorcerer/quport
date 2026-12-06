@@ -2443,6 +2443,10 @@ def _with_classical_storage(kind: str, n_qubits: int) -> QuantumCircuit:
         circuit.store(circuit.clbits[0], expr.lift(True))
     elif kind == "var":
         circuit.add_var("flag", expr.lift(False))
+    elif kind == "nested stretch":
+        with circuit.box():
+            stretch = circuit.add_stretch("gap")
+            circuit.delay(stretch, 0)
     else:
         circuit.add_stretch("gap")
     return circuit
@@ -2454,6 +2458,7 @@ def _with_classical_storage(kind: str, n_qubits: int) -> QuantumCircuit:
         ("store", "classical store"),
         ("var", "classical variables"),
         ("stretch", "stretches"),
+        ("nested stretch", "stretches"),
     ],
 )
 def test_split_and_reassembly_refuse_classical_storage(kind: str, message: str) -> None:
@@ -3689,6 +3694,38 @@ def test_bundle_checks_every_destination_before_replacing_artifacts(
     assert target.read_text(encoding="utf-8") == "previous program"
 
 
+@pytest.mark.parametrize("damage", ["missing-qpu", "missing-marker", "wrong-wire"])
+def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
+    tmp_path: Path, damage: str
+) -> None:
+    from dataclasses import replace
+
+    from quport.distributed import remote_barrier_label, write_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    write_distributed_program(program, tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    if damage == "missing-qpu":
+        del program.local_circuits[1]
+        message = "bundle has no program"
+    elif damage == "missing-marker":
+        op = program.remote_ops[0]
+        program.remote_ops[0] = replace(op, qpu0_marker=1, markers=((0, 1), (1, 0)))
+        message = "references missing marker"
+    else:
+        program.local_circuits[0].data.clear()
+        program.local_circuits[0].barrier(1, label=remote_barrier_label(0))
+        message = "does not mark the operands"
+
+    with pytest.raises(ValueError, match=message):
+        write_distributed_program(program, tmp_path)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3740,6 +3777,39 @@ def test_bundle_preserves_originals_when_restoration_is_blocked(
 
     backup = tmp_path / ".quport-write" / "previous" / "qpu_0.qasm"
     assert backup.read_bytes() == previous_qasm
+
+
+def test_bundle_restores_other_entries_when_one_backup_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    first, second = QuantumCircuit(1), QuantumCircuit(1)
+    first.x(0)
+    second.h(0)
+    write_distributed_program(DistributedProgram({0: first, 1: second}, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = Path.replace
+
+    def block_one_backup(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        if source.parent.name == "previous" and target.name == "qpu_1.qasm":
+            raise PermissionError("this stale program is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", block_one_backup)
+    with pytest.raises(OSError, match="could not restore the previous bundle"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1), 2: QuantumCircuit(1)}, []),
+            tmp_path,
+        )
+
+    for name in ("qpu_0.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    assert not (tmp_path / "qpu_2.qasm").exists()
+    backup = tmp_path / ".quport-write" / "previous" / "qpu_1.qasm"
+    assert backup.read_bytes() == before["qpu_1.qasm"]
 
 
 @pytest.mark.parametrize("phase", ["backup", "publish"])

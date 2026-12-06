@@ -388,6 +388,41 @@ def test_partitioners_merge_mirrored_edge_weights() -> None:
     assert tp_a.cut == pytest.approx(tp_b.cut)
 
 
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_mirrored_weights_can_exceed_float_range_when_the_edge_stays_local(
+    reverse_order: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.exact import optimal_partition
+    from quport.hypergraph import build_distributable_packets
+    from quport.interaction import cut_weight
+    from quport.partition import ebit_partition
+
+    weights = {(0, 1): 1e308, (1, 0): 1e308, (0, 2): 1.6e308}
+    if reverse_order:
+        weights = dict(reversed(weights.items()))
+    paths = all_pairs_shortest_paths([[1], [0]])
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    packets = build_distributable_packets(circuit)
+
+    exact = optimal_partition(3, 2, 2, weights=weights)
+    clustered = heavy_edge_clustering_partition(3, weights, 2, 2)
+    assert exact.proved_optimal and exact.objective == 1.6e308
+    assert cut_weight(weights, clustered) == exact.objective
+
+    for result in (
+        balanced_greedy_partition(3, weights, 2, 2, seed=0),
+        tpccap_partition(3, weights, 2, 2, 1, paths, seed=0)[0],
+        tpccap_sa_partition(3, weights, 2, 2, 1, paths, seed=0, steps=20)[0],
+        ebit_partition(3, weights, 2, 2, 1, paths, packets, seed=0)[0],
+    ):
+        assert result.part[0] == result.part[1]
+        assert result.cut == exact.objective
+
+
 def test_partitioners_reject_non_mapping_weights_when_zero_qubits() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
 
@@ -1692,6 +1727,43 @@ def test_topology_search_orders_candidates_when_their_objectives_overflow() -> N
     assert scaled.part == normal.part
     assert scaled_anneal.improved == normal_anneal.improved == 1
     assert scaled_anneal.best_objective == float("inf")
+
+
+@pytest.mark.parametrize(
+    ("weight_scale", "distance_weight"), [(1.0, 1e307), (2.0**900, 1.0)]
+)
+def test_tpccap_retains_small_port_improvements_next_to_large_distance_terms(
+    weight_scale: float,
+    distance_weight: float,
+) -> None:
+    counts = {(0, 1): 4, (0, 3): 2, (1, 3): 5, (2, 3): 5}
+    weights = {edge: count * weight_scale for edge, count in counts.items()}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    params = dict(seed=0, w_dist=distance_weight, w_port=1.0, w_cong=0.0)
+
+    _, seed = tpccap_partition(4, weights, 3, 2, 1, paths, max_passes=0, **params)
+    _, refined = tpccap_partition(4, weights, 3, 2, 1, paths, max_passes=1, **params)
+
+    assert (
+        seed.weighted_cut_distance
+        == refined.weighted_cut_distance
+        == 11.0 * weight_scale
+    )
+    assert seed.port_overflow_l2 == 1.0
+    assert refined.port_overflow_l2 == 0.0
+
+
+def test_tpccap_improves_ports_with_an_unchanged_unreachable_link_penalty() -> None:
+    weights = {(0, 4): 3.0, (1, 3): 1.0, (1, 4): 3.0, (2, 3): 2.0}
+    paths = all_pairs_shortest_paths([[1], [0], []])
+    params = dict(seed=0, w_dist=0.0, w_port=1.0, w_cong=1.0)
+
+    _, seed = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=0, **params)
+    _, refined = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=1, **params)
+
+    assert seed.congestion_l2 == refined.congestion_l2 == 1e18
+    assert seed.port_overflow_l2 == 1.0
+    assert refined.port_overflow_l2 == 0.0
 
 
 def test_tpccap_preserves_a_cut_that_can_be_reported() -> None:

@@ -2039,34 +2039,47 @@ def _local_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
+    plan: AggregationPlan,
 ) -> tuple[list[float], list[float], list[tuple[int, list[int]]], float]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
     Returns per-qubit work, per-QPU work, cross-QPU ``(index, qubits)`` pairs,
-    and the longest dependency chain of local work. Cross-QPU operations are
-    excluded from that chain because a cat copy and its root can run in
-    parallel, and which qubit runs the operation depends on the plan.
+    and the longest dependency chain counting only local work. Remote gates
+    propagate readiness without adding time. A live cat copy has a timeline
+    separate from the root from the block's opening through its release.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
-    load = [0.0] * len(mapped.qubits)
+    load = [0.0] * mapped.num_qubits
     work = [0.0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
-    ready = [0.0] * len(mapped.qubits)
+    ready = [0.0] * mapped.num_qubits
+    copy_starts: dict[int, list[tuple[int, int]]] = {}
+    copy_ends: dict[int, list[tuple[int, int]]] = {}
+    copy_operands: dict[int, dict[int, int]] = {}
+    for block in plan.blocks:
+        if block.protocol == "cat":
+            root, copy = block.root_phys, len(ready)
+            ready.append(0.0)
+            copy_starts.setdefault(block.start_index, []).append((root, copy))
+            copy_ends.setdefault(block.end_index, []).append((root, copy))
+            for gate_index in block.gate_indices:
+                copy_operands.setdefault(gate_index, {})[root] = copy
+
     classical_ready: dict[Any, float] = {}
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
-            targets = qubits if qubits else range(len(ready))
+            targets = qubits if qubits else range(mapped.num_qubits)
             sync = max((ready[qubit] for qubit in targets), default=0.0)
             for qubit in targets:
                 ready[qubit] = sync
             continue
         qpus = {phys_to_qpu[qubit] for qubit in qubits}
-        if len(qpus) > 1:
+        is_remote = len(qpus) > 1
+        if is_remote:
             remote.append((index, qubits))
-            continue
-        if not qubits:
+        if is_remote or not qubits:
             duration = 0.0
         elif len(qubits) == 1:
             duration = lat.oneq
@@ -2075,17 +2088,28 @@ def _local_work(
         else:
             duration = lat.twoq
 
+        for root, copy in copy_starts.get(index, ()):
+            ready[copy] = ready[root]
+        substitutions = copy_operands.get(index)
+        operands = (
+            [substitutions.get(qubit, qubit) for qubit in qubits]
+            if substitutions is not None
+            else qubits
+        )
         wires = _classical_wires(instruction)
         after = max((classical_ready.get(wire, 0.0) for wire in wires), default=0.0)
-        after_qubits = max((ready[qubit] for qubit in qubits), default=0.0)
+        after_qubits = max((ready[qubit] for qubit in operands), default=0.0)
         finish = max(after_qubits, after) + duration
-        for qubit in qubits:
-            load[qubit] += duration
+        for qubit in operands:
             ready[qubit] = finish
         for wire in wires:
             classical_ready[wire] = finish
-        if qpus:
+        if not is_remote and qpus:
+            for qubit in qubits:
+                load[qubit] += duration
             work[qpus.pop()] += duration
+        for root, copy in copy_ends.get(index, ()):
+            ready[root] = max(ready[root], ready[copy])
     return load, work, remote, max(ready, default=0.0)
 
 
@@ -2124,8 +2148,9 @@ def audit_entanglement_schedule(
       ``C`` channels cannot accrue more than ``C * makespan``;
     - ``entanglement_time`` is by definition the total link occupancy, so it
       equals the sum of ``link_busy_time``;
-    - local gates, barriers, and classical accesses form dependency chains
-      whose local work is a lower bound on the makespan;
+    - gates, barriers, and classical accesses form dependency chains whose
+      local work is a lower bound on the makespan. The bound follows the
+      separately tracked cat copies and treats remote gate time as zero;
     - ``remote_gates`` is the number of operations in the circuit that span more
       than one QPU, counted as :func:`quport.distributed.split_into_qpus` counts
       them, and no more gates can be unschedulable than there are remote ones;
@@ -2222,14 +2247,27 @@ def audit_entanglement_schedule(
             f"busy times sum to {total_link}"
         )
 
-    load, local_work, remote, dependency_floor = _local_work(mapped, arch, lat)
+    if plan is None:
+        plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
+    else:
+        try:
+            _require_schedule_plan_for(plan, mapped, arch, ports)
+        except ValueError as error:
+            problems.append(str(error))
+            return tuple(problems)
+
+    load, local_work, remote, dependency_floor = _local_work(mapped, arch, lat, plan)
     floor = max(load, default=0.0)
     if makespan < floor - _rounding_slack(max(makespan, floor), len(mapped.data)):
         problems.append(
             f"makespan is {makespan}, below the {floor} of work serialised on the "
             f"busiest single qubit"
         )
-    if dependency_floor > floor and makespan < dependency_floor - _rounding_slack(
+    if not math.isfinite(dependency_floor):
+        problems.append(
+            "work along a local dependency chain exceeds finite makespan range"
+        )
+    elif dependency_floor > floor and makespan < dependency_floor - _rounding_slack(
         max(makespan, dependency_floor), len(mapped.data)
     ):
         problems.append(
@@ -2257,14 +2295,6 @@ def audit_entanglement_schedule(
 
     problems.extend(_entanglement_field_problems(summary, arch))
 
-    if plan is None:
-        plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
-    else:
-        try:
-            _require_schedule_plan_for(plan, mapped, arch, ports)
-        except ValueError as error:
-            problems.append(str(error))
-            return tuple(problems)
     if summary.blocks != len(plan.blocks):
         problems.append(
             f"reports {summary.blocks} blocks, the plan has {len(plan.blocks)}"

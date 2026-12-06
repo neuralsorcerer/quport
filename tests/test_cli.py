@@ -769,6 +769,48 @@ def test_sweep_rejects_a_circuit_too_wide_for_every_setting(tmp_path: Path) -> N
     assert csv.read_text(encoding="utf-8") == "previous sweep"
 
 
+@pytest.mark.parametrize(
+    "csv_name",
+    [
+        "summary.csv.gz",
+        pytest.param(
+            "https://summary.csv",
+            marks=pytest.mark.skipif(os.name != "posix", reason="requires POSIX paths"),
+        ),
+    ],
+)
+def test_sweep_plots_from_its_plain_local_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, csv_name: str
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_network_access(*args: object, **kwargs: object) -> None:
+        pytest.fail("a local sweep file should not be interpreted as a URL")
+
+    monkeypatch.setattr("pandas.io.common.urlopen", unexpected_network_access)
+    _run(
+        [
+            "sweep",
+            "--n-logical",
+            "1",
+            "--trials",
+            "0",
+            "--out",
+            csv_name,
+            "--plot",
+            "sweep.png",
+        ]
+    )
+
+    assert Path(csv_name).read_text(encoding="utf-8").startswith("intra,inter,ports")
+    assert Path("sweep.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
 @pytest.mark.parametrize("link_kind", [None, "symlink", "hardlink"])
 def test_sweep_preserves_previous_plot_if_saving_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str | None

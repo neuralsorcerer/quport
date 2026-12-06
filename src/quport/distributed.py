@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from functools import cache
 from numbers import Integral
@@ -506,12 +506,13 @@ def write_distributed_program(
     if out_dir.exists() and not out_dir.is_dir():
         raise ValueError("path must be a directory or a path that does not exist")
 
-    entries: list[tuple[int, QuantumCircuit]] = []
+    entries: dict[int, QuantumCircuit] = {}
     for qpu, circuit in program.local_circuits.items():
         qpu_id = _validate_manifest_int(qpu, label="local circuit QPU id")
         if not isinstance(circuit, QuantumCircuit):
             raise ValueError(f"local_circuits[{qpu!r}] must be a QuantumCircuit")
-        entries.append((qpu_id, circuit))
+        if include_empty_circuits or circuit.data:
+            entries[qpu_id] = circuit
 
     # Render every artifact, and check that it encodes, before writing any of
     # them: a bad manifest found after the programs were written would leave
@@ -520,11 +521,12 @@ def write_distributed_program(
         f"qpu_{qpu_id}": _encodable(
             qasm3_text(circuit), label=f"the program for QPU {qpu_id}"
         )
-        for qpu_id, circuit in sorted(entries, key=lambda item: item[0])
-        if include_empty_circuits or len(circuit.data) > 0
+        for qpu_id, circuit in sorted(entries.items())
     }
     files = {f"{key}.qasm": text for key, text in rendered.items()}
-    files["remote_ops.json"] = _render_remote_ops_json(program.remote_ops)
+    remote_ops = list(program.remote_ops)
+    files["remote_ops.json"] = _render_remote_ops_json(remote_ops)
+    _check_bundle_markers(entries, remote_ops)
     _write_bundle_files(out_dir, files)
     written = {key: out_dir / f"{key}.qasm" for key in rendered}
     written["remote_ops"] = out_dir / "remote_ops.json"
@@ -566,32 +568,55 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
             (ready / name).replace(directory / name)
     except BaseException:
         remove_staging = False
-        try:
-            # An interrupt can arrive after a rename has taken effect and
-            # before Python resumes. Inspect the staging entries to determine
-            # which moves actually happened.
-            if publishing:
-                for name in files:
-                    try:
-                        (ready / name).lstat()
-                    except FileNotFoundError:
-                        (directory / name).unlink(missing_ok=True)
-            for path in reversed(existing):
-                backup = previous / path.name
-                try:
-                    backup.lstat()
-                except FileNotFoundError:
-                    continue
-                backup.replace(path)
-        except OSError as exc:
-            raise OSError(
-                f"could not restore the previous bundle from {previous}"
-            ) from exc
+        _restore_bundle_files(
+            directory, ready, previous, existing, files if publishing else ()
+        )
         remove_staging = True
         raise
     finally:
         if remove_staging:
             shutil.rmtree(staging)
+
+
+def _restore_bundle_files(
+    directory: Path,
+    ready: Path,
+    previous: Path,
+    existing: Sequence[Path],
+    publishing: Iterable[str],
+) -> None:
+    """Restore every recoverable entry, retaining backups for blocked ones."""
+    failure: OSError | None = None
+    # An interrupt can arrive after a rename took effect and before Python
+    # resumed. Backups that exist are the originals that actually moved.
+    for path in reversed(existing):
+        backup = previous / path.name
+        try:
+            try:
+                backup.lstat()
+            except FileNotFoundError:
+                continue
+            backup.replace(path)
+        except OSError as exc:
+            failure = failure or exc
+
+    # Restoring an original replaces the newly published entry in one step.
+    # Only remove newly published files that never had an original.
+    old_names = {os.path.normcase(path.name) for path in existing}
+    for name in publishing:
+        if os.path.normcase(name) in old_names:
+            continue
+        try:
+            try:
+                (ready / name).lstat()
+            except FileNotFoundError:
+                (directory / name).unlink(missing_ok=True)
+        except OSError as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise OSError(
+            f"could not restore the previous bundle from {previous}"
+        ) from failure
 
 
 #: The summaries ``quport compile-dist`` writes beside its programs and manifest.
@@ -683,6 +708,77 @@ def _remote_barrier_ordinal(operation: object) -> int | None:
     return int(suffix)
 
 
+def _positioned_barriers(
+    circuit: QuantumCircuit,
+) -> Iterator[tuple[int, CircuitInstruction]]:
+    """Top-level barriers with positions that also count nested statements."""
+    position = 0
+    for instruction in circuit.data:
+        if _is_barrier(instruction.operation):
+            yield position, instruction
+        position += _barrier_statements(instruction.operation)
+
+
+def _check_bundle_markers(
+    circuits: Mapping[int, QuantumCircuit], remote_ops: Sequence[RemoteOp]
+) -> None:
+    """Check manifest references against the circuits this bundle will write."""
+    sites: dict[int, dict[int, CircuitInstruction]] = {}
+    claimed: set[tuple[int, int]] = set()
+    for ordinal, operation in enumerate(remote_ops):
+        qubits: dict[int, list[int]] = {}
+        if operation.operands:
+            for qpu, phys in operation.operands:
+                qubits.setdefault(qpu, []).append(phys)
+        else:
+            qubits = {
+                operation.qpu0: [operation.q0_phys],
+                operation.qpu1: [operation.q1_phys],
+            }
+        involved = list(
+            dict.fromkeys([*qubits, *(qpu for qpu, _ in operation.markers)])
+        )
+        marker_at = _manifest_marker_positions(ordinal, operation, involved)
+        for qpu in involved:
+            circuit = circuits.get(qpu)
+            if circuit is None:
+                raise ValueError(
+                    f"remote operation {ordinal} references QPU {qpu}, "
+                    "but the bundle has no program for it"
+                )
+            position = marker_at.get(qpu)
+            if position is None:
+                continue
+            if (qpu, position) in claimed:
+                raise ValueError(
+                    f"multiple remote operations reference barrier {position} on QPU {qpu}"
+                )
+            claimed.add((qpu, position))
+            if qpu not in sites:
+                sites[qpu] = dict(_positioned_barriers(circuit))
+            marker = sites[qpu].get(position)
+            if marker is None:
+                raise ValueError(
+                    f"remote operation {ordinal} references missing marker "
+                    f"at barrier {position} on QPU {qpu}"
+                )
+            if _remote_barrier_ordinal(marker.operation) not in (None, ordinal):
+                raise ValueError(
+                    f"barrier {position} on QPU {qpu} labels a different remote operation"
+                )
+            expected = qubits.get(qpu, [])
+            actual = [circuit.find_bit(bit).index for bit in marker.qubits]
+            if (
+                not actual
+                or actual[: len(expected)] != expected
+                or (operation.operands and len(actual) > len(expected) + 1)
+            ):
+                raise ValueError(
+                    f"barrier {position} on QPU {qpu} does not mark the operands "
+                    f"of remote operation {ordinal}"
+                )
+
+
 def remap_remote_ops_to_routed(
     remote_ops: Sequence[RemoteOp],
     local_routed: Mapping[int, QuantumCircuit],
@@ -731,13 +827,7 @@ def remap_remote_ops_to_routed(
         if not isinstance(circuit, QuantumCircuit):
             raise ValueError(f"local_routed[{qpu!r}] must be a QuantumCircuit")
         positions = {qubit: index for index, qubit in enumerate(circuit.qubits)}
-        seen_barriers = 0
-        for instruction in circuit.data:
-            if not _is_barrier(instruction.operation):
-                seen_barriers += _barrier_statements(instruction.operation)
-                continue
-            position = seen_barriers
-            seen_barriers += 1
+        for position, instruction in _positioned_barriers(circuit):
             ordinal = _remote_barrier_ordinal(instruction.operation)
             if ordinal is None:
                 continue
@@ -2107,21 +2197,13 @@ def reject_classical_storage(circuit: QuantumCircuit, *, what: str) -> None:
         raise ValueError(
             f"{what} does not support circuits with classical variables or stretches"
         )
-    if _holds_store(circuit):
-        raise ValueError(f"{what} does not support classical store instructions")
-
-
-def _holds_store(circuit: QuantumCircuit) -> bool:
-    """True when ``circuit`` stores to a classical target, at any depth."""
     for instruction in circuit.data:
         operation = instruction.operation
         if isinstance(operation, Store):
-            return True
-        if isinstance(operation, ControlFlowOp) and any(
-            _holds_store(block) for block in operation.blocks
-        ):
-            return True
-    return False
+            raise ValueError(f"{what} does not support classical store instructions")
+        if isinstance(operation, ControlFlowOp):
+            for block in operation.blocks:
+                reject_classical_storage(block, what=what)
 
 
 def _new_local_circuit(mapped: QuantumCircuit, n_phys: int) -> QuantumCircuit:

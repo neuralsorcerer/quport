@@ -1341,6 +1341,61 @@ def test_basis_translation_expands_directive_and_control_flow_namesakes(
     assert Operator(translated).equiv(Operator(expected))
 
 
+@pytest.mark.parametrize("customize", ["synthesis", "atomic_evolution"])
+def test_basis_translation_normalizes_gates_from_a_custom_pauli_synthesis(
+    customize: str,
+) -> None:
+    import math
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import EvolutionSynthesis, LieTrotter
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    # exp(-i pi XX / 2) = -i XX. The synthesis uses a custom gate named
+    # "swap" to apply that operation. A standard SWAP computes something else.
+    expected = QuantumCircuit(2, global_phase=-math.pi / 2)
+    expected.x([0, 1])
+    namesake = expected.copy(name="swap").to_gate()
+
+    def append_evolution(circuit: QuantumCircuit, _pauli: object, time: float) -> None:
+        circuit.append(namesake, [0, 1])
+
+    class CustomSynthesis(EvolutionSynthesis):
+        def synthesize(self, evolution: PauliEvolutionGate) -> QuantumCircuit:
+            circuit = QuantumCircuit(evolution.num_qubits)
+            append_evolution(circuit, evolution.operator, time=evolution.time)
+            return circuit
+
+    synthesis = (
+        CustomSynthesis()
+        if customize == "synthesis"
+        else LieTrotter(
+            atomic_evolution=append_evolution,
+            atomic_evolution_sparse_observable=True,
+        )
+    )
+    qc = QuantumCircuit(2)
+    qc.append(
+        PauliEvolutionGate(SparsePauliOp("XX"), math.pi / 2, synthesis=synthesis),
+        [0, 1],
+    )
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        compile_distributed(qc, cfg, seed=0).basis_circuit,
+    ):
+        assert Operator.from_circuit(circuit).data == pytest.approx(
+            Operator(expected).data
+        )
+        assert circuit.count_ops() == {"x": 2}
+
+
 def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import Instruction

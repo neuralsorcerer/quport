@@ -54,8 +54,8 @@ def _validate_and_normalize_partition_inputs(
     Returns
     -------
     dict[(i, j), w]
-        Deduplicated, canonicalized edge map with keys ordered as (min, max),
-        excluding zero-weight and self-loop edges.
+        Canonicalized edge map excluding zero weights and self-loops. Opposite
+        orientations stay separate if adding them would exceed float range.
     """
     if type(n) is not int:
         raise ValueError("n must be an integer")
@@ -101,7 +101,13 @@ def _validate_and_normalize_partition_inputs(
         if u == v or w == 0.0:
             continue
         a, b = (u, v) if u < v else (v, u)
-        normalized[(a, b)] = normalized.get((a, b), 0.0) + w
+        merged = normalized.get((a, b), 0.0) + w
+        if math.isinf(merged):
+            # Both entries are finite. Keep them separately so a placement
+            # with this edge entirely local can still have a finite cut.
+            normalized[(b, a)] = w
+        else:
+            normalized[(a, b)] = merged
 
     return normalized
 
@@ -110,7 +116,7 @@ def _build_weighted_adjacency(
     n: int,
     normalized_weights: Mapping[tuple[int, int], float],
 ) -> list[list[tuple[int, float]]]:
-    """Build symmetric weighted adjacency lists from canonical edge weights."""
+    """Build symmetric adjacency lists of valid edge contributions."""
     nbrs: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     for (i, j), w in normalized_weights.items():
         nbrs[i].append((j, w))
@@ -343,12 +349,19 @@ def heavy_edge_clustering_partition(
     find = dsu.find
     size = dsu.size
     union_roots = dsu.union_roots
-    get_weight = normalized_weights.__getitem__
+
+    def priority(edge: tuple[int, int]) -> tuple[float | Fraction, int, int]:
+        u, v = edge
+        weight = normalized_weights[edge]
+        reverse = normalized_weights.get((v, u))
+        total = weight if reverse is None else Fraction(weight) + Fraction(reverse)
+        return -total, u, v
+
     # Deterministic tie-breaks by edge endpoints avoid dependence on mapping
     # insertion order when multiple edges have equal weights.
     for u, v in sorted(
-        normalized_weights,
-        key=lambda e: (-get_weight(e), e[0], e[1]),
+        (edge for edge in normalized_weights if edge[0] < edge[1]),
+        key=priority,
     ):
         ru, rv = find(u), find(v)
         if ru == rv:
@@ -666,6 +679,51 @@ def _search_score(
     return False, objective
 
 
+def _search_precision(
+    weights: Mapping[tuple[int, int], float],
+    sp: QpuShortestPaths,
+    w_dist: float,
+    w_port: float,
+    w_cong: float,
+    w_ebit: float,
+    congestion_source: CongestionSource,
+) -> Literal["auto", "exact"]:
+    """Choose one score representation for the search's objective term scales."""
+    # Congestion squares the total traffic on each routed link. A tiny edge
+    # in an otherwise ordinary graph does not set that term's scale.
+    largest_weight = max(weights.values(), default=0.0)
+    edge_scales = (math.frexp(largest_weight)[1],) if largest_weight else ()
+    max_distance = int(max(map(max, sp.dist)))
+    hop_scale = max_distance.bit_length() - 1
+    distance_scales = (
+        (edge_scales[0], edge_scales[-1] + hop_scale)
+        if edge_scales and max_distance
+        else ()
+    )
+    congestion_scales = (
+        tuple(2 * exponent for exponent in edge_scales)
+        if congestion_source == "gates"
+        else (0,)
+    )
+    if congestion_scales and max_distance == UNREACHABLE_DISTANCE:
+        congestion_scales += (congestion_scales[-1] + 2 * hop_scale,)
+    scales: list[int] = []
+    for coefficient, exponents in (
+        (w_dist, distance_scales),
+        (w_cong, congestion_scales),
+        (w_port, (0,)),
+        (w_ebit, (0,)),
+    ):
+        if coefficient:
+            coefficient_exponent = math.frexp(coefficient)[1]
+            scales.extend(coefficient_exponent + exponent for exponent in exponents)
+    if scales and max(scales) - min(scales) >= float_info.mant_dig - 1:
+        # A candidate can eliminate a smaller term entirely, so choose the
+        # precision before evaluating any candidate.
+        return "exact"
+    return "auto"
+
+
 @dataclass(frozen=True)
 class _ObjectiveInputs:
     """Everything the TPCCAP objective needs that does not depend on the partition.
@@ -720,7 +778,7 @@ def _objective_tpccap(
     w_ebit: float = 0.0,
     congestion_source: CongestionSource = "gates",
     prepared: _ObjectiveInputs | None = None,
-    preserve_range: bool = False,
+    precision: Literal["float", "auto", "exact"] = "float",
 ) -> tuple[float | Fraction, PartitionDiagnostics]:
     """Compute the TPCCAP objective and diagnostics.
 
@@ -862,8 +920,9 @@ def _objective_tpccap(
         + congestion_term
         + (w_ebit * weighted_ebits if w_ebit else 0.0)
     )
-    if preserve_range and math.isinf(obj):
-        # Two scores outside float range can still order their placements.
+    if precision == "exact" or (precision == "auto" and math.isinf(obj)):
+        # Exact scores distinguish placements when the float objective overflows
+        # or when adding the smaller objective terms would discard them.
         distance = _exact_cut_distance(weights, part, sp) if w_dist else Fraction()
         congestion = Fraction()
         if w_cong:
@@ -984,6 +1043,9 @@ def _tpccap_partition_from_normalized(
     prepared = _prepare_objective_inputs(
         normalized_weights, n, n_qpus, sp, congestion_routing
     )
+    precision = _search_precision(
+        normalized_weights, sp, w_dist, w_port, w_cong, w_ebit, congestion_source
+    )
 
     best_obj, best_diag = _objective_tpccap(
         weights=normalized_weights,
@@ -999,7 +1061,7 @@ def _tpccap_partition_from_normalized(
         w_ebit=w_ebit,
         congestion_source=congestion_source,
         prepared=prepared,
-        preserve_range=True,
+        precision=precision,
     )
     best_score = _search_score(best_obj, best_diag, report_weights, part)
 
@@ -1047,7 +1109,7 @@ def _tpccap_partition_from_normalized(
                     w_ebit=w_ebit,
                     congestion_source=congestion_source,
                     prepared=prepared,
-                    preserve_range=True,
+                    precision=precision,
                 )
                 score = _search_score(obj, diag, report_weights, part)
 
@@ -1379,6 +1441,9 @@ def tpccap_sa_partition(
 
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
     prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
+    precision = _search_precision(
+        normalized_weights, sp, w_dist, w_port, anneal_cong, w_ebit, congestion_source
+    )
 
     def objective(
         part_: list[int],
@@ -1397,7 +1462,7 @@ def tpccap_sa_partition(
             w_ebit=w_ebit,
             congestion_source=congestion_source,
             prepared=prepared,
-            preserve_range=True,
+            precision=precision,
         )
         return _search_score(value, diagnostics, weights, part_), diagnostics
 

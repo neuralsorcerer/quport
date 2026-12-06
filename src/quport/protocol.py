@@ -74,12 +74,15 @@ from qiskit.circuit import (
     ControlFlowOp,
     ControlModifier,
     Delay,
+    Gate,
     InverseModifier,
     Measure,
+    PowerModifier,
     Reset,
     Store,
 )
 from qiskit.circuit.library import Initialize, UnitaryGate
+from qiskit.exceptions import QiskitError
 
 from quport._validation import is_boolean
 from quport.aggregation import (
@@ -111,6 +114,9 @@ MAX_VERIFIABLE_QUBITS: int = 24
 # Large annotations need synthesis before Statevector expands them into a
 # dense operator. An eleven-qubit operator alone would take 64 MiB.
 _MAX_DENSE_ANNOTATION_QUBITS = 10
+# Limit repetition so a large integer power does not expand into an unbounded
+# number of simulation steps. Larger powers keep the existing Qiskit path.
+_MAX_SPARSE_ANNOTATION_POWER = 32
 
 _STATE_NEUTRAL_OPERATIONS = (Barrier, Delay)
 
@@ -648,6 +654,8 @@ def _non_unitary_kind(operation: Any) -> str | None:
     for kind, name in _NON_UNITARY_KINDS:
         if isinstance(operation, kind):
             return name
+    if isinstance(operation, AnnotatedOperation):
+        return _non_unitary_kind(operation.base_op)
     if isinstance(operation, (ControlFlowOp, Store, *_STATE_NEUTRAL_OPERATIONS)):
         return None
     # A stored unitary runs directly from its matrix. Reading its definition
@@ -690,30 +698,9 @@ def _lower_wide_annotations(circuit: QuantumCircuit) -> QuantumCircuit:
         if isinstance(operation, AnnotatedOperation):
             if operation.num_qubits <= _MAX_DENSE_ANNOTATION_QUBITS:
                 continue
-            # Qiskit may use dense matrix powers during synthesis. Keep its
-            # state-vector path for annotations containing a power modifier.
-            base = operation
-            while isinstance(base, AnnotatedOperation) and all(
-                isinstance(modifier, (ControlModifier, InverseModifier))
-                for modifier in base.modifiers
-            ):
-                base = base.base_op
-            if isinstance(base, AnnotatedOperation):
+            replacement = _synthesize_wide_annotation(operation)
+            if replacement is None:
                 continue
-            from qiskit.transpiler import PassManager, TranspilerError
-            from qiskit.transpiler.passes import HighLevelSynthesis
-
-            annotated = QuantumCircuit(operation.num_qubits)
-            annotated.append(operation, annotated.qubits)
-            synthesis = HighLevelSynthesis(
-                basis_gates=["u", "cx"], qubits_initially_zero=False
-            )
-            try:
-                replacement = PassManager(synthesis).run(annotated).to_gate()
-            except TranspilerError as exc:
-                raise ValueError(
-                    "cannot synthesize a wide annotated gate for verification"
-                ) from exc
         else:
             if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
                 continue
@@ -730,6 +717,72 @@ def _lower_wide_annotations(circuit: QuantumCircuit) -> QuantumCircuit:
             lowered = circuit.copy()
         lowered.data[index] = lowered.data[index].replace(operation=replacement)
     return circuit if lowered is None else lowered
+
+
+def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
+    """Lower controls, inverses and small exact integer powers sparsely."""
+    from qiskit.transpiler import PassManager, TranspilerError
+    from qiskit.transpiler.passes import HighLevelSynthesis
+
+    base = operation
+    modifiers: list[Any] = []
+    while isinstance(base, AnnotatedOperation):
+        modifiers[0:0] = base.modifiers
+        base = base.base_op
+
+    controls: list[ControlModifier] = []
+    exponent = 1
+    for modifier in modifiers:
+        if isinstance(modifier, ControlModifier):
+            controls.append(modifier)
+        elif isinstance(modifier, InverseModifier):
+            exponent = -exponent
+        elif isinstance(modifier, PowerModifier):
+            try:
+                factor = int(modifier.power)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if factor != modifier.power:
+                return None
+            exponent *= factor
+        else:
+            return None
+
+    if abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
+        return None
+
+    lowered = QuantumCircuit(operation.num_qubits)
+    if exponent == 0:
+        return lowered.to_gate()
+
+    # Integer powers and inversion commute with adding controls. Synthesize
+    # the controls on the base once, then compose powers of that circuit in
+    # the original qubit order. This also preserves conditional global phase.
+    lowered.append(
+        AnnotatedOperation(base, controls) if controls else base, lowered.qubits
+    )
+    if controls:
+        synthesis = HighLevelSynthesis(
+            basis_gates=["u", "cx"], qubits_initially_zero=False
+        )
+        try:
+            lowered = PassManager(synthesis).run(lowered)
+        except TranspilerError as exc:
+            raise ValueError(
+                "cannot synthesize a wide annotated gate for verification"
+            ) from exc
+    else:
+        lowered = _lower_wide_annotations(lowered)
+    try:
+        if exponent < 0:
+            lowered = lowered.inverse()
+        if abs(exponent) > 1:
+            lowered = lowered.repeat(abs(exponent))
+        return lowered.to_gate()
+    except QiskitError:
+        # For example, a custom gate can provide a matrix but no circuit
+        # inverse. Leave that gate to the existing state-vector path.
+        return None
 
 
 #: The smallest accepted tolerance on ``1 - fidelity`` leaves room for
