@@ -2919,6 +2919,7 @@ def _route_keeping_order(
     if basis_gates is not None and "target" not in options:
         target = _loop_control_target(circuit, basis_gates, coupling_map)
         if target is not None:
+            options.pop("basis_gates")
             options["target"] = target
             if coupling_map is not None:
                 box_label = _fresh_register_name(

@@ -299,10 +299,11 @@ def _translate_to_basis(
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
     """
     circuit = _normalize_basis_input(qc)
+    target = _loop_control_target(circuit, basis_gates)
     return transpile(
         circuit,
-        basis_gates=list(basis_gates),
-        target=_loop_control_target(circuit, basis_gates),
+        basis_gates=list(basis_gates) if target is None else None,
+        target=target,
         optimization_level=0,
         seed_transpiler=_transpiler_seed(seed),
     )

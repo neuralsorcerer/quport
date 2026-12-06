@@ -1779,6 +1779,9 @@ def test_routing_restores_the_layout_before_leaving_a_loop_body(
     from quport.pipeline import transpile_baseline
 
     qc = QuantumCircuit(4, 1)
+    # A non-basis gate outside the loop runs Qiskit 2.0's high-level synthesis
+    # before translation. It must see the loop directives in the target basis.
+    qc.h(1)
     with qc.box(label="quport_loop_gate"):
         qc.x(1)
     with qc.for_loop(range(3)):

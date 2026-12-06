@@ -306,11 +306,12 @@ def compile_distributed(
 
     # 3) Apply the layout WITHOUT global routing (keeps inter-QPU ops as remote events).
     transpiler_seed = _transpiler_seed(seed)
+    target = _loop_control_target(qc_basis, cfg.basis_gates)
     physical = transpile(
         qc_basis,
         initial_layout=hints.initial_layout,
-        basis_gates=list(cfg.basis_gates),
-        target=_loop_control_target(qc_basis, cfg.basis_gates),
+        basis_gates=list(cfg.basis_gates) if target is None else None,
+        target=target,
         optimization_level=0,
         seed_transpiler=transpiler_seed,
     )
