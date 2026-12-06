@@ -1678,6 +1678,62 @@ def test_wide_integer_annotation_powers_match_an_independent_readout(
     )
 
 
+@pytest.mark.parametrize("power", [0.5, 47])
+def test_wide_controlled_powers_only_synthesize_a_matrix_for_the_base(
+    power: int | float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import split_into_qpus
+    from quport.protocol import _synthesize_wide_annotation, verify_distributed_program
+
+    body = QuantumCircuit(1, global_phase=0.31)
+    body.rx(0.4, 0)
+    body.rz(0.67, 0)
+    gate = body.to_gate()
+
+    def annotated(controls: int) -> AnnotatedOperation:
+        inner = AnnotatedOperation(
+            gate, [ControlModifier(controls, 0), PowerModifier(-3)]
+        )
+        return AnnotatedOperation(
+            inner,
+            [InverseModifier(), ControlModifier(controls, 1), PowerModifier(power)],
+        )
+
+    # Qiskit's direct matrix construction fits on three qubits. Check exact
+    # observable phase and control-state ordering against the same modifiers.
+    small = annotated(1)
+    optimized = _synthesize_wide_annotation(small)
+    assert optimized is not None
+    np.testing.assert_allclose(
+        Operator(optimized).data, Operator(small).data, atol=1e-10
+    )
+
+    to_matrix = AnnotatedOperation.to_matrix
+
+    def only_base_matrix(operation: AnnotatedOperation):
+        assert operation.num_qubits == 1
+        return to_matrix(operation)
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", only_base_matrix)
+    arch = _arch(n_qpus=1, compute=11, comm=0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(annotated(5), range(mapped.num_qubits))
+    program = split_into_qpus(mapped, arch)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+
+
 def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:
     import numpy as np
     from qiskit.circuit import AnnotatedOperation, Gate, PowerModifier
@@ -1820,6 +1876,45 @@ def test_a_reset_hidden_in_a_custom_instruction_is_refused(as_gate: bool) -> Non
     with pytest.raises(ValueError, match=r"reset \(inside prep\)"):
         verify_distributed_program(
             mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
+@pytest.mark.parametrize("control", ["for_loop", "box"])
+def test_both_verifiers_report_control_flow_hidden_in_a_definition(
+    control: str,
+) -> None:
+    from qiskit.circuit import Instruction
+
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=1)
+    body = QuantumCircuit(1)
+    if control == "for_loop":
+        with body.for_loop(range(2)):
+            body.x(0)
+    else:
+        with body.box():
+            body.x(0)
+    wrapper = Instruction("wrapper", 1, 0, [])
+    wrapper.definition = body
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(wrapper, [0])
+    program = split_into_qpus(mapped, arch)
+    message = rf"{control} \(inside wrapper\)"
+
+    with pytest.raises(ValueError, match=message):
+        verify_telegate_equivalence(mapped, arch)
+    with pytest.raises(ValueError, match=message):
+        verify_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+    # The artifacts can also contain unexpected control flow even when the
+    # reference passes the verifier's first check.
+    with pytest.raises(ValueError, match=message):
+        verify_distributed_program(
+            QuantumCircuit(arch.n_phys), program.local_circuits, [], arch
         )
 
 

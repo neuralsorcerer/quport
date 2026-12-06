@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, SupportsFloat, SupportsIndex, cast
@@ -70,7 +70,9 @@ from qiskit import QuantumCircuit, QuantumRegister
 from qiskit.circuit import (
     AnnotatedOperation,
     Barrier,
+    BreakLoopOp,
     ClassicalRegister,
+    ContinueLoopOp,
     ControlFlowOp,
     ControlModifier,
     Delay,
@@ -115,7 +117,7 @@ MAX_VERIFIABLE_QUBITS: int = 24
 # dense operator. An eleven-qubit operator alone would take 64 MiB.
 _MAX_DENSE_ANNOTATION_QUBITS = 10
 # Limit repetition so a large integer power does not expand into an unbounded
-# number of simulation steps. Larger powers keep the existing Qiskit path.
+# number of simulation steps. Controlled powers can use a small base matrix.
 _MAX_SPARSE_ANNOTATION_POWER = 32
 
 _STATE_NEUTRAL_OPERATIONS = (Barrier, Delay)
@@ -644,40 +646,35 @@ _NON_UNITARY_KINDS = (
 )
 
 
-def _non_unitary_kind(operation: Any) -> str | None:
-    """Name the measurement, reset or initialization ``operation`` performs.
-
-    A custom gate or instruction can hide one in its definition, which the
-    simulator would apply by sampling an outcome. Control flow is refused
-    separately.
-    """
+def _unsupported_simulation_work(operation: Any) -> tuple[str, str] | None:
+    """Identify work the verifier cannot simulate, including inside definitions."""
     for kind, name in _NON_UNITARY_KINDS:
         if isinstance(operation, kind):
-            return name
-    if isinstance(operation, AnnotatedOperation):
-        return _non_unitary_kind(operation.base_op)
-    if isinstance(operation, (ControlFlowOp, Store, *_STATE_NEUTRAL_OPERATIONS)):
-        return None
+            return "nonunitary", name
+    if isinstance(operation, Store):
+        return "store", "store"
+    if isinstance(operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)):
+        return "controlled", operation.name
     # A stored unitary runs directly from its matrix. Reading its definition
     # would synthesize a decomposition that the simulator does not use.
-    if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+    if isinstance(
+        operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS)
+    ) or is_standard_gate(operation):
         return None
-    definition = getattr(operation, "definition", None)
-    if not isinstance(definition, QuantumCircuit):
-        return None
-    for instruction in definition.data:
-        kind = _non_unitary_kind(instruction.operation)
-        if kind is not None:
-            return kind
+    nested: Iterable[Any] = ()
+    if isinstance(operation, AnnotatedOperation):
+        nested = (operation.base_op,)
+    else:
+        definition = getattr(operation, "definition", None)
+        if isinstance(definition, QuantumCircuit):
+            nested = (instruction.operation for instruction in definition.data)
+    for child in nested:
+        if unsupported := _unsupported_simulation_work(child):
+            category, name = unsupported
+            return category, f"{name} (inside {operation.name})"
+    if operation.num_clbits:
+        return "controlled", operation.name
     return None
-
-
-def _describe_non_unitary(operation: Any) -> str | None:
-    """Describe the non-unitary operation ``operation`` is or hides, if any."""
-    kind = _non_unitary_kind(operation)
-    if kind is None or isinstance(operation, (Measure, Reset, Initialize)):
-        return kind
-    return f"{kind} (inside {operation.name})"
 
 
 def _require_bound_parameters(circuit: QuantumCircuit) -> None:
@@ -720,7 +717,7 @@ def _lower_wide_annotations(circuit: QuantumCircuit) -> QuantumCircuit:
 
 
 def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
-    """Lower controls, inverses and small exact integer powers sparsely."""
+    """Lower eligible wide annotations without building a full controlled matrix."""
     from qiskit.transpiler import PassManager, TranspilerError
     from qiskit.transpiler.passes import HighLevelSynthesis
 
@@ -731,25 +728,46 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         base = base.base_op
 
     controls: list[ControlModifier] = []
+    powers: list[InverseModifier | PowerModifier] = []
     exponent = 1
+    integer_power = True
     for modifier in modifiers:
         if isinstance(modifier, ControlModifier):
             controls.append(modifier)
         elif isinstance(modifier, InverseModifier):
+            powers.append(modifier)
             exponent = -exponent
         elif isinstance(modifier, PowerModifier):
             try:
                 factor = int(modifier.power)
             except (TypeError, ValueError, OverflowError):
                 return None
-            if factor != modifier.power:
-                return None
+            powers.append(modifier)
+            integer_power &= factor == modifier.power
             exponent *= factor
         else:
             return None
 
-    if abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
-        return None
+    if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
+        if not controls or base.num_qubits > _MAX_DENSE_ANNOTATION_QUBITS:
+            return None
+        # A controlled unitary is the identity on its inactive subspace.
+        # Each inverse or principal power leaves that identity unchanged, so
+        # only the base needs a matrix. Keep the order of its modifiers:
+        # principal powers need not combine by multiplying their exponents.
+        try:
+            base = UnitaryGate(AnnotatedOperation(base, powers).to_matrix())
+        except QiskitError:
+            return None
+        # Additional controls are prepended to the operand list, so their
+        # state occupies the low bits of the combined control register.
+        control_count = control_state = 0
+        for modifier in controls:
+            control_count += modifier.num_ctrl_qubits
+            control_state <<= modifier.num_ctrl_qubits
+            control_state |= cast(int, modifier.ctrl_state)
+        controls = [ControlModifier(control_count, control_state)]
+        exponent = 1
 
     lowered = QuantumCircuit(operation.num_qubits)
     if exponent == 0:
@@ -827,42 +845,37 @@ def _unitary_part(circuit: QuantumCircuit, *, label: str) -> QuantumCircuit:
     terminating = _terminating_measurements(circuit)
     trimmed = QuantumCircuit(len(circuit.qubits), global_phase=circuit.global_phase)
     position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
-    surviving: set[str] = set()
-    controlled: set[str] = set()
-    stores = False
+    blockers: dict[str, set[str]] = {
+        "nonunitary": set(),
+        "controlled": set(),
+        "store": set(),
+    }
     for index, instruction in enumerate(circuit.data):
         operation = instruction.operation
         if index in terminating or isinstance(operation, _STATE_NEUTRAL_OPERATIONS):
             continue
-        non_unitary = _describe_non_unitary(operation)
-        if non_unitary is not None:
-            surviving.add(non_unitary)
-        elif instruction.clbits or isinstance(operation, ControlFlowOp):
-            controlled.add(operation.name)
-        elif isinstance(operation, Store):
-            # A store writes a classical bit or variable without touching a
-            # qubit, and names its target inside the operation rather than in
-            # its classical arguments, so the check above does not see it.
-            stores = True
+        if unsupported := _unsupported_simulation_work(operation):
+            category, name = unsupported
+            blockers[category].add(name)
         else:
             trimmed.append(
                 operation, [trimmed.qubits[position[q]] for q in instruction.qubits]
             )
-    if surviving:
+    if surviving := blockers["nonunitary"]:
         raise ValueError(
             f"cannot verify {label}: it contains mid-circuit "
             f"{', '.join(sorted(surviving))}, which state-vector comparison "
             "cannot represent"
         )
-    if controlled:
+    if controlled := blockers["controlled"]:
         raise ValueError(
             f"cannot verify {label}: it contains classically controlled "
             f"{', '.join(sorted(controlled))}, which state-vector comparison "
             "cannot represent"
         )
-    if stores:
+    if stores := blockers["store"]:
         raise ValueError(
-            f"cannot verify {label}: it contains a classical store, which "
+            f"cannot verify {label}: it contains a classical {', '.join(sorted(stores))}, which "
             "state-vector comparison cannot represent"
         )
     return trimmed
@@ -1023,14 +1036,10 @@ def _measurements_into_ancillas(
         if isinstance(operation, Measure):
             out.cx(qubits[0], outcome_slots[instruction.clbits[0]])
             continue
-        non_unitary = _describe_non_unitary(operation)
-        if (
-            non_unitary is not None
-            or instruction.clbits
-            or isinstance(operation, (ControlFlowOp, Store))
-        ):
+        if unsupported := _unsupported_simulation_work(operation):
+            _, name = unsupported
             raise ValueError(
-                f"cannot verify a program containing {non_unitary or operation.name}, "
+                f"cannot verify a program containing {name}, "
                 "which state-vector comparison cannot represent"
             )
         out.append(operation, [out.qubits[qubit] for qubit in qubits])
