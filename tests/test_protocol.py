@@ -1567,6 +1567,47 @@ def test_a_symbolic_annotated_control_can_use_a_cat_copy(coherent: bool) -> None
     )
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_wide_annotated_controls_verify_without_a_dense_operator(
+    nested: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import XGate
+
+    from quport.distributed import split_into_qpus
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    arch = _arch(compute=width)
+    annotation = AnnotatedOperation(XGate(), [ControlModifier(width - 1)])
+    body = QuantumCircuit(width)
+    body.append(annotation, range(width))
+
+    def reject_dense_matrix(_gate: AnnotatedOperation) -> None:
+        pytest.fail(
+            "Wide annotations should be synthesized for state-vector simulation"
+        )
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", reject_dense_matrix)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+    mapped.append(body.to_gate() if nested else annotation, range(width))
+    mapped.cx(0, arch.block)
+
+    part = [arch.qpu_of_phys(qubit) for qubit in range(arch.n_phys)]
+    plan = aggregate_remote_operations(mapped, arch)
+    assert (
+        plan.epr_pairs == ebit_cost(build_distributable_packets(mapped), part, 2) == 1
+    )
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+    split = split_into_qpus(mapped, arch)
+    assert verify_distributed_program(
+        mapped, split.local_circuits, split.remote_ops, arch
+    )
+
+
 def test_both_verifiers_refuse_unbound_parameters_with_a_value_error() -> None:
     from qiskit.circuit import Parameter
 

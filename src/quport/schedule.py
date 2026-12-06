@@ -1657,6 +1657,7 @@ class _BlockRuntime:
 
     ready: float = 0.0
     port_start: float = 0.0
+    host_available_at: float = 0.0
     hops: int = 0
     edges: tuple[QpuEdge, ...] = ()
     holds_port: bool = False
@@ -1784,8 +1785,12 @@ def estimate_entanglement_schedule(
             link_pools[edge] = pool
         return pool
 
-    def free_port(qpu: int, start: float, finish: float) -> None:
-        port_pools[qpu].release(finish)
+    def free_port(
+        qpu: int, start: float, finish: float, *, available_at: float
+    ) -> None:
+        # An empty interval leaves the port free at its previous time, even
+        # when this zero-width reservation needed to wait for a late gate.
+        port_pools[qpu].release(finish if finish > start else available_at)
         port_intervals[qpu].append((start, finish))
         port_busy[qpu] += finish - start
 
@@ -1798,15 +1803,16 @@ def estimate_entanglement_schedule(
         later than ``earliest`` when a link along the path is saturated.
         """
         nonlocal entanglement_time
-        held: list[tuple[QpuEdge, _ResourcePool]] = []
+        held: list[tuple[QpuEdge, _ResourcePool, float]] = []
         start = earliest
         for edge in edges:
             pool = link_pool(edge)
-            start = max(start, pool.acquire())
-            held.append((edge, pool))
+            available = pool.acquire()
+            start = max(start, available)
+            held.append((edge, pool, available))
         finish = start + duration
-        for edge, pool in held:
-            pool.release(finish)
+        for edge, pool, available in held:
+            pool.release(finish if duration else available)
             link_busy[edge] = link_busy.get(edge, 0.0) + duration
             entanglement_time += duration
         return start, finish
@@ -1849,9 +1855,10 @@ def estimate_entanglement_schedule(
 
         state.ready = ready
         state.port_start = start
+        state.host_available_at = host_port
         state.holds_port = True
         open_blocks.setdefault(block.root_phys, set()).add(ordinal)
-        free_port(source, start, ready)
+        free_port(source, start, ready, available_at=source_port)
         qubit_ready[block.root_phys] = ready
 
     def release(ordinal: int) -> None:
@@ -1877,14 +1884,16 @@ def estimate_entanglement_schedule(
                 model.expected_epr_time(state.hops),
             )
             finish = distributed + classical_eff
-            free_port(source, start, finish)
+            free_port(source, start, finish, available_at=source_ready)
         else:
             # Cat-disentangler: an X-basis measurement plus one classical message.
             finish = state.ready + classical_eff
 
         qubit_ready[block.root_phys] = max(qubit_ready[block.root_phys], finish)
         if state.holds_port:
-            free_port(host, state.port_start, finish)
+            free_port(
+                host, state.port_start, finish, available_at=state.host_available_at
+            )
             state.holds_port = False
 
     for index, instruction in enumerate(mapped.data):

@@ -129,6 +129,26 @@ def test_load_yaml_allows_an_explicit_override_of_merged_defaults(
     assert load_config(path) == MultiQPUConfig(n_qpus=3, inter_topology="ring")
 
 
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "<<: {n_qpus: 2, n_qpus: 3}\n",
+        "<<: [{n_qpus: 1}, {n_qpus: 2, n_qpus: 3}]\nn_qpus: 4\n",
+    ],
+)
+def test_load_yaml_rejects_duplicate_fields_inside_merge_defaults(
+    tmp_path: Path, contents: str
+) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="repeats field 'n_qpus'"):
+        load_config(path)
+
+
 def test_yaml_config_round_trips_through_dump_and_load(tmp_path: Path) -> None:
     """The YAML branches of `dump_config`/`load_config` had no round-trip test.
 

@@ -1670,6 +1670,76 @@ def test_congestion_weights_finite_pair_traffic_on_an_overflowing_shared_link() 
     assert objective == float(5 * Fraction(coefficient) * Fraction(weight) ** 2)
 
 
+def test_topology_search_orders_candidates_when_their_objectives_overflow() -> None:
+    weights = {(0, 1): 5.0, (0, 2): 7.0, (0, 3): 2.0, (2, 3): 4.0}
+    factor = 2.0**600
+    scaled_weights = {edge: value * factor for edge, value in weights.items()}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    params = dict(seed=0, w_dist=0.0, w_port=0.0, w_cong=1.0)
+
+    normal, _ = tpccap_partition(4, weights, 3, 2, 1, paths, **params)
+    scaled, scaled_diag = tpccap_partition(4, scaled_weights, 3, 2, 1, paths, **params)
+    assert scaled.part == normal.part
+    assert scaled_diag.congestion_l2 == float("inf")
+
+    params.update(steps=30, p_swap=0.5, temp0=5e-324, temp_end=5e-324)
+    normal, _, normal_anneal = tpccap_sa_partition(
+        4, weights, 3, 2, 1, paths, anneal_w_cong=None, **params
+    )
+    scaled, _, scaled_anneal = tpccap_sa_partition(
+        4, scaled_weights, 3, 2, 1, paths, anneal_w_cong=None, **params
+    )
+    assert scaled.part == normal.part
+    assert scaled_anneal.improved == normal_anneal.improved == 1
+    assert scaled_anneal.best_objective == float("inf")
+
+
+def test_tpccap_preserves_a_cut_that_can_be_reported() -> None:
+    weights = {
+        (0, 1): 1e308,
+        (0, 2): 1e307,
+        (1, 2): 8e307,
+        (1, 3): 6e307,
+        (2, 3): 8e307,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    result, _ = tpccap_partition(
+        4, weights, 3, 2, 1, paths, seed=0, w_dist=1e-308, w_port=0.0, w_cong=0.0
+    )
+
+    assert result.cut == 1.5e308
+
+
+def test_annealing_preserves_a_cut_that_can_be_reported() -> None:
+    weights = {
+        (0, 1): 6e307,
+        (0, 2): 2e307,
+        (0, 4): 4e307,
+        (1, 3): 8e307,
+        (2, 3): 8e307,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    result, _, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        seed=0,
+        steps=30,
+        w_dist=1e-308,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == 1.4e308
+    assert anneal.best_objective == pytest.approx(1.8)
+
+
 def test_tpccap_keeps_improvements_when_the_objective_is_scaled_down() -> None:
     weights = {
         (0, 1): 4.0,

@@ -342,11 +342,32 @@ def _reject_duplicate_fields(keys: Iterable[str], path: str) -> None:
         seen.add(key)
 
 
+def _check_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
+    """Check each source mapping before PyYAML resolves the merges."""
+    pending = [root]
+    checked: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, yaml.MappingNode) or id(node) in checked:
+            continue
+        checked.add(id(node))
+        _reject_duplicate_fields(
+            (key.value for key, _ in node.value if key.tag == "tag:yaml.org,2002:str"),
+            path,
+        )
+        for key, source in node.value:
+            if key.tag == "tag:yaml.org,2002:merge":
+                if isinstance(source, yaml.SequenceNode):
+                    pending.extend(source.value)
+                else:
+                    pending.append(source)
+
+
 def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
     """Load MultiQPUConfig from JSON or YAML.
 
-    Explicit config fields must be unique. A YAML merge may supply defaults
-    that an explicit field overrides.
+    Config fields must be unique within each mapping. A YAML merge may
+    supply defaults that a higher priority mapping or an explicit field overrides.
 
     Files are decoded as ``utf-8-sig`` so a leading byte-order mark is dropped
     rather than parsed. Editors on Windows write one by default, and the JSON
@@ -365,16 +386,7 @@ def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
             loader = yaml.SafeLoader(handle)
             try:
                 node = loader.get_single_node()
-                if isinstance(node, yaml.MappingNode):
-                    # Inspect explicit keys before the loader expands merges.
-                    _reject_duplicate_fields(
-                        (
-                            key.value
-                            for key, _ in node.value
-                            if key.tag == "tag:yaml.org,2002:str"
-                        ),
-                        filename,
-                    )
+                _check_yaml_config_fields(yaml, node, filename)
                 data = None if node is None else loader.construct_document(node)
             finally:
                 loader.dispose()

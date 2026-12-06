@@ -9,7 +9,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
@@ -628,6 +628,44 @@ def _objective_float(value: Fraction) -> float:
         return math.inf if value >= 0 else -math.inf
 
 
+def _exact_cut_distance(
+    weights: Mapping[tuple[int, int], float], part: list[int], sp: QpuShortestPaths
+) -> Fraction:
+    return sum(
+        (
+            Fraction(float(weight)) * int(sp.dist[part[i]][part[j]])
+            for (i, j), weight in weights.items()
+            if part[i] != part[j]
+        ),
+        Fraction(),
+    )
+
+
+def _exact_congestion(
+    loads: Iterable[float], unroutable: list[float], divisor: int
+) -> Fraction:
+    squared = sum((Fraction(load) ** 2 for load in loads), Fraction()) + sum(
+        (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
+    )
+    return squared * divisor * divisor
+
+
+def _search_score(
+    objective: float | Fraction,
+    diagnostics: PartitionDiagnostics,
+    weights: Mapping[tuple[int, int], float],
+    part: list[int],
+) -> tuple[bool, float | Fraction]:
+    """Rank a placement with a reportable cut before one exceeding float range."""
+    # Every cut edge contributes at least once to weighted cut distance.
+    if diagnostics.weighted_cut_distance > float_info.max / 2:
+        try:
+            math.fsum(float(w) for (i, j), w in weights.items() if part[i] != part[j])
+        except OverflowError:
+            return True, objective
+    return False, objective
+
+
 @dataclass(frozen=True)
 class _ObjectiveInputs:
     """Everything the TPCCAP objective needs that does not depend on the partition.
@@ -682,7 +720,8 @@ def _objective_tpccap(
     w_ebit: float = 0.0,
     congestion_source: CongestionSource = "gates",
     prepared: _ObjectiveInputs | None = None,
-) -> tuple[float, PartitionDiagnostics]:
+    preserve_range: bool = False,
+) -> tuple[float | Fraction, PartitionDiagnostics]:
     """Compute the TPCCAP objective and diagnostics.
 
     Objective (minimize):
@@ -718,12 +757,9 @@ def _objective_tpccap(
 
     distance_term = w_dist * wcd if w_dist else 0.0
     if 0.0 < w_dist < 1.0 and math.isinf(wcd):
-        exact_distance = sum(
-            Fraction(float(weight)) * int(sp.dist[part[i]][part[j]])
-            for (i, j), weight in weights.items()
-            if part[i] != part[j]
+        distance_term = _objective_float(
+            Fraction(w_dist) * _exact_cut_distance(weights, part, sp)
         )
-        distance_term = _objective_float(Fraction(w_dist) * exact_distance)
 
     # Port pressure (boundary unique counts)
     if prepared is None:
@@ -742,6 +778,7 @@ def _objective_tpccap(
     # a pure-diagnostic run with w_ebit == 0.  It runs before congestion because
     # it can supply the traffic the congestion term routes.
     ebits = 0
+    hop_count = 0
     weighted_ebits = 0.0
     ebit_traffic: list[list[float]] | None = None
     if packets is not None:
@@ -799,6 +836,7 @@ def _objective_tpccap(
     # Apply the coefficient before rounding if a squared load underflowed
     # or the unscaled diagnostic overflowed. An infinite diagnostic can
     # coexist with a finite objective when the coefficient is small.
+    unrounded_congestion = None
     if divisor != 1 or (
         w_cong
         and (loads or unroutable)
@@ -808,25 +846,38 @@ def _objective_tpccap(
         )
         and all(math.isfinite(load) for load in unroutable)
     ):
-        exact_congestion = sum(Fraction(load) ** 2 for load in loads.values()) + sum(
-            (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
-        )
+        unrounded_congestion = _exact_congestion(loads.values(), unroutable, divisor)
         if divisor != 1:
-            exact_congestion *= divisor * divisor
             peak = max(
                 Fraction(cong.max_load),
                 Fraction(max(unroutable, default=0.0)) * UNREACHABLE_DISTANCE,
             )
             congestion_max = _objective_float(peak * divisor)
-            congestion_l2 = _objective_float(Fraction(exact_congestion))
-        congestion_term = _objective_float(Fraction(w_cong) * exact_congestion)
+            congestion_l2 = _objective_float(unrounded_congestion)
+        congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
 
-    obj = (
+    obj: float | Fraction = (
         distance_term
         + (w_port * port_overflow_l2 if w_port else 0.0)
         + congestion_term
         + (w_ebit * weighted_ebits if w_ebit else 0.0)
     )
+    if preserve_range and math.isinf(obj):
+        # Two scores outside float range can still order their placements.
+        distance = _exact_cut_distance(weights, part, sp) if w_dist else Fraction()
+        congestion = Fraction()
+        if w_cong:
+            congestion = (
+                unrounded_congestion
+                if unrounded_congestion is not None
+                else _exact_congestion(loads.values(), unroutable, divisor)
+            )
+        obj = (
+            Fraction(w_dist) * distance
+            + Fraction(w_port) * Fraction(port_overflow_l2)
+            + Fraction(w_cong) * congestion
+            + Fraction(w_ebit) * int(hop_count)
+        )
     diag = PartitionDiagnostics(
         weighted_cut_distance=wcd,
         port_overflow_l2=port_overflow_l2,
@@ -901,6 +952,7 @@ def _validate_sp_dimensions(
 def _tpccap_partition_from_normalized(
     n: int,
     normalized_weights: Mapping[tuple[int, int], float],
+    report_weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     capacity: int,
     comm_ports_per_qpu: int,
@@ -947,7 +999,9 @@ def _tpccap_partition_from_normalized(
         w_ebit=w_ebit,
         congestion_source=congestion_source,
         prepared=prepared,
+        preserve_range=True,
     )
+    best_score = _search_score(best_obj, best_diag, report_weights, part)
 
     topk = min(max_candidate_qpus, n_qpus)
 
@@ -971,7 +1025,7 @@ def _tpccap_partition_from_normalized(
             old_q = part[v]
             cands = candidate_qpus(v)
             best_q = old_q
-            best_here_obj = best_obj
+            best_here_score = best_score
             best_here_diag = best_diag
 
             for q in cands:
@@ -993,14 +1047,16 @@ def _tpccap_partition_from_normalized(
                     w_ebit=w_ebit,
                     congestion_source=congestion_source,
                     prepared=prepared,
+                    preserve_range=True,
                 )
+                score = _search_score(obj, diag, report_weights, part)
 
                 loads[q] -= 1
                 loads[old_q] += 1
                 part[v] = old_q
 
-                if obj < best_here_obj:
-                    best_here_obj = obj
+                if score < best_here_score:
+                    best_here_score = score
                     best_here_diag = diag
                     best_q = q
 
@@ -1008,14 +1064,14 @@ def _tpccap_partition_from_normalized(
                 part[v] = best_q
                 loads[old_q] -= 1
                 loads[best_q] += 1
-                best_obj = best_here_obj
+                best_score = best_here_score
                 best_diag = best_here_diag
                 improved = True
 
         if not improved:
             break
 
-    if max_passes and n <= capacity and best_obj > 0.0:
+    if max_passes and n <= capacity and best_score > (False, 0.0):
         # Every objective term is nonnegative and vanishes when all qubits
         # share a QPU. A sequence of improving single-qubit moves may be
         # unable to reach that placement from the balanced seed.
@@ -1114,6 +1170,8 @@ def tpccap_partition(
     (tens to low-hundreds of qubits), this is typically sufficient.
     Refinement considers a zero-cost single-QPU placement when the entire
     circuit fits.
+    Placements with a cut weight representable as a float take priority over
+    candidates whose cut exceeds that range.
     """
     _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1147,6 +1205,7 @@ def tpccap_partition(
     part, loads, diagnostics = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
+        report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1301,6 +1360,7 @@ def tpccap_sa_partition(
     part, loads, _ = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
+        report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1320,8 +1380,10 @@ def tpccap_sa_partition(
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
     prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
 
-    def objective(part_: list[int]) -> tuple[float, PartitionDiagnostics]:
-        return _objective_tpccap(
+    def objective(
+        part_: list[int],
+    ) -> tuple[tuple[bool, float | Fraction], PartitionDiagnostics]:
+        value, diagnostics = _objective_tpccap(
             weights=normalized_weights,
             part=part_,
             n_qpus=n_qpus,
@@ -1335,11 +1397,13 @@ def tpccap_sa_partition(
             w_ebit=w_ebit,
             congestion_source=congestion_source,
             prepared=prepared,
+            preserve_range=True,
         )
+        return _search_score(value, diagnostics, weights, part_), diagnostics
 
-    cur_obj, best_diag = objective(part)
+    cur_score, best_diag = objective(part)
     best_part = list(part)
-    best_obj = cur_obj
+    best_score = cur_score
 
     accepted = 0
     improved = 0
@@ -1502,17 +1566,25 @@ def tpccap_sa_partition(
             refresh_free_qpu(old_q)
             refresh_free_qpu(new_q)
 
-        new_obj, new_diag = objective(part)
+        new_score, new_diag = objective(part)
 
-        accept = new_obj <= cur_obj or rng.random() < math.exp(
-            (cur_obj - new_obj) / temp
-        )
+        accept = new_score <= cur_score
+        if not accept and new_score[0] == cur_score[0]:
+            current, proposed = cur_score[1], new_score[1]
+            exponent = (
+                _objective_float(
+                    (Fraction(current) - Fraction(proposed)) / Fraction(temp)
+                )
+                if isinstance(current, Fraction) or isinstance(proposed, Fraction)
+                else (current - proposed) / temp
+            )
+            accept = rng.random() < math.exp(exponent)
 
         if accept:
             accepted += 1
-            cur_obj = new_obj
-            if cur_obj < best_obj:
-                best_obj = cur_obj
+            cur_score = new_score
+            if cur_score < best_score:
+                best_score = cur_score
                 best_part = list(part)
                 best_diag = new_diag
                 improved += 1
@@ -1533,9 +1605,9 @@ def tpccap_sa_partition(
 
     # The annealing congestion coefficient may activate an objective term
     # that was disabled when TPCCAP selected its initial placement.
-    if steps and n <= capacity and best_obj > 0.0:
+    if steps and n <= capacity and best_score > (False, 0.0):
         best_part = [best_part[0]] * n
-        best_obj = 0.0
+        best_score = (False, 0.0)
         best_diag = _zero_partition_diagnostics()
 
     part = best_part
@@ -1543,6 +1615,9 @@ def tpccap_sa_partition(
     for x in part:
         loads[x] += 1
     res = PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
+    best_obj = best_score[1]
+    if isinstance(best_obj, Fraction):
+        best_obj = _objective_float(best_obj)
     return (
         res,
         best_diag,

@@ -258,6 +258,57 @@ def test_teleport_return_reserves_the_receiver_port() -> None:
     assert audit_entanglement_schedule(summary, qc, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("ports", "gate_time", "teleport"),
+    [
+        ((2, 2), 10.0, False),
+        ((1, 2, 1), 10.0, False),
+        ((1, 1), 0.0, False),
+        ((1, 2, 1), 10.0, True),
+    ],
+    ids=["link", "source-port", "host-port", "return-port"],
+)
+def test_zero_width_reservations_leave_the_previous_availability(
+    ports: tuple[int, ...], gate_time: float, teleport: bool
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=len(ports),
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=max(ports),
+        link_capacity=1,
+    )
+    model = LatencyModel(
+        oneq=100.0,
+        twoq=gate_time,
+        swap=gate_time,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    late_root, early_root = arch.block_of_qpu(0).compute
+    late_target = arch.block_of_qpu(1).compute[0]
+    early_target = arch.block_of_qpu(len(ports) - 1).compute[1]
+    qc.x(late_root)
+    if teleport:
+        qc.swap(late_target, late_root)
+    else:
+        qc.cx(late_root, late_target)
+    qc.cx(early_root, early_target)
+    qc.x(early_target)
+
+    summary = estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=ports)
+
+    assert summary.makespan == 100.0 + gate_time
+    assert summary.entanglement_time == 0.0
+    assert summary.unschedulable_gates == 0
+    assert (
+        audit_entanglement_schedule(summary, qc, arch, model, ports_per_qpu=ports) == ()
+    )
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_port_budget_is_never_exceeded(seed: int) -> None:
     from quport.compiler import compile_distributed

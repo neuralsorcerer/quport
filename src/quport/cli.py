@@ -760,13 +760,16 @@ def _checked_strategies(value: str) -> str:
     return value
 
 
-def _require_room(n_qubits: int, cfg: MultiQPUConfig) -> None:
+def _require_room(
+    n_qubits: int, cfg: MultiQPUConfig, *, param_hint: str | None = None
+) -> None:
     """Refuse a circuit wider than the configured machine before compiling it."""
     available = cfg.total_physical_qubits()
     if n_qubits > available:
         raise typer.BadParameter(
             f"the circuit has {n_qubits} qubits, more than the {available} "
-            "physical qubits the configuration provides"
+            "physical qubits the configuration provides",
+            param_hint=param_hint,
         )
 
 
@@ -1006,6 +1009,9 @@ def sweep(
 ) -> None:
     """Sweep multiple topologies and comm-port counts; save summary CSV."""
     _refuse_one_file_for_two("--out", out, "--plot", plot)
+    comm_ports = (1, 2)
+    largest = MultiQPUConfig(comm_qubits_per_qpu=max(comm_ports))
+    _require_room(n_logical, largest, param_hint="--n-logical")
     if plot and _is_existing_non_file(out):
         raise typer.BadParameter(
             f"the plot is drawn from the --out CSV read back, and {out} is not a "
@@ -1032,6 +1038,9 @@ def sweep(
             trials=trials,
             seed=seed,
             out_csv=out,
+            comm_ports=comm_ports,
+            compute_per_qpu=largest.compute_qubits_per_qpu,
+            n_qpus=largest.n_qpus,
             strategies=[s.strip() for s in strategies.split(",") if s.strip()],
         )
         _print_path(f"Wrote sweep summary to {out}")
@@ -1052,7 +1061,12 @@ def sweep(
                 plt.legend()
             _refuse_a_directory(plot)
             with stage_output(Path(plot), stage_linked_files=True) as staged:
-                fig.savefig(staged, format=plot_format, dpi=180, bbox_inches="tight")
+                try:
+                    fig.savefig(
+                        staged, format=plot_format, dpi=180, bbox_inches="tight"
+                    )
+                except RuntimeError as exc:
+                    raise ValueError(f"Cannot save plot {plot!r}: {exc}") from exc
             _print_path(f"Wrote plot to {plot}")
 
 

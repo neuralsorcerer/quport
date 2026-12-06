@@ -68,10 +68,13 @@ from typing import Any, SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
 from qiskit.circuit import (
+    AnnotatedOperation,
     Barrier,
     ClassicalRegister,
     ControlFlowOp,
+    ControlModifier,
     Delay,
+    InverseModifier,
     Measure,
     Reset,
     Store,
@@ -104,6 +107,10 @@ __all__ = [
 #: 2**24 amplitudes is 256 MiB of complex128 per state vector, and a check
 #: holds a few at once.
 MAX_VERIFIABLE_QUBITS: int = 24
+
+# Large annotations need synthesis before Statevector expands them into a
+# dense operator. An eleven-qubit operator alone would take 64 MiB.
+_MAX_DENSE_ANNOTATION_QUBITS = 10
 
 _STATE_NEUTRAL_OPERATIONS = (Barrier, Delay)
 
@@ -502,8 +509,8 @@ def verify_telegate_equivalence(
 
     # Qubits are little-endian, and the ancillas follow the data. The first
     # data-sized slice is the part of the state with every ancilla in |0>.
-    actual = Statevector(protocol).data
-    expected = Statevector(reference).data
+    actual = Statevector(_lower_wide_annotations(protocol)).data
+    expected = Statevector(_lower_wide_annotations(reference)).data
     overlap = float(abs(np.vdot(expected, actual[: expected.size])))
     fidelity = _normalized_fidelity(overlap, actual, expected)
     return bool(fidelity >= 1.0 - tolerance)
@@ -614,8 +621,8 @@ def verify_distributed_program(
         if isinstance(instruction.operation, Measure)
     }
     fidelity = _measurement_fidelity(
-        Statevector(actual).data,
-        Statevector(expected).data,
+        Statevector(_lower_wide_annotations(actual)).data,
+        Statevector(_lower_wide_annotations(expected)).data,
         n_data=width,
         measured_qubits=measured_qubits,
     )
@@ -673,6 +680,56 @@ def _require_bound_parameters(circuit: QuantumCircuit) -> None:
             f"cannot verify a circuit with unbound parameters ({names}); assign "
             "them values first"
         )
+
+
+def _lower_wide_annotations(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Synthesize wide annotations without changing unrelated operations."""
+    lowered: QuantumCircuit | None = None
+    for index, instruction in enumerate(circuit.data):
+        operation = instruction.operation
+        if isinstance(operation, AnnotatedOperation):
+            if operation.num_qubits <= _MAX_DENSE_ANNOTATION_QUBITS:
+                continue
+            # Qiskit may use dense matrix powers during synthesis. Keep its
+            # state-vector path for annotations containing a power modifier.
+            base = operation
+            while isinstance(base, AnnotatedOperation) and all(
+                isinstance(modifier, (ControlModifier, InverseModifier))
+                for modifier in base.modifiers
+            ):
+                base = base.base_op
+            if isinstance(base, AnnotatedOperation):
+                continue
+            from qiskit.transpiler import PassManager, TranspilerError
+            from qiskit.transpiler.passes import HighLevelSynthesis
+
+            annotated = QuantumCircuit(operation.num_qubits)
+            annotated.append(operation, annotated.qubits)
+            synthesis = HighLevelSynthesis(
+                basis_gates=["u", "cx"], qubits_initially_zero=False
+            )
+            try:
+                replacement = PassManager(synthesis).run(annotated).to_gate()
+            except TranspilerError as exc:
+                raise ValueError(
+                    "cannot synthesize a wide annotated gate for verification"
+                ) from exc
+        else:
+            if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+                continue
+            definition = getattr(operation, "definition", None)
+            if not isinstance(definition, QuantumCircuit):
+                continue
+            rewritten = _lower_wide_annotations(definition)
+            if rewritten is definition:
+                continue
+            replacement = operation.copy()
+            replacement.definition = rewritten
+
+        if lowered is None:
+            lowered = circuit.copy()
+        lowered.data[index] = lowered.data[index].replace(operation=replacement)
+    return circuit if lowered is None else lowered
 
 
 #: The smallest accepted tolerance on ``1 - fidelity`` leaves room for

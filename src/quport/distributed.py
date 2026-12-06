@@ -26,8 +26,11 @@ from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     Barrier,
     CircuitInstruction,
+    ClassicalRegister,
     Clbit,
     ControlFlowOp,
+    Delay,
+    Duration,
     IfElseOp,
     Measure,
     Parameter,
@@ -35,8 +38,9 @@ from qiskit.circuit import (
     SwitchCaseOp,
     WhileLoopOp,
 )
-from qiskit.circuit.classical import expr
-from qiskit.circuit.controlflow import condition_resources, node_resources
+from qiskit.circuit._classical_resource_map import VariableMapper
+from qiskit.circuit.classical import expr, types
+from qiskit.circuit.controlflow import CASE_DEFAULT, condition_resources, node_resources
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
 from quport._artifacts import open_text_output
@@ -278,6 +282,9 @@ class RemoteOp:
     # qubits can involve more QPUs than its two endpoints, and it runs only
     # once its marker leads on each of them. Empty when not recorded.
     markers: tuple[tuple[int, int], ...] = ()
+    # Optional integrity metadata for classical control, including nested
+    # conditions. The mapped circuit still supplies the executable bodies.
+    control: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable, JSON-safe representation of this remote operation."""
@@ -342,7 +349,7 @@ class RemoteOp:
                     raise ValueError(
                         f"remote operation markers must agree with {field}"
                     )
-        return {
+        payload = {
             "name": self.name,
             "q0_phys": q0_phys,
             "q1_phys": q1_phys,
@@ -356,6 +363,15 @@ class RemoteOp:
             "operands": [{"qpu": qpu, "phys": phys} for qpu, phys in operands],
             "markers": [{"qpu": qpu, "marker": marker} for qpu, marker in markers],
         }
+        if self.control is not None:
+            if not isinstance(self.control, dict) or any(
+                not isinstance(key, str) for key in self.control
+            ):
+                raise ValueError(
+                    "remote operation control must be an object with string keys"
+                )
+            payload["control"] = _json_safe_value(self.control)
+        return payload
 
 
 def _validate_manifest_pairs(value: object, *, label: str) -> list[tuple[int, int]]:
@@ -1279,6 +1295,96 @@ def _classical_accesses(instruction: CircuitInstruction) -> tuple[Clbit, ...]:
     return clbits + tuple(bit for bit in reads if bit not in clbits)
 
 
+def _classical_expression_record(
+    node: expr.Expr, positions: Mapping[Clbit, int]
+) -> dict[str, Any]:
+    """Describe a classical expression using wire positions in its own scope."""
+    record: dict[str, Any] = {"type": type(node.type).__name__}
+    if isinstance(node.type, types.Uint):
+        record["width"] = node.type.width
+
+    if isinstance(node, expr.Var):
+        variable = node.var
+        try:
+            if isinstance(variable, Clbit):
+                return record | {"kind": "bit", "index": positions[variable]}
+            if isinstance(variable, ClassicalRegister):
+                return record | {
+                    "kind": "register",
+                    "indices": [positions[bit] for bit in variable],
+                }
+        except KeyError as exc:
+            raise ValueError(
+                "remote control reads an undeclared classical bit"
+            ) from exc
+    elif isinstance(node, expr.Value):
+        value = node.value
+        if isinstance(value, Duration):
+            value = {"value": value.value(), "unit": value.unit()}
+        return record | {"kind": "value", "value": value}
+    elif isinstance(node, expr.Cast):
+        return record | {
+            "kind": "cast",
+            "implicit": node.implicit,
+            "operand": _classical_expression_record(node.operand, positions),
+        }
+    elif isinstance(node, expr.Unary):
+        return record | {
+            "kind": "unary",
+            "operator": node.op.name,
+            "operand": _classical_expression_record(node.operand, positions),
+        }
+    elif isinstance(node, expr.Binary):
+        return record | {
+            "kind": "binary",
+            "operator": node.op.name,
+            "left": _classical_expression_record(node.left, positions),
+            "right": _classical_expression_record(node.right, positions),
+        }
+    elif isinstance(node, expr.Index):
+        return record | {
+            "kind": "index",
+            "target": _classical_expression_record(node.target, positions),
+            "index": _classical_expression_record(node.index, positions),
+        }
+    raise ValueError(f"unsupported expression in remote control: {type(node).__name__}")
+
+
+def _control_record(
+    operation: object, positions: Mapping[Clbit, int]
+) -> dict[str, Any] | None:
+    """Describe control selectors without treating a body drawing as code."""
+    if not isinstance(operation, ControlFlowOp):
+        return None
+    control: dict[str, Any] = {}
+    if isinstance(operation, IfElseOp | WhileLoopOp):
+        condition = operation.condition
+        if not isinstance(condition, expr.Expr):
+            condition = expr.lift_legacy_condition(condition)
+        control["condition"] = _classical_expression_record(condition, positions)
+    elif isinstance(operation, SwitchCaseOp):
+        control["target"] = _classical_expression_record(
+            expr.lift(operation.target), positions
+        )
+        control["cases"] = [
+            [None if value is CASE_DEFAULT else int(value) for value in labels]
+            for labels, _ in operation.cases_specifier()
+        ]
+
+    nested = []
+    for block_index, block in enumerate(operation.blocks):
+        block_positions = {bit: index for index, bit in enumerate(block.clbits)}
+        for index, instruction in enumerate(block.data):
+            child = _control_record(instruction.operation, block_positions)
+            if child is not None:
+                nested.append(
+                    {"block": block_index, "instruction": index, "control": child}
+                )
+    if nested:
+        control["nested"] = nested
+    return control or None
+
+
 def _rebind_qasm_clbits(
     circuit: QuantumCircuit, mapped: QuantumCircuit
 ) -> QuantumCircuit:
@@ -1310,14 +1416,61 @@ def _rebind_qasm_clbits(
         for local_register, mapped_register in zip(circuit.cregs, mapped.cregs):
             targets.update(zip(local_register, mapped_register))
 
-    # Compose remaps condition expressions as well as instruction operands.
     rebound = _new_local_circuit(mapped, circuit.num_qubits)
-    rebound.compose(
+    _inline_definition(
+        rebound,
         circuit,
-        clbits=[targets.get(bit, bit) for bit in circuit.clbits],
-        inplace=True,
+        rebound.qubits,
+        [targets.get(bit, bit) for bit in circuit.clbits],
     )
     return rebound
+
+
+def _inline_definition(
+    out: QuantumCircuit,
+    definition: QuantumCircuit,
+    qubits: list[Any],
+    clbits: list[Any],
+) -> None:
+    """Append a circuit, remapping resources only in its outer scope."""
+    if not any(isinstance(item.operation, ControlFlowOp) for item in definition.data):
+        out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
+        return
+
+    # Qiskit's compose maps classical conditions recursively but leaves the
+    # nested circuits' own bit lists intact. Move the definition's outer
+    # instructions by position and keep each child circuit in its own scope.
+    qargs = dict(zip(definition.qubits, qubits, strict=True))
+    cargs = dict(zip(definition.clbits, clbits, strict=True))
+    mapper = VariableMapper(out.cregs, cargs, add_register=out.add_register)
+    for var in definition.iter_input_vars():
+        out.add_input(var)
+    for var in definition.iter_captures():
+        out.add_capture(var)
+    for var in definition.iter_declared_vars():
+        out.add_uninitialized_var(var)
+    for stretch in definition.iter_declared_stretches():
+        out.add_stretch(stretch)
+    out.global_phase += definition.global_phase
+
+    for item in definition.data:
+        operation = item.operation
+        if isinstance(operation, (IfElseOp, WhileLoopOp)):
+            operation = operation.copy()
+            operation.condition = mapper.map_condition(operation.condition)
+        elif isinstance(operation, SwitchCaseOp):
+            operation = operation.copy()
+            operation.target = mapper.map_target(operation.target)
+        elif isinstance(operation, Store):
+            operation = Store(
+                mapper.map_expr(operation.lvalue), mapper.map_expr(operation.rvalue)
+            )
+        elif isinstance(operation, Delay) and operation.unit == "expr":
+            operation = operation.copy()
+            operation.duration = mapper.map_expr(operation.duration)
+        out.append(
+            operation, [qargs[q] for q in item.qubits], [cargs[c] for c in item.clbits]
+        )
 
 
 _QASM_PARAMETER_DECLARATION = re.compile(r"^input float(?:\[\d+\])? ([^;\s]+);$", re.M)
@@ -1419,6 +1572,14 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names classical bits {manifest_clbits}, but "
             f"instruction {index} uses {clbits}"
         )
+    if op.control is not None:
+        positions = {bit: position for position, bit in enumerate(mapped.clbits)}
+        control = _control_record(source.operation, positions)
+        if not _param_matches(op.control, control):
+            raise ValueError(
+                f"remote_ops[{entry}] gives different classical control from "
+                f"instruction {index}"
+            )
 
 
 def _params_match(named: Sequence[object], actual: Sequence[object]) -> bool:
@@ -2133,6 +2294,7 @@ def split_into_qpus(
                             (qpu0, barriers_emitted[qpu0]),
                             (qpu1, barriers_emitted[qpu1]),
                         ),
+                        control=_control_record(op, cindex),
                     )
                 )
                 # Barriers mark the synchronization points.  They carry a
@@ -2187,6 +2349,7 @@ def split_into_qpus(
                         markers=tuple(
                             (qpu, barriers_emitted[qpu]) for qpu in qpu_order
                         ),
+                        control=_control_record(op, cindex),
                     )
                 )
                 label = remote_barrier_label(len(remote_ops) - 1)
@@ -2412,8 +2575,20 @@ def _route_local_program(
     )
 
     out = circuit.copy_empty_like()
-    out.global_phase = 0
-    out.compose(routed, qubits=physical_qubits, inplace=True)
+    out.global_phase = routed.global_phase
+    for register in routed.cregs:
+        if register not in out.cregs:
+            out.add_register(register)
+    # The router kept the original classical bits. Remapping them with
+    # compose would apply the outer scope's map inside nested control blocks,
+    # whose conditions may use their own classical registers.
+    qubits = dict(
+        zip(routed.qubits, (out.qubits[phys] for phys in physical_qubits), strict=True)
+    )
+    for instruction in routed.data:
+        out.append(
+            instruction.replace(qubits=[qubits[bit] for bit in instruction.qubits])
+        )
     final = list(range(circuit.num_qubits))
     if routed.layout is not None:
         for before, after in enumerate(routed.layout.final_index_layout()):

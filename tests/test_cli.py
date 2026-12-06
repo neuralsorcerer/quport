@@ -754,6 +754,21 @@ def test_sweep_preserves_csv_when_plot_format_is_unsupported(tmp_path: Path) -> 
     assert plt.get_fignums() == figures
 
 
+def test_sweep_rejects_a_circuit_too_wide_for_every_setting(tmp_path: Path) -> None:
+    csv = tmp_path / "sweep.csv"
+    csv.write_text("previous sweep", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["sweep", "--n-logical", "101", "--trials", "1", "--out", str(csv)],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "100 physical qubits" in result.output
+    assert csv.read_text(encoding="utf-8") == "previous sweep"
+
+
 @pytest.mark.parametrize("link_kind", [None, "symlink", "hardlink"])
 def test_sweep_preserves_previous_plot_if_saving_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str | None
@@ -779,7 +794,8 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
         assert path.name == plot.name
         save(figure, path, **options)
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-        raise OSError("plot save interrupted")
+        failure = RuntimeError if link_kind is None else OSError
+        raise failure("plot save interrupted")
 
     monkeypatch.setattr(Figure, "savefig", interrupted_save)
 
@@ -798,7 +814,8 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
     result = CliRunner().invoke(app, args)
 
     assert result.exit_code == 1, result.output
-    assert "plot save interrupted" in result.output
+    assert isinstance(result.exception, SystemExit)
+    assert "plot save interrupted" in " ".join(result.output.split())
     assert plot.read_bytes() == target.read_bytes() == original
     assert set(tmp_path.iterdir()) == {csv, plot, target}
     if link_kind:

@@ -285,7 +285,7 @@ registers only.
 
 ```python
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
-         qpu0_marker=None, qpu1_marker=None, operands=(), markers=())
+         qpu0_marker=None, qpu1_marker=None, operands=(), markers=(), control=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -306,12 +306,16 @@ Field meanings:
 - `markers`: the marker position on every QPU the operation involves, as
   `(qpu, marker)` pairs in the order those QPUs first appear among the operands.
   An operation on three or more qubits can involve more QPUs than `qpu0` and
-  `qpu1`; it is ready only once its marker leads on each of them.
+  `qpu1`. It is ready once its marker leads on each of them.
+- `control` describes conditions, switch targets and case labels where applicable.
+  Bit references use positions in the containing scope. Reassembly checks this
+  metadata when present and gets the executable operation from the mapped circuit.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,
 and when present must agree with the endpoint fields. `split_into_qpus` fills
 them, and `remap_remote_ops_to_routed` re-expresses them for routed programs.
+The `control` key is emitted when the operation has recorded classical control.
 
 ### Writers
 
@@ -393,6 +397,8 @@ distribution. Unlike the
 layer-based estimators it imposes no global barrier between layers and charges one
 transaction per block rather than per gate, so its makespan is not comparable with
 theirs.
+A zero-duration transfer or port reservation preserves the resource's previous
+next free time.
 
 `plan` defaults to `aggregate_remote_operations(mapped, arch, ports_per_qpu=...)`.
 A supplied plan has to fit the schedule's port budget, as one built with that same

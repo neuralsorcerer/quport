@@ -1378,8 +1378,11 @@ def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> Non
         )
 
 
+@pytest.mark.parametrize("instruction_name", ["measure", "custom_wrapper"])
 @pytest.mark.parametrize("condition_kind", ["bit", "register", "expression"])
-def test_namesake_inlining_remaps_classical_conditions(condition_kind: str) -> None:
+def test_inlining_custom_instructions_remaps_classical_conditions(
+    instruction_name: str, condition_kind: str
+) -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import ClassicalRegister, Instruction
     from qiskit.circuit.classical import expr
@@ -1396,7 +1399,7 @@ def test_namesake_inlining_remaps_classical_conditions(condition_kind: str) -> N
     with definition.if_test(condition):
         definition.x(0)
 
-    instruction = Instruction("measure", 1, 1, [])
+    instruction = Instruction(instruction_name, 1, 1, [])
     instruction.definition = definition
     qc = QuantumCircuit(2, 3)
     qc.append(instruction, [1], [2])
@@ -1421,6 +1424,46 @@ def test_namesake_inlining_remaps_classical_conditions(condition_kind: str) -> N
         assert value == 1
     else:
         assert mapped_condition == (target, 1)
+
+
+def test_composite_nested_conditions_keep_their_classical_bit_positions() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(2, 2, global_phase=0.125)
+    with definition.if_test(expr.lift(definition.clbits[0])):
+        with definition.if_test((definition.clbits[1], 0)):
+            definition.x(0)
+    wrapper = Instruction("custom_wrapper", 2, 2, [])
+    wrapper.definition = definition
+    qc = QuantumCircuit(4, 4)
+    qc.x(0)
+    qc.measure(0, 3)
+    qc.append(wrapper, [2, 1], [3, 1])
+    qc.measure(2, 0)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+
+    distributed = compile_distributed(qc, cfg, seed=0)
+    assert distributed.global_metrics.n_1q == 4
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        distributed.basis_circuit,
+    ):
+        (outer,) = [
+            item for item in circuit.data if isinstance(item.operation, IfElseOp)
+        ]
+        assert outer.operation.condition == expr.lift(circuit.clbits[3])
+        body = outer.operation.blocks[0]
+        (inner,) = body.data
+        target, expected = inner.operation.condition
+        assert outer.clbits[body.find_bit(target).index] == circuit.clbits[1]
+        assert expected == 0
+        assert circuit.global_phase == 0.125
 
 
 @pytest.mark.parametrize(

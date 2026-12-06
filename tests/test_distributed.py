@@ -1954,6 +1954,107 @@ def test_reassembly_rejects_a_condition_reading_an_unknown_classical_bit() -> No
         )
 
 
+def test_compact_local_routing_keeps_nested_classical_scopes() -> None:
+    from quport import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    body = QuantumCircuit(1, 2)
+    with body.if_test((body.clbits[1], 0)):
+        body.x(0)
+    input_circuit = QuantumCircuit(4, 4)
+    input_circuit.if_test((input_circuit.clbits[3], 1), body, [2], [3, 1])
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=0,
+    )
+    result = compile_distributed(input_circuit, cfg, seed=0)
+    merged = reassemble_distributed_program(
+        result.physical_circuit,
+        result.local_routed,
+        result.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+    assert merged == result.physical_circuit
+    outer = merged.data[0].operation
+    block = outer.blocks[0]
+    inner = block.data[0].operation
+    assert outer.condition == (merged.clbits[3], 1)
+    assert inner.condition == (block.clbits[1], 0)
+
+
+@pytest.mark.parametrize("kind", ["legacy", "expression", "switch", "while", "nested"])
+def test_persisted_manifest_detects_changed_remote_control(kind: str) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import BreakLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+
+    def circuit(choice: int) -> QuantumCircuit:
+        mapped = QuantumCircuit(arch.n_phys, 4)
+        body = QuantumCircuit(2)
+        body.cx(0, 1)
+        if kind == "nested":
+            block = QuantumCircuit(2, 2)
+            block.if_test((block.clbits[1], choice), body, [0, 1], [])
+            mapped.if_test((mapped.clbits[3], 1), block, [0, 3], [3, 1])
+            return mapped
+        bit = mapped.clbits[0]
+        if kind == "switch":
+            selector = expr.index(mapped.cregs[0], 0)
+            operation = SwitchCaseOp(
+                selector, [(choice, body), (CASE_DEFAULT, QuantumCircuit(2))]
+            )
+        elif kind == "while":
+            body.append(BreakLoopOp(2, 0), body.qubits)
+            operation = WhileLoopOp((bit, choice), body)
+        else:
+            condition = (
+                expr.logic_and(bit, expr.equal(mapped.clbits[1], bool(choice)))
+                if kind == "expression"
+                else (bit, choice)
+            )
+            operation = IfElseOp(condition, body)
+        mapped.append(operation, [0, 3])
+        return mapped
+
+    original = circuit(0)
+    program = split_into_qpus(original, arch)
+    op = program.remote_ops[0]
+    saved = json.loads(json.dumps(op.to_dict()))
+    persisted = replace(op, params=tuple(saved["params"]), control=saved["control"])
+    assert saved["control"] != split_into_qpus(circuit(1), arch).remote_ops[0].control
+    if kind == "switch":
+        assert saved["control"]["cases"] == [[0], [None]]
+
+    assert (
+        reassemble_distributed_program(
+            original, program.local_circuits, [persisted], arch
+        )
+        == original
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            circuit(1), program.local_circuits, [persisted], arch
+        )
+
+    legacy = replace(persisted, control=None)
+    assert "control" not in legacy.to_dict()
+    assert (
+        reassemble_distributed_program(original, program.local_circuits, [legacy], arch)
+        == original
+    )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 
@@ -2172,6 +2273,32 @@ def test_reassembly_rebinds_classical_bits_from_openqasm(register_name: str) -> 
 
     assert merged.cregs == mapped.cregs
     assert _instruction_trace(merged) == _instruction_trace(mapped)
+    assert qasm3.dumps(merged) == qasm3.dumps(mapped)
+
+
+def test_reassembly_keeps_nested_loose_bit_scopes_after_openqasm() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.add_bits([Clbit() for _ in range(4)])
+    body = QuantumCircuit(1, 2)
+    with body.if_test((body.clbits[1], 0)):
+        body.x(0)
+    mapped.if_test((mapped.clbits[3], 1), body, [3], [3, 1])
+    mapped.cx(3, 0)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
     assert qasm3.dumps(merged) == qasm3.dumps(mapped)
 
 

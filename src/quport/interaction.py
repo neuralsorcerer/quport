@@ -241,11 +241,17 @@ def extract_temporal_twoq_weights(
     """
     decay_value = validate_temporal_decay(decay)
 
-    weights: dict[tuple[int, int], float] = defaultdict(float)
+    if decay_value == 1.0:
+        uniform = extract_twoq_weights(qc, block_operands=block_operands)
+        return {edge: float(count) for edge, count in uniform.items()}
+
+    contributions: dict[tuple[int, int], list[float]] = defaultdict(list)
     steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
     for t, step in enumerate(steps):
+        weight = decay_value**t
+        if not weight:
+            # All later powers also underflow, so they add no interactions.
+            break
         for edge in step:
-            weights[edge] += float(decay_value**t)
-    # Once decay**t underflows, an edge first seen after that point adds only
-    # zeros; it carries no interaction and is left out of the graph.
-    return {edge: weight for edge, weight in weights.items() if weight > 0.0}
+            contributions[edge].append(weight)
+    return {edge: math.fsum(terms) for edge, terms in contributions.items()}

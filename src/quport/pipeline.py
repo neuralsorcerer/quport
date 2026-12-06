@@ -41,6 +41,7 @@ from quport.cost import CostBreakdown, estimate_cost
 from quport.distributed import (
     _fresh_register_name,
     _hold_measurement_order,
+    _inline_definition,
     _release_order_barriers,
     _route_keeping_order,
 )
@@ -342,13 +343,16 @@ def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
     return out
 
 
-def _needs_basis_normalization(circuit: QuantumCircuit) -> bool:
+def _needs_basis_normalization(
+    circuit: QuantumCircuit, *, in_definition: bool = False
+) -> bool:
     return any(
         (
             isinstance(instruction.operation, Barrier)
             and not instruction.qubits
             and circuit.num_qubits > 0
         )
+        or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
         or _needs_operation_expansion(instruction.operation)
         for instruction in circuit.data
     )
@@ -379,7 +383,8 @@ def _needs_operation_expansion(operation: Any) -> bool:
         return True
     definition = _user_definition(operation)
     return definition is not None and (
-        operation.name == "snapshot" or _needs_basis_normalization(definition)
+        operation.name == "snapshot"
+        or _needs_basis_normalization(definition, in_definition=True)
     )
 
 
@@ -408,17 +413,21 @@ def _append_expanded(
         out.barrier(*out.qubits, label=operation.label)
         return
     if isinstance(operation, ControlFlowOp):
-        operation = operation.replace_blocks(
-            [_normalize_basis_input(block) for block in operation.blocks]
-        )
+        original_blocks = operation.blocks
+        blocks = [_normalize_basis_input(block) for block in original_blocks]
+        if any(
+            previous is not current
+            for previous, current in zip(original_blocks, blocks)
+        ):
+            label = operation.label
+            operation = operation.replace_blocks(blocks)
+            operation.label = label
     elif isinstance(operation, AnnotatedOperation):
         if _needs_operation_expansion(operation):
             operation = _without_namesakes(operation)
     elif _needs_operation_expansion(operation):
         definition = _normalize_basis_input(_definition_to_expand(operation))
-        # Compose also remaps classical resources referenced by each operation,
-        # including registers or expressions used in control-flow conditions.
-        out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
+        _inline_definition(out, definition, qubits, clbits)
         return
     out.append(operation, qubits, clbits)
 

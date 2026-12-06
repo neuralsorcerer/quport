@@ -9,8 +9,8 @@ custom workflows, use the Python API documented in [API reference](api-reference
 - Command names use hyphens, for example `gen-config` and `compile-dist`.
 - Strategy values use the Python strategy names, for example `tpccap_sa`.
 - Config paths may be JSON or YAML. YAML requires the `yaml` extra.
-  Explicit config fields must be unique. YAML merges can supply defaults that
-  explicit fields override.
+  Config fields must be unique within each mapping, including the source of a
+  YAML merge. Explicit fields can override merged defaults.
 - Output directories are created when possible by artifact-writing commands.
 - A bad option value is a usage error, exit code 2, naming the option. That
   includes an output path that is checked before any work and found unusable:
@@ -128,9 +128,11 @@ Important columns include:
 quport sweep --n-logical 8 --depth 20 --trials 5 --out sweep.csv --plot sweep.png
 ```
 
-Sweeps built-in topology and port settings. `--plot` requires `quport[viz]`. The
-plot's extension picks its format, and a name without one gets `.png` in place of
-any trailing dots, as matplotlib adds it; the command reports the file it wrote.
+Sweeps built-in topology and port settings. The circuit must fit at least one
+setting. The largest built-in configuration has 100 physical qubits. `--plot`
+requires `quport[viz]`. The plot's extension picks its format, and a name without
+one gets `.png` in place of any trailing dots, as matplotlib adds it. The command
+reports the file it wrote.
 The plot is drawn from the `--out` CSV read back, so with `--plot` that must be a
 regular file. The CSV contains one aggregate row per setting and strategy -- means, plus a
 median of the cost -- rather than one row per random circuit. Use `bench` when

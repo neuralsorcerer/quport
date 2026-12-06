@@ -242,6 +242,19 @@ def test_temporal_weights_converge_to_the_documented_geometric_total() -> None:
     assert weight_after(2000) == pytest.approx(50.0, rel=1e-12)
 
 
+def test_temporal_extraction_does_not_round_a_decayed_edge_back_to_uniform() -> None:
+    from math import nextafter
+
+    circuit = QuantumCircuit(2)
+    for _ in range(3):
+        circuit.cx(0, 1)
+
+    weights = extract_temporal_twoq_weights(circuit, decay=nextafter(1.0, 0.0))
+
+    assert weights == {(0, 1): nextafter(3.0, 0.0)}
+    assert extract_temporal_twoq_weights(circuit, decay=1.0) == {(0, 1): 3.0}
+
+
 def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
     """README names the exact step where gamma**t stops being representable.
 
