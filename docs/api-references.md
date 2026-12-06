@@ -58,16 +58,17 @@ LatencyModel(oneq=1.0, twoq=10.0, swap=30.0, epr_gen=200.0,
 Cost model used by mapping costs and schedule estimators. `estimate_latency(...)`
 returns a finite non-negative scalar latency proxy. It uses the same component
 calculation as `estimate_cost`, which also reports the local, remote, and depth
-costs separately. The remote component rounds after multiplying the combined
-per-operation latency by the number of remote operations. Use consistent units
-for coefficients within a study.
+costs separately. Each component and the total round independently after the
+calculation with integer operation counts. The depth penalty uses one tenth of
+the two-qubit latency per unit of depth. Use consistent units for coefficients
+within a study.
 
 `epr_success_prob` is the heralded entanglement success probability per attempt, in
 `(0, 1]`. `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the
 expected time to distribute one pair across `hops` links. It rounds the final
-duration to a float. Only
-`estimate_entanglement_schedule` reads it; the default of `1.0` models a
-deterministic link, so `estimate_cost` and the older estimators are unaffected.
+duration to a float. The entanglement scheduler accumulates these distributions
+before rounding the reported times. The default of `1.0` models a deterministic
+link. The probability applies only to entanglement scheduling.
 
 ### `MultiQPUArchitecture`
 
@@ -208,6 +209,11 @@ The `temporal_decay` argument is used for topology-aware strategies. It must be 
 `(0, 1]` when applicable. Values closer to `1` behave more like uniform interaction
 weights; smaller values emphasize earlier two-qubit interactions more strongly.
 
+Global and per-QPU routing support `break_loop` and `continue_loop`. Any
+routing swaps within a loop body restore the wire order before an early exit can
+skip the rest of the body. OpenQASM import still depends on the syntax supported
+by the installed Qiskit parser.
+
 `DistributedCompileResult` fields:
 
 | Field | Meaning |
@@ -339,14 +345,16 @@ classical registers share bits is refused with `ValueError` before anything is
 written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
 a form OpenQASM 3 parsers cannot read back.
 
+A local program without a routing layout must store loose qubits first, then
+registered qubits in register declaration order. Qiskit emits qubit declarations
+in that order. The writer checks that the declarations preserve the physical
+qubit indices used by the manifest. `split_into_qpus` produces that order.
+
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
 outputs without re-deriving file names.
 
 ## Scheduling API
-
-Schedule times are floats. In the linear, topology-aware, and entanglement
-schedulers, an increment smaller than the current time's spacing can round away.
 
 ### `estimate_parallel_makespan`
 
@@ -388,8 +396,8 @@ estimate_topology_schedule_plan(mapped, arch, model) -> TopologySchedulePlan
 Returns the topology-aware summary plus a detailed trace of layers and remote rounds.
 Each layer and each remote round carries absolute `start_time` and `end_time` offsets,
 so callers can render timelines or feed simulators without recomputing cumulative
-durations. The `duration` field retains the modeled duration when two offsets round
-to the same value.
+durations. The `duration` field rounds from the modeled interval independently of
+its published offsets.
 
 ### `estimate_entanglement_schedule`
 
@@ -469,9 +477,9 @@ satisfy whatever the timing:
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
   any cannot finish sooner;
-- times and counts are finite and non-negative, every link is a link of the
-  interconnect and is listed once, and a QPU accrues port-busy time exactly when
-  it holds a port at some instant;
+- Times and counts are finite and non-negative. Every listed link appears once
+  and belongs to the interconnect. Peak port use counts positive intervals,
+  including intervals whose published busy time rounds to zero.
 - the summary describes the plan: its blocks and EPR pairs, the gates it leaves
   unserved or routes through a block no link can serve, the traffic its blocks put
   on every link, the gate time on each QPU, and at least the port time its blocks
@@ -718,10 +726,11 @@ non-finite timings, negative counts, booleans in integer fields, malformed QPU/l
 pairs, and self-loop pairs before emitting payloads.
 
 The schedulers accumulate modeled durations exactly using the binary values of
-the latency inputs. Derived inputs such as the effective classical RTT and
-the expected EPR distribution time enter the clock at their modeled float values.
-Public timing fields round to the nearest Python float. The same fields and JSON
-number types carry these timings in saved schedules.
+the latency inputs. The topology and entanglement schedulers compute effective
+classical RTT before rounding, and the entanglement scheduler does the same for
+the expected EPR distribution. Public timing fields round to the nearest Python
+float. The same fields and JSON number types carry these timings in saved
+schedules.
 
 `LayerScheduleTrace.start_time` and `end_time` are the absolute offsets of the
 DAG layer. Remote rounds are serialized from the layer start, with each round's

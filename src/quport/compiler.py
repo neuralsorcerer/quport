@@ -46,6 +46,7 @@ from quport.distributed import (
     DistributedProgram,
     RemoteOp,
     _hold_cross_qpu_order,
+    _loop_control_target,
     _release_order_barriers,
     _route_local_program,
     remap_remote_ops_to_routed,
@@ -309,6 +310,7 @@ def compile_distributed(
         qc_basis,
         initial_layout=hints.initial_layout,
         basis_gates=list(cfg.basis_gates),
+        target=_loop_control_target(qc_basis, cfg.basis_gates),
         optimization_level=0,
         seed_transpiler=transpiler_seed,
     )

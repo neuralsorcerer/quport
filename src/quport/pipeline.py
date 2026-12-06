@@ -44,6 +44,7 @@ from quport.distributed import (
     _fresh_register_name,
     _hold_measurement_order,
     _inline_definition,
+    _loop_control_target,
     _release_order_barriers,
     _route_keeping_order,
 )
@@ -297,9 +298,11 @@ def _translate_to_basis(
 
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
     """
+    circuit = _normalize_basis_input(qc)
     return transpile(
-        _normalize_basis_input(qc),
+        circuit,
         basis_gates=list(basis_gates),
+        target=_loop_control_target(circuit, basis_gates),
         optimization_level=0,
         seed_transpiler=_transpiler_seed(seed),
     )
@@ -389,6 +392,11 @@ def _needs_operation_expansion(operation: Any) -> bool:
     if (
         operation.name in CONTROL_FLOW_OP_NAMES
         or (operation.name == "barrier" and not isinstance(operation, Barrier))
+        or (operation.name == "break_loop" and not isinstance(operation, BreakLoopOp))
+        or (
+            operation.name == "continue_loop"
+            and not isinstance(operation, ContinueLoopOp)
+        )
         or (operation.name == "store" and not isinstance(operation, Store))
         or (operation.name == "unitary" and not isinstance(operation, UnitaryGate))
         or operation.name == "snapshot"

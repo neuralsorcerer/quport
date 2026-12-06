@@ -25,12 +25,16 @@ import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     Barrier,
+    BoxOp,
+    BreakLoopOp,
     CircuitInstruction,
     ClassicalRegister,
     Clbit,
+    ContinueLoopOp,
     ControlFlowOp,
     Delay,
     Duration,
+    Gate,
     IfElseOp,
     Measure,
     Parameter,
@@ -40,8 +44,13 @@ from qiskit.circuit import (
 )
 from qiskit.circuit._classical_resource_map import VariableMapper
 from qiskit.circuit.classical import expr, types
-from qiskit.circuit.controlflow import CASE_DEFAULT, condition_resources, node_resources
-from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
+from qiskit.circuit.controlflow import (
+    CASE_DEFAULT,
+    condition_resources,
+    get_control_flow_name_mapping,
+    node_resources,
+)
+from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
 from quport.architecture import MultiQPUArchitecture
@@ -511,7 +520,8 @@ def write_distributed_program(
     as are the ``layout.json`` and schedule summaries a CLI run left: the
     directory holds one bundle. The writer records missing marker positions
     from unique barrier labels, since OpenQASM 3 omits those labels. Every
-    artifact must be representable before any file is written.
+    artifact must be representable before any file is written, with local
+    qubit indices preserved by the OpenQASM declarations.
     """
     if not isinstance(program, DistributedProgram):
         raise ValueError("program must be a DistributedProgram")
@@ -533,12 +543,25 @@ def write_distributed_program(
     # Render every artifact, and check that it encodes, before writing any of
     # them: a bad manifest found after the programs were written would leave
     # new programs beside a stale manifest that no longer matches them.
-    rendered = {
-        f"qpu_{qpu_id}": _encodable(
-            qasm3_text(circuit), label=f"the program for QPU {qpu_id}"
+    rendered: dict[str, str] = {}
+    for qpu_id, circuit in sorted(entries.items()):
+        text = qasm3_text(circuit)
+        if circuit.layout is None:
+            # Qiskit declares loose qubits first, then registers. A circuit
+            # whose bit order differs would assign the manifest's physical
+            # indices to different qubits when the program is read back.
+            declared = [
+                bit for bit in circuit.qubits if not circuit.find_bit(bit).registers
+            ]
+            declared.extend(bit for register in circuit.qregs for bit in register)
+            if declared != circuit.qubits:
+                raise ValueError(
+                    f"OpenQASM declarations would change the physical qubit "
+                    f"indices in the program for QPU {qpu_id}"
+                )
+        rendered[f"qpu_{qpu_id}"] = _encodable(
+            text, label=f"the program for QPU {qpu_id}"
         )
-        for qpu_id, circuit in sorted(entries.items())
-    }
     files = {f"{key}.qasm": text for key, text in rendered.items()}
     files["remote_ops.json"] = _render_remote_ops_json(
         program.remote_ops, circuits=entries
@@ -2758,6 +2781,118 @@ def _route_local_program(
     return out
 
 
+def _has_loop_control(circuit: QuantumCircuit) -> bool:
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            return True
+        if isinstance(operation, ControlFlowOp) and any(
+            _has_loop_control(block) for block in operation.blocks
+        ):
+            return True
+    return False
+
+
+def _loop_control_target(
+    circuit: QuantumCircuit,
+    basis_gates: Sequence[str],
+    coupling_map: CouplingMap | None = None,
+) -> Target | None:
+    """Add variable-width loop directives to Qiskit's basis when needed.
+
+    Preset compilation adds the enclosing control-flow operations by name but
+    omits break and continue. An explicit target keeps both directives along
+    with the configured basis and connectivity.
+    """
+    if not _has_loop_control(circuit):
+        return None
+    controls = get_control_flow_name_mapping() | {
+        "break_loop": BreakLoopOp,
+        "continue_loop": ContinueLoopOp,
+    }
+    basis = set(basis_gates) | controls.keys() | {"measure", "reset", "delay"}
+    try:
+        return Target.from_configuration(
+            basis_gates=sorted(basis),
+            coupling_map=coupling_map,
+            custom_name_mapping=controls,
+        )
+    except KeyError as exc:
+        raise ValueError(exc.args[0]) from exc
+
+
+def _box_labels(circuit: QuantumCircuit) -> Iterator[str]:
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if isinstance(operation, BoxOp) and operation.label is not None:
+            yield operation.label
+        if isinstance(operation, ControlFlowOp):
+            for block in operation.blocks:
+                yield from _box_labels(block)
+
+
+def _protect_loop_exits(
+    circuit: QuantumCircuit, label: str, *, inside_block: bool = False
+) -> QuantumCircuit:
+    """Give the router a normal exit at which to undo each gate's swaps.
+
+    A routing permutation restored at the end of a block would leak out on a
+    break or continue. A temporary box around each multi-qubit gate gives its
+    router an earlier exit that is reached whenever the gate runs. The loop
+    directives themselves retain their wire dependencies but need no routing.
+    """
+    if not _has_loop_control(circuit):
+        return circuit
+    out = circuit.copy_empty_like()
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            operation = operation.copy()
+            operation._directive = True
+        elif isinstance(operation, ControlFlowOp):
+            original_label = operation.label
+            operation = operation.replace_blocks(
+                _protect_loop_exits(block, label, inside_block=True)
+                for block in operation.blocks
+            )
+            operation.label = original_label
+        elif (
+            inside_block and isinstance(operation, Gate) and len(instruction.qubits) > 1
+        ):
+            body = QuantumCircuit(len(instruction.qubits))
+            body.append(operation, body.qubits)
+            operation = BoxOp(body, label=label)
+        out.append(instruction.replace(operation=operation))
+    return out
+
+
+def _unbox_loop_routing(circuit: QuantumCircuit, label: str) -> QuantumCircuit:
+    """Keep each routing permutation local when removing the temporary boxes."""
+    out = circuit.copy_empty_like()
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if isinstance(operation, BoxOp) and operation.label == label:
+            body = operation.blocks[0]
+            positions = dict(zip(body.qubits, instruction.qubits, strict=True))
+            out.global_phase += body.global_phase
+            for item in body.data:
+                out.append(
+                    item.replace(qubits=[positions[qubit] for qubit in item.qubits])
+                )
+            continue
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            operation = operation.copy()
+            operation.__dict__.pop("_directive", None)
+        elif isinstance(operation, ControlFlowOp):
+            original_label = operation.label
+            operation = operation.replace_blocks(
+                _unbox_loop_routing(block, label) for block in operation.blocks
+            )
+            operation.label = original_label
+        out.append(instruction.replace(operation=operation))
+    return out
+
+
 def _route_keeping_order(
     circuit: QuantumCircuit,
     *,
@@ -2774,10 +2909,25 @@ def _route_keeping_order(
     and an order encoded through a shared wire is cut: a QPU's remote markers
     can then be routed out of order, and two measurements into one bit put
     back the wrong way round. A circuit that holds such an order is routed by
-    the same preset pass manager with those two permutations switched off; any
-    other is transpiled unchanged.
+    the same preset pass manager with those two permutations switched off.
+    Routing a loop with an early exit also turns them off to keep each
+    temporary box on its original wires.
     """
-    if not _holds_wire_order(circuit, order_label, hold_remote_markers):
+    box_label = None
+    coupling_map = options.get("coupling_map")
+    basis_gates = options.get("basis_gates")
+    if basis_gates is not None and "target" not in options:
+        target = _loop_control_target(circuit, basis_gates, coupling_map)
+        if target is not None:
+            options["target"] = target
+            if coupling_map is not None:
+                box_label = _fresh_register_name(
+                    "quport_loop_gate", _box_labels(circuit)
+                )
+                circuit = _protect_loop_exits(circuit, box_label)
+    if box_label is None and not _holds_wire_order(
+        circuit, order_label, hold_remote_markers
+    ):
         return transpile(circuit, **options)
 
     from qiskit.transpiler import PassManager
@@ -2801,7 +2951,8 @@ def _route_keeping_order(
                 )
             tasks.append(task)
         manager.init = PassManager(tasks)
-    return manager.run(circuit)
+    routed = manager.run(circuit)
+    return routed if box_label is None else _unbox_loop_routing(routed, box_label)
 
 
 def _release_order_barriers(

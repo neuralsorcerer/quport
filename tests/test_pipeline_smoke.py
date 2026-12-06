@@ -1764,6 +1764,76 @@ def test_global_routing_reports_a_failure_that_is_not_disconnection() -> None:
         )
 
 
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+def test_routing_restores_the_layout_before_leaving_a_loop_body(
+    optimization_level: int, exit_name: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, ForLoopOp, IfElseOp
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, 1)
+    with qc.box(label="quport_loop_gate"):
+        qc.x(1)
+    with qc.for_loop(range(3)):
+        with qc.if_test((qc.clbits[0], 0)):
+            qc.h(0)
+            qc.cx(0, 3)
+            getattr(qc, exit_name)()
+    expected = QuantumCircuit(4)
+    expected.h(0)
+    expected.cx(0, 3)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=optimization_level,
+    )
+    distributed = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+    for mapped in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        reassemble_distributed_program(
+            distributed.physical_circuit,
+            distributed.local_routed,
+            distributed.routed_remote_ops,
+            MultiQPUArchitecture(cfg),
+        ),
+    ):
+        boxes = [
+            item.operation for item in mapped.data if isinstance(item.operation, BoxOp)
+        ]
+        assert [operation.label for operation in boxes] == ["quport_loop_gate"]
+        loop = next(
+            item for item in mapped.data if isinstance(item.operation, ForLoopOp)
+        )
+        body = loop.operation.blocks[0]
+        branch = next(
+            item for item in body.data if isinstance(item.operation, IfElseOp)
+        )
+        early_exit = branch.operation.blocks[0]
+        qubit_at = {
+            bit: mapped.find_bit(loop.qubits[body.find_bit(outer).index]).index
+            for bit, outer in zip(early_exit.qubits, branch.qubits, strict=True)
+        }
+        # Once the exit runs, no instruction after it can restore the layout.
+        # The physical operation before the exit must already be correct on
+        # every wire, including the intervening qubits used for routing.
+        assert early_exit.data[-1].operation.name == exit_name
+        prefix = QuantumCircuit(4, global_phase=early_exit.global_phase)
+        for item in early_exit.data[:-1]:
+            assert item.operation.name in cfg.basis_gates
+            prefix.append(item.operation, [qubit_at[bit] for bit in item.qubits])
+        assert Operator(prefix).equiv(Operator(expected))
+
+
 @pytest.mark.parametrize("problem", ["under a file", "nul"])
 def test_an_out_csv_that_can_never_be_written_is_refused_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str

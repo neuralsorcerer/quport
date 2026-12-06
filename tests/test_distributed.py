@@ -777,6 +777,34 @@ def test_bundle_recovers_legacy_marker_positions_before_export(tmp_path: Path) -
     assert Operator(restored).equiv(Operator(mapped))
 
 
+def test_bundle_refuses_qubit_declarations_that_change_physical_indices(
+    tmp_path: Path,
+) -> None:
+    from qiskit.circuit import Qubit
+
+    from quport.distributed import remote_barrier_label, write_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    before = {path: path.read_bytes() for path in files.values()}
+
+    register = QuantumRegister(arch.n_phys - 1, "r")
+    circuit = QuantumCircuit()
+    circuit.add_bits([register[0], Qubit(), *register[1:]])
+    circuit.add_register(register)
+    circuit.barrier(register[0], label=remote_barrier_label(0))
+    program.local_circuits[0] = circuit
+
+    # The barrier is on in-memory qubit zero, but OpenQASM declares the loose
+    # qubit first and would reload the barrier on qubit one.
+    with pytest.raises(ValueError, match="change the physical qubit indices"):
+        write_distributed_program(program, tmp_path)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_write_distributed_program_can_skip_empty_local_circuits(
     tmp_path: Path,
 ) -> None:
