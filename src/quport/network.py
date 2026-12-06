@@ -27,7 +27,9 @@ import math
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from numbers import Integral
+from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
 
 from quport._validation import is_boolean
@@ -439,9 +441,6 @@ def compute_traffic_matrix(
     if not weights:
         return traffic
 
-    # Stream validated edges directly into the matrix. Mirrored logical edges
-    # ((i, j) and (j, i)) naturally accumulate to the same QPU pair, so an
-    # intermediate normalized map is unnecessary.
     accumulate_traffic(
         _iter_validated_positive_weight_edges(weights, part_len=len(part)),
         part,
@@ -459,19 +458,37 @@ def accumulate_traffic(
 
     Split out so a caller that has validated its edges once -- the partition
     search evaluates thousands of candidates against one fixed edge set -- can
-    reuse them instead of re-validating every edge on every evaluation. The
-    accumulation order is the caller's iteration order, so a pre-extracted list
-    reproduces the streaming version exactly, floating-point rounding included.
+    reuse them instead of re-validating every edge on every evaluation. Each
+    QPU pair's weights are summed together before rounding into the matrix.
     """
+    by_source: list[dict[int, list[float]]] = [{} for _ in traffic]
     for i, j, w in edges:
         a, b = part[i], part[j]
         if a == b:
             continue
-        forward = traffic[a][b] + w
-        backward = traffic[b][a] + w
-        if not math.isfinite(forward) or not math.isfinite(backward):
-            raise ValueError(f"traffic between QPU {a} and {b} must be finite")
-        traffic[a][b], traffic[b][a] = forward, backward
+        if a > b:
+            a, b = b, a
+        by_source[a].setdefault(b, []).append(w)
+
+    for a, by_destination in enumerate(by_source):
+        for b, weights in by_destination.items():
+            previous_forward, previous_backward = traffic[a][b], traffic[b][a]
+            try:
+                forward = math.fsum(
+                    [previous_forward, *weights] if previous_forward else weights
+                )
+                backward = (
+                    forward
+                    if previous_backward == previous_forward
+                    else math.fsum([previous_backward, *weights])
+                )
+            except OverflowError:
+                raise ValueError(
+                    f"traffic between QPU {a} and {b} must be finite"
+                ) from None
+            if not math.isfinite(forward) or not math.isfinite(backward):
+                raise ValueError(f"traffic between QPU {a} and {b} must be finite")
+            traffic[a][b], traffic[b][a] = forward, backward
 
 
 def compute_boundary_counts(
@@ -566,12 +583,30 @@ def _validate_ecmp_distance_matrix(
     return dist_matrix
 
 
-def _add_link_load(loads: dict[QpuEdge, float], u: int, v: int, weight: float) -> None:
+def _add_link_load(
+    loads: dict[QpuEdge, list[float]], u: int, v: int, weight: float
+) -> None:
     edge = (u, v) if u < v else (v, u)
-    total = loads.get(edge, 0.0) + weight
-    if not math.isfinite(total):
-        raise ValueError(f"routed load for link {edge} must be finite")
-    loads[edge] = total
+    loads.setdefault(edge, []).append(weight)
+
+
+def _round_link_loads(
+    loads: dict[QpuEdge, list[float]], exact_shares: dict[QpuEdge, Fraction]
+) -> dict[QpuEdge, float]:
+    rounded: dict[QpuEdge, float] = {}
+    for edge, terms in loads.items():
+        exact = exact_shares.get(edge)
+        try:
+            load = (
+                math.fsum(terms)
+                if exact is None
+                else float(sum(map(Fraction, terms), exact))
+            )
+        except OverflowError:
+            raise ValueError(f"routed load for link {edge} must be finite") from None
+        if load:
+            rounded[edge] = load
+    return rounded
 
 
 def route_link_loads(
@@ -593,7 +628,6 @@ def route_link_loads(
     """
     traffic_rows = _as_nonstring_sequence(traffic, label="traffic matrix")
     n = len(traffic_rows)
-    loads: dict[QpuEdge, float] = {}
 
     traffic_matrix = _validate_square_rows(
         traffic_rows,
@@ -621,46 +655,14 @@ def route_link_loads(
                     raise ValueError("traffic matrix must be symmetric")
                 if w == 0.0:
                     continue
-                # Compute the midpoint symmetrically, without summing two
-                # large numbers or halving tiny traffic before combining it.
-                lower, upper = (w, w_back) if w <= w_back else (w_back, w)
-                yield a, b, lower + (upper - lower) / 2
+                # Equal entries are common. For a near match the rounded
+                # midpoint must also work at the subnormal and overflow edges.
+                if w != w_back:
+                    w = float((Fraction(w) + Fraction(w_back)) / 2)
+                yield a, b, w
 
     tables = prepare_routing_tables(sp, n, mode)
-
-    if mode == "ecmp":
-        dist_matrix = tables.dist
-        neighbors = tables.neighbors
-        # Lazily cache dist[:, dst] columns to avoid repeated O(n) rebuilds for
-        # each pair that shares the same destination.
-        dist_to_dst_cache: list[list[int] | None] = [None] * n
-
-        for a, b, w in iter_routed_pairs():
-            dist_to_dst = dist_to_dst_cache[b]
-            if dist_to_dst is None:
-                dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
-                dist_to_dst_cache[b] = dist_to_dst
-            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, loads)
-        return loads
-
-    hop_matrix = tables.next_hop
-
-    for a, b, w in iter_routed_pairs():
-        cur = a
-        steps = 0
-        while cur != b:
-            nxt = cast(int, hop_matrix[cur][b])
-            if nxt < 0:
-                raise ValueError(
-                    f"no path between QPU {a} and {b} for traffic load {w}"
-                )
-            _add_link_load(loads, cur, nxt, w)
-            cur = nxt
-            steps += 1
-            if steps > n:
-                raise ValueError("shortest-path routing contains a cycle")
-
-    return loads
+    return _route_link_pairs(iter_routed_pairs(), tables)
 
 
 @dataclass(frozen=True)
@@ -813,7 +815,6 @@ def route_prepared_link_loads(
     the same order as the validating path, so the two agree exactly.
     """
     n = tables.n
-    loads: dict[QpuEdge, float] = {}
 
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
@@ -824,21 +825,44 @@ def route_prepared_link_loads(
                     continue
                 yield a, b, w
 
+    return _route_link_pairs(iter_routed_pairs(), tables)
+
+
+def _route_link_pairs(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> dict[QpuEdge, float]:
+    loads: dict[QpuEdge, list[float]] = {}
+    exact_shares: dict[QpuEdge, Fraction] = {}
     if tables.mode == "ecmp":
         dist_matrix = tables.dist
         neighbors = tables.neighbors
-        dist_to_dst_cache: list[list[int] | None] = [None] * n
+        # Cache dist[:, dst] columns for pairs with the same destination.
+        dist_to_dst_cache: list[list[int] | None] = [None] * tables.n
         dags = tables.ecmp_dags
-        for a, b, w in iter_routed_pairs():
+        for a, b, w in pairs:
+            if dist_matrix[a][b] == 1:
+                _add_link_load(loads, a, b, float(w))
+                continue
             dist_to_dst = dist_to_dst_cache[b]
             if dist_to_dst is None:
                 dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
                 dist_to_dst_cache[b] = dist_to_dst
-            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, loads, dags)
-        return loads
+            _route_ecmp_pair(
+                a,
+                b,
+                float(w),
+                dist_matrix,
+                dist_to_dst,
+                neighbors,
+                loads,
+                exact_shares,
+                dags,
+            )
+        return _round_link_loads(loads, exact_shares)
 
     hop_matrix = tables.next_hop
-    for a, b, w in iter_routed_pairs():
+    for a, b, w in pairs:
+        weight = float(w)
         cur = a
         steps = 0
         while cur != b:
@@ -847,12 +871,12 @@ def route_prepared_link_loads(
                 raise ValueError(
                     f"no path between QPU {a} and {b} for traffic load {w}"
                 )
-            _add_link_load(loads, cur, nxt, w)
+            _add_link_load(loads, cur, nxt, weight)
             cur = nxt
             steps += 1
-            if steps > n:
+            if steps > tables.n:
                 raise ValueError("shortest-path routing contains a cycle")
-    return loads
+    return _round_link_loads(loads, exact_shares)
 
 
 def _require_graph_distances(
@@ -899,9 +923,9 @@ def _neighbors_from_distance_matrix(
     ]
 
 
-#: One entry per edge of a QPU pair's shortest-path DAG, with the fraction of
-#: shortest paths carrying that edge.
-EcmpDag = tuple[tuple[int, int, float], ...]
+#: Per-edge fractions of one QPU pair's shortest paths. An exact power of
+#: two can be stored as a float and usually scales the load without rounding.
+EcmpDag = tuple[tuple[int, int, float | Fraction], ...]
 
 
 def _build_ecmp_dag(
@@ -954,12 +978,21 @@ def _build_ecmp_dag(
     # so rounding on branch edges cannot erase traffic along a shared edge.
     suffixes = [0] * n
     suffixes[dst] = 1
-    shares: list[tuple[int, int, float]] = []
+    shares: list[tuple[int, int, float | Fraction]] = []
     for depth in range(d, 0, -1):
         for v in layers[depth]:
             for u in pred[v]:
                 suffixes[u] += suffixes[v]
-                shares.append((u, v, prefixes[u] * suffixes[v] / total))
+                count = prefixes[u] * suffixes[v]
+                denominator, remainder = divmod(total, count)
+                if not remainder and (denominator & (denominator - 1)) == 0:
+                    # The exponent check keeps the scale exact even if a
+                    # very large interconnect has many shortest paths.
+                    exponent = 1 - denominator.bit_length()
+                    if exponent >= -1074:
+                        shares.append((u, v, math.ldexp(1.0, exponent)))
+                        continue
+                shares.append((u, v, Fraction(count, total)))
     if suffixes[src] != total:
         raise ValueError("ecmp path-count check failed")
     return tuple(shares)
@@ -972,15 +1005,15 @@ def _route_ecmp_pair(
     dist: Sequence[Sequence[int]],
     dist_to_dst: Sequence[int],
     neighbors: list[tuple[int, ...]],
-    loads: dict[QpuEdge, float],
-    dag_cache: dict[QpuEdge, EcmpDag | None] | None = None,
+    loads: dict[QpuEdge, list[float]],
+    exact_shares: dict[QpuEdge, Fraction],
+    dag_cache: dict[QpuEdge, EcmpDag | None],
 ) -> None:
     """Split traffic equally across all shortest paths for a single pair.
 
     ``dag_cache`` keeps the pair's shortest-path DAG between calls. The DAG is a
     property of the interconnect, so a partition search that routes the same
-    fabric thousands of times need only calculate its edge fractions once.
-    Cached and uncached routing then scale the same fractions in the same order.
+    fabric thousands of times need only count the paths over each edge once.
     """
     dist_src = dist[src]
     d = dist_src[dst]
@@ -988,28 +1021,31 @@ def _route_ecmp_pair(
         raise ValueError(
             f"no path between QPU {src} and {dst} for traffic load {weight}"
         )
-    if d <= 0:
-        return
-    if d == 1:
-        _add_link_load(loads, src, dst, weight)
-        return
-
-    if dag_cache is None:
+    key = (src, dst)
+    if key not in dag_cache:
         built = _build_ecmp_dag(src, dst, dist, dist_to_dst, neighbors)
+        dag_cache[key] = built
     else:
-        key = (src, dst)
-        built = dag_cache.get(key, False)  # type: ignore[arg-type]
-        if built is False:
-            built = _build_ecmp_dag(src, dst, dist, dist_to_dst, neighbors)
-            dag_cache[key] = built
+        built = dag_cache[key]
     if built is None:  # pragma: no cover - d > 1 always builds a DAG
         raise ValueError(
             f"no path between QPU {src} and {dst} for traffic load {weight}"
         )
-    for u, v, fraction in built:
-        share = weight * fraction
-        if share:
-            _add_link_load(loads, u, v, share)
+    exact_weight: Fraction | None = None
+    for u, v, scale in built:
+        if isinstance(scale, float):
+            share = weight * scale
+            if share > float_info.min or share / scale == weight:
+                _add_link_load(loads, u, v, share)
+                continue
+            scale = Fraction(scale)
+        # The link may receive several shares smaller than a float, so keep
+        # a share that cannot be represented exactly until final aggregation.
+        if exact_weight is None:
+            exact_weight = Fraction(weight)
+        edge = (u, v) if u < v else (v, u)
+        loads.setdefault(edge, [])
+        exact_shares[edge] = exact_shares.get(edge, 0) + exact_weight * scale
 
 
 @dataclass(frozen=True)
@@ -1031,7 +1067,7 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
     if not loads:
         return CongestionMetrics(max_load=0.0, l2_load=0.0)
 
-    edge_totals: dict[QpuEdge, float] = {}
+    edge_totals: dict[QpuEdge, float | Fraction] = {}
     for edge, w_raw in loads.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("link-load keys must be 2-tuples of QPU indices")
@@ -1055,12 +1091,32 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
             raise ValueError("link loads must be non-negative")
 
         key = (u, v) if u < v else (v, u)
-        edge_totals[key] = edge_totals.get(key, 0.0) + w
+        previous = edge_totals.get(key)
+        edge_totals[key] = w if previous is None else Fraction(previous) + Fraction(w)
 
     totals = edge_totals.values()
-    return CongestionMetrics(
-        max_load=max(totals), l2_load=sum(total * total for total in totals)
-    )
+    maximum = max(totals)
+    try:
+        max_load = float(maximum)
+    except OverflowError:
+        max_load = math.inf
+
+    # Align binary exponents before adding squares, which may individually
+    # underflow even when their total is representable.
+    squares = 0
+    exponent = 0
+    for total in totals:
+        numerator, denominator = total.as_integer_ratio()
+        square_exponent = 2 * (denominator.bit_length() - 1)
+        if square_exponent > exponent:
+            squares <<= square_exponent - exponent
+            exponent = square_exponent
+        squares += numerator * numerator << (exponent - square_exponent)
+    try:
+        l2_load = squares / (1 << exponent)
+    except OverflowError:
+        l2_load = math.inf
+    return CongestionMetrics(max_load=max_load, l2_load=l2_load)
 
 
 def path_edges(sp: QpuShortestPaths, src: int, dst: int) -> list[QpuEdge]:

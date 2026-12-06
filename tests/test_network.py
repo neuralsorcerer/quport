@@ -7,8 +7,10 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
+from sys import float_info
 from typing import Literal, get_args
 
+import numpy as np
 import pytest
 
 from quport.config import InterTopology, MultiQPUConfig
@@ -379,6 +381,16 @@ def test_compute_traffic_matrix_rejects_aggregate_overflow() -> None:
         compute_traffic_matrix(weights, [0, 1], n_qpus=2)
 
 
+def test_traffic_accumulates_small_weights_before_rounding() -> None:
+    large = 2.0**53
+    traffic = compute_traffic_matrix(
+        {(0, 3): large, (3, 1): 1.0, (2, 3): 1.0},
+        [0, 0, 0, 1],
+        n_qpus=2,
+    )
+    assert traffic == [[0.0, large + 2.0], [large + 2.0, 0.0]]
+
+
 @pytest.mark.parametrize("mode", ["single_path", "ecmp"])
 def test_routing_preserves_tiny_positive_load(
     mode: Literal["single_path", "ecmp"],
@@ -389,6 +401,22 @@ def test_routing_preserves_tiny_positive_load(
     expected = {(0, 1): tiny, (1, 2): tiny}
     assert route_link_loads(traffic, sp, mode) == expected
     assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_accumulates_small_loads_before_rounding(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1], [1]])
+    large = 2.0**53
+    traffic = compute_traffic_matrix(
+        {(0, 1): large, (0, 2): 1.0, (0, 3): 1.0}, [0, 1, 2, 3], n_qpus=4
+    )
+    expected = {(0, 1): large + 2.0, (1, 2): 1.0, (1, 3): 1.0}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 4, mode)) == (
         expected
     )
 
@@ -433,6 +461,14 @@ def test_routing_uses_the_same_load_for_nearly_symmetric_entries(weight: float) 
     assert weight <= forward[(0, 1)] <= neighbor
 
 
+def test_routing_rounds_a_subnormal_midpoint_to_the_even_neighbor() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    smallest_float = math.ulp(0.0)
+    lower = smallest_float * (2**45 + 1)
+    upper = lower + smallest_float
+    assert route_link_loads([[0.0, lower], [upper, 0.0]], sp) == {(0, 1): upper}
+
+
 def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:
     # Every shortest path uses 0-1 before splitting evenly through 2 or 3.
     sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1, 4], [1, 4], [2, 3]])
@@ -445,6 +481,49 @@ def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:
     expected = {(0, 1): smallest_float}
     assert route_link_loads(traffic, sp, "ecmp") == expected
     assert route_prepared_link_loads(traffic, tables) == expected
+
+
+@pytest.mark.parametrize(
+    "weight", [math.ulp(0.0), math.nextafter(2.0 * float_info.min, 0.0)]
+)
+def test_ecmp_accumulates_subnormal_path_shares_before_rounding(weight: float) -> None:
+    # Each edge of the square carries half of each opposite pair's weight.
+    sp = all_pairs_shortest_paths([[1, 2], [0, 3], [0, 3], [1, 2]])
+    traffic = compute_traffic_matrix(
+        {(0, 3): weight, (1, 2): weight},
+        [0, 1, 2, 3],
+        n_qpus=4,
+    )
+    expected = dict.fromkeys(((0, 1), (0, 2), (1, 3), (2, 3)), weight)
+    assert route_link_loads(traffic, sp, "ecmp") == expected
+    assert route_prepared_link_loads(
+        traffic, prepare_routing_tables(sp, 4, "ecmp")
+    ) == (expected)
+
+
+def test_ecmp_scales_by_exact_path_counts() -> None:
+    sp = all_pairs_shortest_paths([[1, 2, 3], [0, 4], [0, 4], [0, 4], [1, 2, 3]])
+    traffic = compute_traffic_matrix({(0, 1): 5.0}, [0, 4], n_qpus=5)
+    loads = route_link_loads(traffic, sp, "ecmp")
+    assert len(loads) == 6
+    assert all(load == 5.0 / 3.0 for load in loads.values())
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_prepared_routing_accepts_numeric_matrix_entries(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    traffic = [
+        [0, np.float32(2.5), np.int64(3)],
+        [np.float32(2.5), 0, 1],
+        [np.int64(3), 1, 0],
+    ]
+    expected = {(0, 1): 5.5, (1, 2): 4.0}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
+        expected
+    )
 
 
 def test_prepared_next_hops_are_independent_of_the_original_table() -> None:
@@ -466,6 +545,13 @@ def test_congestion_squares_the_total_for_a_bidirectional_link() -> None:
     metrics = congestion_metrics({(0, 1): 1e200, (1, 0): 1e200})
     assert metrics.max_load == 2e200
     assert metrics.l2_load == math.inf
+
+
+def test_congestion_accumulates_subnormal_squares_before_rounding() -> None:
+    load = 2.0**-538
+    metrics = congestion_metrics(dict.fromkeys(((0, 1), (0, 2), (1, 2)), load))
+    assert metrics.max_load == load
+    assert metrics.l2_load == math.ulp(0.0)
 
 
 def test_partition_validation_rejects_bool_partition_assignment() -> None:

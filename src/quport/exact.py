@@ -51,7 +51,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from fractions import Fraction
+from typing import ClassVar, Literal, Protocol
 
 from quport.hypergraph import PacketDecomposition, _ebit_cost_fast
 from quport.interaction import WeightValue, _iter_validated_weights, cut_weight
@@ -110,15 +111,22 @@ class PartitionGap:
         of nodes, so the true optimum may be lower and ``absolute`` is a
         *lower* bound on what the heuristic leaves behind. A supplied partition
         with zero cost also proves optimality because costs are nonnegative.
+
+    The gap properties on results from :func:`partition_gap` round from the
+    exact difference and ratio, independently of the two displayed costs.
+    Directly constructed reports derive their gaps from the supplied costs.
     """
 
     heuristic: float
     optimal: float
     proved_optimal: bool
+    _gaps: ClassVar[tuple[float, float] | None] = None
 
     @property
     def absolute(self) -> float:
         """Cost the heuristic leaves on the table."""
+        if self._gaps is not None:
+            return self._gaps[0]
         return self.heuristic - self.optimal
 
     @property
@@ -131,6 +139,8 @@ class PartitionGap:
         reporting it as a 0% gap would hide exactly the case this module exists
         to expose.
         """
+        if self._gaps is not None:
+            return self._gaps[1]
         if self.absolute == 0.0:
             return 0.0
         if self.optimal <= 0.0:
@@ -146,6 +156,10 @@ class _IncrementalCost(Protocol):
     is what makes the running total an admissible bound.
     """
 
+    @property
+    def units_per_weight(self) -> int:
+        """Number of exact integer units in one unit of reported cost."""
+
     def assign(self, qubit: int, qpu: int) -> int:
         """Assign ``qubit`` to ``qpu`` and return the cost this adds."""
 
@@ -156,16 +170,18 @@ class _IncrementalCost(Protocol):
 class _CutCost:
     """Weight of interactions already decided to cross a boundary."""
 
-    __slots__ = ("_neighbours", "_assigned")
+    __slots__ = ("_neighbours", "_assigned", "units_per_weight")
 
     def __init__(self, n: int, edges: Sequence[tuple[int, int, float]]) -> None:
         # Float weights have power-of-two denominators. Scale them to common
         # integer units so rounding cannot prune a better assignment.
         ratios = [weight.as_integer_ratio() for _, _, weight in edges]
-        scale = max((denominator for _, denominator in ratios), default=1)
+        self.units_per_weight = max(
+            (denominator for _, denominator in ratios), default=1
+        )
         neighbours: list[list[tuple[int, int]]] = [[] for _ in range(n)]
         for (i, j, _), (numerator, denominator) in zip(edges, ratios, strict=True):
-            units = numerator * (scale // denominator)
+            units = numerator * (self.units_per_weight // denominator)
             neighbours[i].append((j, units))
             neighbours[j].append((i, units))
         self._neighbours = neighbours
@@ -208,6 +224,8 @@ class _EbitCost:
         "_partners",
         "_undo",
     )
+
+    units_per_weight = 1
 
     def __init__(self, decomposition: PacketDecomposition) -> None:
         n = decomposition.n_qubits
@@ -420,7 +438,7 @@ def optimal_partition(
     compiling. Use it to measure how much a heuristic leaves behind, then trust
     the heuristic at scale.
     """
-    return _solve_partition(
+    result, _ = _solve_partition(
         n,
         n_qpus,
         capacity,
@@ -429,6 +447,7 @@ def optimal_partition(
         packets=packets,
         max_nodes=max_nodes,
     )
+    return result
 
 
 def _solve_partition(
@@ -441,7 +460,8 @@ def _solve_partition(
     packets: PacketDecomposition | None,
     max_nodes: int,
     incumbent: list[int] | None = None,
-) -> ExactPartition:
+) -> tuple[ExactPartition, tuple[Fraction, Fraction] | None]:
+    """Solve the partition and retain exact incumbent and best costs for calibration."""
     n_value = _validate_nonnegative_int(n, label="n")
     n_qpus_value = _validate_positive_int(n_qpus, label="n_qpus")
     capacity_value = _validate_nonnegative_int(capacity, label="capacity")
@@ -468,7 +488,8 @@ def _solve_partition(
         cost = _EbitCost(packets)
 
     if n_value == 0:
-        return ExactPartition(part=(), objective=0.0, proved_optimal=True, nodes=0)
+        result = ExactPartition(part=(), objective=0.0, proved_optimal=True, nodes=0)
+        return result, (Fraction(), Fraction()) if incumbent is not None else None
 
     order = _search_order(n_value, edges, packets if objective == "ebits" else None)
     max_blocks = min(n_value, n_qpus_value)
@@ -483,6 +504,7 @@ def _solve_partition(
     # search runs out of nodes before reaching its first complete placement.
     best_part = _first_fit(order, capacity_value)
     best_cost = score(best_part)
+    incumbent_cost = None
     if incumbent is not None:
         incumbent_cost = score(incumbent)
         if incumbent_cost < best_cost:
@@ -543,11 +565,17 @@ def _solve_partition(
         assert packets is not None
         reported = float(_ebit_cost_fast(packets, best_part, max_blocks))
 
-    return ExactPartition(
+    result = ExactPartition(
         part=tuple(best_part),
         objective=reported,
         proved_optimal=not exhausted,
         nodes=nodes,
+    )
+    if incumbent_cost is None:
+        return result, None
+    return result, (
+        Fraction(incumbent_cost, cost.units_per_weight),
+        Fraction(best_cost, cost.units_per_weight),
     )
 
 
@@ -604,7 +632,7 @@ def partition_gap(
     labels: dict[int, int] = {}
     compact = [labels.setdefault(qpu, len(labels)) for qpu in assignments]
 
-    exact = _solve_partition(
+    exact, exact_costs = _solve_partition(
         len(assignments),
         n_qpus_value,
         capacity_value,
@@ -614,6 +642,8 @@ def partition_gap(
         max_nodes=max_nodes,
         incumbent=compact,
     )
+    assert exact_costs is not None
+    heuristic_cost, optimal_cost = exact_costs
 
     if objective == "cut":
         assert weights is not None  # guaranteed by optimal_partition
@@ -622,14 +652,28 @@ def partition_gap(
         assert packets is not None
         heuristic = float(ebit_cost(packets, compact, max(1, len(labels))))
 
-    if exact.proved_optimal and heuristic < exact.objective:
+    if exact.proved_optimal and (
+        heuristic_cost < optimal_cost or heuristic < exact.objective
+    ):
         raise ValueError(
             f"heuristic cost {heuristic} beats the proved optimum "
             f"{exact.objective}; one of the two is wrong"
         )
 
-    return PartitionGap(
+    gap = PartitionGap(
         heuristic=heuristic,
         optimal=min(exact.objective, heuristic),
         proved_optimal=exact.proved_optimal or heuristic == 0.0,
     )
+    excess = heuristic_cost - min(heuristic_cost, optimal_cost)
+    relative = 0.0
+    if excess:
+        if optimal_cost == 0:
+            relative = math.inf
+        else:
+            try:
+                relative = float(excess / optimal_cost)
+            except OverflowError:
+                relative = math.inf
+    object.__setattr__(gap, "_gaps", (float(excess), relative))
+    return gap

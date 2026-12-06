@@ -9,7 +9,7 @@ from __future__ import annotations
 import heapq
 import math
 import random
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
@@ -55,7 +55,7 @@ def _validate_and_normalize_partition_inputs(
     -------
     dict[(i, j), w]
         Canonicalized edge map excluding zero weights and self-loops. Opposite
-        orientations stay separate if adding them would exceed float range.
+        orientations stay separate if their sum would lose precision.
     """
     if type(n) is not int:
         raise ValueError("n must be an integer")
@@ -101,10 +101,14 @@ def _validate_and_normalize_partition_inputs(
         if u == v or w == 0.0:
             continue
         a, b = (u, v) if u < v else (v, u)
-        merged = normalized.get((a, b), 0.0) + w
-        if math.isinf(merged):
-            # Both entries are finite. Keep them separately so a placement
-            # with this edge entirely local can still have a finite cut.
+        previous = normalized.get((a, b))
+        if previous is None:
+            normalized[(a, b)] = w
+            continue
+        merged = previous + w
+        if merged - max(previous, w) != min(previous, w):
+            # With a finite sum, subtracting its larger addend is exact.
+            # Keep both contributions when their sum was rounded.
             normalized[(b, a)] = w
         else:
             normalized[(a, b)] = merged
@@ -641,17 +645,24 @@ def _objective_float(value: Fraction) -> float:
         return math.inf if value >= 0 else -math.inf
 
 
-def _exact_cut_distance(
-    weights: Mapping[tuple[int, int], float], part: list[int], sp: QpuShortestPaths
-) -> Fraction:
-    return sum(
-        (
-            Fraction(float(weight)) * int(sp.dist[part[i]][part[j]])
-            for (i, j), weight in weights.items()
-            if part[i] != part[j]
-        ),
-        Fraction(),
+def _distance_weight_units(
+    edges: Sequence[tuple[int, int, float]],
+) -> tuple[int, tuple[tuple[int, int, int], ...]]:
+    """Express binary weights in common integer units before a placement search."""
+    ratios = [weight.as_integer_ratio() for _, _, weight in edges]
+    scale = max((denominator for _, denominator in ratios), default=1)
+    return scale, tuple(
+        (i, j, numerator * (scale // denominator))
+        for (i, j, _), (numerator, denominator) in zip(edges, ratios, strict=True)
     )
+
+
+def _round_nonnegative_ratio(numerator: int, denominator: int) -> float:
+    """Round nonnegative objective terms, allowing unreportably large scores."""
+    try:
+        return numerator / denominator
+    except OverflowError:
+        return math.inf
 
 
 def _exact_congestion(
@@ -735,6 +746,9 @@ class _ObjectiveInputs:
     """
 
     edges: tuple[tuple[int, int, float], ...]
+    distance_edges: tuple[tuple[int, int, int], ...]
+    distance_scale: int
+    distances: list[list[int]]
     n_logical: int
     tables: RoutingTables
 
@@ -757,8 +771,12 @@ def _prepare_objective_inputs(
         for (i, j), w in normalized_weights.items()
         if i != j and w != 0.0
     )
+    distance_scale, distance_edges = _distance_weight_units(edges)
     return _ObjectiveInputs(
         edges=edges,
+        distance_edges=distance_edges,
+        distance_scale=distance_scale,
+        distances=[list(map(int, row)) for row in sp.dist],
         n_logical=n,
         tables=prepare_routing_tables(sp, n_qpus, congestion_routing),
     )
@@ -805,19 +823,30 @@ def _objective_tpccap(
       transactions; but a teleported gate costs two EPR pairs for one unit of
       gate demand, and decayed weights shrink gate demand below one per gate.
     """
-    # Weighted cut distance
-    wcd = 0.0
-    for (i, j), w in weights.items():
+    # Fold the hop weights and the objective coefficient into integer units
+    # before rounding, including when the unscaled diagnostic would overflow.
+    if prepared is None:
+        distance_scale, distance_edges = _distance_weight_units(
+            tuple((i, j, float(w)) for (i, j), w in weights.items())
+        )
+        distances = [list(map(int, row)) for row in sp.dist]
+    else:
+        distance_scale, distance_edges = (
+            prepared.distance_scale,
+            prepared.distance_edges,
+        )
+        distances = prepared.distances
+    total_units = 0
+    for i, j, units in distance_edges:
         qi, qj = part[i], part[j]
         if qi != qj:
-            d = sp.dist[qi][qj]
-            wcd += float(w) * float(d)
+            total_units += units * distances[qi][qj]
 
-    distance_term = w_dist * wcd if w_dist else 0.0
-    if 0.0 < w_dist < 1.0 and math.isinf(wcd):
-        distance_term = _objective_float(
-            Fraction(w_dist) * _exact_cut_distance(weights, part, sp)
-        )
+    wcd = _round_nonnegative_ratio(total_units, distance_scale)
+    coefficient_numerator, coefficient_denominator = w_dist.as_integer_ratio()
+    distance_numerator = total_units * coefficient_numerator
+    distance_denominator = distance_scale * coefficient_denominator
+    distance_term = _round_nonnegative_ratio(distance_numerator, distance_denominator)
 
     # Port pressure (boundary unique counts)
     if prepared is None:
@@ -923,7 +952,7 @@ def _objective_tpccap(
     if precision == "exact" or (precision == "auto" and math.isinf(obj)):
         # Exact scores distinguish placements when the float objective overflows
         # or when adding the smaller objective terms would discard them.
-        distance = _exact_cut_distance(weights, part, sp) if w_dist else Fraction()
+        distance = Fraction(distance_numerator, distance_denominator)
         congestion = Fraction()
         if w_cong:
             congestion = (
@@ -932,7 +961,7 @@ def _objective_tpccap(
                 else _exact_congestion(loads.values(), unroutable, divisor)
             )
         obj = (
-            Fraction(w_dist) * distance
+            distance
             + Fraction(w_port) * Fraction(port_overflow_l2)
             + Fraction(w_cong) * congestion
             + Fraction(w_ebit) * int(hop_count)

@@ -19,6 +19,7 @@ import itertools
 import math
 import random
 import sys
+from dataclasses import asdict
 
 import pytest
 from qiskit import QuantumCircuit
@@ -312,6 +313,33 @@ def test_gap_measures_a_bad_partition():
     assert gap.heuristic == 9.0
     assert gap.absolute == 8.0
     assert gap.relative == 8.0
+
+
+def test_gap_preserves_an_exact_excess_between_equal_rounded_cuts() -> None:
+    large = 2.0**53
+    weights = {(0, 1): large, (0, 2): large, (1, 2): large + 2}
+
+    gap = partition_gap([0, 0, 1], 2, 2, weights=weights)
+
+    assert asdict(gap) == {
+        "heuristic": 2 * large,
+        "optimal": 2 * large,
+        "proved_optimal": True,
+    }
+    assert gap.absolute == 2.0
+    assert gap.relative == 2.0**-53
+
+
+def test_gap_accepts_an_infinite_ratio_against_a_positive_optimum() -> None:
+    tiny = math.ulp(0.0)
+    weights = {(0, 1): 1e308, (1, 2): tiny, (2, 3): 1e307}
+
+    gap = partition_gap([0, 1, 1, 0], 2, 2, weights=weights)
+
+    assert gap.proved_optimal
+    assert gap.optimal == tiny
+    assert math.isfinite(gap.absolute)
+    assert gap.relative == math.inf
 
 
 def test_gap_uses_a_cheaper_feasible_partition_when_search_is_exhausted() -> None:

@@ -8,6 +8,8 @@
 # These tests intentionally pass malformed runtime values to verify validation errors.
 from collections import OrderedDict
 from fractions import Fraction
+from math import ulp
+from sys import float_info
 from typing import Any
 
 import pytest
@@ -421,6 +423,49 @@ def test_mirrored_weights_can_exceed_float_range_when_the_edge_stays_local(
     ):
         assert result.part[0] == result.part[1]
         assert result.cut == exact.objective
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_one_hop_weighted_distance_keeps_small_cut_contributions(
+    mirrored: bool,
+) -> None:
+    large = 2.0**53
+    third_edge = (1, 0) if mirrored else (1, 2)
+    weights = {(0, 1): large, (0, 2): 1.0, third_edge: 1.0}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+
+    result, diagnostics = tpccap_partition(3, weights, 3, 1, 1, paths, max_passes=0)
+
+    assert result.cut == diagnostics.weighted_cut_distance == large + 2.0
+
+
+def test_weighted_distance_avoids_false_overflow_at_a_multihop_boundary() -> None:
+    from quport.partition import _objective_tpccap
+
+    n_qpus = 22
+    paths = all_pairs_shortest_paths(
+        [[(qpu - 1) % n_qpus, (qpu + 1) % n_qpus] for qpu in range(n_qpus)]
+    )
+    largest = float_info.max
+    hop_weight, other_weight = largest / 11, ulp(largest) / 2
+    exact_distance = 11 * Fraction(hop_weight) + Fraction(other_weight)
+    coefficient = 0.6
+
+    objective, diagnostics = _objective_tpccap(
+        {(0, 11): hop_weight, (0, 1): other_weight},
+        list(range(n_qpus)),
+        n_qpus,
+        1,
+        paths,
+        coefficient,
+        0.0,
+        0.0,
+        "ecmp",
+    )
+
+    assert float(exact_distance) == largest
+    assert diagnostics.weighted_cut_distance == largest
+    assert objective == float(Fraction(coefficient) * exact_distance)
 
 
 def test_partitioners_reject_non_mapping_weights_when_zero_qubits() -> None:
