@@ -16,6 +16,7 @@ import stat
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from functools import cache
 from numbers import Integral
 from pathlib import Path
@@ -740,7 +741,9 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     another declaration.
 
     List each nested barrier's qubits explicitly to keep it inside its scope.
-    Use portable names for symbolic inputs and emit program and block phases.
+    Use portable names for symbolic inputs and emit phases in the program,
+    control-flow blocks, and exported gate definitions. Write numeric gate
+    angles with their original precision.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -784,67 +787,115 @@ def _has_qasm3_phase(circuit: QuantumCircuit) -> bool:
 
 
 def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
-    """Write program and control-flow phases with Qiskit's expression printer."""
+    """Write phases in each body passed through Qiskit's OpenQASM builder."""
+    from io import StringIO
+
     from qiskit import qasm3
+    from qiskit.qasm3 import ast
+    from qiskit.qasm3.exporter import QASM3Builder, SymbolTable
+    from qiskit.qasm3.printer import BasicPrinter
 
-    source = str(qasm3.dumps(circuit))
-    scopes = [circuit]
-    phase_count = 0
-    for scope in scopes:
-        phase_count += _has_qasm3_phase(scope)
-        for item in scope.data:
-            operation = item.operation
-            if type(operation) is GlobalPhaseGate:
-                phase_count += 1
-            elif isinstance(operation, ControlFlowOp):
-                scopes.extend(operation.blocks)
-    if not phase_count:
-        return source
+    gate_signatures: dict[int, tuple[Gate, tuple[object, ...]]] = {}
 
-    # Qiskit omits circuit phases. A temporary zero-wire basis gate lets its
-    # exporter resolve the phase expression using the real symbol table.
-    marker = _fresh_register_name("quport_global_phase", re.findall(r"\w+", source))
+    def gate_signature(gate: Gate) -> tuple[object, ...]:
+        if gate._standard_gate is not None:
+            # A controlled global phase may be lowered to a standard rotation.
+            return (gate._standard_gate, tuple(gate.params)) if gate.params else ()
+        identity = id(gate)
+        if identity in gate_signatures:
+            return gate_signatures[identity][1]
+        if (body := gate.definition) is not None:
+            nested = tuple(
+                (position, parameters)
+                for position, item in enumerate(body.data)
+                if isinstance(item.operation, Gate)
+                and (parameters := gate_signature(item.operation))
+            )
+            signature: tuple[object, ...] = (
+                (body.global_phase, nested) if _has_qasm3_phase(body) or nested else ()
+            )
+        else:
+            signature = ()
+        gate_signatures[identity] = (gate, signature)
+        return signature
 
-    def materialize(scope: QuantumCircuit) -> QuantumCircuit:
-        replacements: dict[int, CircuitInstruction] = {}
-        for index, item in enumerate(scope.data):
-            operation = item.operation
-            if type(operation) is GlobalPhaseGate:
-                replacements[index] = item.replace(
-                    operation=Gate(marker, 0, [operation.params[0]])
-                )
-            elif isinstance(operation, ControlFlowOp):
-                blocks = tuple(materialize(block) for block in operation.blocks)
-                if any(
-                    before is not after
-                    for before, after in zip(operation.blocks, blocks, strict=True)
+    class PhaseSymbols(SymbolTable):
+        def new_context(self) -> PhaseSymbols:
+            context = PhaseSymbols()
+            context.gates = self.gates
+            context.standard_gate_idents = self.standard_gate_idents
+            context.user_gate_idents = self.user_gate_idents
+            return context
+
+        def get_gate(self, gate: Gate) -> ast.Identifier | None:
+            identifier: ast.Identifier | None = super().get_gate(gate)
+            if identifier is not None and gate._standard_gate is None:
+                info = self.gates[identifier.string]
+                canonical = None if info is None else info.canonical
+                if (
+                    canonical is not None
+                    and canonical is not gate
+                    and gate_signature(gate) != gate_signature(canonical)
                 ):
-                    updated = operation.replace_blocks(blocks)
-                    updated.label = operation.label
-                    replacements[index] = item.replace(operation=updated)
-        has_phase = _has_qasm3_phase(scope)
-        if not has_phase and not replacements:
-            return scope
+                    # Qiskit can equate same-name definitions with small but
+                    # nonzero differences in their phases or rotation angles.
+                    exact: ast.Identifier | None = self.user_gate_idents.get(id(gate))
+                    return exact
+            return identifier
 
-        out = scope.copy_empty_like()
-        if has_phase:
-            # A break or continue can leave the scope before the last gate.
-            out.global_phase = 0
-            out.append(Gate(marker, 0, [scope.global_phase]), [])
-        for index, item in enumerate(scope.data):
-            out.append(replacements.get(index, item))
-        return out
+    class QuantumGlobalPhase(ast.QuantumInstruction):
+        def __init__(self, expression: ast.Expression) -> None:
+            self.expression = expression
 
-    explicit = str(qasm3.dumps(materialize(circuit), basis_gates=("U", marker)))
-    phase_statement = re.compile(
-        rf"^([ \t]*){re.escape(marker)}\(([^\n]*)\)[ \t]*;[ \t]*$", re.M
+    class PhaseBuilder(QASM3Builder):
+        def _build_phase(
+            self, phase: float | ParameterExpression
+        ) -> QuantumGlobalPhase:
+            # Use Qiskit's scoped expression spelling without rounding decimal
+            # phases to nearby special angles, including zero.
+            return QuantumGlobalPhase(
+                ast.StringifyAndPray(self._rebind_scoped_parameters(phase))
+            )
+
+        def build_current_scope(self) -> list[ast.Statement]:
+            body = self.scope.circuit
+            statements: list[ast.Statement] = super().build_current_scope()
+            if _has_qasm3_phase(body):
+                # An early break or continue must carry the body's phase too.
+                statements.insert(0, self._build_phase(body.global_phase))
+            return statements
+
+        def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
+            if type(instruction.operation) is GlobalPhaseGate:
+                return self._build_phase(instruction.operation.params[0])
+            statement: ast.Statement = super().build_gate_call(instruction)
+            return statement
+
+    class PhasePrinter(BasicPrinter):
+        def _visit_QuantumGlobalPhase(self, node: QuantumGlobalPhase) -> None:
+            self._start_line()
+            self.stream.write("gphase(")
+            self.visit(node.expression)
+            self.stream.write(")")
+            self._end_statement()
+
+    # Qiskit's symbolic angle formatting rounds near-zero rotations to zero
+    # and angles near a multiple of pi to that multiple.
+    exporter = qasm3.Exporter(disable_constants=True)
+    builder = PhaseBuilder(
+        circuit,
+        includeslist=exporter.includes,
+        basis_gates=exporter.basis_gates,
+        disable_constants=exporter.disable_constants,
+        allow_aliasing=exporter.allow_aliasing,
+        experimental=exporter.experimental,
     )
-    result, replaced = phase_statement.subn(
-        lambda match: f"{match[1]}gphase({match[2]});", explicit
-    )
-    if replaced != phase_count:
-        raise ValueError("OpenQASM 3 exporter did not encode every circuit phase")
-    return result
+    builder.symbols = PhaseSymbols()
+    with StringIO() as stream:
+        PhasePrinter(
+            stream, indent=exporter.indent, experimental=exporter.experimental
+        ).visit(builder.build_program())
+        return stream.getvalue()
 
 
 def _render_remote_ops_json(
@@ -1887,7 +1938,7 @@ def _loop_index_record(index: expr.Var) -> dict[str, Any]:
     return {"kind": "loop_index", "type": "Uint", "width": index.type.width}
 
 
-def _typed_loop_values(
+def _loop_values(
     values: range | tuple[int, ...],
 ) -> dict[str, int] | tuple[int, ...]:
     if not isinstance(values, range):
@@ -1901,14 +1952,39 @@ def _typed_loop_values(
     return {"start": values.start, "last": last, "step": values.step}
 
 
-def _remote_parameters(operation: object) -> tuple[Any, ...]:
+def _legacy_loop_index_record(
+    index: Parameter | None, body: QuantumCircuit
+) -> dict[str, str] | None:
+    if index is None or index not in body.parameters:
+        return None
+    phase = body.global_phase
+    if (
+        isinstance(phase, ParameterExpression)
+        and index in phase.parameters
+        and phase.gradient(index) == 0
+    ):
+        # The OpenQASM importer adds index - index to the body phase when
+        # the loop has no use for its index.
+        without_phase = body.copy()
+        without_phase.global_phase = 0
+        if index not in without_phase.parameters:
+            return None
+    return {"kind": "loop_parameter"}
+
+
+def _remote_parameters(
+    operation: object, *, include_structure: bool = True
+) -> tuple[Any, ...]:
     params = tuple(getattr(operation, "params", ()))
-    index = _typed_loop_index(operation)
-    if index is None:
+    if not isinstance(operation, ForLoopOp):
         return params
-    values, _, body = params
-    # The bound variable gets a fresh UUID whenever a circuit is loaded.
-    return _typed_loop_values(values), _loop_index_record(index), body
+    values, index, body = params
+    # Loading a circuit can assign a fresh UUID or name to the bound index.
+    if isinstance(index, expr.Var):
+        return _loop_values(values), _loop_index_record(index), body
+    if include_structure:
+        return _loop_values(values), _legacy_loop_index_record(index, body), body
+    return params
 
 
 def _classical_expression_record(
@@ -1973,11 +2049,15 @@ def _control_record(
     operation: object,
     positions: Mapping[Clbit, int],
     indices: tuple[expr.Var, ...] = (),
+    *,
+    include_structure: bool = True,
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
+    if isinstance(operation, BreakLoopOp | ContinueLoopOp):
+        return {"operation": operation.name} if include_structure else None
     if not isinstance(operation, ControlFlowOp):
         return None
-    control: dict[str, Any] = {}
+    control: dict[str, Any] = {"operation": operation.name} if include_structure else {}
     if isinstance(operation, IfElseOp | WhileLoopOp):
         condition = operation.condition
         if not isinstance(condition, expr.Expr):
@@ -1993,17 +2073,26 @@ def _control_record(
             [None if value is CASE_DEFAULT else int(value) for value in labels]
             for labels, _ in operation.cases_specifier()
         ]
-    index = _typed_loop_index(operation)
-    if index is not None:
-        control["loop_index"] = _loop_index_record(index)
-        control["index_set"] = _typed_loop_values(operation.params[0])
-        indices = (*indices, index)
+    elif isinstance(operation, ForLoopOp):
+        values, index, body = operation.params
+        if isinstance(index, expr.Var):
+            control["loop_index"] = _loop_index_record(index)
+            indices = (*indices, index)
+        elif include_structure:
+            control["loop_index"] = _legacy_loop_index_record(index, body)
+        if include_structure or isinstance(index, expr.Var):
+            control["index_set"] = _loop_values(values)
 
     nested = []
     for block_index, block in enumerate(operation.blocks):
         block_positions = {bit: index for index, bit in enumerate(block.clbits)}
         for offset, instruction in enumerate(block.data):
-            child = _control_record(instruction.operation, block_positions, indices)
+            child = _control_record(
+                instruction.operation,
+                block_positions,
+                indices,
+                include_structure=include_structure,
+            )
             if child is not None:
                 nested.append(
                     {"block": block_index, "instruction": offset, "control": child}
@@ -2282,7 +2371,10 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
         )
-    params = _remote_parameters(source.operation)
+    # A root operation tag identifies records that name the structure of
+    # every control node. Older records only named selectors and typed loops.
+    include_structure = isinstance(op.control, Mapping) and "operation" in op.control
+    params = _remote_parameters(source.operation, include_structure=include_structure)
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
@@ -2305,7 +2397,9 @@ def _check_manifest_describes(
         )
     if op.control is not None or _has_typed_loop(source.operation):
         positions = {bit: position for position, bit in enumerate(mapped.clbits)}
-        control = _control_record(source.operation, positions)
+        control = _control_record(
+            source.operation, positions, include_structure=include_structure
+        )
         # Classical control is a typed JSON record. In particular, the
         # boolean true is not the wire index 1.
         declared, expected = (
@@ -2339,12 +2433,15 @@ def _params_match(named: Sequence[object], actual: Sequence[object]) -> bool:
 _UNSTABLE_TYPES = (QuantumCircuit, np.ndarray)
 
 
-def _param_matches(named: object, actual: object) -> bool:
+def _param_matches(
+    named: object, actual: object, *, live_array_items: bool = False
+) -> bool:
     # Read back from JSON, or held in another form: compare the forms the two
     # are written in, keeping values that writing would blur or round away.
+    form = _LIVE_ARRAY_COMPARED if live_array_items else _COMPARED
     return _matches_written(
-        _json_safe_value(named, form=_COMPARED),
-        _json_safe_value(actual, form=_COMPARED),
+        _json_safe_value(named, form=form),
+        _json_safe_value(actual, form=form),
     )
 
 
@@ -2427,6 +2524,28 @@ class _ComparedForm(_JsonForm):
 
 
 _COMPARED = _ComparedForm()
+
+
+class _LiveArrayComparedForm(_ComparedForm):
+    """Compare extended numeric values inside two live arrays without rounding."""
+
+    @staticmethod
+    def _real(value: np.longdouble) -> Any:
+        if np.isfinite(value):
+            return Fraction(*value.as_integer_ratio())
+        return _json_safe_float(float(value))
+
+    def extended(self, value: np.longdouble | np.clongdouble, rounded: Any) -> Any:
+        if isinstance(value, np.clongdouble):
+            return {
+                "type": "complex",
+                "real": self._real(value.real),
+                "imag": self._real(value.imag),
+            }
+        return self._real(value)
+
+
+_LIVE_ARRAY_COMPARED = _LiveArrayComparedForm()
 
 
 def _matches_written(named: Any, expected: Any) -> bool:
@@ -2592,6 +2711,24 @@ def _arrays_equal(left: np.ndarray, right: np.ndarray) -> bool:
     """Element-wise equality, NaN equal to NaN; arrays of the same shape."""
     left = np.asarray(left)
     right = np.asarray(right)
+    kinds = {left.dtype.kind, right.dtype.kind}
+    # NumPy can treat an integer as a duration in the array's unit.
+    if len(kinds) > 1 and "O" not in kinds and kinds & {"m", "M"}:
+        return False
+    if kinds == {"i", "u"}:
+        return all(int(a) == int(b) for a, b in zip(left.ravel(), right.ravel()))
+    if left.dtype.kind in "fc" and right.dtype.kind in "iu":
+        left, right = right, left
+    if left.dtype.kind in "iu" and right.dtype.kind in "fc":
+        # Mixed arrays may be promoted to a float that rounds a large
+        # integer. Compare integral real components as Python integers.
+        # Floating components retain their own dtype, including long double.
+        return (right.dtype.kind != "c" or not np.any(right.imag)) and all(
+            np.isfinite(value)
+            and value == np.floor(value)
+            and int(integer) == int(value)
+            for integer, value in zip(left.ravel(), right.real.ravel())
+        )
     try:
         if left.dtype.kind == "c" or right.dtype.kind == "c":
             # array_equal treats a complex number with any NaN component as
@@ -2604,7 +2741,10 @@ def _arrays_equal(left: np.ndarray, right: np.ndarray) -> bool:
     except TypeError:
         # An object or text array: its elements are parameters in their own
         # right. As plain arrays, since a raveled matrix is still a matrix.
-        return all(_param_matches(a, b) for a, b in zip(left.ravel(), right.ravel()))
+        return all(
+            _param_matches(a, b, live_array_items=True)
+            for a, b in zip(left.ravel(), right.ravel())
+        )
 
 
 def _manifest_marker_positions(

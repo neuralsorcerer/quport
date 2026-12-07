@@ -184,8 +184,9 @@ recorded only in the mapped circuit, which is where
 each program with its remote markers and its accesses to bits other programs
 use held in that order, so the routed programs never contradict it. An
 instruction that acts on no qubit goes into QPU 0's program alone, so it runs
-once. The global phase also goes to QPU 0 and is written as `gphase` in
-OpenQASM 3.
+once. The program's global phase also goes to QPU 0. OpenQASM 3 output uses
+`gphase` for this phase and for phases in control-flow bodies and exported
+custom gate definitions.
 
 ## Scheduling
 

@@ -216,8 +216,11 @@ by the installed Qiskit parser.
 
 With the optional OpenQASM 3 parser installed, CLI import supports direct
 comparisons involving loop indices declared as `uint[width]` on Qiskit releases
-that can represent typed loop variables. Distributed compilation keeps the
-index local to its owning loop and its nested scopes.
+that can represent typed loop variables. It also preserves the declared width
+of unused indices when their scope allows it. Distributed compilation keeps
+each index local to its owning loop and its nested scopes. Qiskit releases
+that cannot combine a typed inner index with a captured typed outer index
+produce a diagnostic when both bindings are needed.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -325,17 +328,24 @@ Field meanings:
   `(qpu, marker)` pairs in the order those QPUs first appear among the operands.
   An operation on three or more qubits can involve more QPUs than `qpu0` and
   `qpu1`. It is ready once its marker leads on each of them.
-- `control` describes conditions, switch selectors, and typed loop indices.
-  Bit references use positions in the containing scope. Typed indices record
-  their width and lexical binding. Reassembly checks the metadata and gets the
-  executable operation from the mapped circuit. A typed remote loop requires
-  this metadata.
+- `control` names the control operation and records conditions, switch
+  selectors, and loop iteration values, including inside nested blocks. Bit
+  references use positions in the containing scope. Typed indices record their
+  width and lexical binding. Ordinary loop bindings record whether the body
+  uses the index, independent of the parameter name Qiskit may regenerate.
+  A loop's `index_set` is either a list or a compact range with `start`, `last`,
+  and `step`.
+  Reassembly checks these records and gets the executable operation from the
+  mapped circuit. A typed remote loop requires its binding metadata.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,
 and when present must agree with the endpoint fields. `split_into_qpus` fills
 them, and `remap_remote_ops_to_routed` re-expresses them for routed programs.
-The `control` key is emitted when the operation has recorded classical control.
+Earlier manifests without an `operation` tag in their control record remain
+readable. They can verify recorded selectors and typed loop values. Ordinary
+top-level ranges are checked against `params`; ranges of nested ordinary loops
+were omitted from those records.
 
 ### Writers
 
@@ -684,7 +694,9 @@ can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
 
 Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
-`program.local_circuits`. For programs read back from OpenQASM, reassembly
+`program.local_circuits`. Pass the original mapped circuit as `mapped`
+because reloading it from OpenQASM can reorder a control block's operands.
+For per-QPU programs read back from OpenQASM, reassembly
 uses the manifest's marker positions when the barriers have no labels. It
 matches unregistered classical bits in declaration order. Register widths and
 declaration order identify registered bits when the exporter renames their
