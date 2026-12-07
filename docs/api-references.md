@@ -226,7 +226,11 @@ Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
 The QASM loader also keeps small additive offsets to symbolic global phases
-and tiny numeric phases when the importer adds a dummy parameter reference.
+and tiny numeric phases that Qiskit can round away, including when the
+importer adds a dummy parameter reference. Bare inverse and power modifiers
+on scalar phases follow OpenQASM phase semantics. A fractional power of an
+unbound phase requires its value before import can determine the principal
+phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
 scalar instructions during compilation. This covers top-level phases, phases
 in unconditional plain gate definitions, and phases in branches and loop
@@ -320,7 +324,7 @@ registers only.
 ```python
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
          qpu0_marker=None, qpu1_marker=None, operands=(), markers=(),
-         control=None, source_operands=())
+         control=None, source_operands=(), index_without_phases=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -335,6 +339,10 @@ Field meanings:
 - `params`: operation parameters converted through JSON-safe encoding;
 - `clbits`: classical bit indices associated with the source instruction;
 - `index`: source instruction index in the physical circuit;
+- `index_without_phases` gives the source index with explicit scalar gates
+  skipped when the source has explicit scalar gates or a symbolic global
+  phase. Reassembly uses it when OpenQASM import changes how those phases are
+  represented.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -365,6 +373,8 @@ Field meanings:
   the order of nested writes.
   Records without `source_clbits` use bit positions in the containing scope.
   A typed remote loop requires its binding metadata.
+  `phase_segments` records numeric phases and the presence of symbolic
+  phases for each body, with separate terms after a possible loop exit.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,
@@ -417,8 +427,10 @@ outputs without re-deriving file names.
 
 ## Scheduling API
 
-Zero-duration delays add no modeled work or DAG layers. QuPort can use them
-to preserve otherwise idle qubit references in OpenQASM.
+Zero-duration delays add no modeled work or DAG layers. This includes
+constant duration expressions with compatible units whose value is zero.
+QuPort can use these delays to preserve otherwise idle qubit references in
+OpenQASM.
 
 ### `estimate_parallel_makespan`
 

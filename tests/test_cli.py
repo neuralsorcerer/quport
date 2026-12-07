@@ -7,6 +7,7 @@
 import json
 import os
 import re
+from math import pi
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,8 @@ def test_input_qasm_loader_reports_missing_qasm3_importer(
         ("gphase(theta / 2 - 1e-15);", -1e-15),
         ("gphase(theta); gphase(1e-15);", 1e-15),
         ("gphase(1e-15); gphase(theta);", 1e-15),
+        ("inv @ gphase(theta + 1e-15);", -1e-15),
+        ("pow(3) @ gphase(theta + 1e-15);", 3e-15),
         ("gphase(theta + ((1.0e16 + 1e-15) - 1.0e16));", 0.0),
     ],
 )
@@ -130,6 +133,47 @@ def test_input_qasm_loader_keeps_small_symbolic_phase_offsets(
     bound = circuit.assign_parameters({"theta": 0})
     assert Operator(bound).data[0, 0] == pytest.approx(
         1 + expected * 1j, rel=0, abs=2e-16
+    )
+
+
+@pytest.mark.parametrize("phase", ["gphase(-1e-17);", "inv @ gphase(1e-17);"])
+def test_input_qasm_loader_keeps_negative_numeric_phase_below_modulo_precision(
+    tmp_path: Path, phase: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "tiny_phase.qasm"
+    path.write_text("OPENQASM 3.0; qubit q; " + phase, encoding="utf-8")
+    circuit = _load_qasm_circuit(str(path))
+    assert Operator(circuit).data[0, 0] == pytest.approx(1 - 1e-17j, rel=0, abs=1e-20)
+
+
+@pytest.mark.parametrize(
+    ("phase", "theta", "expected"),
+    [
+        ("pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
+        ("pow(theta) @ gphase(3*pi/2);", 0.5, -pi / 4),
+        ("pow(0.5) @ inv @ gphase(pi);", 0.0, pi / 2),
+        ("inv @ pow(0.5) @ gphase(pi);", 0.0, -pi / 2),
+        ("pow(1000000000000000) @ gphase(theta + 1e-15);", 0.0, 1.0),
+    ],
+)
+def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
+    tmp_path: Path, phase: str, theta: float, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from cmath import exp
+
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "modified_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + phase, encoding="utf-8"
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": theta})
+    assert Operator(circuit).data[0, 0] == pytest.approx(
+        exp(expected * 1j), rel=0, abs=5e-16
     )
 
 
@@ -407,11 +451,15 @@ def _assert_late_loop_phase(
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
 @pytest.mark.parametrize("optimization_level", range(4))
 @pytest.mark.parametrize(
-    ("binder", "condition", "angle", "theta", "expected"),
+    ("binder", "condition", "phase", "theta", "expected"),
     [
-        ("int", "break", "-0.25", 0.0, -0.25),
-        ("uint[8]", "continue", "theta", 0.5, 0.5),
-        ("int", "break", "theta + 1e-15", 0.0, 1e-15),
+        ("int", "break", "gphase(-0.25);", 0.0, -0.25),
+        ("uint[8]", "continue", "gphase(theta);", 0.5, 0.5),
+        ("int", "break", "gphase(theta + 1e-15);", 0.0, 1e-15),
+        ("int", "continue", "inv @ gphase(theta + 1e-15);", 0.0, -1e-15),
+        ("int", "break", "pow(2) @ gphase(theta + 1e-15);", 0.0, 2e-15),
+        ("int", "break", "pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
+        ("int", "continue", "pow(theta) @ gphase(3*pi/2);", 0.5, -pi / 4),
     ],
 )
 def test_qasm_bundle_keeps_a_late_phase_after_the_loop_exit(
@@ -420,7 +468,7 @@ def test_qasm_bundle_keeps_a_late_phase_after_the_loop_exit(
     optimization_level: int,
     binder: str,
     condition: str,
-    angle: str,
+    phase: str,
     theta: float,
     expected: float,
 ) -> None:
@@ -430,7 +478,7 @@ def test_qasm_bundle_keeps_a_late_phase_after_the_loop_exit(
         command,
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit[3] q; bit flag; '
         + f"for {binder} i in [0:1] {{rx(i) q[1]; if (flag) {{{condition};}} "
-        + f"gphase({angle}); cx q[0], q[2];}}",
+        + f"{phase} cx q[0], q[2];}}",
         n_qpus=1,
         optimization_level=optimization_level,
     )

@@ -1361,6 +1361,116 @@ def test_basis_translation_keeps_a_custom_gate_that_shares_a_standard_name() -> 
     assert Operator(compiled.basis_circuit).equiv(Operator(expected))
 
 
+@pytest.mark.parametrize("gate_name", ["x", "phase_gate"])
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+def test_custom_gate_phases_follow_loop_exits_in_basis_and_local_routing(
+    gate_name: str, exit_name: str
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+
+    angle = Parameter("angle")
+    qc = QuantumCircuit(1, 1)
+    with qc.for_loop(range(2)) as index:
+        with qc.if_test((qc.clbits[0], True)):
+            getattr(qc, exit_name)()
+        inner = QuantumCircuit(1, name=gate_name, global_phase=(angle + index) / 2)
+        inner.h(0)
+        outer = QuantumCircuit(1, name="wrapper", global_phase=1e-15)
+        outer.append(inner.to_gate(), [0])
+        qc.append(outer.to_gate(), [0])
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+    compiled = compile_distributed(qc, cfg, seed=0)
+    expected = QuantumCircuit(1, global_phase=0.7 + 1e-15)
+    expected.h(0)
+    for circuit in (compiled.basis_circuit, compiled.local_routed[0]):
+        (loop,) = circuit.data
+        (body,) = loop.operation.blocks
+        exit_branch, *tail = body.data
+        assert body.global_phase == 0.0
+        assert exit_branch.operation.name == "if_else"
+        (exit_body,) = exit_branch.operation.blocks
+        assert exit_body.data[0].operation.name == exit_name
+        assert any(
+            type(item.operation) is GlobalPhaseGate
+            and item.operation.params[0] == 1e-15
+            for item in tail
+        )
+        reached_call = body.copy_empty_like()
+        for item in tail:
+            reached_call.append(item)
+        bound = reached_call.assign_parameters({angle: 0.4, index: 1})
+        assert_allclose(Operator(bound).data, Operator(expected).data, atol=1e-12)
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+def test_controlled_custom_gate_keeps_its_relative_phase_after_a_loop_exit(
+    ctrl_state: int,
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    definition = QuantumCircuit(1, name="phased", global_phase=0.375)
+    definition.h(0)
+    gate = definition.to_gate().control(ctrl_state=ctrl_state, annotated=False)
+    qc = QuantumCircuit(2, 1)
+    with qc.for_loop(range(2)):
+        with qc.if_test((qc.clbits[0], True)):
+            qc.break_loop()
+        qc.append(gate, [0, 1])
+
+    translated = _translate_to_basis(qc, ("u", "cx"), 0)
+    (loop,) = translated.data
+    (body,) = loop.operation.blocks
+    branch, *tail = body.data
+    assert body.global_phase == 0.0
+    assert branch.operation.name == "if_else"
+    reached_gate = body.copy_empty_like()
+    for item in tail:
+        reached_gate.append(item)
+    assert_allclose(Operator(reached_gate).data, Operator(gate).data, atol=1e-12)
+
+
+@pytest.mark.parametrize("gate_name", ["x", "phase_gate"])
+@pytest.mark.parametrize("phase_in_definition", [False, True])
+def test_inlining_keeps_tiny_numeric_phase_with_a_symbolic_phase(
+    gate_name: str,
+    phase_in_definition: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    phase = 1e-15
+    definition = QuantumCircuit(
+        1, name=gate_name, global_phase=phase if phase_in_definition else angle
+    )
+    definition.x(0)
+    qc = QuantumCircuit(1, global_phase=angle if phase_in_definition else phase)
+    qc.append(definition.to_gate(), [0])
+
+    translated = _translate_to_basis(qc, ("u", "cx"), 0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[1, 0].imag == pytest.approx(phase, rel=0, abs=1e-18)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,

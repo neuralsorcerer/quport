@@ -26,11 +26,13 @@ from qiskit.circuit import (
     BreakLoopOp,
     ContinueLoopOp,
     ControlFlowOp,
+    ControlledGate,
     Gate,
+    ParameterExpression,
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
-from qiskit.circuit.library import PauliEvolutionGate, UnitaryGate
+from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate, UnitaryGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
 from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
@@ -316,7 +318,9 @@ def _translate_to_basis(
     )
 
 
-def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
+def _normalize_basis_input(
+    circuit: QuantumCircuit, *, in_control_flow: bool = False
+) -> QuantumCircuit:
     """Inline standard namesakes and give global barriers explicit operands.
 
     Qiskit's basis translation finds a gate's decomposition by its name, so a
@@ -327,9 +331,10 @@ def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
     own ``swap`` loads as exactly such a gate. A zero-operand barrier needs
     explicit wires for Qiskit's dependency graph and physical-address QASM,
     so it names every wire of its containing circuit. A scope containing no
-    quantum wires needs no barrier expansion.
+    quantum wires needs no barrier expansion. Inlining defined custom gates in
+    control blocks also covers Qiskit releases that leave those gates intact.
     """
-    if not _needs_basis_normalization(circuit):
+    if not _needs_basis_normalization(circuit, in_control_flow=in_control_flow):
         return circuit
     out = circuit.copy_empty_like()
     for instruction in circuit.data:
@@ -338,12 +343,16 @@ def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
             instruction.operation,
             list(instruction.qubits),
             list(instruction.clbits),
+            in_control_flow=in_control_flow,
         )
     return out
 
 
 def _needs_basis_normalization(
-    circuit: QuantumCircuit, *, in_definition: bool = False
+    circuit: QuantumCircuit,
+    *,
+    in_definition: bool = False,
+    in_control_flow: bool = False,
 ) -> bool:
     return any(
         (
@@ -352,12 +361,21 @@ def _needs_basis_normalization(
             and circuit.num_qubits > 0
         )
         or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
-        or _needs_operation_expansion(instruction.operation)
+        or _needs_operation_expansion(
+            instruction.operation,
+            in_control_flow=in_control_flow,
+            global_phase=circuit.global_phase,
+        )
         for instruction in circuit.data
     )
 
 
-def _needs_operation_expansion(operation: Any) -> bool:
+def _needs_operation_expansion(
+    operation: Any,
+    *,
+    in_control_flow: bool = False,
+    global_phase: float | ParameterExpression = 0.0,
+) -> bool:
     """Whether an operation is a namesake or has a definition requiring normalization.
 
     Qiskit unrolls a custom gate before translating what it contains, so a
@@ -367,7 +385,10 @@ def _needs_operation_expansion(operation: Any) -> bool:
     if is_standard_namesake(operation):
         return True
     if isinstance(operation, ControlFlowOp):
-        return any(_needs_basis_normalization(block) for block in operation.blocks)
+        return any(
+            _needs_basis_normalization(block, in_control_flow=True)
+            for block in operation.blocks
+        )
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
         return _needs_operation_expansion(operation.base_op)
@@ -396,9 +417,17 @@ def _needs_operation_expansion(operation: Any) -> bool:
     ):
         return True
     definition = _user_definition(operation)
-    return definition is not None and _needs_basis_normalization(
-        definition, in_definition=True
-    )
+    if definition is None:
+        return False
+    if type(operation) in (Gate, ControlledGate):
+        phase = definition.global_phase
+        if (
+            in_control_flow
+            or _loses_numeric_phase(phase, global_phase)
+            or (_loses_numeric_phase(global_phase, phase))
+        ):
+            return True
+    return _needs_basis_normalization(definition, in_definition=True)
 
 
 def _user_definition(operation: Any) -> QuantumCircuit | None:
@@ -419,7 +448,12 @@ def _user_definition(operation: Any) -> QuantumCircuit | None:
 
 
 def _append_expanded(
-    out: QuantumCircuit, operation: Any, qubits: list[Any], clbits: list[Any]
+    out: QuantumCircuit,
+    operation: Any,
+    qubits: list[Any],
+    clbits: list[Any],
+    *,
+    in_control_flow: bool,
 ) -> None:
     """Append an operation after normalizing its definition and global barriers."""
     if isinstance(operation, Barrier) and not qubits and out.num_qubits:
@@ -427,7 +461,10 @@ def _append_expanded(
         return
     if isinstance(operation, ControlFlowOp):
         original_blocks = operation.blocks
-        blocks = [_normalize_basis_input(block) for block in original_blocks]
+        blocks = [
+            _normalize_basis_input(block, in_control_flow=True)
+            for block in original_blocks
+        ]
         if any(
             previous is not current
             for previous, current in zip(original_blocks, blocks)
@@ -438,11 +475,39 @@ def _append_expanded(
     elif isinstance(operation, AnnotatedOperation):
         if _needs_operation_expansion(operation):
             operation = _without_namesakes(operation)
-    elif _needs_operation_expansion(operation):
-        definition = _normalize_basis_input(_definition_to_expand(operation))
+    elif _needs_operation_expansion(
+        operation, in_control_flow=in_control_flow, global_phase=out.global_phase
+    ):
+        definition = _normalize_basis_input(
+            _definition_to_expand(operation), in_control_flow=in_control_flow
+        )
+        phase = definition.global_phase
+        current = out.global_phase
+        if (
+            in_control_flow and (isinstance(phase, ParameterExpression) or phase)
+        ) or _loses_numeric_phase(phase, current):
+            # A definition's phase must run at its call site in a block. In
+            # particular, a preceding break or continue can skip that call.
+            out.append(GlobalPhaseGate(phase), [])
+            definition = definition.copy()
+            definition.global_phase = 0.0
+        elif _loses_numeric_phase(current, phase):
+            out.append(GlobalPhaseGate(current), [])
+            out.global_phase = 0.0
         _inline_definition(out, definition, qubits, clbits)
         return
     out.append(operation, qubits, clbits)
+
+
+def _loses_numeric_phase(
+    value: float | ParameterExpression, symbolic: float | ParameterExpression
+) -> bool:
+    return (
+        isinstance(symbolic, ParameterExpression)
+        and isinstance(value, (int, float))
+        and bool(value)
+        and symbolic + value == symbolic
+    )
 
 
 def _definition_to_expand(operation: Any) -> QuantumCircuit:

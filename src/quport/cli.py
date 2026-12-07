@@ -295,7 +295,13 @@ def _load_qasm_circuit(
 
         try:
             circuit = qasm3.loads(source)
-        except QASM3ImporterError:
+        except (QASM3ImporterError, TypeError, ValueError) as exc:
+            # Qiskit's matrix implementation can fail on a zero-qubit power
+            # before it wraps the error as an OpenQASM importer diagnostic.
+            if not isinstance(exc, QASM3ImporterError) and (
+                "gphase" not in source or "@" not in source
+            ):
+                raise
             if (compatible := parse_compatible(required_comparisons=True)) is not None:
                 return compatible
             raise

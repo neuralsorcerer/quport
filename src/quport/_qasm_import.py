@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import cache
-from math import tau
+from math import isfinite, pi, remainder, tau
 
 import openqasm3
 from openqasm3 import ast
@@ -47,6 +47,13 @@ _COMPARISONS = {
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
 
 
+def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
+    return not node.qubits and all(
+        modifier.modifier in (ast.GateModifierName.inv, ast.GateModifierName.pow)
+        for modifier in node.modifiers
+    )
+
+
 def _phases_after_possible_exits(program: ast.Program) -> set[int]:
     """Find phases that must execute at their statement instead of scope entry."""
     phases: set[int] = set()
@@ -59,7 +66,7 @@ def _phases_after_possible_exits(program: ast.Program) -> set[int]:
             if isinstance(statement, (ast.BreakStatement, ast.ContinueStatement)):
                 may_exit = True
             elif isinstance(statement, ast.QuantumPhase):
-                if may_exit and not statement.qubits and not statement.modifiers:
+                if may_exit and _is_scalar_phase(statement):
                     phases.add(id(statement))
             elif isinstance(statement, (ast.ForInLoop, ast.WhileLoop)):
                 # Break and continue stop at their own loop. Its body still
@@ -232,22 +239,29 @@ class _CompatibilityConverter(ConvertVisitor):
         return False
 
     def visit_QuantumPhase(self, node: ast.QuantumPhase, context: State) -> State:
-        ordered = id(node) in self._ordered_phases
-        if node.qubits or node.modifiers or not (ordered or self._preserve_phases):
+        if not _is_scalar_phase(node):
             return super().visit_QuantumPhase(node, context)
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         angle = self._resolve_angle(node.argument, context)
         circuit = context.circuit
+        ordered = id(node) in self._ordered_phases
         phase = 0.0 if ordered else circuit.global_phase
-        addends = (
+        addends: tuple[float | ParameterExpression, ...] = (
             tuple(self._phase_addends(node.argument, angle, context))
             if self._preserve_phases
             else (angle,)
         )
+        if node.modifiers:
+            addends = self._modify_scalar_phase(node, addends, context)
         residuals = []
         for addend in addends:
+            if isinstance(addend, (int, float)) and addend % tau == tau:
+                # Wrapping a tiny negative angle to an unsigned phase can
+                # round it to one full turn, which Qiskit then discards.
+                residuals.append(addend)
+                continue
             combined = phase + addend
             if isinstance(phase, ParameterExpression) and isinstance(
                 addend, (int, float)
@@ -264,7 +278,9 @@ class _CompatibilityConverter(ConvertVisitor):
         if ordered:
             # A block's global phase applies at entry. These statements may be
             # skipped by an earlier exit, so append them to the active block.
-            for addend in addends if residuals else (angle,):
+            for addend in (
+                addends if residuals else (phase if node.modifiers else angle,)
+            ):
                 circuit.append(GlobalPhaseGate(addend), [])
             self.phase_repaired = True
             return context
@@ -279,7 +295,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 # attaches the dummy parameter.
                 residuals.append(wrapped)
                 phase = 0.0
-        if not residuals:
+        if not residuals and not node.modifiers:
             return super().visit_QuantumPhase(node, context)
 
         circuit.global_phase = phase
@@ -293,6 +309,43 @@ class _CompatibilityConverter(ConvertVisitor):
                 circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
         self.phase_repaired = True
         return context
+
+    def _modify_scalar_phase(
+        self,
+        node: ast.QuantumPhase,
+        addends: tuple[float | ParameterExpression, ...],
+        context: State,
+    ) -> tuple[float | ParameterExpression, ...]:
+        # Apply modifiers from the gate outwards, matching the ordinary
+        # importer. Integer powers preserve angle addition for any binding.
+        for modifier in reversed(node.modifiers):
+            if modifier.modifier is ast.GateModifierName.inv:
+                addends = tuple(-addend for addend in addends)
+                continue
+            if modifier.argument is None:
+                raise_from_node(modifier, "'pow' requires exactly one argument")
+            exponent = self._resolve_angle(modifier.argument, context)
+            if isinstance(exponent, ParameterExpression) and not exponent.parameters:
+                exponent = float(exponent)
+            if isinstance(exponent, (int, float)):
+                if not isfinite(exponent):
+                    raise_from_node(modifier, "'pow' requires a finite exponent")
+                if exponent == int(exponent):
+                    addends = tuple(addend * exponent for addend in addends)
+                    continue
+            # General powers act on the principal angle of the scalar
+            # unitary. A symbolic base can cross that branch cut when bound.
+            if any(
+                isinstance(term, ParameterExpression) and term.parameters
+                for term in addends
+            ):
+                raise_from_node(
+                    modifier,
+                    "nonconstant or fractional power of a symbolic phase is unsupported",
+                )
+            angle = remainder(sum(float(term) for term in addends), tau)
+            addends = (exponent * (pi if angle == -pi else angle),)
+        return addends
 
     def _phase_addends(
         self,
@@ -517,7 +570,7 @@ def load_compatible_qasm3(
     has_phases = "gphase" in source
     preserve_phases = has_phases and _loses_small_symbolic_phases()
     ordered_phases = _phases_after_possible_exits(program) if has_phases else set()
-    if not selected and not preserve_phases and not ordered_phases:
+    if not selected and not has_phases:
         return None
     try:
         converter = _CompatibilityConverter(

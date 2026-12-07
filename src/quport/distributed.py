@@ -304,6 +304,9 @@ class RemoteOp:
     # Pre-routing physical qubits, in the same operand order as ``operands``.
     # Control block bodies may have a different formal wire order after reload.
     source_operands: tuple[int, ...] = ()
+    # Position without scalar gates. A QASM importer can fold those gates into
+    # the circuit's global phase or extract a small offset as a scalar gate.
+    index_without_phases: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable, JSON-safe representation of this remote operation."""
@@ -314,6 +317,7 @@ class RemoteOp:
         q1_phys = _validate_manifest_int(self.q1_phys, label="remote operation q1_phys")
         qpu0 = _validate_manifest_int(self.qpu0, label="remote operation qpu0")
         qpu1 = _validate_manifest_int(self.qpu1, label="remote operation qpu1")
+        index = _validate_manifest_int(self.index, label="remote operation index")
         if q0_phys == q1_phys:
             raise ValueError("remote operation physical qubits must be distinct")
         if qpu0 == qpu1:
@@ -376,7 +380,7 @@ class RemoteOp:
             "qpu1": qpu1,
             "params": params,
             "clbits": clbits,
-            "index": _validate_manifest_int(self.index, label="remote operation index"),
+            "index": index,
             "qpu0_marker": qpu0_marker,
             "qpu1_marker": qpu1_marker,
             "operands": [{"qpu": qpu, "phys": phys} for qpu, phys in operands],
@@ -392,7 +396,19 @@ class RemoteOp:
             payload["control"] = _json_safe_value(self.control)
         if source_operands := _manifest_source_operands(self):
             payload["source_operands"] = source_operands
+        index_without_phases = _manifest_index_without_phases(self, index)
+        if index_without_phases is not None:
+            payload["index_without_phases"] = index_without_phases
         return payload
+
+
+def _manifest_index_without_phases(op: RemoteOp, index: int) -> int | None:
+    offset = _validate_optional_manifest_int(
+        op.index_without_phases, label="remote operation index_without_phases"
+    )
+    if offset is not None and offset > index:
+        raise ValueError("remote operation index_without_phases must not exceed index")
+    return offset
 
 
 def _manifest_source_operands(op: RemoteOp) -> list[int]:
@@ -834,6 +850,58 @@ def _has_qasm3_phase(circuit: QuantumCircuit) -> bool:
     return isinstance(phase, ParameterExpression) or bool(phase)
 
 
+def _is_qasm_scalar_gate(operation: Any) -> bool:
+    """Check whether OpenQASM exports a gate's zero-wire action as phases."""
+    return isinstance(operation, Gate) and not operation.num_qubits
+
+
+def _argument_parameters(gate: Gate) -> set[Parameter]:
+    return {
+        parameter
+        for argument in gate.params
+        if isinstance(argument, ParameterExpression)
+        for parameter in argument.parameters
+    }
+
+
+def _qasm_scalar_phases(
+    gate: Gate, active: frozenset[int] = frozenset()
+) -> Iterator[float | ParameterExpression]:
+    """Expand exactly the expressions emitted for a zero-wire gate."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    if type(gate) is GlobalPhaseGate:
+        yield gate.params[0]
+        return
+    if id(gate) in active:
+        raise QASM3ExporterError(f"recursive definition of gate {gate.name!r}")
+    body = gate.definition
+    if (
+        body is None
+        or body.num_qubits
+        or body.num_clbits
+        or body.num_vars
+        or body.num_stretches
+    ):
+        raise QASM3ExporterError(
+            f"cannot export zero-qubit gate '{gate.name}' without a scalar definition"
+        )
+    if not set(body.parameters) <= _argument_parameters(gate):
+        raise QASM3ExporterError(
+            f"zero-qubit gate '{gate.name}' has unbound parameters outside its call"
+        )
+    if _has_qasm3_phase(body):
+        yield body.global_phase
+    descendants = active | {id(gate)}
+    for item in body.data:
+        operation = item.operation
+        if not _is_qasm_scalar_gate(operation):
+            raise QASM3ExporterError(
+                f"zero-qubit gate '{gate.name}' contains a non-scalar instruction"
+            )
+        yield from _qasm_scalar_phases(operation, descendants)
+
+
 def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
     """Export circuit phases and instantiated custom gates with Qiskit's builder."""
     from contextlib import contextmanager
@@ -871,14 +939,6 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         finally:
             active_definitions.remove(identity)
 
-    def argument_parameters(gate: Gate) -> set[Parameter]:
-        return {
-            parameter
-            for argument in gate.params
-            if isinstance(argument, ParameterExpression)
-            for parameter in argument.parameters
-        }
-
     def instantiated_gate(gate: Gate) -> Gate:
         identity = id(gate)
         if identity in instantiated_gates:
@@ -892,7 +952,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 isinstance(argument, Parameter) and argument == parameter
                 for argument, parameter in zip(arguments, parameters, strict=True)
             )
-            if not same_arguments and set(parameters) <= argument_parameters(gate):
+            if not same_arguments and set(parameters) <= _argument_parameters(gate):
                 # A copied or partially bound circuit-to-gate definition already
                 # contains the original call expressions. Pass only the free
                 # parameters it still needs, by identity and in definition order.
@@ -906,36 +966,6 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 )
         instantiated_gates[identity] = (gate, operation)
         return operation
-
-    def scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
-        if type(gate) is GlobalPhaseGate:
-            yield gate.params[0]
-            return
-        body = gate.definition
-        if (
-            body is None
-            or body.num_qubits
-            or body.num_clbits
-            or body.num_vars
-            or body.num_stretches
-        ):
-            raise QASM3ExporterError(
-                f"cannot export zero-qubit gate '{gate.name}' without a scalar definition"
-            )
-        if not set(body.parameters) <= argument_parameters(gate):
-            raise QASM3ExporterError(
-                f"zero-qubit gate '{gate.name}' has unbound parameters outside its call"
-            )
-        with visiting_definition(gate):
-            if _has_qasm3_phase(body):
-                yield body.global_phase
-            for item in body.data:
-                operation = item.operation
-                if not isinstance(operation, Gate) or operation.num_qubits:
-                    raise QASM3ExporterError(
-                        f"zero-qubit gate '{gate.name}' contains a non-scalar instruction"
-                    )
-                yield from scalar_phases(operation)
 
     def gate_signature(gate: Gate) -> tuple[object, ...]:
         if gate._standard_gate is not None:
@@ -1100,7 +1130,8 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             if not operation.num_qubits:
                 # An OpenQASM gate definition must declare at least one wire.
                 return QuantumGlobalPhase(
-                    self._phase_expression(phase) for phase in scalar_phases(operation)
+                    self._phase_expression(phase)
+                    for phase in _qasm_scalar_phases(operation)
                 )
             if type(operation) in (Gate, ControlledGate):
                 updated = instantiated_gate(operation)
@@ -1466,6 +1497,7 @@ def _check_bundle_markers(
                 )
     claimed: set[tuple[int, int]] = set()
     source_indices: set[int] = set()
+    indices_without_phases: set[int] = set()
     recovered: dict[int, dict[int, int]] = {}
     for ordinal, operation in enumerate(remote_ops):
         if operation.index in source_indices:
@@ -1473,6 +1505,13 @@ def _check_bundle_markers(
                 f"multiple remote operations name source instruction {operation.index}"
             )
         source_indices.add(operation.index)
+        offset = operation.index_without_phases
+        if offset is not None:
+            if offset in indices_without_phases:
+                raise ValueError(
+                    f"multiple remote operations give index_without_phases {offset}"
+                )
+            indices_without_phases.add(offset)
         qubits: dict[int, list[int]] = {}
         if operation.operands:
             for qpu, phys in operation.operands:
@@ -1721,9 +1760,10 @@ def reassemble_distributed_program(
         and registers, the order in which its instructions access each
         classical bit, and the operations named by ``remote_ops[k].index`` are
         used -- the last is how parameters and custom gates survive the round
-        trip exactly. Its other operations are taken from the programs. A
-        reloaded control block may reorder its formal qubits when the manifest
-        records ``source_operands``.
+        trip exactly. When recorded, ``index_without_phases`` identifies the
+        same instruction after OpenQASM folds scalar gates. Its other operations
+        are taken from the programs. A reloaded control block may reorder its
+        formal qubits when the manifest records ``source_operands``.
     local_routed:
         Per-QPU programs, routed or not. Both are accepted; an unrouted program
         simply has an identity layout. If OpenQASM omitted a barrier's label,
@@ -1769,7 +1809,11 @@ def reassemble_distributed_program(
     mapped_at = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     clbit_declarations = _qasm_clbit_declarations(mapped)
     remote_at: dict[int, list[int]] = {}
+    indices_without_phases: list[int] = []
     for index, instruction in enumerate(mapped.data):
+        if _is_qasm_scalar_gate(instruction.operation):
+            continue
+        indices_without_phases.append(index)
         if _is_barrier(instruction.operation):
             continue
         physical = [mapped_at[qubit] for qubit in instruction.qubits]
@@ -1780,13 +1824,29 @@ def reassemble_distributed_program(
     # programs can name instructions the circuit does not have; both would
     # otherwise fail deep inside the merge.
     named: set[int] = set()
+    raw_indices: set[int] = set()
+    source_indices: list[int] = []
     marker_qpus_by_ordinal: list[list[int]] = []
     permutations: list[list[int] | None] = []
     declared_markers: dict[tuple[int, int], int] = {}
     for entry, op in enumerate(remote_ops):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{entry}] must be a RemoteOp")
-        index = _validate_manifest_int(op.index, label=f"remote_ops[{entry}].index")
+        raw_index = _validate_manifest_int(op.index, label=f"remote_ops[{entry}].index")
+        if raw_index in raw_indices:
+            raise ValueError(
+                f"remote_ops[{entry}] names instruction {raw_index}, as an earlier entry does"
+            )
+        raw_indices.add(raw_index)
+        index = raw_index
+        offset = _manifest_index_without_phases(op, raw_index)
+        if offset is not None:
+            if offset >= len(indices_without_phases):
+                raise ValueError(
+                    f"remote_ops[{entry}] gives index_without_phases {offset}, "
+                    "which the mapped circuit does not have"
+                )
+            index = indices_without_phases[offset]
         if index >= len(mapped.data):
             raise ValueError(
                 f"remote_ops[{entry}] names instruction {index}, which the "
@@ -1828,6 +1888,7 @@ def reassemble_distributed_program(
                 f"its first operands on distinct QPUs are on {(first, second)}"
             )
         named.add(index)
+        source_indices.append(index)
         marker_qpus_by_ordinal.append(marker_qpus)
         permutations.append(permutation)
         _check_manifest_describes(
@@ -1981,7 +2042,7 @@ def reassemble_distributed_program(
         qpu: {bit: deque(indices) for bit, indices in bit_queues.items()}
         for qpu, bit_queues in clbit_queues.items()
     }
-    ordinal_at = {op.index: ordinal for ordinal, op in enumerate(remote_ops)}
+    ordinal_at = {index: ordinal for ordinal, index in enumerate(source_indices)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     for position, instruction in enumerate(mapped.data):
         accesses = [
@@ -2112,7 +2173,7 @@ def reassemble_distributed_program(
 
         for ordinal in sorted(pending):
             op = remote_ops[ordinal]
-            source = mapped.data[op.index]
+            source = mapped.data[source_indices[ordinal]]
             # An operation is charged to the QPUs its own operands sit on, which
             # is the set `split_into_qpus` emitted markers for. Reading it from
             # the operation rather than from the manifest's two endpoints is what
@@ -2376,9 +2437,12 @@ def _control_record(
     classical_args: list[int] | None = None,
     classical_slots: Mapping[int, int] | None = None,
     classical_accesses_only: bool = False,
+    phase_aware: bool = True,
     written_control: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
     if isinstance(operation, BreakLoopOp | ContinueLoopOp):
         if not include_structure:
             return None
@@ -2436,6 +2500,7 @@ def _control_record(
             control["index_set"] = _loop_values(values)
 
     nested = []
+    phase_segments: list[dict[str, Any]] = []
     blocks = operation.blocks
     padding = _qasm3_padding_offsets(blocks) if written_control is not None else set()
     written_children: dict[tuple[int, int], Mapping[str, Any]] = {}
@@ -2463,9 +2528,40 @@ def _control_record(
         block_wires = (
             None if wires is None else dict(zip(block.qubits, wires, strict=True))
         )
-        for offset, instruction in enumerate(block.data):
+        entry_phase: float | str = 0.0
+        residuals: list[float] = []
+        after_exits: list[list[float | str]] = []
+        if phase_aware:
+            entry_phase = _sum_control_phase(
+                entry_phase, _control_phase_value(block.global_phase), residuals
+            )
+        offset = 0
+        for raw_offset, instruction in enumerate(block.data):
+            if phase_aware and _is_qasm_scalar_gate(instruction.operation):
+                try:
+                    addends = tuple(_qasm_scalar_phases(instruction.operation))
+                except QASM3ExporterError:
+                    # Splitting also accepts live gates that cannot be saved.
+                    pass
+                else:
+                    # Loading can fold these statements into the scope phase.
+                    # Keep subsequent statement offsets independent of that.
+                    for angle in map(_control_phase_value, addends):
+                        if after_exits:
+                            # Ordered phases still have separate instructions
+                            # after loading. Preserve their signed magnitudes.
+                            if angle != 0.0:
+                                after_exits[-1].append(angle)
+                        else:
+                            entry_phase = _sum_control_phase(entry_phase, angle, residuals)
+                    continue
             written_child = written_children.get((block_index, offset))
-            if block_index == 0 and offset > last_written_first and offset in padding:
+            if (
+                block_index == 0
+                and offset > last_written_first
+                and raw_offset in padding
+            ):
+                offset += 1
                 continue
             instruction_qubits: Sequence[Qubit] = instruction.qubits
             if (
@@ -2483,6 +2579,7 @@ def _control_record(
                 include_structure=include_structure,
                 written_control=written_child,
                 classical_accesses_only=classical_accesses_only,
+                phase_aware=phase_aware,
                 classical_args=(
                     None
                     if classical_args is None
@@ -2498,9 +2595,59 @@ def _control_record(
                 nested.append(
                     {"block": block_index, "instruction": offset, "control": child}
                 )
+            if phase_aware and _may_exit_control_scope(instruction.operation):
+                after_exits.append([])
+            offset += 1
+        if phase_aware:
+            phase_segments.append(
+                {
+                    "entry": entry_phase,
+                    "entry_residuals": residuals,
+                    "after_exits": after_exits,
+                }
+            )
     if nested:
         control["nested"] = nested
+    if phase_aware:
+        control["phase_segments"] = phase_segments
     return control or None
+
+
+def _control_phase_value(angle: float | ParameterExpression) -> float | str:
+    """Identify constant phases, including symbolic dummy references to zero."""
+    try:
+        return float(angle)
+    except TypeError:
+        return "symbolic"
+
+
+def _sum_control_phase(
+    phase: float | str, addend: float | str, residuals: list[float]
+) -> float | str:
+    """Match OpenQASM's numeric phase accumulation, with symbolic presence."""
+    if isinstance(addend, str):
+        return "symbolic"
+    wrapped = addend % math.tau
+    if wrapped == math.tau:
+        # The importer retains this term because unsigned wrapping loses it.
+        residuals.append(addend)
+        return phase
+    return phase if isinstance(phase, str) else (phase + wrapped) % math.tau
+
+
+def _may_exit_control_scope(operation: object) -> bool:
+    """Whether an instruction can exit the current body before its next item."""
+    if isinstance(operation, BreakLoopOp | ContinueLoopOp):
+        return True
+    return (
+        isinstance(operation, ControlFlowOp)
+        and not isinstance(operation, ForLoopOp | WhileLoopOp)
+        and any(
+            _may_exit_control_scope(instruction.operation)
+            for block in operation.blocks
+            for instruction in block.data
+        )
+    )
 
 
 def _has_typed_loop(operation: object) -> bool:
@@ -2820,6 +2967,7 @@ def _check_manifest_describes(
     # A root operation tag identifies records that name the structure of
     # every control node. Older records only named selectors and typed loops.
     include_structure = isinstance(op.control, Mapping) and "operation" in op.control
+    phase_aware = isinstance(op.control, Mapping) and "phase_segments" in op.control
     params = _remote_parameters(source.operation, include_structure=include_structure)
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
@@ -2908,6 +3056,7 @@ def _check_manifest_describes(
             classical_args=classical_args,
             classical_slots=classical_slots,
             classical_accesses_only=classical_accesses_only,
+            phase_aware=phase_aware,
         )
         # Classical control is a typed JSON record. In particular, the
         # boolean true is not the wire index 1.
@@ -2930,6 +3079,7 @@ def _check_manifest_describes(
                 classical_args=classical_args,
                 classical_slots=classical_slots,
                 classical_accesses_only=classical_accesses_only,
+                phase_aware=phase_aware,
                 written_control=declared_control,
             )
             expected = json.dumps(
@@ -2937,7 +3087,7 @@ def _check_manifest_describes(
             )
         if declared != expected:
             raise ValueError(
-                f"remote_ops[{entry}] gives different classical control from "
+                f"remote_ops[{entry}] gives different classical control or scalar phase from "
                 f"instruction {index}"
             )
 
@@ -3796,12 +3946,18 @@ def split_into_qpus(
         )
         return control
 
+    phase_indexing = isinstance(mapped.global_phase, ParameterExpression) or any(
+        _is_qasm_scalar_gate(item.operation) for item in mapped.data
+    )
+    scalar_gates_before = 0
     for idx, inst in enumerate(mapped.data):
         cargs_idx = [cindex[c] for c in inst.clbits]
         op = inst.operation
         qs = [qindex[q] for q in inst.qubits]
 
         if not qs:
+            if _is_qasm_scalar_gate(op):
+                scalar_gates_before += 1
             if _is_barrier(op):
                 for qpu, block in enumerate(arch.all_blocks()):
                     local[qpu].barrier(*(block.compute + block.comm))
@@ -3835,6 +3991,7 @@ def split_into_qpus(
             if source_operands
             else None
         )
+        index_without_phases = idx - scalar_gates_before if phase_indexing else None
 
         if len(qs) == 1:
             qpu = op_qpus[0]
@@ -3875,6 +4032,7 @@ def split_into_qpus(
                         ),
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
+                        index_without_phases=index_without_phases,
                     )
                 )
                 # Barriers mark the synchronization points.  They carry a
@@ -3931,6 +4089,7 @@ def split_into_qpus(
                         ),
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
+                        index_without_phases=index_without_phases,
                     )
                 )
                 label = remote_barrier_label(len(remote_ops) - 1)
@@ -4307,8 +4466,10 @@ def _transpile_preserving_residual_phases(
     circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
 ) -> QuantumCircuit:
     """Keep scalar offsets and phases owned by their control-flow scopes."""
-    if not circuit.parameters and not any(
-        isinstance(item.operation, ControlFlowOp) for item in circuit.data
+    if not any(
+        type(item.operation) in (GlobalPhaseGate, Gate)
+        or isinstance(item.operation, ControlFlowOp)
+        for item in circuit.data
     ):
         return run(circuit)
 
@@ -4368,22 +4529,11 @@ def _transpile_preserving_residual_phases(
         updated.label = operation.label
         return updated
 
-    def is_residual(body: QuantumCircuit, operation: Any) -> bool:
-        phase = body.global_phase
-        if type(operation) is not GlobalPhaseGate or not isinstance(
-            phase, ParameterExpression
-        ):
-            return False
-        value = operation.params[0]
-        return (
-            isinstance(value, (int, float)) and bool(value) and phase + value == phase
-        )
-
     def factor_gate(
         gate: Gate, active: frozenset[int] = frozenset()
     ) -> tuple[Gate, list[CircuitInstruction]]:
-        # A scalar factor of an unconditional plain gate applies to its
-        # caller too. Do not factor controlled or custom-override operations.
+        # A numeric scalar factor of an unconditional plain gate applies at
+        # its call site. Leave parameter bindings in the definition intact.
         body = gate.definition
         if (
             body is None
@@ -4397,7 +4547,9 @@ def _transpile_preserving_residual_phases(
         active = active | {id(body)}
         for instruction in body.data:
             operation = instruction.operation
-            if is_residual(body, operation):
+            if type(operation) is GlobalPhaseGate and isinstance(
+                operation.params[0], (int, float)
+            ):
                 residuals.append(instruction)
                 continue
             if type(operation) is Gate:
@@ -4461,9 +4613,7 @@ def _transpile_preserving_residual_phases(
         changed = False
         for instruction in body.data:
             operation = instruction.operation
-            if (path and type(operation) is GlobalPhaseGate) or is_residual(
-                body, operation
-            ):
+            if type(operation) is GlobalPhaseGate:
                 offsets = [instruction]
             else:
                 offsets = []
