@@ -235,15 +235,15 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        gate of that name -- a custom gate that merely shares the name gets
        none of the tables' entries.
     3. :class:`~qiskit.circuit.ControlledGate` structure, for Qiskit's own
-       controlled gates. A controlled gate is block diagonal in its control
-       basis, so all ``num_ctrl_qubits`` control operands are diagonal
-       regardless of ``ctrl_state``; and because
-       ``C(U) = P_0 (x) I + P_1 (x) U``, every operand that is diagonal for the
-       base gate stays diagonal once controlled. Any other controlled gate --
-       one built by :meth:`~qiskit.circuit.Gate.control`, or by hand from a
-       definition its ``base_gate`` need not describe -- is judged by what it
-       does: by its unitary when it has at most six qubits and bound
-       parameters, otherwise gate by gate through its definition.
+       controlled gates with intrinsic matrices or still-lazy definitions.
+       A controlled gate is block diagonal in its control basis. Each control
+       and each diagonal operand of the base gate stays diagonal after
+       adding the controls. Other controlled gates are judged by what they
+       execute, including library gates with definitions a caller may have
+       replaced. Their unitary proves diagonality when they have at most six
+       qubits and bound parameters. For wider or unbound gates, examining
+       the definition instruction by instruction can leave some diagonal
+       operands unproven.
     4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
@@ -278,9 +278,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
             return frozenset(explicit)
 
     if isinstance(operation, ControlledGate):
-        if not _is_qiskit_operation(operation):
-            # Anyone can build a ControlledGate from any definition, and the
-            # definition is what runs: its base gate is only a label.
+        if not _is_qiskit_operation(operation) or _uses_cached_definition(operation):
+            # The executed definition can differ from the nominal base gate.
             return _definition_diagonal_positions(operation)
         num_ctrl = operation.num_ctrl_qubits
         if type(num_ctrl) is bool or not isinstance(num_ctrl, int) or num_ctrl < 0:
@@ -308,12 +307,24 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
 def _is_qiskit_operation(operation: Any) -> bool:
     """True for Qiskit's standard gates and the classes of its circuit library.
 
-    Their definitions are built from what they are, so their structure can be
-    read off them. Qiskit's singleton classes carry no module, and are all
-    standard gates.
+    These classes supply native structural metadata. A cached definition
+    can still replace what a definition-driven gate executes. Qiskit's
+    singleton classes carry no module and are marked as standard gates.
     """
     module = type(operation).__module__ or ""
     return is_standard_gate(operation) or module.startswith("qiskit.circuit.library")
+
+
+def _uses_cached_definition(operation: ControlledGate) -> bool:
+    """A definition-driven library gate whose definition may have been replaced."""
+    # Qiskit stores default synthesis and explicit replacements in the same
+    # field. Inspect an existing definition without synthesizing a lazy one.
+    return (
+        operation._definition is not None
+        and operation._standard_gate is None
+        and type(operation).to_matrix is Gate.to_matrix
+        and not hasattr(operation, "__array__")
+    )
 
 
 def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:

@@ -444,7 +444,8 @@ def aggregate_remote_operations(
     A block is closed as soon as its root qubit is touched non-diagonally,
     because at that instant the cat copy stops tracking the root. Barriers do
     not close blocks, and gates that are local to one QPU only close blocks
-    whose root they disturb.
+    whose root they disturb. A block closes immediately after its last gate
+    allowed by ``max_block_gates`` so it cannot occupy a port it will never use.
     """
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
@@ -501,7 +502,7 @@ def aggregate_remote_operations(
         )
         close(victim)
 
-    def open_block(root_phys: int, root_qpu: int, remote_qpu: int) -> _OpenBlock:
+    def open_block(root_phys: int, root_qpu: int, remote_qpu: int) -> None:
         block = _OpenBlock(root_phys, root_qpu, remote_qpu)
         key = (root_phys, remote_qpu)
         open_blocks[key] = block
@@ -510,14 +511,6 @@ def aggregate_remote_operations(
         live = len(qpu_index[remote_qpu])
         if live > live_peak[remote_qpu]:
             live_peak[remote_qpu] = live
-        return block
-
-    def can_extend(key: tuple[int, int]) -> bool:
-        """Return True when an open block at ``key`` may take one more gate."""
-        block = open_blocks.get(key)
-        if block is None:
-            return False
-        return gate_cap is None or len(block.gate_indices) < gate_cap
 
     def ensure_free_ports(qpu: int, count: int = 1) -> bool:
         """Free ``count`` comm ports on ``qpu``, evicting cat copies as needed.
@@ -568,13 +561,10 @@ def aggregate_remote_operations(
         if ports[destination] <= 0 or ports[source] <= 0:
             return (4, root)
         key = (root, destination)
-        if can_extend(key):
+        if key in open_blocks:
             # Reusing a live copy needs neither a new EPR pair nor a new port.
             return (0, root)
-        # A capped copy of this root will close before opening its successor,
-        # freeing its destination slot without evicting another root's copy.
-        occupied_destination = len(qpu_index[destination]) - (key in open_blocks)
-        free = (occupied_destination < ports[destination]) + (
+        free = (len(qpu_index[destination]) < ports[destination]) + (
             len(qpu_index[source]) < ports[source]
         )
         # Rank 1 when neither end has to evict, 2 when one does, 3 when both do.
@@ -671,18 +661,16 @@ def aggregate_remote_operations(
 
         baseline += 1
         key = (root_phys, remote_qpu)
-        if can_extend(key):
-            # Extending an existing cat copy needs no new EPR pair and no new port.
-            open_blocks[key].gate_indices.append(index)
-            continue
-
-        # A block at its gate cap is retired so the next gate starts a fresh one.
-        close(key)
-        # The copy pins a port on the remote QPU for the whole block; the root's
-        # QPU needs one only while the entangler runs, but it needs one *now*.
-        ensure_free_ports(remote_qpu)
-        ensure_free_ports(root_qpu)
-        open_block(root_phys, root_qpu, remote_qpu).gate_indices.append(index)
+        if key not in open_blocks:
+            # The copy pins a port on the remote QPU for the whole block; the
+            # root's QPU needs one only while the entangler runs.
+            ensure_free_ports(remote_qpu)
+            ensure_free_ports(root_qpu)
+            open_block(root_phys, root_qpu, remote_qpu)
+        block = open_blocks[key]
+        block.gate_indices.append(index)
+        if gate_cap is not None and len(block.gate_indices) == gate_cap:
+            close(key)
 
     for key in sorted(open_blocks):
         close(key)

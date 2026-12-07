@@ -199,7 +199,8 @@ root whose cat copy already reaches the partner's QPU. Both are deterministic up
 bounds on the same optimum, and either can come out lower on a given circuit.
 
 `max_block_gates` caps how many gates one block may serve, which trades EPR savings
-against how long a port stays pinned.
+against how long a port stays pinned. The block releases its port after serving
+its last allowed gate.
 
 ## Entanglement-aware scheduling
 

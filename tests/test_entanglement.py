@@ -402,6 +402,61 @@ def test_a_mislabelled_controlled_gate_closes_the_cat_copy_it_would_break() -> N
     assert verify_telegate_equivalence(mapped, arch, plan)
 
 
+@pytest.mark.parametrize("width", [4, 8])
+def test_a_library_controlled_gate_with_a_replaced_definition_breaks_cat_copies(
+    width: int,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import MCXGate
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+    from quport.protocol import verify_telegate_equivalence
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=width, comm_qubits_per_qpu=1)
+    )
+    remote = width + 1
+    actual = QuantumCircuit(width)
+    actual.x(0)
+    gate = MCXGate(width - 1)
+    gate.definition = actual
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, remote)
+    mapped.append(gate, range(width))
+    mapped.cx(0, remote)
+
+    stored = mapped.data[2].operation
+    assert Operator(stored) == Operator(actual)
+    assert diagonal_positions(stored) == set(range(1, width))
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.gate_indices for block in plan.blocks] == [(1,), (3,)]
+    part = [arch.qpu_of_phys(phys) for phys in range(arch.n_phys)]
+    assert (
+        ebit_cost(build_distributable_packets(mapped), part, 2) == plan.epr_pairs == 2
+    )
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+
+def test_stock_library_control_diagonality_does_not_force_wide_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qiskit.circuit.library import MCXGate
+
+    cached = MCXGate(3)
+    _ = cached.definition
+    assert set(diagonal_positions(cached)) == _commuting_positions(cached) == {0, 1, 2}
+
+    def unexpected_synthesis(_gate: MCXGate) -> None:
+        pytest.fail("diagonality analysis synthesized the lazy wide MCX")
+
+    monkeypatch.setattr(MCXGate, "_define", unexpected_synthesis)
+    assert diagonal_positions(MCXGate(7)) == set(range(7))
+
+
 def test_controlled_gates_built_by_qiskit_keep_their_exact_diagonal_operands() -> None:
     """Gates from ``Gate.control`` are judged by their unitary, which agrees with
     their structure; a wider one or one with an unbound angle falls back to its
