@@ -674,17 +674,15 @@ def _exact_congestion(
     )
 
 
-def _exact_gate_congestion(
-    edges: Iterable[tuple[int, int, float]],
-    part: list[int],
+def _exact_routed_congestion(
+    pairs: Iterable[tuple[int, int, float]],
     sp: QpuShortestPaths,
     tables: RoutingTables,
 ) -> tuple[Fraction, Fraction]:
     """Keep the demands unrounded through all routing and squaring."""
     routed: list[tuple[int, int, float]] = []
     virtual: dict[tuple[int, int], Fraction] = {}
-    for i, j, weight in edges:
-        a, b = part[i], part[j]
+    for a, b, weight in pairs:
         if a == b or not weight:
             continue
         src, dst = (a, b) if a < b else (b, a)
@@ -745,32 +743,49 @@ def _search_precision(
     # Congestion squares the total traffic on each routed link. A tiny edge
     # in an otherwise ordinary graph does not set that term's scale.
     largest_weight = max(weights.values(), default=0.0)
-    edge_scales = (math.frexp(largest_weight)[1],) if largest_weight else ()
+    largest_edge_scale = math.frexp(largest_weight)[1]
+    smallest_edge_exponent = math.frexp(min(weights.values(), default=0.0))[1] - 1
     max_distance = int(max(map(max, sp.dist)))
     hop_scale = max_distance.bit_length() - 1
     # Candidate cuts can differ on a small edge while retaining their large
     # edges. Include that smaller scale even with a distance-only objective.
     distance_scales = (
-        (math.frexp(min(weights.values()))[1], edge_scales[-1] + hop_scale)
-        if w_dist and edge_scales and max_distance
+        (smallest_edge_exponent + 1, largest_edge_scale + hop_scale)
+        if w_dist and largest_weight and max_distance
         else ()
     )
-    congestion_scales = (
-        tuple(2 * exponent for exponent in edge_scales)
+    congestion_scales: tuple[int, ...] = (
+        ((2 * largest_edge_scale,) if largest_weight else ())
         if congestion_source == "gates"
         else (0,)
     )
     if congestion_scales and max_distance == UNREACHABLE_DISTANCE:
         congestion_scales += (congestion_scales[-1] + 2 * hop_scale,)
+    congestion_floor = None
+    n_qpus = len(sp.dist)
+    if w_cong and n_qpus > 1:
+        # Even if ECMP spreads one demand over every possible link, the
+        # sum of squared loads is at least demand**2 / number of links.
+        max_links = n_qpus * (n_qpus - 1) // 2
+        link_exponent = (max_links - 1).bit_length()
+        if congestion_source == "ebits":
+            congestion_floor = -link_exponent
+        elif largest_weight:
+            congestion_floor = 2 * smallest_edge_exponent - link_exponent
+
     scales: list[int] = []
-    for coefficient, exponents in (
-        (w_dist, distance_scales),
-        (w_cong, congestion_scales),
-        (w_port, (0,)),
-        (w_ebit, (0,)),
+    for coefficient, exponents, floor in (
+        (w_dist, distance_scales, smallest_edge_exponent if distance_scales else None),
+        (w_cong, congestion_scales, congestion_floor),
+        (w_port, (0,), 0),
+        (w_ebit, (0,), 0),
     ):
         if coefficient:
             coefficient_exponent = math.frexp(coefficient)[1]
+            if floor is not None and coefficient_exponent + floor < float_info.min_exp:
+                # A positive term can lose its ordering or round all the
+                # way to zero even when it is the only term in the score.
+                return "exact"
             scales.extend(coefficient_exponent + exponent for exponent in exponents)
     if scales and max(scales) - min(scales) >= float_info.mant_dig - 1:
         # A candidate can eliminate a smaller term entirely, so choose the
@@ -932,22 +947,31 @@ def _objective_tpccap(
         if prepared is None
         else prepared.congestion_can_erase_demand
     )
-    if ebit_traffic is None and (
-        wide_weights or wcd > float_info.max / 2 or (precision == "exact" and w_cong)
+    if (precision == "exact" and w_cong) or (
+        ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
     ):
         # No QPU pair or link is rounded before an exact score uses it.
         # This also avoids overflow in either intermediate load.
-        edges = (
-            ((i, j, float(w)) for (i, j), w in weights.items())
-            if prepared is None
-            else prepared.edges
-        )
+        if ebit_traffic is None:
+            edges = (
+                ((i, j, float(w)) for (i, j), w in weights.items())
+                if prepared is None
+                else prepared.edges
+            )
+            pairs = ((part[i], part[j], weight) for i, j, weight in edges)
+        else:
+            pairs = (
+                (a, b, row[b])
+                for a, row in enumerate(ebit_traffic)
+                for b in range(a + 1, n_qpus)
+                if row[b]
+            )
         tables = (
             prepare_routing_tables(sp, n_qpus, congestion_routing)
             if prepared is None
             else prepared.tables
         )
-        unrounded_congestion, peak = _exact_gate_congestion(edges, part, sp, tables)
+        unrounded_congestion, peak = _exact_routed_congestion(pairs, sp, tables)
         congestion_max = _objective_float(peak)
         congestion_l2 = _objective_float(unrounded_congestion)
         congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)

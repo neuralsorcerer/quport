@@ -1344,6 +1344,40 @@ def test_tpccap_distance_search_compares_small_edges_alongside_large_ones() -> N
     assert score == large_weight + 1
 
 
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+@pytest.mark.parametrize(
+    ("w_dist", "w_cong", "traffic_scale"),
+    [(ulp(0.0), 0.0, 1.0), (0.0, ulp(0.0), 1.0), (0.0, 1.0, 2.0**-540)],
+)
+def test_tpccap_search_preserves_underflowing_objective_terms(
+    variant: str, w_dist: float, w_cong: float, traffic_scale: float
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    weights = {
+        (0, 1): 0.125 * traffic_scale,
+        (2, 3): 0.125 * traffic_scale,
+        (1, 2): 0.0625 * traffic_scale,
+    }
+    options = dict(seed=0, w_dist=w_dist, w_port=0.0, w_cong=w_cong)
+    seed, _ = tpccap_partition(4, weights, 2, 4, 1, paths, max_passes=0, **options)
+    assert seed.cut > 0.0
+
+    if variant == "tpccap":
+        result, diagnostics = tpccap_partition(4, weights, 2, 4, 1, paths, **options)
+    else:
+        # Activate congestion only after the initial placement.
+        options["w_cong"] = 0.0
+        result, diagnostics, annealing = tpccap_sa_partition(
+            4, weights, 2, 4, 1, paths, anneal_w_cong=w_cong, steps=4, **options
+        )
+        assert annealing.best_objective == 0.0
+
+    # The sole active term rounds to zero for the seed's positive cut.
+    # A fully colocated placement has a genuinely zero objective.
+    assert len(set(result.part)) == 1
+    assert result.cut == diagnostics.weighted_cut_distance == 0.0
+
+
 def test_heavy_edge_clustering_splits_a_cluster_that_cannot_be_placed_whole() -> None:
     """First-fit leaves fragments; the last cluster must then be placed per vertex.
 
@@ -2387,6 +2421,41 @@ def test_ebit_congestion_diagnostics_come_from_epr_demand() -> None:
         route_link_loads(ebit_traffic_matrix(packets, _res.part, 2), sp, mode="ecmp")
     )
     assert diag.congestion_l2 == pytest.approx(expected.l2_load)
+
+
+def test_exact_ebit_congestion_keeps_ecmp_placements_tied() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.partition import _objective_tpccap
+
+    paths = all_pairs_shortest_paths([[2, 3, 4], [2, 3, 4], [0, 1], [0, 1], [0, 1]])
+    circuit = QuantumCircuit(5)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.cx(1, 3)
+    packets = build_distributable_packets(circuit)
+    coefficient = ulp(0.0)
+
+    # Both placements have exact congestion 4. The second routes one pair
+    # over three shortest paths, so squaring rounded link loads breaks the tie.
+    for part in ([0, 2, 3, 4, 1], [0, 1, 4, 3, 2]):
+        score, diagnostics = _objective_tpccap(
+            {},
+            part,
+            n_qpus=5,
+            comm_ports_per_qpu=1,
+            sp=paths,
+            w_dist=0.0,
+            w_port=0.0,
+            w_cong=coefficient,
+            congestion_routing="ecmp",
+            congestion_source="ebits",
+            packets=packets,
+            precision="exact",
+        )
+        assert score == 4 * Fraction(coefficient)
+        assert diagnostics.congestion_l2 == 4.0
 
 
 @pytest.mark.parametrize("control", ["max_passes", "max_candidate_qpus"])
