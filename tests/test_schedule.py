@@ -481,6 +481,43 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
     assert summary_topology.remote_rounds == 0
 
 
+@pytest.mark.parametrize("unit", ["dt", "s"])
+def test_zero_duration_delays_preserve_schedule_and_audit(unit: str) -> None:
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=20.0)
+
+    def circuit(pad: bool) -> QuantumCircuit:
+        qc = QuantumCircuit(arch.n_phys)
+        qc.h(0)
+        if pad:
+            qc.delay(0, 0, unit=unit)
+        qc.cx(0, 3)
+        if pad:
+            qc.delay(0, 0, unit=unit)
+        qc.cx(0, 4)
+        return qc
+
+    reference, padded = circuit(False), circuit(True)
+    for estimate in (estimate_parallel_makespan, estimate_parallel_makespan_layered):
+        assert estimate(padded, arch, model) == estimate(reference, arch, model)
+    topology = estimate_topology_schedule_plan(padded, arch, model)
+    assert topology == estimate_topology_schedule_plan(reference, arch, model)
+    assert audit_topology_schedule_plan(topology, arch, model, padded) == ()
+    schedule = estimate_entanglement_schedule(padded, arch, model)
+    assert schedule == estimate_entanglement_schedule(reference, arch, model)
+    assert audit_entanglement_schedule(schedule, padded, arch, model) == ()
+    assert padded.count_ops()["delay"] == 2
+
+
 def test_topology_estimator_rejects_boolean_comm_ports() -> None:
     cfg = MultiQPUConfig(
         n_qpus=2,

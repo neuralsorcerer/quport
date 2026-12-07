@@ -15,7 +15,14 @@ from numbers import Integral, Real
 from typing import Any, SupportsFloat, SupportsIndex, cast
 
 from qiskit import ClassicalRegister, QuantumCircuit
-from qiskit.circuit import Barrier, Clbit, ControlFlowOp, Store
+from qiskit.circuit import (
+    Barrier,
+    CircuitInstruction,
+    Clbit,
+    ControlFlowOp,
+    Delay,
+    Store,
+)
 from qiskit.circuit.classical import expr
 
 from quport._validation import is_boolean
@@ -235,6 +242,14 @@ def _first_remote_partner(qpus: Sequence[int]) -> int | None:
     return next((qpu for qpu in qpus[1:] if qpu != first), None)
 
 
+def _is_zero_delay(operation: object) -> bool:
+    """Recognize an idle-wire reference that consumes no modeled time."""
+    if type(operation) is not Delay:
+        return False
+    duration = cast(Delay, operation).duration
+    return isinstance(duration, Real) and duration == 0
+
+
 def _dag_layer_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
@@ -250,22 +265,27 @@ def _dag_layer_work(
     """
     from qiskit.converters import circuit_to_dag
 
-    global_barriers = [
-        index
-        for index, instruction in enumerate(mapped.data)
-        if isinstance(instruction.operation, Barrier) and not instruction.qubits
-    ]
-    if global_barriers and mapped.num_qubits:
-        # Qiskit's layer iterator drops zero-wire barriers. QuPort treats
-        # them as global synchronizations, so put them on the quantum wires.
-        mapped = mapped.copy()
-        qubits = tuple(mapped.qubits)
-        for index in global_barriers:
-            instruction = mapped.data[index]
-            mapped.data[index] = instruction.replace(
-                operation=Barrier(len(qubits), label=instruction.operation.label),
+    replacements: dict[int, CircuitInstruction | None] = {}
+    qubits = tuple(mapped.qubits)
+    for index, instruction in enumerate(mapped.data):
+        operation = instruction.operation
+        if _is_zero_delay(operation):
+            # A zero-time delay must not create an extra synchronization layer.
+            replacements[index] = None
+        elif qubits and isinstance(operation, Barrier) and not instruction.qubits:
+            # Qiskit drops zero-wire barriers from DAG layers. Give global
+            # synchronizations explicit quantum wires before building the DAG.
+            replacements[index] = instruction.replace(
+                operation=Barrier(len(qubits), label=operation.label),
                 qubits=qubits,
             )
+    if replacements:
+        normalized = mapped.copy_empty_like()
+        for index, instruction in enumerate(mapped.data):
+            updated = replacements.get(index, instruction)
+            if updated is not None:
+                normalized.append(updated)
+        mapped = normalized
 
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     for layer in circuit_to_dag(mapped).layers():
@@ -385,6 +405,8 @@ def estimate_parallel_makespan(
     classical_ready: dict[Any, int] = {}
 
     for idx, inst in enumerate(mapped.data):
+        if _is_zero_delay(inst.operation):
+            continue
         wires = _classical_wires(inst)
         after = max((classical_ready.get(wire, 0) for wire in wires), default=0)
         if not inst.qubits and not isinstance(inst.operation, Barrier):
@@ -2131,6 +2153,8 @@ def estimate_entanglement_schedule(
 
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
+        if _is_zero_delay(operation):
+            continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         wires = _classical_wires(instruction)
         after = max((classical_ready.get(wire, 0) for wire in wires), default=0)
@@ -2316,6 +2340,8 @@ def _local_work(
     classical_ready: dict[Any, int] = {}
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
+        if _is_zero_delay(operation):
+            continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
             targets = qubits if qubits else range(mapped.num_qubits)
