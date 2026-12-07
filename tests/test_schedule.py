@@ -482,7 +482,13 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
 
 
 @pytest.mark.parametrize("unit", ["dt", "s"])
-def test_zero_duration_delays_preserve_schedule_and_audit(unit: str) -> None:
+@pytest.mark.parametrize("literal", [False, True])
+def test_zero_duration_delays_preserve_schedule_and_audit(
+    unit: str, literal: bool
+) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
     from quport.schedule import (
         audit_entanglement_schedule,
         audit_topology_schedule_plan,
@@ -494,15 +500,20 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str) -> None:
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
     )
     model = LatencyModel(oneq=20.0)
+    if literal:
+        duration = Duration.dt(0) if unit == "dt" else Duration.s(0.0)
+        delay = Delay(expr.lift(duration))
+    else:
+        delay = Delay(0, unit=unit)
 
     def circuit(pad: bool) -> QuantumCircuit:
         qc = QuantumCircuit(arch.n_phys)
         qc.h(0)
         if pad:
-            qc.delay(0, 0, unit=unit)
+            qc.append(delay, [0])
         qc.cx(0, 3)
         if pad:
-            qc.delay(0, 0, unit=unit)
+            qc.append(delay, [0])
         qc.cx(0, 4)
         return qc
 
@@ -516,6 +527,23 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str) -> None:
     assert schedule == estimate_entanglement_schedule(reference, arch, model)
     assert audit_entanglement_schedule(schedule, padded, arch, model) == ()
     assert padded.count_ops()["delay"] == 2
+
+
+@pytest.mark.parametrize("unit", ["dt", "s"])
+def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=20.0)
+    duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+    literal = QuantumCircuit(1)
+    literal.append(Delay(expr.lift(duration)), [0])
+    for estimate in _all_estimators():
+        summary = estimate(literal, arch, model)  # type: ignore[operator]
+        assert summary.makespan == model.oneq
 
 
 def test_topology_estimator_rejects_boolean_comm_ports() -> None:

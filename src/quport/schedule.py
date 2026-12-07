@@ -21,6 +21,7 @@ from qiskit.circuit import (
     Clbit,
     ControlFlowOp,
     Delay,
+    Duration,
     Store,
 )
 from qiskit.circuit.classical import expr
@@ -247,6 +248,8 @@ def _is_zero_delay(operation: object) -> bool:
     if type(operation) is not Delay:
         return False
     duration = cast(Delay, operation).duration
+    if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
+        duration = duration.value.value()
     return isinstance(duration, Real) and duration == 0
 
 
