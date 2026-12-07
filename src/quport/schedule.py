@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import heapq
 import math
+import operator
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from numbers import Integral, Real
 from typing import Any, SupportsFloat, SupportsIndex, cast
 
@@ -22,9 +24,10 @@ from qiskit.circuit import (
     ControlFlowOp,
     Delay,
     Duration,
+    ParameterExpression,
     Store,
 )
-from qiskit.circuit.classical import expr
+from qiskit.circuit.classical import expr, types
 
 from quport._validation import is_boolean
 from quport.aggregation import (
@@ -243,6 +246,68 @@ def _first_remote_partner(qpus: Sequence[int]) -> int | None:
     return next((qpu for qpu in qpus[1:] if qpu != first), None)
 
 
+_DURATION_SI_DIVISORS = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9, "ps": 10**12}
+_DURATION_ARITHMETIC = {
+    expr.Binary.Op.ADD: operator.add,
+    expr.Binary.Op.SUB: operator.sub,
+    expr.Binary.Op.MUL: operator.mul,
+    expr.Binary.Op.DIV: operator.truediv,
+}
+
+
+def _constant_duration_value(
+    node: expr.Expr,
+) -> tuple[Fraction, int | float, str | None] | None:
+    """Evaluate a constant with exact and binary arithmetic and track its units."""
+    if isinstance(node, expr.Value):
+        value = node.value
+        if isinstance(value, Duration):
+            magnitude, unit = value.value(), value.unit()
+            if unit == "dt":
+                return Fraction(magnitude), magnitude, unit
+            divisor = _DURATION_SI_DIVISORS.get(unit)
+            if divisor is None:
+                return None
+            return Fraction(magnitude) / divisor, magnitude / divisor, "s"
+        if type(value) in {int, float}:
+            return Fraction(value), value, None
+        return None
+    if isinstance(node, expr.Cast) and types.cast_kind(
+        node.operand.type, node.type
+    ) in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
+        return _constant_duration_value(node.operand)
+    if isinstance(node, expr.Unary) and node.op.name == "NEGATE":
+        operand = _constant_duration_value(node.operand)
+        if operand is not None:
+            exact, rounded, unit = operand
+            return -exact, -rounded, unit
+    if not isinstance(node, expr.Binary) or node.op not in _DURATION_ARITHMETIC:
+        return None
+    left = _constant_duration_value(node.left)
+    right = _constant_duration_value(node.right)
+    if left is None or right is None:
+        return None
+    left_exact, left_rounded, left_unit = left
+    right_exact, right_rounded, right_unit = right
+    if left_unit is not None and right_unit is not None and left_unit != right_unit:
+        # Device cycles cannot be converted to wall time without a backend dt.
+        return None
+    apply = _DURATION_ARITHMETIC[node.op]
+    exact = apply(left_exact, right_exact)
+    rounded = apply(left_rounded, right_rounded)
+    if not math.isfinite(rounded):
+        return None
+    if isinstance(node.type, types.Uint) and (
+        exact.denominator != 1
+        or exact < 0
+        or exact.numerator.bit_length() > node.type.width
+    ):
+        # Conservatively leave truncating division and fixed-width overflow to Qiskit.
+        return None
+    unit = (left_unit or right_unit) if node.type.kind is types.Duration else None
+    return exact, rounded, unit
+
+
 def _is_zero_delay(operation: object) -> bool:
     """Recognize an idle-wire reference that consumes no modeled time."""
     if type(operation) is not Delay:
@@ -250,6 +315,16 @@ def _is_zero_delay(operation: object) -> bool:
     duration = cast(Delay, operation).duration
     if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
         duration = duration.value.value()
+    elif isinstance(duration, ParameterExpression) and not duration.parameters:
+        duration = duration.numeric()
+    if isinstance(duration, expr.Expr):
+        try:
+            result = _constant_duration_value(duration)
+        except (ArithmeticError, ValueError, RecursionError):
+            return False
+        # A rounded zero can hide a positive duration, and rounded arithmetic
+        # can leave a residue in an expression that cancels exactly.
+        return result is not None and result[0] == result[1] == 0
     return isinstance(duration, Real) and duration == 0
 
 

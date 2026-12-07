@@ -482,12 +482,20 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
 
 
 @pytest.mark.parametrize("unit", ["dt", "s"])
-@pytest.mark.parametrize("literal", [False, True])
-def test_zero_duration_delays_preserve_schedule_and_audit(
-    unit: str, literal: bool
-) -> None:
-    from qiskit.circuit import Delay, Duration
-    from qiskit.circuit.classical import expr
+@pytest.mark.parametrize(
+    "form",
+    [
+        "numeric",
+        "literal",
+        "bound_parameter",
+        "difference",
+        "product",
+        "dimensionless_ratio",
+    ],
+)
+def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) -> None:
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr, types
 
     from quport.schedule import (
         audit_entanglement_schedule,
@@ -500,9 +508,27 @@ def test_zero_duration_delays_preserve_schedule_and_audit(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
     )
     model = LatencyModel(oneq=20.0)
-    if literal:
+    if form == "difference":
+        if unit == "dt":
+            zero = expr.sub(expr.add(Duration.dt(3), Duration.dt(4)), Duration.dt(7))
+        else:
+            zero = expr.sub(Duration.us(1), Duration.ns(1000))
+        delay = Delay(zero)
+    elif form == "product":
+        magnitude = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        delay = Delay(expr.mul(magnitude, expr.sub(1.0, 1.0)))
+    elif form == "dimensionless_ratio":
+        ratio_duration = Duration.ns(3) if unit == "dt" else Duration.dt(3)
+        value = expr.lift(ratio_duration)
+        ratio = expr.Binary(expr.Binary.Op.DIV, value, value, types.Float())
+        zero = Duration.dt(0) if unit == "dt" else Duration.s(0.0)
+        delay = Delay(expr.mul(zero, ratio))
+    elif form == "literal":
         duration = Duration.dt(0) if unit == "dt" else Duration.s(0.0)
         delay = Delay(expr.lift(duration))
+    elif form == "bound_parameter":
+        parameter = Parameter("duration")
+        delay = Delay((2 * parameter).bind({parameter: 0.0}), unit=unit)
     else:
         delay = Delay(0, unit=unit)
 
@@ -543,6 +569,38 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
     literal.append(Delay(expr.lift(duration)), [0])
     for estimate in _all_estimators():
         summary = estimate(literal, arch, model)  # type: ignore[operator]
+        assert summary.makespan == model.oneq
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["stretch", "symbolic", "mixed", "subtick", "rounded_zero", "rounded_residue"],
+)
+def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=20.0)
+    circuit = QuantumCircuit(1)
+    if form == "stretch":
+        delay = Delay(circuit.add_stretch("wait"))
+    elif form == "symbolic":
+        delay = Delay(2 * Parameter("duration"), unit="s")
+    elif form == "mixed":
+        delay = Delay(expr.add(Duration.dt(0), Duration.s(0)))
+    elif form == "subtick":
+        delay = Delay(expr.mul(Duration.dt(1), 0.25))
+    else:
+        large, small = Duration.s(2.0**60), Duration.s(1)
+        lost = expr.sub(expr.add(large, small), large)
+        duration = lost if form == "rounded_zero" else expr.sub(small, lost)
+        delay = Delay(duration)
+    circuit.append(delay, [0])
+    for estimate in _all_estimators():
+        summary = estimate(circuit, arch, model)  # type: ignore[operator]
         assert summary.makespan == model.oneq
 
 
