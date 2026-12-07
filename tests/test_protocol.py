@@ -1837,9 +1837,65 @@ def test_wide_pauli_powers_verify_without_dense_matrices(
     assert verify_distributed_program(mapped, {0: expected}, (), arch)
 
 
+@pytest.mark.parametrize("power", [None, -35, 34, -33, 36])
+@pytest.mark.parametrize("controlled", [False, True])
+def test_wide_fourier_transform_uses_exact_compact_synthesis(
+    power: int | None, controlled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from math import pi
+
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import QFTGate
+
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    arch = _arch(n_qpus=1, compute=width + controlled, comm=0)
+    transform = QFTGate(width)
+    # Its direct matrix still represents the exact Fourier transform.
+    transform.definition = QuantumCircuit(width)
+    operation = transform
+    modifiers = [ControlModifier(1, 0)] if controlled else []
+    if power is not None:
+        modifiers.append(PowerModifier(power))
+    if modifiers:
+        operation = AnnotatedOperation(transform, modifiers)
+
+    mapped = QuantumCircuit(arch.n_phys)
+    operands = [*range(1, arch.n_phys), 0]
+    mapped.append(operation, operands)
+
+    primitive = QuantumCircuit(width)
+    for target in reversed(range(width)):
+        primitive.h(target)
+        for control in range(target):
+            primitive.cp(pi / 2 ** (target - control), control, target)
+    for low in range(width // 2):
+        primitive.swap(low, width - low - 1)
+
+    expected = QuantumCircuit(arch.n_phys)
+    exponent = 1 if power is None else power % 4
+    if exponent:
+        primitive = primitive.repeat(exponent)
+        if controlled:
+            expected.append(
+                primitive.to_gate().control(1, ctrl_state=0, annotated=False), operands
+            )
+        else:
+            expected.compose(primitive, qubits=operands, inplace=True)
+
+    def forbid_dense_matrix(self: object) -> None:
+        raise AssertionError(f"wide {type(self).__name__} matrix allocation")
+
+    monkeypatch.setattr(QFTGate, "to_matrix", forbid_dense_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", forbid_dense_matrix)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
 def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
     from qiskit.circuit import AnnotatedOperation, PowerModifier
-    from qiskit.circuit.library import PauliGate, PermutationGate
+    from qiskit.circuit.library import PauliGate, PermutationGate, QFTGate
 
     from quport.protocol import _lower_for_statevector
 
@@ -1851,13 +1907,116 @@ def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
         def to_matrix(self) -> None:
             raise AssertionError("test only checks circuit rewriting")
 
+    class CustomQFTGate(QFTGate):
+        def to_matrix(self) -> None:
+            raise AssertionError("test only checks circuit rewriting")
+
     width = 11
     circuit = QuantumCircuit(width)
     circuit.append(CustomPermutationGate(list(range(width))), circuit.qubits)
     custom_power = AnnotatedOperation(CustomPauliGate("X" * width), PowerModifier(34))
     circuit.append(custom_power, circuit.qubits)
+    custom_transform = CustomQFTGate(width)
+    circuit.append(custom_transform, circuit.qubits)
+    circuit.append(
+        AnnotatedOperation(custom_transform, PowerModifier(36)), circuit.qubits
+    )
 
     assert _lower_for_statevector(circuit) is circuit
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_verifier_uses_custom_annotations_matrix(
+    nested: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import XGate
+    from qiskit.quantum_info import Operator
+
+    from quport import protocol
+
+    class CustomAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+        def to_matrix(self):
+            circuit = QuantumCircuit(self.num_qubits)
+            circuit.z(0)
+            return Operator(circuit)
+
+    # Exercise wide lowering while the custom operator fits in an 8x8 matrix.
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    custom = CustomAnnotation(XGate(), ControlModifier(2))
+    operation = AnnotatedOperation(custom, InverseModifier()) if nested else custom
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(operation, mapped.qubits)
+
+    expected = mapped.copy_empty_like()
+    expected.z(0)
+    different = mapped.copy_empty_like()
+    different.ccx(0, 1, 2)
+    assert protocol.verify_distributed_program(mapped, {0: expected}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
+
+
+@pytest.mark.parametrize(
+    ("base_width", "controlled"), [(1, True), (3, True), (3, False)]
+)
+def test_verifier_uses_custom_base_matrix_for_control_and_inverse(
+    base_width: int, controlled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        Gate,
+        InverseModifier,
+    )
+    from qiskit.quantum_info import Operator
+
+    from quport import protocol
+
+    phase = 0.21
+
+    class CustomMatrixGate(Gate):
+        def __init__(self):
+            super().__init__("custom", base_width, [])
+            self.definition = QuantumCircuit(base_width)
+            self.definition.x(0)
+
+        def to_matrix(self):
+            circuit = QuantumCircuit(self.num_qubits, global_phase=phase)
+            circuit.z(0)
+            return Operator(circuit).data
+
+    # Both paths are exercised without allocating a large matrix. Two controls
+    # widen the annotation enough to lower while the one-qubit base stays small.
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    direct_matrix = AnnotatedOperation.to_matrix
+
+    def only_wide_base_uses_full_matrix(operation: AnnotatedOperation):
+        assert operation.base_op.num_qubits > 2
+        return direct_matrix(operation)
+
+    monkeypatch.setattr(
+        AnnotatedOperation, "to_matrix", only_wide_base_uses_full_matrix
+    )
+    arch = _arch(n_qpus=1, compute=base_width + 2 * controlled, comm=0)
+    modifier = ControlModifier(2) if controlled else InverseModifier()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(AnnotatedOperation(CustomMatrixGate(), modifier), mapped.qubits)
+
+    expected = mapped.copy_empty_like()
+    different = mapped.copy_empty_like()
+    if controlled:
+        expected.cp(phase, 0, 1)
+        expected.ccz(0, 1, 2)
+        different.ccx(0, 1, 2)
+    else:
+        expected.z(0)
+        different.x(0)
+    assert protocol.verify_distributed_program(mapped, {0: expected}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
 
 
 def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:

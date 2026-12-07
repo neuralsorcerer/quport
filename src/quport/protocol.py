@@ -83,7 +83,13 @@ from qiskit.circuit import (
     Reset,
     Store,
 )
-from qiskit.circuit.library import Initialize, PauliGate, PermutationGate, UnitaryGate
+from qiskit.circuit.library import (
+    Initialize,
+    PauliGate,
+    PermutationGate,
+    QFTGate,
+    UnitaryGate,
+)
 from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 
@@ -688,6 +694,25 @@ def _require_bound_parameters(circuit: QuantumCircuit) -> None:
         )
 
 
+def _compact_builtin_gate(operation: Any) -> Gate | None:
+    # These circuits implement the matrices provided by the exact Qiskit
+    # classes. Subclasses can supply their own matrix semantics.
+    if type(operation) is Clifford:
+        return operation.to_instruction()
+    if type(operation) is PauliGate:
+        # Its matrix reads the current label even if its definition is cached.
+        return PauliGate(operation.params[0]).definition.to_gate()
+    if type(operation) is PermutationGate:
+        from qiskit.synthesis.permutation import synth_permutation_basic
+
+        pattern = PermutationGate(operation.pattern).pattern
+        return synth_permutation_basic(pattern).to_gate()
+    if type(operation) is QFTGate:
+        # Its matrix is the exact transform regardless of its cached definition.
+        return QFTGate(operation.num_qubits).definition.to_gate()
+    return None
+
+
 def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
     """Use compact circuit implementations where Statevector would form a matrix."""
     lowered: QuantumCircuit | None = None
@@ -700,20 +725,8 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
             replacement = _synthesize_wide_annotation(operation)
             if replacement is None:
                 continue
-        # These compact implementations describe the same matrices that
-        # Statevector gets from these exact Qiskit classes. Custom subclasses
-        # can supply their own matrix semantics.
-        elif wide and type(operation) is Clifford:
-            replacement = operation.to_instruction()
-        elif wide and type(operation) is PauliGate:
-            # The matrix reads the current Pauli label even if its definition
-            # was evaluated before that label changed.
-            replacement = PauliGate(operation.params[0]).definition.to_gate()
-        elif wide and type(operation) is PermutationGate:
-            from qiskit.synthesis.permutation import synth_permutation_basic
-
-            pattern = PermutationGate(operation.pattern).pattern
-            replacement = synth_permutation_basic(pattern).to_gate()
+        elif wide and (compact := _compact_builtin_gate(operation)) is not None:
+            replacement = compact
         else:
             if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
                 continue
@@ -737,6 +750,41 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
     return circuit if lowered is None else lowered
 
 
+def _base_for_annotation_synthesis(base: Any) -> Any:
+    """Preserve the matrix that Qiskit uses before adding controls or inverting."""
+    compact = _compact_builtin_gate(base)
+    if compact is not None:
+        return compact if compact.num_qubits == base.num_qubits else None
+
+    to_matrix = getattr(base, "to_matrix", None)
+    if to_matrix is None:
+        return base
+    if getattr(to_matrix, "__func__", None) is Gate.to_matrix:
+        if not hasattr(base, "__array__"):
+            return base
+        # Standard gates supply exact control circuits and efficient synthesis.
+        # Custom subclasses can inherit their marker but override the matrix.
+        if is_standard_gate(base) and (base.base_class.__module__ or "").startswith(
+            "qiskit.circuit.library.standard_gates."
+        ):
+            return base
+    if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+        return None
+    try:
+        matrix = to_matrix()
+    except QiskitError:
+        return base
+    if matrix is None:
+        return base
+    try:
+        unitary = UnitaryGate(matrix)
+        if unitary.num_qubits == base.num_qubits:
+            return unitary.definition.to_gate()
+    except QiskitError:
+        pass
+    return None
+
+
 def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     """Lower eligible wide annotations without building a full controlled matrix."""
     from qiskit.transpiler import PassManager, TranspilerError
@@ -745,6 +793,8 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     base = operation
     modifiers: list[Any] = []
     while isinstance(base, AnnotatedOperation):
+        if type(base) is not AnnotatedOperation:
+            return None
         modifiers[0:0] = base.modifiers
         base = base.base_op
 
@@ -770,12 +820,16 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
             return None
 
     if integer_power and type(base) is PauliGate:
-        pauli = PauliGate(base.params[0])
-        if pauli.num_qubits == base.num_qubits:
+        if len(base.params[0]) == base.num_qubits:
             # A Pauli squares to the identity, even under controls. Rebuild
             # its definition from the current label before synthesizing it.
             exponent %= 2
-            base = pauli.definition.to_gate()
+            base = _compact_builtin_gate(base)
+    elif integer_power and type(base) is QFTGate:
+        # The square of the Fourier transform negates the basis index modulo
+        # the dimension. Its fourth power is exactly the identity.
+        exponent = (exponent + 1) % 4 - 1
+        base = _compact_builtin_gate(base)
 
     if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
         if not controls or base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
@@ -785,7 +839,8 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         # only the base needs a matrix. Keep the order of its modifiers:
         # principal powers need not combine by multiplying their exponents.
         try:
-            base = UnitaryGate(AnnotatedOperation(base, powers).to_matrix())
+            unitary = UnitaryGate(AnnotatedOperation(base, powers).to_matrix())
+            base = unitary.definition.to_gate()
         except QiskitError:
             return None
         # Additional controls are prepended to the operand list, so their
@@ -801,6 +856,10 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     lowered = QuantumCircuit(operation.num_qubits)
     if exponent == 0:
         return lowered.to_gate()
+    if controls or exponent < 0:
+        base = _base_for_annotation_synthesis(base)
+        if base is None:
+            return None
 
     # Integer powers and inversion commute with adding controls. Synthesize
     # the controls on the base once, then compose powers of that circuit in
