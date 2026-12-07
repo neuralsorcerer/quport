@@ -184,8 +184,8 @@ recorded only in the mapped circuit, which is where
 each program with its remote markers and its accesses to bits other programs
 use held in that order, so the routed programs never contradict it. An
 instruction that acts on no qubit goes into QPU 0's program alone, so it runs
-once, and the global phase goes with it -- in memory: OpenQASM 3 as Qiskit
-writes it carries no global phase, so the files do not.
+once. The global phase also goes to QPU 0 and is written as `gphase` in
+OpenQASM 3.
 
 ## Scheduling
 

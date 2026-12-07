@@ -53,6 +53,7 @@ from qiskit.circuit.controlflow import (
     get_control_flow_name_mapping,
     node_resources,
 )
+from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
@@ -294,8 +295,8 @@ class RemoteOp:
     # qubits can involve more QPUs than its two endpoints, and it runs only
     # once its marker leads on each of them. Empty when not recorded.
     markers: tuple[tuple[int, int], ...] = ()
-    # Optional integrity metadata for classical control, including nested
-    # conditions. The mapped circuit still supplies the executable bodies.
+    # Integrity metadata for classical control, including nested conditions.
+    # Required for typed loops. The mapped circuit supplies executable bodies.
     control: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -544,15 +545,25 @@ def _scope_qasm3_block(
     return out, referenced
 
 
+def _legacy_qasm3_stem(name: str) -> str:
+    return name if re.fullmatch(r"\w+", name) else "_" + re.sub(r"[^\w]", "_", name)
+
+
+def _qasm3_needs_safe_identifier(name: str) -> bool:
+    stem = _legacy_qasm3_stem(name)
+    return stem[0].isnumeric() or any(
+        not char.isascii() and char.isnumeric() for char in stem
+    )
+
+
 def _qasm3_name_stems(name: str) -> set[str]:
     """Include the escaped spellings used by older and newer Qiskit exporters."""
-    old = name if re.fullmatch(r"\w+", name) else "_" + re.sub(r"[^\w]", "_", name)
     new = (
         name
         if _QASM3_IDENTIFIER.fullmatch(name)
         else "_" + _QASM3_NON_IDENTIFIER.sub("_", name)
     )
-    return {old, new}
+    return {_legacy_qasm3_stem(name), new}
 
 
 def _qasm3_name_conflicts(stems: set[str], taken: set[str]) -> bool:
@@ -641,7 +652,9 @@ def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
                 stems = _qasm3_name_stems(name)
                 # Even a binder reusing the same Parameter object as a free
                 # input must get a distinct identity before old Qiskit hoists it.
-                conflict = _qasm3_name_conflicts(stems, visible) or name[:1].isdigit()
+                conflict = _qasm3_name_conflicts(stems, visible) or (
+                    _qasm3_needs_safe_identifier(name)
+                )
                 updated_body = scope(
                     body, visible | stems if index is not None else visible
                 )
@@ -689,6 +702,35 @@ def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
     return scope(circuit, inputs)
 
 
+def _qasm_safe_inputs(
+    circuit: QuantumCircuit,
+) -> tuple[QuantumCircuit, dict[Parameter, Parameter]]:
+    """Give inputs that legacy exporters spell illegally portable aliases."""
+    invalid = [
+        parameter
+        for parameter in circuit.parameters
+        if _qasm3_needs_safe_identifier(parameter.name)
+    ]
+    if not invalid:
+        return circuit, {}
+
+    free = set(_qasm_free_parameters(circuit))
+    taken = {parameter.name for parameter in circuit.parameters}
+    bindings: dict[Parameter, Parameter] = {}
+    for parameter in invalid:
+        if parameter not in free:
+            continue
+        encoded = parameter.name.encode("utf-8", errors="surrogatepass").hex()
+        name = _fresh_register_name(f"quport_input_{encoded}", taken)
+        taken.add(name)
+        bindings[parameter] = Parameter(name)
+    if not bindings:
+        return circuit, {}
+    return circuit.assign_parameters(bindings), {
+        alias: parameter for parameter, alias in bindings.items()
+    }
+
+
 def qasm3_text(circuit: QuantumCircuit) -> str:
     """Return ``circuit`` as OpenQASM 3, the way every QuPort writer emits it.
 
@@ -698,6 +740,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     another declaration.
 
     List each nested barrier's qubits explicitly to keep it inside its scope.
+    Use portable names for symbolic inputs and emit program and block phases.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -705,11 +748,13 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     included, cannot read back. Such a circuit is refused with ``ValueError``
     rather than written unreadable.
     """
-    from qiskit import qasm3
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
     try:
-        source = str(qasm3.dumps(_scope_qasm3_wires(_qasm_export_view(circuit))))
+        safe_inputs, _ = _qasm_safe_inputs(circuit)
+        source = _qasm3_dumps_with_phase(
+            _scope_qasm3_wires(_qasm_export_view(safe_inputs))
+        )
     except QASM3ExporterError as exc:
         if "classical registers" not in str(exc) or "alias" not in str(exc):
             raise
@@ -731,6 +776,75 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
             lambda match: f"{match[1]}{int(match[2]) + 2}", source
         )
     return source
+
+
+def _has_qasm3_phase(circuit: QuantumCircuit) -> bool:
+    phase = circuit.global_phase
+    return isinstance(phase, ParameterExpression) or bool(phase)
+
+
+def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
+    """Write program and control-flow phases with Qiskit's expression printer."""
+    from qiskit import qasm3
+
+    source = str(qasm3.dumps(circuit))
+    scopes = [circuit]
+    phase_count = 0
+    for scope in scopes:
+        phase_count += _has_qasm3_phase(scope)
+        for item in scope.data:
+            operation = item.operation
+            if type(operation) is GlobalPhaseGate:
+                phase_count += 1
+            elif isinstance(operation, ControlFlowOp):
+                scopes.extend(operation.blocks)
+    if not phase_count:
+        return source
+
+    # Qiskit omits circuit phases. A temporary zero-wire basis gate lets its
+    # exporter resolve the phase expression using the real symbol table.
+    marker = _fresh_register_name("quport_global_phase", re.findall(r"\w+", source))
+
+    def materialize(scope: QuantumCircuit) -> QuantumCircuit:
+        replacements: dict[int, CircuitInstruction] = {}
+        for index, item in enumerate(scope.data):
+            operation = item.operation
+            if type(operation) is GlobalPhaseGate:
+                replacements[index] = item.replace(
+                    operation=Gate(marker, 0, [operation.params[0]])
+                )
+            elif isinstance(operation, ControlFlowOp):
+                blocks = tuple(materialize(block) for block in operation.blocks)
+                if any(
+                    before is not after
+                    for before, after in zip(operation.blocks, blocks, strict=True)
+                ):
+                    updated = operation.replace_blocks(blocks)
+                    updated.label = operation.label
+                    replacements[index] = item.replace(operation=updated)
+        has_phase = _has_qasm3_phase(scope)
+        if not has_phase and not replacements:
+            return scope
+
+        out = scope.copy_empty_like()
+        if has_phase:
+            # A break or continue can leave the scope before the last gate.
+            out.global_phase = 0
+            out.append(Gate(marker, 0, [scope.global_phase]), [])
+        for index, item in enumerate(scope.data):
+            out.append(replacements.get(index, item))
+        return out
+
+    explicit = str(qasm3.dumps(materialize(circuit), basis_gates=("U", marker)))
+    phase_statement = re.compile(
+        rf"^([ \t]*){re.escape(marker)}\(([^\n]*)\)[ \t]*;[ \t]*$", re.M
+    )
+    result, replaced = phase_statement.subn(
+        lambda match: f"{match[1]}gphase({match[2]});", explicit
+    )
+    if replaced != phase_count:
+        raise ValueError("OpenQASM 3 exporter did not encode every circuit phase")
+    return result
 
 
 def _render_remote_ops_json(
@@ -779,7 +893,8 @@ def write_distributed_program(
     directory holds one bundle. The writer records missing marker positions
     from unique barrier labels, since OpenQASM 3 omits those labels. Every
     artifact must be representable before any file is written, with local
-    qubit indices preserved by the OpenQASM declarations.
+    qubit indices preserved by the OpenQASM declarations. On Windows, read-only
+    regular artifacts are refused before replacement.
     """
     if not isinstance(program, DistributedProgram):
         raise ValueError("program must be a DistributedProgram")
@@ -795,7 +910,7 @@ def write_distributed_program(
         qpu_id = _validate_manifest_int(qpu, label="local circuit QPU id")
         if not isinstance(circuit, QuantumCircuit):
             raise ValueError(f"local_circuits[{qpu!r}] must be a QuantumCircuit")
-        if include_empty_circuits or circuit.data:
+        if include_empty_circuits or circuit.data or _has_qasm3_phase(circuit):
             entries[qpu_id] = circuit
 
     # Render every artifact, and check that it encodes, before writing any of
@@ -957,11 +1072,19 @@ def _existing_bundle_files(directory: Path, files: Mapping[str, str]) -> list[Pa
     existing: list[Path] = []
     for path in paths.values():
         try:
-            mode = path.lstat().st_mode
+            entry = path.lstat()
         except FileNotFoundError:
             continue
+        mode = entry.st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             raise ValueError(f"bundle artifact path is not a regular file: {path}")
+        # Windows can move a read-only file into staging but cannot delete
+        # that backup after publication. Refuse it before moving any artifact.
+        # Check the directory entry and leave link referents untouched.
+        if stat.S_ISREG(mode) and (
+            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY
+        ):
+            raise PermissionError(f"cannot replace read-only bundle artifact {path}")
         existing.append(path)
     return existing
 
@@ -1751,10 +1874,47 @@ def _classical_accesses(
     )
 
 
+def _typed_loop_index(operation: object) -> expr.Var | None:
+    if isinstance(operation, ForLoopOp):
+        index = operation.params[1]
+        if isinstance(index, expr.Var):
+            return index
+    return None
+
+
+def _loop_index_record(index: expr.Var) -> dict[str, Any]:
+    assert isinstance(index.type, types.Uint)
+    return {"kind": "loop_index", "type": "Uint", "width": index.type.width}
+
+
+def _typed_loop_values(
+    values: range | tuple[int, ...],
+) -> dict[str, int] | tuple[int, ...]:
+    if not isinstance(values, range):
+        return values
+    if not values:
+        return ()
+    last = values[-1]
+    if last == values.start:
+        return (last,)
+    # The exclusive stop can differ between ranges with the same values.
+    return {"start": values.start, "last": last, "step": values.step}
+
+
+def _remote_parameters(operation: object) -> tuple[Any, ...]:
+    params = tuple(getattr(operation, "params", ()))
+    index = _typed_loop_index(operation)
+    if index is None:
+        return params
+    values, _, body = params
+    # The bound variable gets a fresh UUID whenever a circuit is loaded.
+    return _typed_loop_values(values), _loop_index_record(index), body
+
+
 def _classical_expression_record(
-    node: expr.Expr, positions: Mapping[Clbit, int]
+    node: expr.Expr, positions: Mapping[Clbit, int], indices: tuple[expr.Var, ...]
 ) -> dict[str, Any]:
-    """Describe a classical expression using wire positions in its own scope."""
+    """Describe a classical expression using its wire positions and bindings."""
     record: dict[str, Any] = {"type": type(node.type).__name__}
     if isinstance(node.type, types.Uint):
         record["width"] = node.type.width
@@ -1773,6 +1933,9 @@ def _classical_expression_record(
             raise ValueError(
                 "remote control reads an undeclared classical bit"
             ) from exc
+        for depth, index in enumerate(reversed(indices)):
+            if node == index:
+                return _loop_index_record(index) | {"depth": depth}
     elif isinstance(node, expr.Value):
         value = node.value
         if isinstance(value, Duration):
@@ -1782,32 +1945,34 @@ def _classical_expression_record(
         return record | {
             "kind": "cast",
             "implicit": node.implicit,
-            "operand": _classical_expression_record(node.operand, positions),
+            "operand": _classical_expression_record(node.operand, positions, indices),
         }
     elif isinstance(node, expr.Unary):
         return record | {
             "kind": "unary",
             "operator": node.op.name,
-            "operand": _classical_expression_record(node.operand, positions),
+            "operand": _classical_expression_record(node.operand, positions, indices),
         }
     elif isinstance(node, expr.Binary):
         return record | {
             "kind": "binary",
             "operator": node.op.name,
-            "left": _classical_expression_record(node.left, positions),
-            "right": _classical_expression_record(node.right, positions),
+            "left": _classical_expression_record(node.left, positions, indices),
+            "right": _classical_expression_record(node.right, positions, indices),
         }
     elif isinstance(node, expr.Index):
         return record | {
             "kind": "index",
-            "target": _classical_expression_record(node.target, positions),
-            "index": _classical_expression_record(node.index, positions),
+            "target": _classical_expression_record(node.target, positions, indices),
+            "index": _classical_expression_record(node.index, positions, indices),
         }
     raise ValueError(f"unsupported expression in remote control: {type(node).__name__}")
 
 
 def _control_record(
-    operation: object, positions: Mapping[Clbit, int]
+    operation: object,
+    positions: Mapping[Clbit, int],
+    indices: tuple[expr.Var, ...] = (),
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
     if not isinstance(operation, ControlFlowOp):
@@ -1817,28 +1982,46 @@ def _control_record(
         condition = operation.condition
         if not isinstance(condition, expr.Expr):
             condition = expr.lift_legacy_condition(condition)
-        control["condition"] = _classical_expression_record(condition, positions)
+        control["condition"] = _classical_expression_record(
+            condition, positions, indices
+        )
     elif isinstance(operation, SwitchCaseOp):
         control["target"] = _classical_expression_record(
-            expr.lift(operation.target), positions
+            expr.lift(operation.target), positions, indices
         )
         control["cases"] = [
             [None if value is CASE_DEFAULT else int(value) for value in labels]
             for labels, _ in operation.cases_specifier()
         ]
+    index = _typed_loop_index(operation)
+    if index is not None:
+        control["loop_index"] = _loop_index_record(index)
+        control["index_set"] = _typed_loop_values(operation.params[0])
+        indices = (*indices, index)
 
     nested = []
     for block_index, block in enumerate(operation.blocks):
         block_positions = {bit: index for index, bit in enumerate(block.clbits)}
-        for index, instruction in enumerate(block.data):
-            child = _control_record(instruction.operation, block_positions)
+        for offset, instruction in enumerate(block.data):
+            child = _control_record(instruction.operation, block_positions, indices)
             if child is not None:
                 nested.append(
-                    {"block": block_index, "instruction": index, "control": child}
+                    {"block": block_index, "instruction": offset, "control": child}
                 )
     if nested:
         control["nested"] = nested
     return control or None
+
+
+def _has_typed_loop(operation: object) -> bool:
+    return _typed_loop_index(operation) is not None or (
+        isinstance(operation, ControlFlowOp)
+        and any(
+            _has_typed_loop(instruction.operation)
+            for block in operation.blocks
+            for instruction in block.data
+        )
+    )
 
 
 def _rebind_qasm_clbits(
@@ -1932,13 +2115,23 @@ def _inline_definition(
 _QASM_PARAMETER_DECLARATION = re.compile(r"^input float(?:\[\d+\])? ([^;\s]+);$", re.M)
 
 
-def _qasm_parameter_names(parameters: Sequence[Parameter]) -> dict[str, Parameter]:
+def _qasm_parameter_names(
+    parameters: Sequence[Parameter], *, repair_inputs: bool = True
+) -> dict[str, Parameter]:
     """Ask the OpenQASM exporter how it declares these parameters together."""
+    from qiskit import qasm3
+
     template = QuantumCircuit(1)
     for parameter in parameters:
         template.rx(parameter, 0)
-    names = _QASM_PARAMETER_DECLARATION.findall(qasm3_text(template))
-    return dict(zip(names, template.parameters, strict=True))
+    template, originals = (
+        _qasm_safe_inputs(template) if repair_inputs else (template, {})
+    )
+    names = _QASM_PARAMETER_DECLARATION.findall(qasm3.dumps(template))
+    return {
+        name: originals.get(parameter, parameter)
+        for name, parameter in zip(names, template.parameters, strict=True)
+    }
 
 
 def _qasm_parameter_scopes(
@@ -1989,10 +2182,11 @@ def _rebind_qasm_parameters(
         return circuit
     free, source_indices = _qasm_parameter_scopes(source)
     source_parameters = set(free)
-    export_view = _qasm_export_view(source)
-    parameter_lists = [list(export_view.parameters)]
-    if list(source.parameters) != parameter_lists[0]:
-        parameter_lists.append(list(source.parameters))
+    safe_inputs, aliases = _qasm_safe_inputs(source)
+    export_view = _qasm_export_view(safe_inputs)
+    parameter_lists = [(list(export_view.parameters), aliases)]
+    if list(source.parameters) != parameter_lists[0][0]:
+        parameter_lists.append((list(source.parameters), {}))
     # Old exporters reserved global names for bound indices before suppressing
     # their declarations. Recreate those slots when loading an older bundle
     # on a newer Qiskit, whose circuit parameter table omits lexical indices.
@@ -2000,14 +2194,16 @@ def _rebind_qasm_parameters(
     if len(historical) > len(source.parameters) and len(
         {parameter.name for parameter in historical}
     ) == len(historical):
-        parameter_lists.append(list(historical))
+        parameter_lists.append((list(historical), {}))
     exported = [
         {
-            name: parameter
-            for name, parameter in _qasm_parameter_names(parameters).items()
-            if parameter in source_parameters
+            name: originals.get(parameter, parameter)
+            for name, parameter in _qasm_parameter_names(
+                parameters, repair_inputs=False
+            ).items()
+            if originals.get(parameter, parameter) in source_parameters
         }
-        for parameters in parameter_lists
+        for parameters, originals in parameter_lists
     ]
     imported_names = {parameter.name for parameter in imported_parameters}
     complete = [names for names in exported if imported_names == names.keys()]
@@ -2023,15 +2219,21 @@ def _rebind_qasm_parameters(
         # Dropping an unused symbol can change later collision suffixes. With
         # a partial list, allow only names that identify one possible source.
         for parameter in source_parameters:
-            alone = next(iter(_qasm_parameter_names([parameter])))
-            stem = parameter.name if alone == f"{parameter.name}_0" else alone
-            prefix = f"{stem}_"
-            for name in candidates:
-                suffix = name.removeprefix(prefix)
-                if name == alone or (
-                    name.startswith(prefix) and suffix.isascii() and suffix.isdecimal()
-                ):
-                    candidates[name].add(parameter)
+            single_names = {
+                next(iter(_qasm_parameter_names([parameter], repair_inputs=repair)))
+                for repair in (True, False)
+            }
+            for alone in single_names:
+                stem = parameter.name if alone == f"{parameter.name}_0" else alone
+                prefix = f"{stem}_"
+                for name in candidates:
+                    suffix = name.removeprefix(prefix)
+                    if name == alone or (
+                        name.startswith(prefix)
+                        and suffix.isascii()
+                        and suffix.isdecimal()
+                    ):
+                        candidates[name].add(parameter)
     bindings: dict[Parameter, Parameter] = {}
     for parameter in imported_parameters:
         if parameter in source_parameters:
@@ -2049,10 +2251,15 @@ def _rebind_qasm_parameters(
         all(names.get(name.name) == parameter for name, parameter in bindings.items())
         for names in exported
     ):
-        remaining_exports = _qasm_parameter_names(restored)
-        if not all(
-            remaining_exports.get(name.name) == parameter
-            for name, parameter in bindings.items()
+        if not any(
+            all(
+                names.get(name.name) == parameter
+                for name, parameter in bindings.items()
+            )
+            for names in (
+                _qasm_parameter_names(restored, repair_inputs=repair)
+                for repair in (True, False)
+            )
         ):
             raise ValueError(
                 "OpenQASM input names do not match their source parameters"
@@ -2075,7 +2282,7 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
         )
-    params = getattr(source.operation, "params", [])
+    params = _remote_parameters(source.operation)
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
@@ -2096,7 +2303,7 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names classical bits {manifest_clbits}, but "
             f"instruction {index} uses {clbits}"
         )
-    if op.control is not None:
+    if op.control is not None or _has_typed_loop(source.operation):
         positions = {bit: position for position, bit in enumerate(mapped.clbits)}
         control = _control_record(source.operation, positions)
         # Classical control is a typed JSON record. In particular, the
@@ -2672,22 +2879,37 @@ def reject_classical_storage(circuit: QuantumCircuit, *, what: str) -> None:
     Each per-QPU program would need its own declaration of a variable, and a
     store touches no qubit -- no QPU owns it, and nothing records the order it
     takes against the other accesses to its target -- so neither can be split
-    and merged back faithfully. That holds inside a control-flow body too. A
-    store is recognised by class: a gate merely named ``store`` is a gate.
-    Saying so beats a Qiskit error from deep inside, or a store that silently
-    disappears in the round trip.
+    and merged back faithfully. A typed for-loop index belongs to its owning
+    loop and is available to control scopes nested inside it. A store is
+    recognised by class: a gate merely named ``store`` is a gate.
     """
-    if circuit.num_vars or getattr(circuit, "num_stretches", 0):
-        raise ValueError(
-            f"{what} does not support circuits with classical variables or stretches"
-        )
-    for instruction in circuit.data:
-        operation = instruction.operation
-        if isinstance(operation, Store):
-            raise ValueError(f"{what} does not support classical store instructions")
-        if isinstance(operation, ControlFlowOp):
-            for block in operation.blocks:
-                reject_classical_storage(block, what=what)
+
+    def visit(
+        scope: QuantumCircuit, bound: tuple[expr.Var, ...], index: expr.Var | None
+    ) -> None:
+        inputs = () if index is None else (index,)
+        if (
+            scope.num_declared_vars
+            or getattr(scope, "num_stretches", 0)
+            or tuple(scope.iter_input_vars()) != inputs
+            or any(var not in bound for var in scope.iter_captured_vars())
+        ):
+            raise ValueError(
+                f"{what} does not support circuits with classical variables or stretches"
+            )
+        for instruction in scope.data:
+            operation = instruction.operation
+            if isinstance(operation, Store):
+                raise ValueError(
+                    f"{what} does not support classical store instructions"
+                )
+            if isinstance(operation, ControlFlowOp):
+                owned = _typed_loop_index(operation)
+                visible = bound if owned is None else (*bound, owned)
+                for block in operation.blocks:
+                    visit(block, visible, owned)
+
+    visit(circuit, (), None)
 
 
 def _new_local_circuit(mapped: QuantumCircuit, n_phys: int) -> QuantumCircuit:
@@ -2850,7 +3072,7 @@ def split_into_qpus(
                         q1_phys=q1,
                         qpu0=qpu0,
                         qpu1=qpu1,
-                        params=tuple(getattr(op, "params", [])),
+                        params=_remote_parameters(op),
                         clbits=tuple(cargs_idx),
                         index=idx,
                         qpu0_marker=barriers_emitted[qpu0],
@@ -2906,7 +3128,7 @@ def split_into_qpus(
                         q1_phys=q1_phys,
                         qpu0=qpu0,
                         qpu1=qpu1,
-                        params=tuple(getattr(op, "params", [])),
+                        params=_remote_parameters(op),
                         clbits=tuple(cargs_idx),
                         index=idx,
                         qpu0_marker=barriers_emitted[qpu0],

@@ -214,6 +214,11 @@ routing swaps within a loop body restore the wire order before an early exit can
 skip the rest of the body. OpenQASM import still depends on the syntax supported
 by the installed Qiskit parser.
 
+With the optional OpenQASM 3 parser installed, CLI import supports direct
+comparisons involving loop indices declared as `uint[width]` on Qiskit releases
+that can represent typed loop variables. Distributed compilation keeps the
+index local to its owning loop and its nested scopes.
+
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
 Qiskit 2.0.3 fixes the scope-handling error.
@@ -320,9 +325,11 @@ Field meanings:
   `(qpu, marker)` pairs in the order those QPUs first appear among the operands.
   An operation on three or more qubits can involve more QPUs than `qpu0` and
   `qpu1`. It is ready once its marker leads on each of them.
-- `control` describes conditions, switch targets and case labels where applicable.
-  Bit references use positions in the containing scope. Reassembly checks this
-  metadata when present and gets the executable operation from the mapped circuit.
+- `control` describes conditions, switch selectors, and typed loop indices.
+  Bit references use positions in the containing scope. Typed indices record
+  their width and lexical binding. Reassembly checks the metadata and gets the
+  executable operation from the mapped circuit. A typed remote loop requires
+  this metadata.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,
@@ -357,7 +364,8 @@ qubit indices used by the manifest. `split_into_qpus` produces that order.
 The writer preserves `for` loop iteration values, including descending ranges
 and empty index sets. It gives loop indices distinct names whenever their
 OpenQASM names would collide with another symbol in scope. Reassembly binds
-free OpenQASM inputs back to the original circuit parameters.
+free OpenQASM inputs back to the original circuit parameters. Input names
+that older exporters would render as invalid identifiers receive portable aliases.
 A nested operandless barrier is written over the qubits
 of its own block. A block with no qubits cannot represent that barrier in
 OpenQASM, so the writer refuses it before publication.
