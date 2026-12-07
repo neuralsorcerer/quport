@@ -18,7 +18,7 @@ from qiskit import QuantumCircuit, qasm2
 from qiskit.exceptions import MissingOptionalLibraryError
 from typer.testing import CliRunner
 
-from quport.cli import _load_or_random_circuit, _qasm_version, app
+from quport.cli import _load_or_random_circuit, _load_qasm_circuit, _qasm_version, app
 
 
 def _write_small_config(path: Path) -> None:
@@ -103,6 +103,120 @@ def test_input_qasm_loader_reports_missing_qasm3_importer(
             depth=0,
             seed=0,
         )
+
+
+def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "loops.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+bit[1] c;
+for uint[8] i in [0:2] {
+  if (1 <= i) { h q[0]; }
+  for uint[5] i in [2:-1:0] {
+    if (i != 1) { x q[0]; }
+    if (c[0]) { continue; }
+  }
+  for int j in {1, 3} {
+    rx(j) q[1];
+    while (i != 1) { x q[1]; break; }
+  }
+}
+for uint[7] i in {1, 3} { rx(i) q[1]; }
+""",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter, match="cannot represent unsigned loop variables"
+        ):
+            _load_qasm_circuit(str(path))
+        return
+
+    circuit = _load_qasm_circuit(str(path))
+    indices, outer, outer_body = circuit.data[0].operation.params
+    assert indices == range(3)
+    assert isinstance(outer, expr.Var)
+    assert outer.type == types.Uint(8)
+    assert outer_body.data[0].operation.condition == expr.less_equal(1, outer)
+
+    indices, inner, inner_body = outer_body.data[1].operation.params
+    assert indices == range(2, -1, -1)
+    assert isinstance(inner, expr.Var) and inner != outer
+    assert inner.type == types.Uint(5)
+    assert inner_body.data[0].operation.condition == expr.not_equal(inner, 1)
+    assert (
+        inner_body.data[1].operation.blocks[0].data[0].operation.name == "continue_loop"
+    )
+
+    indices, legacy, legacy_body = outer_body.data[2].operation.params
+    assert indices == (1, 3)
+    assert isinstance(legacy, Parameter)
+    assert legacy_body.data[0].operation.params == [legacy]
+    while_loop = legacy_body.data[1].operation
+    assert while_loop.condition == expr.not_equal(outer, 1)
+    assert while_loop.blocks[0].data[1].operation.name == "break_loop"
+    assert isinstance(circuit.data[1].operation.params[1], Parameter)
+
+
+def test_input_qasm_loader_round_trips_an_emitted_unsigned_loop(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    circuit = QuantumCircuit(1)
+    variable = expr.Var.new("q", types.Uint(8))
+    with circuit.for_loop((2, 7, 4), variable):
+        with circuit.if_test(expr.equal(variable, 7)):
+            circuit.x(0)
+    path = tmp_path / "emitted.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loop = _load_qasm_circuit(str(path)).data[0].operation
+    indices, reloaded, block = loop.params
+    assert indices == (2, 7, 4)
+    assert isinstance(reloaded, expr.Var) and reloaded.type == variable.type
+    assert block.data[0].operation.condition == expr.equal(reloaded, 7)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value", "diagnostic"),
+    [
+        ("uint[8] unrelated;", 1, "declarations of type 'uint' are not supported"),
+        ("", 256, "conditions must be"),
+    ],
+)
+def test_unsigned_loop_fallback_preserves_other_import_errors(
+    tmp_path: Path, prefix: str, value: int, diagnostic: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    if not prefix and not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+    path = tmp_path / "unsupported.qasm"
+    path.write_text(
+        f"""OPENQASM 3.0;
+include "stdgates.inc";
+qubit[1] q;
+{prefix}
+for uint[8] i in [0:1] {{ if (i == {value}) {{ x q[0]; }} }}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match=diagnostic):
+        _load_qasm_circuit(str(path))
 
 
 def test_input_qasm_loader_reports_unreadable_file() -> None:

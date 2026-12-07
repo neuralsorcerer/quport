@@ -21,7 +21,7 @@ from typing import Any, Callable, TypeVar, cast
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
 from qiskit.exceptions import MissingOptionalLibraryError
-from qiskit.qasm3.exceptions import QASM3ExporterError
+from qiskit.qasm3.exceptions import QASM3ExporterError, QASM3ImporterError
 from qiskit.transpiler.exceptions import TranspilerError
 from rich.console import Console
 from rich.markup import escape
@@ -281,7 +281,17 @@ def _load_qasm_circuit(
         return circuit
 
     def parse_qasm3() -> QuantumCircuit:
-        return qasm3.loads(source)
+        try:
+            return qasm3.loads(source)
+        except QASM3ImporterError:
+            try:
+                from quport._qasm_import import load_uint_loop_qasm
+            except ImportError:
+                pass
+            else:
+                if (circuit := load_uint_loop_qasm(source)) is not None:
+                    return circuit
+            raise
 
     version = _qasm_version(source)
     if version == 2:
