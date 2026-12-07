@@ -1907,6 +1907,44 @@ def test_annealing_can_weight_traffic_when_trial_link_load_overflows() -> None:
     assert anneal.best_objective == float(Fraction(coefficient) * Fraction(weight) ** 2)
 
 
+@pytest.mark.parametrize(
+    ("weight_exponent", "coefficient_exponent"), [(540, -1020), (-1020, 1023)]
+)
+def test_annealing_compares_rescaled_congestion_without_rounding_ecmp_loads(
+    weight_exponent: int, coefficient_exponent: int
+) -> None:
+    paths = all_pairs_shortest_paths([[2, 3, 4], [2, 3, 4], [0, 1], [0, 1], [0, 1]])
+    base = 2.0**weight_exponent
+    heavy = base + 4 * ulp(base)
+    light = base + 3 * ulp(base)
+    coefficient = 2.0**coefficient_exponent
+    weights = {(1, 4): heavy, (3, 4): light}
+    options = dict(seed=65, w_dist=0.0, w_port=0.0, w_cong=0.0)
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        5,
+        1,
+        1,
+        paths,
+        steps=1,
+        p_swap=1.0,
+        anneal_w_cong=coefficient,
+        **options,
+    )
+
+    # The seed routes the heavier edge across three paths and the lighter
+    # edge directly. Swapping those routes increases true congestion by
+    # (heavy**2 - light**2) / 3 despite the rounded loads suggesting a gain.
+    a, b = Fraction(heavy), Fraction(light)
+    expected = Fraction(coefficient) * (2 * a * a / 3 + 2 * a * b / 3 + b * b)
+    assert result.part == [3, 1, 4, 2, 0]
+    assert anneal.improved == 0
+    assert anneal.best_objective == float(expected)
+    assert diagnostics.congestion_l2 == (float("inf") if weight_exponent > 0 else 0.0)
+
+
 def test_congestion_weights_finite_pair_traffic_on_an_overflowing_shared_link() -> None:
     from quport.partition import _objective_tpccap
 

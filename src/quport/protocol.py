@@ -713,6 +713,24 @@ def _compact_builtin_gate(operation: Any) -> Gate | None:
     return None
 
 
+def _permutation_power(pattern: Sequence[int], exponent: int) -> list[int]:
+    """Raise a validated qubit permutation to a signed integer power."""
+    powered = list(range(len(pattern)))
+    remaining = set(powered)
+    while remaining:
+        start = remaining.pop()
+        cycle = [start]
+        successor = pattern[start]
+        while successor != start:
+            cycle.append(successor)
+            remaining.remove(successor)
+            successor = pattern[successor]
+        shift = exponent % len(cycle)
+        for source, target in zip(cycle, cycle[shift:] + cycle[:shift]):
+            powered[source] = target
+    return powered
+
+
 def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
     """Use compact circuit implementations where Statevector would form a matrix."""
     lowered: QuantumCircuit | None = None
@@ -868,6 +886,11 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         # the dimension. Its fourth power is exactly the identity.
         exponent = (exponent + 1) % 4 - 1
         base = _compact_builtin_gate(base)
+    elif integer_power and type(base) is PermutationGate:
+        pattern = PermutationGate(base.pattern).pattern.tolist()
+        if len(pattern) == base.num_qubits:
+            base = PermutationGate(_permutation_power(pattern, exponent))
+            exponent = 1
 
     if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
         if not controls or base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:

@@ -766,6 +766,16 @@ def _search_precision(
             congestion_floor = -link_exponent
         elif largest_weight:
             congestion_floor = 2 * smallest_edge_exponent - link_exponent
+            # The weighted term can remain normal even when its unweighted
+            # congestion falls outside the normal range. The squared total
+            # routed load bounds the sum of squared loads from above.
+            traffic_ceiling = largest_edge_scale + (len(weights) - 1).bit_length()
+            hop_ceiling = (max_distance - 1).bit_length()
+            if (
+                congestion_floor < float_info.min_exp - 1
+                or 2 * (traffic_ceiling + hop_ceiling) >= float_info.max_exp
+            ):
+                return "exact"
 
     scales: list[int] = []
     for coefficient, exponents, floor in (

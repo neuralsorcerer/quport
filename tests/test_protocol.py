@@ -1893,6 +1893,66 @@ def test_wide_fourier_transform_uses_exact_compact_synthesis(
     assert verify_distributed_program(mapped, {0: expected}, (), arch)
 
 
+@pytest.mark.parametrize("power", [34, -33, 45, 10**60 + 3])
+@pytest.mark.parametrize("controlled", [False, True])
+def test_wide_integer_permutation_power_uses_compact_synthesis(
+    power: int, controlled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import PermutationGate, SwapGate
+
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    n_controls = 2 if controlled else 0
+    arch = _arch(n_qpus=1, compute=width + n_controls, comm=0)
+    permutation = PermutationGate([1, 2, 0, 4, 5, 6, 7, 3, 8, 9, 10])
+    permutation.definition = QuantumCircuit(width)
+    if controlled:
+        inner = AnnotatedOperation(
+            permutation, [ControlModifier(1, 0), InverseModifier()]
+        )
+        operation = AnnotatedOperation(
+            inner, [PowerModifier(power), ControlModifier(1)]
+        )
+    else:
+        operation = AnnotatedOperation(permutation, PowerModifier(power))
+    mapped = QuantumCircuit(arch.n_phys)
+    operands = [*range(2, arch.n_phys), 0, 1]
+    mapped.append(operation, operands)
+
+    expected = QuantumCircuit(arch.n_phys)
+    exponent = -power if controlled else power
+    if controlled:
+        expected.x(operands[1])
+        swap = SwapGate().control(2, annotated=False)
+    else:
+        swap = SwapGate()
+    for start, length in [(0, 3), (3, 5)]:
+        for _ in range(exponent % length):
+            for index in range(start, start + length - 1):
+                offset = index + n_controls
+                expected.append(
+                    swap,
+                    [*operands[:n_controls], operands[offset], operands[offset + 1]],
+                )
+    if controlled:
+        expected.x(operands[1])
+
+    def forbid_dense_matrix(self: object) -> None:
+        raise AssertionError(f"wide {type(self).__name__} matrix allocation")
+
+    monkeypatch.setattr(PermutationGate, "to_matrix", forbid_dense_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", forbid_dense_matrix)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
 def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
     from qiskit.circuit import AnnotatedOperation, PowerModifier
     from qiskit.circuit.library import PauliGate, PermutationGate, QFTGate
@@ -1913,7 +1973,11 @@ def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
 
     width = 11
     circuit = QuantumCircuit(width)
-    circuit.append(CustomPermutationGate(list(range(width))), circuit.qubits)
+    custom_permutation = CustomPermutationGate(list(range(width)))
+    circuit.append(custom_permutation, circuit.qubits)
+    circuit.append(
+        AnnotatedOperation(custom_permutation, PowerModifier(34)), circuit.qubits
+    )
     custom_power = AnnotatedOperation(CustomPauliGate("X" * width), PowerModifier(34))
     circuit.append(custom_power, circuit.qubits)
     custom_transform = CustomQFTGate(width)
