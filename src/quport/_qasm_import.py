@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import cache
+from math import tau
 
 import openqasm3
 from openqasm3 import ast
@@ -26,7 +27,6 @@ from qiskit.circuit import (
     ParameterExpression,
 )
 from qiskit.circuit.classical import expr, types
-from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
@@ -45,10 +45,43 @@ _COMPARISONS = {
     ">=": expr.greater_equal,
 }
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
-_SCOPE_EXIT_OPERATIONS = (CONTROL_FLOW_OP_NAMES - {"for_loop", "while_loop"}) | {
-    "break_loop",
-    "continue_loop",
-}
+
+
+def _phases_after_possible_exits(program: ast.Program) -> set[int]:
+    """Find phases that must execute at their statement instead of scope entry."""
+    phases: set[int] = set()
+    switch_type = getattr(ast, "SwitchStatement", ())
+    compound_type = getattr(ast, "CompoundStatement", ())
+
+    def scan(statements: list[ast.Statement]) -> bool:
+        may_exit = False
+        for statement in statements:
+            if isinstance(statement, (ast.BreakStatement, ast.ContinueStatement)):
+                may_exit = True
+            elif isinstance(statement, ast.QuantumPhase):
+                if may_exit and not statement.qubits and not statement.modifiers:
+                    phases.add(id(statement))
+            elif isinstance(statement, (ast.ForInLoop, ast.WhileLoop)):
+                # Break and continue stop at their own loop. Its body still
+                # needs a separate scan for phases in that loop's scope.
+                scan(statement.block)
+            elif isinstance(statement, ast.BranchingStatement):
+                exits_if = scan(statement.if_block)
+                exits_else = scan(statement.else_block)
+                may_exit = may_exit or exits_if or exits_else
+            elif isinstance(statement, ast.Box):
+                may_exit = scan(statement.body) or may_exit
+            elif isinstance(statement, switch_type):
+                for _, branch in statement.cases:
+                    may_exit = scan(branch.statements) or may_exit
+                if statement.default is not None:
+                    may_exit = scan(statement.default.statements) or may_exit
+            elif isinstance(statement, compound_type):
+                may_exit = scan(statement.statements) or may_exit
+        return may_exit
+
+    scan(program.statements)
+    return phases
 
 
 def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
@@ -143,24 +176,76 @@ def _fits_uint(value: int, width: int) -> bool:
 
 class _CompatibilityConverter(ConvertVisitor):
     def __init__(
-        self, selected: set[int], conditions: set[int], *, preserve_phases: bool
+        self,
+        selected: set[int],
+        conditions: set[int],
+        *,
+        preserve_phases: bool,
+        ordered_phases: set[int],
     ) -> None:
         super().__init__()
         self._selected = selected
         self._conditions = conditions
         self._active: dict[expr.Var, bool] = {}
         self._preserve_phases = preserve_phases
+        self._ordered_phases = ordered_phases
+        self._last_gate_statement: ast.Statement | None = None
         self.phase_repaired = False
 
+    def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
+        converted: State = super().visit(node, context)
+        if self._preserve_phases and (
+            isinstance(node, ast.Program) or node is self._last_gate_statement
+        ):
+            # The importer is about to attach all still-unused formal
+            # parameters. The full scope is available, including late inputs.
+            circuit = converted.circuit
+            phase = circuit.global_phase
+            if self._dummy_erases_phase(phase, converted):
+                circuit.global_phase = 0.0
+                circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(phase)))
+                self.phase_repaired = True
+        return converted
+
+    def visit_QuantumGateDefinition(
+        self, node: ast.QuantumGateDefinition, context: State
+    ) -> State:
+        # Finish protection before the importer's GateScope closes, so the
+        # real formal-parameter bindings and their order stay with Qiskit.
+        self._last_gate_statement = node.body[-1] if node.body else None
+        try:
+            converted: State = super().visit_QuantumGateDefinition(node, context)
+            return converted
+        finally:
+            self._last_gate_statement = None
+
+    @staticmethod
+    def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
+        if not isinstance(phase, (int, float)) or not phase:
+            return False
+        for parameter in context.all_parameters - set(context.circuit.parameters):
+            # A dummy reference keeps an unused parameter bindable, but
+            # adding its symbolic zero can erase a tiny numeric phase.
+            zero = parameter - parameter
+            if phase + zero == zero:
+                return True
+        return False
+
     def visit_QuantumPhase(self, node: ast.QuantumPhase, context: State) -> State:
-        if not self._preserve_phases or node.qubits or node.modifiers:
+        ordered = id(node) in self._ordered_phases
+        if node.qubits or node.modifiers or not (ordered or self._preserve_phases):
             return super().visit_QuantumPhase(node, context)
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         angle = self._resolve_angle(node.argument, context)
-        phase = context.circuit.global_phase
-        addends = tuple(self._phase_addends(node.argument, angle, context))
+        circuit = context.circuit
+        phase = 0.0 if ordered else circuit.global_phase
+        addends = (
+            tuple(self._phase_addends(node.argument, angle, context))
+            if self._preserve_phases
+            else (angle,)
+        )
         residuals = []
         for addend in addends:
             combined = phase + addend
@@ -176,30 +261,34 @@ class _CompatibilityConverter(ConvertVisitor):
                 if phase and combined == addend:
                     residuals.append(phase)
             phase = combined
+        if ordered:
+            # A block's global phase applies at entry. These statements may be
+            # skipped by an earlier exit, so append them to the active block.
+            for addend in addends if residuals else (angle,):
+                circuit.append(GlobalPhaseGate(addend), [])
+            self.phase_repaired = True
+            return context
+        if context.scope is Scope.LOCAL and isinstance(phase, (int, float)):
+            # The loss occurs at builder exit. Preserve the phase here so its
+            # effect is still present if a later statement exits the loop.
+            if self._dummy_erases_phase(phase, context):
+                residuals.append(phase)
+                phase = 0.0
+            elif self._dummy_erases_phase(wrapped := phase % tau, context):
+                # The stock importer normalizes numeric angles before it
+                # attaches the dummy parameter.
+                residuals.append(wrapped)
+                phase = 0.0
         if not residuals:
             return super().visit_QuantumPhase(node, context)
 
-        circuit = context.circuit
+        circuit.global_phase = phase
         if context.scope is Scope.LOCAL:
             # QuantumCircuit.append targets the active builder. Updating data
             # directly instead would attach these phases to the program root.
-            scope = getattr(circuit, "_current_scope", None)
-            instructions = getattr(
-                scope() if callable(scope) else None, "instructions", None
-            )
-            if instructions is None or any(
-                item.operation.name in _SCOPE_EXIT_OPERATIONS for item in instructions
-            ):
-                # Keep preceding phases intact. Both the symbolic and numeric
-                # parts of this statement must run after any earlier exit.
-                for addend in addends:
-                    circuit.append(GlobalPhaseGate(addend), [])
-            else:
-                circuit.global_phase = phase
-                for residual in residuals:
-                    circuit.append(GlobalPhaseGate(residual), [])
+            for residual in residuals:
+                circuit.append(GlobalPhaseGate(residual), [])
         else:
-            circuit.global_phase = phase
             for residual in residuals:
                 circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
         self.phase_repaired = True
@@ -387,7 +476,11 @@ def _supports_uint_loop_captures() -> bool:
 @cache
 def _loses_small_symbolic_phases() -> bool:
     parameter = Parameter("quport_phase_probe")
-    return float((parameter + 1e-15).bind({parameter: 0.0})) == 0.0
+    values = {parameter: 0.0}
+    return any(
+        float(phase.bind(values)) == 0.0
+        for phase in (parameter + 1e-15, 1e-15 + (parameter - parameter))
+    )
 
 
 def load_compatible_qasm3(
@@ -421,12 +514,17 @@ def load_compatible_qasm3(
             # A legacy unused index leaves the parent variables capturable.
             unused.difference_update(collector.capturing)
         selected.update(unused)
-    preserve_phases = "gphase" in source and _loses_small_symbolic_phases()
-    if not selected and not preserve_phases:
+    has_phases = "gphase" in source
+    preserve_phases = has_phases and _loses_small_symbolic_phases()
+    ordered_phases = _phases_after_possible_exits(program) if has_phases else set()
+    if not selected and not preserve_phases and not ordered_phases:
         return None
     try:
         converter = _CompatibilityConverter(
-            selected, conditions, preserve_phases=preserve_phases
+            selected,
+            conditions,
+            preserve_phases=preserve_phases,
+            ordered_phases=ordered_phases,
         )
         state = converter.convert(program)
         return state.circuit if selected or converter.phase_repaired else None

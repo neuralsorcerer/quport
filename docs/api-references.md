@@ -225,12 +225,15 @@ also preserves the declared width of unused indices when their scope allows it.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
-The QASM loader also keeps small additive offsets to symbolic global phases.
+The QASM loader also keeps small additive offsets to symbolic global phases
+and tiny numeric phases when the importer adds a dummy parameter reference.
 When Qiskit would round away those offsets, QuPort keeps them as separate
 scalar instructions during compilation. This covers top-level phases, phases
-in unconditional plain gate definitions, and phases at the start of branches
-and loop bodies. Compilation reports an error if moving an explicit scalar
-phase to the start of its block could move it across a possible loop exit.
+in unconditional plain gate definitions, and phases in branches and loop
+bodies. Phases after a possible `break` or `continue` stay on the side of the
+exit where they originally execute. This includes phases introduced by gate
+decomposition. Compilation reports an error if routing changes the order of
+the exits or moves a protected gate across one.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.

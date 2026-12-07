@@ -26,6 +26,7 @@ from typing import Any, TypeAlias
 import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
+    AnnotatedOperation,
     Barrier,
     BoxOp,
     BreakLoopOp,
@@ -4276,13 +4277,8 @@ def _unbox_loop_routing(circuit: QuantumCircuit, label: str) -> QuantumCircuit:
     for instruction in circuit.data:
         operation = instruction.operation
         if isinstance(operation, BoxOp) and operation.label == label:
-            body = operation.blocks[0]
-            positions = dict(zip(body.qubits, instruction.qubits, strict=True))
-            out.global_phase += body.global_phase
-            for item in body.data:
-                out.append(
-                    item.replace(qubits=[positions[qubit] for qubit in item.qubits])
-                )
+            for item in _unbox_gate(instruction):
+                out.append(item)
             continue
         if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
             operation = operation.copy()
@@ -4297,6 +4293,16 @@ def _unbox_loop_routing(circuit: QuantumCircuit, label: str) -> QuantumCircuit:
     return out
 
 
+def _unbox_gate(instruction: CircuitInstruction) -> Iterator[CircuitInstruction]:
+    """Expand a temporary quantum gate box without folding its local phase."""
+    body = instruction.operation.blocks[0]
+    if _has_qasm3_phase(body):
+        yield CircuitInstruction(GlobalPhaseGate(body.global_phase))
+    positions = dict(zip(body.qubits, instruction.qubits, strict=True))
+    for item in body.data:
+        yield item.replace(qubits=[positions[qubit] for qubit in item.qubits])
+
+
 def _transpile_preserving_residual_phases(
     circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
 ) -> QuantumCircuit:
@@ -4307,15 +4313,32 @@ def _transpile_preserving_residual_phases(
         return run(circuit)
 
     scope_path = tuple[tuple[str, int], ...]
-    markers: dict[str, tuple[scope_path, list[CircuitInstruction]]] = {}
+    exit_signature = tuple[tuple[scope_path, str, str | None], ...]
+
+    @dataclass(frozen=True)
+    class ExitBoundary:
+        name: str
+        original_label: str | None
+        phases: list[CircuitInstruction]
+
+    @dataclass(frozen=True)
+    class PhaseScope:
+        path: scope_path
+        entry: list[CircuitInstruction]
+        exits: dict[exit_signature, ExitBoundary]
+        gate_segments: dict[str, int]
+
+    markers: dict[str, PhaseScope] = {}
+    exit_labels: dict[str, str | None] = {}
+    gate_labels: set[str] = set()
     top_level: list[CircuitInstruction] = []
     used_labels: set[str] = set()
     pending = [circuit]
     while pending:
         for instruction in pending.pop().data:
             operation = instruction.operation
-            if operation.label is not None:
-                used_labels.add(operation.label)
+            if (label := getattr(operation, "label", None)) is not None:
+                used_labels.add(label)
             if isinstance(operation, ControlFlowOp):
                 pending.extend(operation.blocks)
 
@@ -4326,6 +4349,24 @@ def _transpile_preserving_residual_phases(
         for instruction in instructions:
             out.append(instruction)
         return out
+
+    def fresh_label(preferred: str) -> str:
+        label = _fresh_register_name(preferred, used_labels)
+        used_labels.add(label)
+        return label
+
+    def replace_blocks(
+        operation: ControlFlowOp,
+        transform: Callable[[QuantumCircuit, int], QuantumCircuit],
+    ) -> ControlFlowOp:
+        blocks = tuple(
+            transform(block, index) for index, block in enumerate(operation.blocks)
+        )
+        if all(before is after for before, after in zip(operation.blocks, blocks)):
+            return operation
+        updated: ControlFlowOp = operation.replace_blocks(blocks)
+        updated.label = operation.label
+        return updated
 
     def is_residual(body: QuantumCircuit, operation: Any) -> bool:
         phase = body.global_phase
@@ -4371,23 +4412,52 @@ def _transpile_preserving_residual_phases(
         stripped.definition = copy_body(body, instructions)
         return stripped, residuals
 
-    def can_leave_scope(operation: object) -> bool:
+    def escaping_jumps(
+        operation: Any, path: scope_path = ()
+    ) -> Iterator[tuple[scope_path, str, str | None]]:
         if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
-            return True
-        return (
-            isinstance(operation, ControlFlowOp)
-            and not isinstance(operation, (ForLoopOp, WhileLoopOp))
-            and any(
-                can_leave_scope(item.operation)
-                for block in operation.blocks
-                for item in block.data
-            )
-        )
+            yield path, operation.name, operation.label
+        elif isinstance(operation, ControlFlowOp) and not isinstance(
+            operation, (ForLoopOp, WhileLoopOp)
+        ):
+            for index, block in enumerate(operation.blocks):
+                for item in block.data:
+                    yield from escaping_jumps(
+                        item.operation, (*path, (operation.name, index))
+                    )
+
+    def label_jumps(operation: Any) -> Any:
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            if operation.label not in exit_labels:
+                label = fresh_label("quport_phase_exit")
+                exit_labels[label] = operation.label
+                operation = operation.copy()
+                operation.label = label
+        elif isinstance(operation, ControlFlowOp) and not isinstance(
+            operation, (ForLoopOp, WhileLoopOp)
+        ):
+
+            def label_block(block: QuantumCircuit, _: int) -> QuantumCircuit:
+                instructions = []
+                changed = False
+                for item in block.data:
+                    operation = item.operation
+                    updated = label_jumps(operation)
+                    if updated is not operation:
+                        item = item.replace(operation=updated)
+                        changed = True
+                    instructions.append(item)
+                return copy_body(block, instructions) if changed else block
+
+            operation = replace_blocks(operation, label_block)
+        return operation
 
     def prepare(body: QuantumCircuit, path: scope_path) -> QuantumCircuit:
-        residuals = []
-        instructions = []
-        can_leave_early = False
+        entry: list[CircuitInstruction] = []
+        instructions: list[CircuitInstruction] = []
+        after_exit: dict[int, list[CircuitInstruction]] = {}
+        gate_segments: dict[str, int] = {}
+        segment = entry
         changed = False
         for instruction in body.data:
             operation = instruction.operation
@@ -4398,13 +4468,13 @@ def _transpile_preserving_residual_phases(
             else:
                 offsets = []
                 if isinstance(operation, ControlFlowOp):
-                    blocks = tuple(
-                        prepare(block, (*path, (operation.name, index)))
-                        for index, block in enumerate(operation.blocks)
+                    updated = replace_blocks(
+                        operation,
+                        lambda block, index: prepare(
+                            block, (*path, (operation.name, index))
+                        ),
                     )
-                    if any(a is not b for a, b in zip(blocks, operation.blocks)):
-                        updated = operation.replace_blocks(blocks)
-                        updated.label = operation.label
+                    if updated is not operation:
                         instruction = instruction.replace(operation=updated)
                         changed = True
                 elif type(operation) is Gate:
@@ -4412,21 +4482,57 @@ def _transpile_preserving_residual_phases(
                     if stripped is not operation:
                         instruction = instruction.replace(operation=stripped)
                         changed = True
+                if (
+                    after_exit
+                    and isinstance(operation, (Gate, AnnotatedOperation))
+                    and not instruction.clbits
+                    and instruction.qubits
+                ):
+                    # Basis translation and optimization can introduce a
+                    # global phase. Keep it local to the gate's execution.
+                    gate = instruction.operation
+                    box = QuantumCircuit(gate.num_qubits)
+                    box.append(gate, box.qubits)
+                    if isinstance(gate, AnnotatedOperation):
+                        # Older Qiskit skips high-level synthesis of annotations
+                        # inside control flow. Synthesize inside the gate's box.
+                        from qiskit.transpiler import PassManager
+                        from qiskit.transpiler.passes import HighLevelSynthesis
+
+                        box = PassManager(HighLevelSynthesis()).run(box)
+                    label = fresh_label("quport_phase_gate")
+                    gate_labels.add(label)
+                    gate_segments[label] = len(after_exit)
+                    instruction = instruction.replace(operation=BoxOp(box, label=label))
                 instructions.append(instruction)
-            if offsets and can_leave_early:
-                raise ValueError("cannot preserve a phase after a possible loop exit")
-            residuals.extend(offsets)
-            can_leave_early = can_leave_early or can_leave_scope(operation)
-        if not changed and not residuals:
+            segment.extend(offsets)
+            if next(escaping_jumps(operation), None) is not None:
+                segment = []
+                after_exit[len(instructions) - 1] = segment
+        late_phases = bool(gate_segments) or any(after_exit.values())
+        if not changed and not entry and not late_phases:
             return body
-        if residuals:
-            if path:
-                label = _fresh_register_name("quport_phase", used_labels)
-                used_labels.add(label)
-                markers[label] = (path, residuals)
-                instructions.insert(0, CircuitInstruction(Barrier(0, label)))
-            else:
-                top_level.extend(residuals)
+        boundaries: dict[exit_signature, ExitBoundary] = {}
+        if late_phases:
+            # A scalar phase commutes within a segment that cannot exit.
+            # Tag all possible exits so a pass cannot move an exit across a
+            # phase without our detecting it. The jumps retain their labels
+            # in routing, even when an enclosing switch loses its own label.
+            for index, phases in after_exit.items():
+                instruction = instructions[index]
+                operation = instruction.operation
+                updated = label_jumps(operation)
+                signature = tuple(escaping_jumps(updated))
+                boundaries[signature] = ExitBoundary(
+                    operation.name, operation.label, phases
+                )
+                instructions[index] = instruction.replace(operation=updated)
+        if boundaries or (entry and path):
+            label = fresh_label("quport_phase")
+            markers[label] = PhaseScope(path, entry, boundaries, gate_segments)
+            instructions.insert(0, CircuitInstruction(Barrier(0, label)))
+        elif entry:
+            top_level.extend(entry)
         return copy_body(body, instructions)
 
     prepared = prepare(circuit, ())
@@ -4435,47 +4541,110 @@ def _transpile_preserving_residual_phases(
 
     # QuantumCircuit metadata is lost when some native passes rebuild nested
     # blocks. Zero-wire barriers keep the scope identity through transpilation.
-    # Restore every offset to the scope's entry and verify marker coverage.
+    # Restore offsets at the appropriate segment entry and verify coverage.
     restored: set[str] = set()
+    restored_jumps: set[str] = set()
+    restored_gates: set[str] = set()
 
     def restore(body: QuantumCircuit, path: scope_path) -> QuantumCircuit:
-        residuals = [] if path else top_level
-        instructions = []
-        changed = bool(residuals)
+        scope: PhaseScope | None = None
         for instruction in body.data:
             operation = instruction.operation
-            label = operation.label
+            label = getattr(operation, "label", None)
             if label in markers:
                 if (
-                    not isinstance(operation, Barrier)
+                    scope is not None
+                    or not isinstance(operation, Barrier)
                     or operation.num_qubits
                     or label in restored
-                    or markers[label][0] != path
+                    or markers[label].path != path
                 ):
                     raise ValueError(
                         "transpilation changed a symbolic phase offset's scope"
                     )
-                residuals.extend(markers[label][1])
+                scope = markers[label]
                 restored.add(label)
-                changed = True
+        boundaries = {} if scope is None else scope.exits
+        signatures = (
+            [tuple(escaping_jumps(item.operation)) for item in body.data]
+            if boundaries
+            else []
+        )
+        if boundaries and tuple(
+            signature for signature in signatures if signature
+        ) != tuple(boundaries):
+            raise ValueError(
+                "transpilation changed the loop exits around a scalar phase"
+            )
+
+        entry = scope.entry if scope is not None else ([] if path else top_level)
+        instructions = list(entry)
+        changed = scope is not None or bool(entry)
+        segment = 0
+        for index, instruction in enumerate(body.data):
+            operation = instruction.operation
+            label = getattr(operation, "label", None)
+            if label in markers:
                 continue
+            if label in gate_labels:
+                if (
+                    not isinstance(operation, BoxOp)
+                    or scope is None
+                    or scope.gate_segments.get(label) != segment
+                    or label in restored_gates
+                ):
+                    raise ValueError(
+                        "transpilation moved a phased gate across a loop exit"
+                    )
+                instructions.extend(_unbox_gate(instruction))
+                restored_gates.add(label)
+                continue
+            boundary = boundaries.get(signatures[index]) if boundaries else None
             if isinstance(operation, ControlFlowOp):
-                blocks = tuple(
-                    restore(block, (*path, (operation.name, index)))
-                    for index, block in enumerate(operation.blocks)
+                updated = replace_blocks(
+                    operation,
+                    lambda block, index: restore(
+                        block, (*path, (operation.name, index))
+                    ),
                 )
-                if any(a is not b for a, b in zip(blocks, operation.blocks)):
-                    updated = operation.replace_blocks(blocks)
-                    updated.label = operation.label
+                if updated is not operation:
                     instruction = instruction.replace(operation=updated)
                     changed = True
+            if label in exit_labels:
+                if label in restored_jumps or not isinstance(
+                    operation, (BreakLoopOp, ContinueLoopOp)
+                ):
+                    raise ValueError(
+                        "transpilation changed the loop exits around a scalar phase"
+                    )
+                updated = operation.copy()
+                updated.label = exit_labels[label]
+                instruction = instruction.replace(operation=updated)
+                restored_jumps.add(label)
+                changed = True
+            elif boundary is not None:
+                if operation.name != boundary.name:
+                    raise ValueError(
+                        "transpilation changed the loop exits around a scalar phase"
+                    )
+                if label != boundary.original_label:
+                    updated = instruction.operation.copy()
+                    updated.label = boundary.original_label
+                    instruction = instruction.replace(operation=updated)
             instructions.append(instruction)
-        return copy_body(body, (*residuals, *instructions)) if changed else body
+            if boundary is not None:
+                segment += 1
+                instructions.extend(boundary.phases)
+        return copy_body(body, instructions) if changed else body
 
     result = run(prepared)
     result = restore(result, ())
     if restored != markers.keys():
         raise ValueError("transpilation lost a symbolic phase offset's scope")
+    if restored_jumps != exit_labels.keys():
+        raise ValueError("transpilation changed the loop exits around a scalar phase")
+    if restored_gates != gate_labels:
+        raise ValueError("transpilation lost a phased gate around a loop exit")
     return result
 
 
@@ -4565,7 +4734,6 @@ def _route_keeping_order(
                 box_label = _fresh_register_name(
                     "quport_loop_gate", _box_labels(circuit)
                 )
-                circuit = _protect_loop_exits(circuit, box_label)
     if box_label is None and not _holds_wire_order(
         circuit, order_label, hold_remote_markers
     ):
@@ -4592,8 +4760,14 @@ def _route_keeping_order(
                 )
             tasks.append(task)
         manager.init = PassManager(tasks)
-    routed = _transpile_with_classical_q(circuit, manager.run)
-    return routed if box_label is None else _unbox_loop_routing(routed, box_label)
+    if box_label is None:
+        return _transpile_with_classical_q(circuit, manager.run)
+
+    def route_loop(circuit: QuantumCircuit) -> QuantumCircuit:
+        return manager.run(_protect_loop_exits(circuit, box_label))
+
+    routed = _transpile_with_classical_q(circuit, route_loop)
+    return _unbox_loop_routing(routed, box_label)
 
 
 def _release_order_barriers(

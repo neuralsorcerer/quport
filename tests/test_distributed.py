@@ -4830,6 +4830,182 @@ def test_qasm3_text_preserves_symbolic_phase_before_an_early_loop_exit() -> None
     assert len(body.data) == 2
 
 
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("width", [0, 3])
+def test_routing_keeps_scalar_phases_between_loop_exit_boundaries(
+    width: int, optimization_level: int
+) -> None:
+    from qiskit.circuit import CASE_DEFAULT, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+
+    angle = Parameter("theta")
+    circuit = QuantumCircuit(width, 2)
+    with circuit.for_loop(range(2)):
+        circuit.append(GlobalPhaseGate(0.125), [])
+        with circuit.if_test((circuit.clbits[1], True), label="first"):
+            circuit.break_loop()
+        circuit.append(GlobalPhaseGate(0.25), [])
+        if width:
+            circuit.cx(0, 2)
+        with circuit.switch(circuit.clbits[0], label="second") as case:
+            with case(CASE_DEFAULT):
+                circuit.continue_loop()
+        circuit.append(GlobalPhaseGate(angle), [])
+
+    routed = _route_keeping_order(
+        circuit,
+        basis_gates=["cx", "u"],
+        coupling_map=CouplingMap.from_line(3),
+        initial_layout=list(range(width)),
+        optimization_level=optimization_level,
+        seed_transpiler=0,
+    )
+    (loop,) = routed.data
+    (body,) = loop.operation.blocks
+    sequence = [
+        (
+            (item.operation.name, item.operation.label, item.operation.params[0])
+            if type(item.operation) is GlobalPhaseGate
+            else (item.operation.name, item.operation.label)
+        )
+        for item in body.data
+        if item.operation.name in {"global_phase", "if_else", "switch_case"}
+        and (
+            type(item.operation) is not GlobalPhaseGate
+            or item.operation.params[0] in (0.125, 0.25, angle)
+        )
+    ]
+    assert sequence == [
+        ("global_phase", None, 0.125),
+        ("if_else", "first"),
+        ("global_phase", None, 0.25),
+        ("switch_case", "second"),
+        ("global_phase", None, angle),
+    ]
+    for item in body.data:
+        if item.operation.name in {"if_else", "switch_case"}:
+            assert item.operation.blocks[0].data[0].operation.label is None
+
+
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("annotated", [False, True])
+def test_basis_and_routing_keep_generated_gate_phase_after_loop_exit(
+    optimization_level: int, annotated: bool
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+    from qiskit.circuit.library import SXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)) as index:
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.break_loop()
+        if annotated:
+            circuit.append(AnnotatedOperation(SXGate(), InverseModifier()), [0])
+        else:
+            circuit.h(0)
+        circuit.rx(index, 0)
+
+    basis = ["cx", "u"]
+    translated = _translate_to_basis(circuit, basis, seed=0)
+    routed = _route_keeping_order(
+        translated,
+        basis_gates=basis,
+        coupling_map=CouplingMap.from_full(1),
+        initial_layout=[0],
+        optimization_level=optimization_level,
+        seed_transpiler=0,
+    )
+    expected = QuantumCircuit(1)
+    if annotated:
+        expected.sxdg(0)
+    else:
+        expected.h(0)
+    expected.rx(0.625, 0)
+    for output in (translated, routed):
+        (loop,) = output.data
+        (body,) = loop.operation.blocks
+        assert float(body.global_phase) == 0.0
+        assert body.data[0].operation.name == "if_else"
+        executed = body.copy_empty_like()
+        for item in body.data[1:]:
+            assert item.operation.name in {"global_phase", "u"}
+            executed.append(item)
+        bound = executed.assign_parameters({loop.operation.params[1]: 0.625})
+        assert Operator(bound) == Operator(expected)
+
+
+@pytest.mark.parametrize("change", ["reverse", "drop", "duplicate"])
+def test_transpilation_rejects_changed_loop_exits_around_a_phase(change: str) -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(0, 2)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.break_loop()
+        circuit.append(GlobalPhaseGate(0.125), [])
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.continue_loop()
+
+    def alter_exits(prepared: QuantumCircuit) -> QuantumCircuit:
+        loop = prepared.data[0].operation
+        original = loop.blocks[0]
+        marker, first, second = original.data
+        reordered = {
+            "reverse": (second, first),
+            "drop": (first,),
+            "duplicate": (first, second, first),
+        }[change]
+        body = original.copy_empty_like()
+        for item in (marker, *reordered):
+            body.append(item)
+        out = prepared.copy_empty_like()
+        out.append(prepared.data[0].replace(operation=loop.replace_blocks((body,))))
+        return out
+
+    with pytest.raises(
+        ValueError, match="changed the loop exits around a scalar phase"
+    ):
+        _transpile_preserving_residual_phases(circuit, alter_exits)
+
+
+@pytest.mark.parametrize("drop_gate", [False, True])
+def test_transpilation_refuses_a_moved_or_lost_phased_gate(drop_gate: bool) -> None:
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.continue_loop()
+        circuit.h(0)
+
+    def alter_gate(prepared: QuantumCircuit) -> QuantumCircuit:
+        loop = prepared.data[0].operation
+        original = loop.blocks[0]
+        marker, early_exit, gate = original.data
+        body = original.copy_empty_like()
+        body.append(marker)
+        if not drop_gate:
+            body.append(gate)
+        body.append(early_exit)
+        out = prepared.copy_empty_like()
+        out.append(prepared.data[0].replace(operation=loop.replace_blocks((body,))))
+        return out
+
+    message = "lost a phased gate" if drop_gate else "moved a phased gate"
+    with pytest.raises(ValueError, match=message):
+        _transpile_preserving_residual_phases(circuit, alter_gate)
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_qasm3_text_preserves_small_conditional_phases(explicit: bool) -> None:
     import math
@@ -5178,6 +5354,79 @@ def test_qasm3_phase_export_preserves_physical_wire_spelling() -> None:
     assert qasm3.loads(exported).global_phase == pytest.approx(0.375)
     assert routed.layout is layout
     assert qasm3.dumps(routed).splitlines() == before
+
+
+@pytest.mark.parametrize("used_index", [False, True])
+@pytest.mark.parametrize(
+    ("angle", "expected"), [("1e-15", 1e-15), ("2*pi + 1e-15", 8.881784197001252e-16)]
+)
+def test_qasm_loop_keeps_numeric_phase_before_conditional_exit(
+    tmp_path: Path, used_index: bool, angle: str, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter, ParameterExpression
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    gate = "rx(i) q;" if used_index else "x q;"
+    path = tmp_path / "loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit flag; '
+        f"for int i in [0:1] {{gphase({angle}); if (flag) {{break;}} {gate}}}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    for loaded in (circuit, _load_qasm_circuit(str(path))):
+        values, binder, body = loaded.data[0].operation.params
+        assert values == range(2)
+        assert isinstance(binder, Parameter)
+        if used_index:
+            assert body.data[-1].operation.params == [binder]
+        phase = body.global_phase
+        if isinstance(phase, ParameterExpression):
+            phase = phase.bind({parameter: 0.0 for parameter in phase.parameters})
+        offsets = []
+        for instruction in body.data:
+            if instruction.operation.name == "if_else":
+                break
+            if isinstance(instruction.operation, GlobalPhaseGate):
+                offsets.append(instruction.operation.params[0])
+        assert float(phase) + sum(offsets) == pytest.approx(expected, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize("scope", ["program", "gate"])
+def test_qasm_unused_formal_keeps_numeric_phase(tmp_path: Path, scope: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from math import cos
+
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+
+    path = tmp_path / "formal.qasm"
+    content = (
+        "qubit q; gphase(1e-15); input float spare;"
+        if scope == "program"
+        else "gate phased(drive, spare) q {gphase(1e-15); rx(drive) q;} "
+        "qubit q; phased(0.5, 0.3) q;"
+    )
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; ' + content, encoding="utf-8"
+    )
+    circuit = _load_qasm_circuit(str(path))
+    if scope == "program":
+        assert [parameter.name for parameter in circuit.parameters] == ["spare"]
+        circuit = circuit.assign_parameters({"spare": 3.0})
+        expected = 1e-15
+    else:
+        assert circuit.data[0].operation.params == [0.5, 0.3]
+        expected = cos(0.25) * 1e-15
+    assert Operator(circuit).data[0, 0].imag == pytest.approx(
+        expected, rel=0, abs=1e-18
+    )
 
 
 def test_qasm3_text_preserves_nested_integer_loop_headers() -> None:

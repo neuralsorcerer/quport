@@ -269,40 +269,231 @@ def test_input_qasm_loader_keeps_an_ordinary_numeric_phase_in_its_branch(
     assert [item.operation.name for item in block.data] == ["x"]
 
 
-def test_input_qasm_loader_keeps_preceding_phase_before_a_possible_loop_exit(
-    tmp_path: Path,
+@pytest.mark.parametrize("exit_statement", ["break", "continue"])
+@pytest.mark.parametrize(
+    ("angle", "theta", "expected"),
+    [("-0.25", 0.0, -0.25), ("theta", 0.5, 0.5), ("theta + 1e-15", 0.0, 1e-15)],
+)
+def test_input_qasm_loader_keeps_phases_on_each_side_of_a_possible_loop_exit(
+    tmp_path: Path, exit_statement: str, angle: str, theta: float, expected: float
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from qiskit.circuit import ParameterExpression
     from qiskit.circuit.library import GlobalPhaseGate
 
-    from quport._qasm_import import _loses_small_symbolic_phases
-    from quport.pipeline import _translate_to_basis
-
-    if not _loses_small_symbolic_phases():
-        pytest.skip("this Qiskit version does not need the scalar phase repair")
     path = tmp_path / "late_phase.qasm"
     path.write_text(
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit q; bit flag; '
-        "for int i in [0:1] {gphase(0.125); rx(i) q; if (flag) {break;} "
-        "gphase(theta + 1e-15);}",
+        + f"for int i in [0:1] {{gphase(0.125); rx(i) q; if (flag) {{{exit_statement};}} "
+        + f"gphase({angle});}}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": theta})
+    block = circuit.data[0].operation.blocks[0]
+    assert float(circuit.global_phase) == 0.0
+    assert float(block.global_phase) == 0.125
+    assert [item.operation.name for item in block.data[:2]] == ["rx", "if_else"]
+    branch = block.data[1].operation.blocks[0]
+    assert branch.data[0].operation.name == f"{exit_statement}_loop"
+    late = block.data[2:]
+    assert late and all(type(item.operation) is GlobalPhaseGate for item in late)
+    assert sum(float(item.operation.params[0]) for item in late) == pytest.approx(
+        expected, rel=0, abs=1e-18
+    )
+
+
+@pytest.mark.parametrize("branch", ["x q;", "for int j in [0:1] {break;}"])
+def test_input_qasm_loader_keeps_phase_at_entry_when_prior_control_does_not_exit(
+    tmp_path: Path, branch: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    path = tmp_path / "unconditional_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit q; bit flag; '
+        + f"for int i in [0:1] {{rx(i) q; if (flag) {{{branch}}} gphase(theta + 1e-15);}}",
         encoding="utf-8",
     )
     circuit = _load_qasm_circuit(str(path))
-    block = circuit.data[0].operation.blocks[0]
-    assert circuit.global_phase == 0.0
-    assert float(block.global_phase) == 0.125
-    assert [item.operation.name for item in block.data] == [
-        "rx",
-        "if_else",
-        "global_phase",
-        "global_phase",
+    control = circuit.data[0].operation
+    theta = next(
+        parameter for parameter in circuit.parameters if parameter.name == "theta"
+    )
+    assert theta in control.blocks[0].global_phase.parameters
+    assert all(
+        not item.operation.params[0].parameters
+        for item in control.blocks[0].data
+        if isinstance(item.operation, GlobalPhaseGate)
+        and hasattr(item.operation.params[0], "parameters")
+    )
+    block = circuit.assign_parameters({theta: 0}).data[0].operation.blocks[0]
+    assert float(block.global_phase) + sum(
+        float(item.operation.params[0])
+        for item in block.data
+        if isinstance(item.operation, GlobalPhaseGate)
+    ) == pytest.approx(1e-15, rel=0, abs=1e-18)
+
+
+def _late_phase_bundle(
+    tmp_path: Path,
+    command: str,
+    source_text: str,
+    *,
+    n_qpus: int,
+    optimization_level: int,
+) -> tuple[Path, Path, Path]:
+    source = tmp_path / "late_phase.qasm"
+    source.write_text(source_text, encoding="utf-8")
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": n_qpus,
+                "compute_qubits_per_qpu": 3 if n_qpus == 1 else 1,
+                "comm_qubits_per_qpu": n_qpus - 1,
+                "intra_topology": "line",
+                "optimization_level": optimization_level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "bundle"
+    _run(
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--strategy",
+            "balanced",
+            "--out-dir",
+            str(output),
+        ]
+    )
+    return source, config, output
+
+
+def _assert_late_loop_phase(
+    circuit: QuantumCircuit, theta: float, expected: float
+) -> None:
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    binding = {
+        parameter: theta
+        for parameter in circuit.parameters
+        if parameter.name == "theta"
+    }
+    bound = circuit.assign_parameters(binding)
+    control = next(
+        item.operation for item in bound.data if isinstance(item.operation, ForLoopOp)
+    )
+    block = control.blocks[0]
+    exit_index = next(
+        i for i, item in enumerate(block.data) if isinstance(item.operation, IfElseOp)
+    )
+    phases = [
+        (i, float(item.operation.params[0]))
+        for i, item in enumerate(block.data)
+        if type(item.operation) is GlobalPhaseGate
     ]
-    assert type(block.data[2].operation) is GlobalPhaseGate
-    assert isinstance(block.data[2].operation.params[0], ParameterExpression)
-    assert block.data[3].operation.params == [1e-15]
-    with pytest.raises(ValueError, match="phase after a possible loop exit"):
-        _translate_to_basis(circuit, ["x", "cx"], seed=0)
+    assert phases and all(index > exit_index for index, _ in phases)
+    assert sum(value for _, value in phases) == pytest.approx(
+        expected, rel=0, abs=1e-18
+    )
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize(
+    ("binder", "condition", "angle", "theta", "expected"),
+    [
+        ("int", "break", "-0.25", 0.0, -0.25),
+        ("uint[8]", "continue", "theta", 0.5, 0.5),
+        ("int", "break", "theta + 1e-15", 0.0, 1e-15),
+    ],
+)
+def test_qasm_bundle_keeps_a_late_phase_after_the_loop_exit(
+    tmp_path: Path,
+    command: str,
+    optimization_level: int,
+    binder: str,
+    condition: str,
+    angle: str,
+    theta: float,
+    expected: float,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit[3] q; bit flag; '
+        + f"for {binder} i in [0:1] {{rx(i) q[1]; if (flag) {{{condition};}} "
+        + f"gphase({angle}); cx q[0], q[2];}}",
+        n_qpus=1,
+        optimization_level=optimization_level,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    _assert_late_loop_phase(_load_qasm_circuit(str(program)), theta, expected)
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_qasm_bundle_reassembles_a_late_phase_in_a_remote_loop(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import load_config
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+    from quport.pipeline import map_and_transpile
+
+    source, config, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit[3] q; bit flag; '
+        "x q[0]; for int i in [0:1] {gphase(0.125); rx(i) q[1]; if (flag) {break;} "
+        "gphase(theta + 1e-15); cx q[0], q[2];} x q[2];",
+        n_qpus=2,
+        optimization_level=3,
+    )
+    cfg = load_config(str(config))
+    circuit = _load_qasm_circuit(str(source))
+    if command == "split":
+        mapped = map_and_transpile(
+            circuit, cfg, seed=0, strategy="balanced"
+        ).mapped_circuit
+    else:
+        mapped = compile_distributed(
+            circuit, cfg, seed=0, strategy="balanced"
+        ).physical_circuit
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(mapped), encoding="utf-8")
+
+    (entry,) = json.loads((output / "remote_ops.json").read_text(encoding="utf-8"))
+    assert entry["name"] == "for_loop"
+    assert len(entry["source_operands"]) == 3
+    remote = RemoteOp(
+        **{
+            **entry,
+            "operands": [(item["qpu"], item["phys"]) for item in entry["operands"]],
+            "markers": [(item["qpu"], item["marker"]) for item in entry["markers"]],
+        }
+    )
+    routing = json.loads((output / "layout.json").read_text(encoding="utf-8"))
+    programs = {
+        qpu: _load_qasm_circuit(str(next(output.glob(f"qpu_{qpu}*.qasm"))))
+        for qpu in range(cfg.n_qpus)
+    }
+    reassembled = reassemble_distributed_program(
+        _load_qasm_circuit(str(mapped_path)),
+        programs,
+        [remote],
+        MultiQPUArchitecture(cfg),
+        routing_permutation=routing["routing_permutation"],
+    )
+    _assert_late_loop_phase(reassembled, 0.0, 1e-15)
 
 
 @pytest.mark.parametrize("alteration", ["missing", "moved", "duplicated"])
