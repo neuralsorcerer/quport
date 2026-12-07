@@ -750,39 +750,77 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
     return circuit if lowered is None else lowered
 
 
-def _base_for_annotation_synthesis(base: Any) -> Any:
+def _base_for_annotation_synthesis(
+    base: Any, ancestors: frozenset[int] = frozenset()
+) -> Any:
     """Preserve the matrix that Qiskit uses before adding controls or inverting."""
+    if id(base) in ancestors:
+        return None
     compact = _compact_builtin_gate(base)
     if compact is not None:
         return compact if compact.num_qubits == base.num_qubits else None
 
-    to_matrix = getattr(base, "to_matrix", None)
-    if to_matrix is None:
-        return base
-    if getattr(to_matrix, "__func__", None) is Gate.to_matrix:
-        if not hasattr(base, "__array__"):
+    parents = ancestors | {id(base)}
+    if type(base) is AnnotatedOperation:
+        operation = base.base_op
+        child = _base_for_annotation_synthesis(operation, parents)
+        if child is None:
+            return None
+        if child is operation:
             return base
+        return AnnotatedOperation(child, base.modifiers)
+
+    to_matrix = getattr(base, "to_matrix", None)
+    uses_gate_method = getattr(to_matrix, "__func__", None) is Gate.to_matrix
+    matrix = None
+    if to_matrix is not None and (not uses_gate_method or hasattr(base, "__array__")):
         # Standard gates supply exact control circuits and efficient synthesis.
         # Custom subclasses can inherit their marker but override the matrix.
-        if is_standard_gate(base) and (base.base_class.__module__ or "").startswith(
-            "qiskit.circuit.library.standard_gates."
+        if (
+            uses_gate_method
+            and is_standard_gate(base)
+            and (base.base_class.__module__ or "").startswith(
+                "qiskit.circuit.library.standard_gates."
+            )
         ):
             return base
-    if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+        if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+            return None
+        try:
+            matrix = to_matrix()
+        except QiskitError:
+            pass
+    if matrix is not None:
+        try:
+            unitary = UnitaryGate(matrix)
+            if unitary.num_qubits == base.num_qubits:
+                return unitary.definition.to_gate()
+        except QiskitError:
+            pass
         return None
-    try:
-        matrix = to_matrix()
-    except QiskitError:
+
+    # Qiskit uses each child's matrix before its definition. Normalize the
+    # children before high-level control synthesis unrolls their definitions.
+    definition = getattr(base, "definition", None)
+    if not isinstance(definition, QuantumCircuit):
         return base
-    if matrix is None:
+    replacement: QuantumCircuit | None = None
+    for index, instruction in enumerate(definition.data):
+        operation = instruction.operation
+        child = _base_for_annotation_synthesis(operation, parents)
+        if child is None:
+            return None
+        if child is operation:
+            continue
+        if replacement is None:
+            replacement = definition.copy()
+        replacement.data[index] = instruction.replace(operation=child)
+    if replacement is None:
         return base
     try:
-        unitary = UnitaryGate(matrix)
-        if unitary.num_qubits == base.num_qubits:
-            return unitary.definition.to_gate()
+        return replacement.to_gate()
     except QiskitError:
-        pass
-    return None
+        return None
 
 
 def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:

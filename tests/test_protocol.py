@@ -1963,8 +1963,9 @@ def test_verifier_uses_custom_annotations_matrix(
 @pytest.mark.parametrize(
     ("base_width", "controlled"), [(1, True), (3, True), (3, False)]
 )
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_verifier_uses_custom_base_matrix_for_control_and_inverse(
-    base_width: int, controlled: bool, monkeypatch: pytest.MonkeyPatch
+    base_width: int, controlled: bool, wrapped: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from qiskit.circuit import (
         AnnotatedOperation,
@@ -2003,13 +2004,19 @@ def test_verifier_uses_custom_base_matrix_for_control_and_inverse(
     )
     arch = _arch(n_qpus=1, compute=base_width + 2 * controlled, comm=0)
     modifier = ControlModifier(2) if controlled else InverseModifier()
+    base = CustomMatrixGate()
+    if wrapped:
+        for _ in range(2):
+            body = QuantumCircuit(base_width, global_phase=0.17)
+            body.append(base, body.qubits)
+            base = body.to_gate()
     mapped = QuantumCircuit(arch.n_phys)
-    mapped.append(AnnotatedOperation(CustomMatrixGate(), modifier), mapped.qubits)
+    mapped.append(AnnotatedOperation(base, modifier), mapped.qubits)
 
     expected = mapped.copy_empty_like()
     different = mapped.copy_empty_like()
     if controlled:
-        expected.cp(phase, 0, 1)
+        expected.cp(phase + (0.34 if wrapped else 0), 0, 1)
         expected.ccz(0, 1, 2)
         different.ccx(0, 1, 2)
     else:
@@ -2017,6 +2024,19 @@ def test_verifier_uses_custom_base_matrix_for_control_and_inverse(
         different.x(0)
     assert protocol.verify_distributed_program(mapped, {0: expected}, (), arch)
     assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
+
+
+def test_annotation_synthesis_stops_at_a_cyclic_gate_definition() -> None:
+    from qiskit.circuit import Gate
+
+    from quport.protocol import _base_for_annotation_synthesis
+
+    gate = Gate("cyclic", 1, [])
+    definition = QuantumCircuit(1)
+    definition.append(gate, [0], copy=False)
+    gate.definition = definition
+
+    assert _base_for_annotation_synthesis(gate) is None
 
 
 def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:
