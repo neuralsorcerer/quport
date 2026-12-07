@@ -225,6 +225,9 @@ also preserves the declared width of unused indices when their scope allows it.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
+The QASM loader also keeps small additive offsets to symbolic global phases.
+Top-level offsets survive compilation as separate scalar instructions on Qiskit
+versions that would round them away during symbolic arithmetic.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -337,15 +340,20 @@ Field meanings:
   An operation on three or more qubits can involve more QPUs than `qpu0` and
   `qpu1`. It is ready once its marker leads on each of them.
 - `control` names the control operation and records conditions, switch
-  selectors, and loop iteration values, including inside nested blocks. Bit
-  references use positions in the containing scope. Typed indices record their
-  width and lexical binding. Ordinary loop bindings record whether the body
-  uses the index, independent of the parameter name Qiskit may regenerate.
+  selectors, and loop iteration values, including inside nested blocks.
+  Typed indices record their width and lexical binding. Ordinary loop bindings
+  record whether the body uses the index, independent of the parameter name
+  Qiskit may regenerate.
   A loop's `index_set` is either a list or a compact range with `start`, `last`,
   and `step`.
   Reassembly checks these records and gets the executable operation from the
   mapped circuit. With `source_operands`, the `qubits` records pair each
   physical source qubit used in the body with its original operand slot.
+  For a control block with explicit classical operands, `source_clbits`
+  pairs the original bit indices with their OpenQASM declaration positions
+  when the registers are disjoint. The `clbits` records use those declaration
+  positions to identify operands and validate nested reads and writes.
+  Records without `source_clbits` use bit positions in the containing scope.
   A typed remote loop requires its binding metadata.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
@@ -385,12 +393,13 @@ The writer preserves `for` loop iteration values, including descending ranges
 and empty index sets. It gives loop indices distinct names whenever their
 OpenQASM names would collide with another symbol in scope. Reassembly binds
 free OpenQASM inputs back to the original circuit parameters. Input names
-that older exporters would render as invalid identifiers receive portable aliases.
+and declarations that Qiskit would render as invalid identifiers or built-in
+constants receive portable aliases.
 A nested operandless barrier is written over the qubits
 of its own block. A block with no qubits cannot represent that barrier in
 OpenQASM, so the writer refuses it before publication.
-An atomic `box` retains otherwise idle wires through zero-duration delays in
-its exported body.
+Control blocks retain otherwise idle quantum operands through zero-duration
+delays in the exported body.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
@@ -660,7 +669,8 @@ returns exactly `ebit_cost` for that assignment.
 
 ```python
 reassemble_distributed_program(mapped, local_routed, remote_ops, arch, *,
-                               restore_layout=True) -> QuantumCircuit
+                               restore_layout=True,
+                               routing_permutation=None) -> QuantumCircuit
 verify_distributed_program(mapped, local_routed, remote_ops, arch, *,
                            seed=0, atol=1e-9) -> bool
 ```
@@ -707,19 +717,24 @@ Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
 `program.local_circuits`. A mapped circuit reloaded from OpenQASM may reorder
 a control block's formal qubit operands. Manifests with `source_operands`
 match the block by physical qubit and retain the original endpoint order.
+The `source_clbits` control field also allows OpenQASM to reorder explicit
+classical operands and place loose bits before registered bits.
 Reassembly requires the original mapped circuit for older manifests and
-checks that reloaded blocks retain all their operands. OpenQASM can omit
-idle formal wires from a block.
+checks that reloaded blocks retain all their operands. Older or external
+OpenQASM files can omit idle formal wires from a block.
 For per-QPU programs read back from OpenQASM, reassembly
 uses the manifest's marker positions when the barriers have no labels. It
 matches unregistered classical bits in declaration order. Register widths and
 declaration order identify registered bits when the exporter renames their
 registers. When exported names identify symbolic inputs unambiguously, reassembly
 restores their original Qiskit parameters, including parameter-vector elements.
-The initial and final layouts are separate artifacts because OpenQASM omits the
-routing permutation. After reloading routed per-QPU QASM, pass
-`restore_layout=False` to retain routed positions, or supply the routing
-permutation through the local circuits' layout metadata to restore the original
+OpenQASM omits the routing permutation. After reloading the per-QPU programs,
+pass `routing_permutation=layout["routing_permutation"]`, where `layout` is
+the decoded `layout.json`. Entry `i` gives the final physical position of
+physical qubit `i`, including unused ancillas. Reassembly validates that the
+permutation stays within each QPU and agrees with any available live circuit
+layout. Older sidecars record only input qubit positions and can leave the
+ancilla permutation ambiguous. Pass `restore_layout=False` to retain routed
 positions.
 
 ### Protocol emission and verification

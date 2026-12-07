@@ -16,8 +16,17 @@ from openqasm3 import ast
 from openqasm3.parser import QASM3ParsingError
 from openqasm3.visitor import QASMVisitor
 from qiskit import QuantumCircuit
-from qiskit.circuit import CircuitError, ClassicalRegister, Clbit, ForLoopOp
+from qiskit.circuit import (
+    CircuitError,
+    CircuitInstruction,
+    ClassicalRegister,
+    Clbit,
+    ForLoopOp,
+    Parameter,
+    ParameterExpression,
+)
 from qiskit.circuit.classical import expr, types
+from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
 from qiskit_qasm3_import import types as import_types
@@ -127,12 +136,75 @@ def _fits_uint(value: int, width: int) -> bool:
     return value >= 0 and value.bit_length() <= width
 
 
-class _UintLoopConverter(ConvertVisitor):
-    def __init__(self, selected: set[int], conditions: set[int]) -> None:
+class _CompatibilityConverter(ConvertVisitor):
+    def __init__(
+        self, selected: set[int], conditions: set[int], *, preserve_phases: bool
+    ) -> None:
         super().__init__()
         self._selected = selected
         self._conditions = conditions
         self._active: dict[expr.Var, bool] = {}
+        self._preserve_phases = preserve_phases
+        self.phase_repaired = False
+
+    def visit_QuantumPhase(self, node: ast.QuantumPhase, context: State) -> State:
+        if not self._preserve_phases or node.qubits or node.modifiers:
+            return super().visit_QuantumPhase(node, context)
+
+        # Check the ordinary argument first so evaluating its addends cannot
+        # turn a previously invalid expression into a series of valid angles.
+        angle = self._resolve_angle(node.argument, context)
+        phase = context.circuit.global_phase
+        addends = self._phase_addends(node.argument, angle, context)
+        residuals = []
+        for addend in addends:
+            combined = phase + addend
+            if isinstance(phase, ParameterExpression) and isinstance(
+                addend, (int, float)
+            ):
+                if addend and combined == phase:
+                    residuals.append(addend)
+                    continue
+            elif isinstance(addend, ParameterExpression) and isinstance(
+                phase, (int, float)
+            ):
+                if phase and combined == addend:
+                    residuals.append(phase)
+            phase = combined
+        if not residuals:
+            return super().visit_QuantumPhase(node, context)
+
+        # Qiskit's parameter arithmetic can simplify away a small nonzero
+        # constant. Keep the residual at the start of the scope alongside the
+        # imported global phase so it applies before any loop exit as well.
+        context.circuit.global_phase = phase
+        for residual in residuals:
+            context.circuit.data.insert(
+                0, CircuitInstruction(GlobalPhaseGate(residual))
+            )
+        self.phase_repaired = True
+        return context
+
+    def _phase_addends(
+        self,
+        node: ast.Expression,
+        angle: float | ParameterExpression,
+        context: State,
+        sign: int = 1,
+    ) -> Iterator[float | ParameterExpression]:
+        if (
+            isinstance(angle, ParameterExpression)
+            and isinstance(node, ast.BinaryExpression)
+            and node.op.name in {"+", "-"}
+        ):
+            # Keep the original evaluation of any purely numeric subexpression.
+            left = self._resolve_angle(node.lhs, context)
+            right = self._resolve_angle(node.rhs, context)
+            yield from self._phase_addends(node.lhs, left, context, sign)
+            right_sign = sign if node.op.name == "+" else -sign
+            yield from self._phase_addends(node.rhs, right, context, right_sign)
+        else:
+            yield angle if sign == 1 else -angle
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         if id(node) not in self._selected:
@@ -292,10 +364,16 @@ def _supports_uint_loop_captures() -> bool:
     return True
 
 
-def load_uint_loop_qasm(
+@cache
+def _loses_small_symbolic_phases() -> bool:
+    parameter = Parameter("quport_phase_probe")
+    return float((parameter + 1e-15).bind({parameter: 0.0})) == 0.0
+
+
+def load_compatible_qasm3(
     source: str, *, required_comparisons: bool
 ) -> QuantumCircuit | None:
-    """Preserve unused unsigned indices and resolve supported loop conditions."""
+    """Apply the compatibility path for typed loops and scalar phases."""
     if not all(
         callable(getattr(ConvertVisitor, attr, None))
         for attr in (
@@ -304,6 +382,8 @@ def load_uint_loop_qasm(
             "_resolve_constant_int",
             "_resolve_generic",
             "_resolve_condition",
+            "_resolve_angle",
+            "visit_QuantumPhase",
         )
     ):
         return None
@@ -321,10 +401,15 @@ def load_uint_loop_qasm(
             # A legacy unused index leaves the parent variables capturable.
             unused.difference_update(collector.capturing)
         selected.update(unused)
-    if not selected:
+    preserve_phases = "gphase" in source and _loses_small_symbolic_phases()
+    if not selected and not preserve_phases:
         return None
     try:
-        return _UintLoopConverter(selected, conditions).convert(program).circuit
+        converter = _CompatibilityConverter(
+            selected, conditions, preserve_phases=preserve_phases
+        )
+        state = converter.convert(program)
+        return state.circuit if selected or converter.phase_repaired else None
     except (
         ConversionError,
         CircuitError,

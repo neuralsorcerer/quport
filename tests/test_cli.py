@@ -105,6 +105,104 @@ def test_input_qasm_loader_reports_missing_qasm3_importer(
         )
 
 
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("gphase(theta + 1e-15);", 1e-15),
+        ("gphase(theta / 2 - 1e-15);", -1e-15),
+        ("gphase(theta); gphase(1e-15);", 1e-15),
+        ("gphase(1e-15); gphase(theta);", 1e-15),
+        ("gphase(theta + ((1.0e16 + 1e-15) - 1.0e16));", 0.0),
+    ],
+)
+def test_input_qasm_loader_keeps_small_symbolic_phase_offsets(
+    tmp_path: Path, phase: str, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + phase,
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    bound = circuit.assign_parameters({"theta": 0})
+    assert Operator(bound).data[0, 0] == pytest.approx(
+        1 + expected * 1j, rel=0, abs=2e-16
+    )
+
+
+def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("theta")
+    body = QuantumCircuit(1, name="phaseful_x", global_phase=angle)
+    body.append(GlobalPhaseGate(1e-15), [])
+    body.x(0)
+    source = QuantumCircuit(1)
+    source.append(body.to_gate(), [0])
+    path = tmp_path / "gate.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+
+    circuit = _load_qasm_circuit(str(path))
+    actual = Operator(circuit.assign_parameters({"theta": 0})).data[0, 1]
+    expected = Operator(source.assign_parameters({"theta": 0})).data[0, 1]
+    assert actual == pytest.approx(expected, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("optimization_level", range(4))
+def test_qasm_bundle_preserves_small_symbolic_phase_offsets(
+    tmp_path: Path, command: str, optimization_level: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    source = tmp_path / "phase.qasm"
+    source.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "qubit q; gphase(theta + 1e-15); x q;",
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 1,
+                "compute_qubits_per_qpu": 1,
+                "comm_qubits_per_qpu": 0,
+                "optimization_level": optimization_level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "bundle"
+    result = CliRunner().invoke(
+        app,
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--out-dir",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program)).assign_parameters({"theta": 0})
+    assert Operator(circuit).data[0, 1] == pytest.approx(1 + 1e-15j, rel=0, abs=1e-18)
+
+
 def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
@@ -2587,9 +2685,103 @@ def test_the_bundle_records_where_each_input_qubit_ends(
 
     assert len(layout["initial_layout"]) == len(layout["final_layout"]) == 5
     assert layout["initial_layout"] != layout["final_layout"]
+    if command == "split":
+        assert layout["routing_permutation"] == list(range(arch.n_phys))
+    else:
+        assert layout["final_layout"] == [
+            layout["routing_permutation"][physical]
+            for physical in layout["initial_layout"]
+        ]
     expected = QuantumCircuit(merged.num_qubits)
     expected.compose(circuit, qubits=layout["final_layout"], inplace=True)
     assert Statevector(merged).equiv(Statevector(expected))
+
+
+def test_routed_bundle_restores_physical_layout_from_files(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import load_config
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+
+    circuit = QuantumCircuit(6)
+    circuit.h(0)
+    for root in (0, 3):
+        for _ in range(3):
+            circuit.cx(root, root + 1)
+            circuit.cx(root + 1, root + 2)
+            circuit.cx(root + 2, root)
+        for qubit in range(root, root + 3):
+            circuit.ry(0.3 + qubit / 10, qubit)
+    circuit.cx(2, 3)
+    source = tmp_path / "input.qasm"
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 3,
+                "comm_qubits_per_qpu": 1,
+                "intra_topology": "line",
+                "optimization_level": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    _run(
+        [
+            "compile-dist",
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--seed",
+            "0",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    cfg = load_config(str(config))
+    arch = MultiQPUArchitecture(cfg)
+    original = qasm2.loads(source.read_text(encoding="utf-8"))
+    mapped = compile_distributed(original, cfg, seed=0).physical_circuit
+    reloaded_mapped = qasm3.loads(qasm3_text(mapped))
+    reloaded = {
+        qpu: qasm3.loads(
+            (out_dir / f"qpu_{qpu}_routed.qasm").read_text(encoding="utf-8")
+        )
+        for qpu in range(cfg.n_qpus)
+    }
+    manifest = json.loads((out_dir / "remote_ops.json").read_text(encoding="utf-8"))
+    assert len(manifest) == 1
+    remote_ops = [
+        RemoteOp(
+            **{
+                **entry,
+                "operands": [(item["qpu"], item["phys"]) for item in entry["operands"]],
+                "markers": [(item["qpu"], item["marker"]) for item in entry["markers"]],
+            }
+        )
+        for entry in manifest
+    ]
+    layout = json.loads((out_dir / "layout.json").read_text(encoding="utf-8"))
+    permutation = layout["routing_permutation"]
+    ancillas = set(range(arch.n_phys)) - set(layout["initial_layout"])
+    assert any(permutation[phys] != phys for phys in ancillas)
+    uncorrected = reassemble_distributed_program(
+        reloaded_mapped, reloaded, remote_ops, arch
+    )
+    restored = reassemble_distributed_program(
+        reloaded_mapped, reloaded, remote_ops, arch, routing_permutation=permutation
+    )
+
+    assert not Operator(uncorrected).equiv(Operator(mapped))
+    assert Operator(restored).equiv(Operator(mapped))
 
 
 def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:

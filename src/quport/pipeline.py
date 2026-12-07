@@ -13,6 +13,7 @@ import stat
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from traceback import walk_tb
 from typing import Any, TypeAlias, TypeVar, cast, get_args
@@ -49,6 +50,7 @@ from quport.distributed import (
     _loop_control_target,
     _release_order_barriers,
     _route_keeping_order,
+    _transpile_preserving_residual_phases,
 )
 from quport.entanglement import is_standard_gate, is_standard_namesake
 from quport.hypergraph import build_distributable_packets
@@ -302,12 +304,15 @@ def _translate_to_basis(
     """
     circuit = _normalize_basis_input(qc)
     target = _loop_control_target(circuit, basis_gates)
-    return transpile(
+    return _transpile_preserving_residual_phases(
         circuit,
-        basis_gates=list(basis_gates) if target is None else None,
-        target=target,
-        optimization_level=0,
-        seed_transpiler=_transpiler_seed(seed),
+        partial(
+            transpile,
+            basis_gates=list(basis_gates) if target is None else None,
+            target=target,
+            optimization_level=0,
+            seed_transpiler=_transpiler_seed(seed),
+        ),
     )
 
 

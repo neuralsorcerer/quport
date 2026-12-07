@@ -39,6 +39,7 @@ from quport.config import (
     optional_module_available,
 )
 from quport.distributed import (
+    _local_routing_permutation,
     _preflight_bundle_output,
     _render_remote_ops_json,
     _write_bundle_files,
@@ -281,25 +282,25 @@ def _load_qasm_circuit(
         return circuit
 
     def parse_qasm3() -> QuantumCircuit:
-        def parse_uint_loops(*, required_comparisons: bool) -> QuantumCircuit | None:
-            if "uint" not in source:
+        def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
+            if "uint" not in source and "gphase" not in source:
                 return None
             try:
-                from quport._qasm_import import load_uint_loop_qasm
+                from quport._qasm_import import load_compatible_qasm3
             except ImportError:
                 return None
-            return load_uint_loop_qasm(
+            return load_compatible_qasm3(
                 source, required_comparisons=required_comparisons
             )
 
         try:
             circuit = qasm3.loads(source)
         except QASM3ImporterError:
-            if (typed := parse_uint_loops(required_comparisons=True)) is not None:
-                return typed
+            if (compatible := parse_compatible(required_comparisons=True)) is not None:
+                return compatible
             raise
-        typed = parse_uint_loops(required_comparisons=False)
-        return circuit if typed is None else typed
+        compatible = parse_compatible(required_comparisons=False)
+        return circuit if compatible is None else compatible
 
     version = _qasm_version(source)
     if version == 2:
@@ -388,16 +389,22 @@ def _load_or_random_circuit(
     return random_benchmark_circuit(n_logical, depth, seed)
 
 
-def _layout_text(initial: list[int], final: list[int]) -> str:
+def _layout_text(
+    initial: list[int], final: list[int], *, routing_permutation: list[int]
+) -> str:
     """Render where each input qubit starts and ends on the physical machine.
 
     The OpenQASM 3 programs record no layout, so without this a reader of the
     files alone cannot tell which physical qubit holds which input qubit, nor
-    where routing left it.
+    where routing left it. The physical permutation includes ancilla positions.
     """
     return (
         json.dumps(
-            {"initial_layout": initial, "final_layout": final},
+            {
+                "initial_layout": initial,
+                "final_layout": final,
+                "routing_permutation": routing_permutation,
+            },
             indent=2,
             allow_nan=False,
         )
@@ -415,27 +422,6 @@ def _mapped_layouts(mapped: QuantumCircuit) -> tuple[list[int], list[int]]:
         layout.initial_index_layout(filter_ancillas=True),
         layout.final_index_layout(filter_ancillas=True),
     )
-
-
-def _routed_final_layout(
-    initial: list[int],
-    local_routed: Mapping[int, QuantumCircuit],
-    arch: MultiQPUArchitecture,
-) -> list[int]:
-    """Where local routing leaves each input qubit, given where it started.
-
-    Each routed program spans the whole machine in physical labelling and
-    permutes only its own QPU's qubits, so an input qubit's final position is
-    its starting one, moved by its QPU's program.
-    """
-    final: list[int] = []
-    for physical in initial:
-        routed = local_routed.get(arch.qpu_of_phys(physical))
-        layout = routed.layout if routed is not None else None
-        final.append(
-            layout.final_index_layout()[physical] if layout is not None else physical
-        )
-    return final
 
 
 def _qasm3_or_exit(circuit: QuantumCircuit) -> str:
@@ -1159,8 +1145,8 @@ def split(
 ) -> None:
     """Split a mapped circuit into per-QPU local circuits + remote-op list (JSON).
 
-    Writes qpu_<id>.qasm per QPU, remote_ops.json, and layout.json: the physical
-    qubit each input qubit starts on and the one holding it at the end.
+    Writes qpu_<id>.qasm per QPU, remote_ops.json, and layout.json with each
+    input qubit's initial and final positions and an identity local permutation.
     """
     from .distributed import split_into_qpus
 
@@ -1186,7 +1172,10 @@ def split(
         for qpu, circuit in prog.local_circuits.items()
     }
     files["remote_ops.json"] = _render_remote_ops_json(prog.remote_ops)
-    files["layout.json"] = _layout_text(*_mapped_layouts(res.mapped_circuit))
+    files["layout.json"] = _layout_text(
+        *_mapped_layouts(res.mapped_circuit),
+        routing_permutation=list(range(arch.n_phys)),
+    )
     _write_bundle_files(out_dir, files)
 
     _print_path(
@@ -1604,8 +1593,8 @@ def compile_dist(
       - qpu_<id>_routed.qasm : routed per-QPU local programs
       - remote_ops.json     : ordered remote-op trace, in the routed programs'
         physical-qubit labelling
-      - layout.json         : the physical qubit each input qubit starts on, and
-        the one local routing leaves it on
+      - layout.json         : each input qubit's initial and final positions,
+        and the full local-routing permutation of physical qubits
       - schedule.json       : topology-aware schedule summary
       - schedule_trace.json : detailed per-layer/per-round communication plan with absolute timing
       - entanglement_plan.json : aggregated EPR blocks, e-bit report, and the
@@ -1671,8 +1660,11 @@ def compile_dist(
     # routing can permute qubits within a QPU.
     files["remote_ops.json"] = _render_remote_ops_json(res.routed_remote_ops)
     initial, _ = _mapped_layouts(res.physical_circuit)
+    routing_permutation = _local_routing_permutation(res.local_routed, arch)
     files["layout.json"] = _layout_text(
-        initial, _routed_final_layout(initial, res.local_routed, arch)
+        initial,
+        [routing_permutation[phys] for phys in initial],
+        routing_permutation=routing_permutation,
     )
     files["schedule.json"] = json.dumps(
         res.schedule.to_dict(), indent=2, allow_nan=False
