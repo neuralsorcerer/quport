@@ -349,10 +349,14 @@ Field meanings:
   Reassembly checks these records and gets the executable operation from the
   mapped circuit. With `source_operands`, the `qubits` records pair each
   physical source qubit used in the body with its original operand slot.
-  For a control block with explicit classical operands, `source_clbits`
-  pairs the original bit indices with their OpenQASM declaration positions
-  when the registers are disjoint. The `clbits` records use those declaration
-  positions to identify operands and validate nested reads and writes.
+  For a control block using classical bits, `source_clbits` pairs its
+  original formal bit indices with their OpenQASM declaration positions
+  when the registers are disjoint. `classical_accesses` records the declaration
+  positions the block reads or writes. Reassembly uses those positions to
+  verify actual accesses when OpenQASM drops unused formal operands or adds
+  an implicit selector bit to the block's formal operands. The `clbits`
+  records bind these declaration positions to the original slots and preserve
+  the order of nested writes.
   Records without `source_clbits` use bit positions in the containing scope.
   A typed remote loop requires its binding metadata.
 
@@ -406,6 +410,9 @@ Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-proc
 outputs without re-deriving file names.
 
 ## Scheduling API
+
+Zero-duration delays add no modeled work or DAG layers. QuPort can use them
+to preserve otherwise idle qubit references in OpenQASM.
 
 ### `estimate_parallel_makespan`
 
@@ -718,7 +725,9 @@ Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
 a control block's formal qubit operands. Manifests with `source_operands`
 match the block by physical qubit and retain the original endpoint order.
 The `source_clbits` control field also allows OpenQASM to reorder explicit
-classical operands and place loose bits before registered bits.
+classical operands and place loose bits before registered bits. Manifests
+with `classical_accesses` preserve the dataflow when the importer changes
+which bits appear as formal operands.
 Reassembly requires the original mapped circuit for older manifests and
 checks that reloaded blocks retain all their operands. Older or external
 OpenQASM files can omit idle formal wires from a block.

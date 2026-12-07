@@ -1080,6 +1080,20 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 )
             return statements
 
+        def build_if_statement(
+            self, instruction: CircuitInstruction
+        ) -> ast.BranchingStatement:
+            branch: ast.BranchingStatement = super().build_if_statement(instruction)
+            otherwise = branch.false_body
+            if otherwise is not None and all(
+                isinstance(statement, QuantumGlobalPhase) and not statement.expressions
+                for statement in otherwise.statements
+            ):
+                # The importer drops an empty else block. A zero phase keeps
+                # it present without adding quantum or classical operands.
+                otherwise.statements.append(QuantumGlobalPhase([ast.IntegerLiteral(0)]))
+            return branch
+
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
             if not operation.num_qubits:
@@ -1166,10 +1180,11 @@ def write_distributed_program(
     this one does not write, or a routed ``qpu_<id>_routed.qasm`` -- is removed,
     as are the ``layout.json`` and schedule summaries a CLI run left: the
     directory holds one bundle. The writer records missing marker positions
-    from unique barrier labels, since OpenQASM 3 omits those labels. Every
-    artifact must be representable before any file is written, with local
-    qubit indices preserved by the OpenQASM declarations. On Windows, read-only
-    regular artifacts are refused before replacement.
+    from unique barrier labels and checks stated positions against the labels
+    before OpenQASM 3 drops them. Every artifact must be representable before
+    any file is written, with local qubit indices preserved by the OpenQASM
+    declarations. On Windows, read-only regular artifacts are refused before
+    replacement.
     """
     if not isinstance(program, DistributedProgram):
         raise ValueError("program must be a DistributedProgram")
@@ -1485,8 +1500,8 @@ def _check_bundle_markers(
                     "but the bundle has no program for it"
                 )
             position = marker_at.get(qpu)
+            matches = labeled.get(qpu, [])
             if position is None:
-                matches = labeled.get(qpu, [])
                 if len(matches) != 1:
                     raise ValueError(
                         f"remote operation {ordinal} on QPU {qpu} has no marker "
@@ -1508,6 +1523,11 @@ def _check_bundle_markers(
             if _remote_barrier_ordinal(marker.operation) not in (None, ordinal):
                 raise ValueError(
                     f"barrier {position} on QPU {qpu} labels a different remote operation"
+                )
+            if matches and matches != [position]:
+                raise ValueError(
+                    f"marker position {position} on QPU {qpu} disagrees with "
+                    f"the labeled barriers for remote operation {ordinal}: {matches}"
                 )
             expected = qubits.get(qpu, [])
             actual = [circuit.find_bit(bit).index for bit in marker.qubits]
@@ -2354,6 +2374,7 @@ def _control_record(
     wires: list[tuple[int, int]] | None = None,
     classical_args: list[int] | None = None,
     classical_slots: Mapping[int, int] | None = None,
+    classical_accesses_only: bool = False,
     written_control: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
@@ -2377,7 +2398,12 @@ def _control_record(
         # manifest. A scope only declares which wires it uses; the instructions
         # in its body supply the operand order that matters to execution.
         control["qubits"] = sorted(wires)
-    if classical_args:
+    if classical_accesses_only:
+        if classical_slots:
+            # Keep the original root binding independently of whether the
+            # importer still includes an idle operand in its formal arguments.
+            control["clbits"] = sorted(classical_slots.items())
+    elif classical_args:
         control["clbits"] = (
             sorted((bit, classical_slots[bit]) for bit in classical_args)
             if classical_slots is not None
@@ -2455,6 +2481,7 @@ def _control_record(
                 indices,
                 include_structure=include_structure,
                 written_control=written_child,
+                classical_accesses_only=classical_accesses_only,
                 classical_args=(
                     None
                     if classical_args is None
@@ -2495,6 +2522,18 @@ def _qasm_clbit_declarations(circuit: QuantumCircuit) -> dict[Clbit, int] | None
         return None
     loose = [bit for bit in circuit.clbits if bit not in registered_set]
     return {bit: position for position, bit in enumerate(loose + registered)}
+
+
+def _declared_classical_accesses(
+    instruction: CircuitInstruction, declarations: Mapping[Clbit, int]
+) -> list[int]:
+    try:
+        return sorted(
+            declarations[bit]
+            for bit in _classical_accesses(instruction, include_idle=False)
+        )
+    except KeyError as exc:
+        raise ValueError("remote control accesses an undeclared classical bit") from exc
 
 
 def _rebind_qasm_clbits(
@@ -2800,6 +2839,7 @@ def _check_manifest_describes(
     positions = None
     classical_args = None
     classical_slots = None
+    classical_accesses_only = False
     matching_clbits = manifest_clbits == clbits
     if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
         if declarations is None or not isinstance(source.operation, ControlFlowOp):
@@ -2814,17 +2854,42 @@ def _check_manifest_describes(
         classical_args = [declarations[bit] for bit in source.clbits]
         classical_slots = {bit: slot for slot, bit in enumerate(declared_bits)}
         matching_clbits = (
-            bool(source_bits)
-            and source_bits == manifest_clbits
+            source_bits == manifest_clbits
             and len(set(source_bits)) == len(source_bits)
-            and max(source_bits) < mapped.num_clbits
-            and sorted(declared_bits) == sorted(classical_args)
+            and max(source_bits, default=-1) < mapped.num_clbits
         )
+        classical_accesses_only = "classical_accesses" in declared_control
+        if classical_accesses_only:
+            actual_accesses = _declared_classical_accesses(source, declarations)
+            declared_accesses = [
+                _validate_manifest_int(bit, label="classical access declaration index")
+                for bit in _validate_manifest_sequence(
+                    declared_control["classical_accesses"], label="classical_accesses"
+                )
+            ]
+            if declared_accesses != actual_accesses:
+                raise ValueError(
+                    f"remote_ops[{entry}] gives different classical control from "
+                    f"instruction {index}"
+                )
+            permitted_bits = classical_slots.keys() | set(actual_accesses)
+            matching_clbits = (
+                matching_clbits
+                and len(classical_slots) == len(declared_bits)
+                and max(declared_bits, default=-1) < mapped.num_clbits
+                and set(classical_args) <= permitted_bits
+            )
+        else:
+            matching_clbits = (
+                matching_clbits
+                and bool(source_bits)
+                and sorted(declared_bits) == sorted(classical_args)
+            )
         positions = declarations
         declared_control = {
             key: value
             for key, value in declared_control.items()
-            if key != "source_clbits"
+            if key not in {"source_clbits", "classical_accesses"}
         }
     if not matching_clbits:
         raise ValueError(
@@ -2841,6 +2906,7 @@ def _check_manifest_describes(
             wires=wires,
             classical_args=classical_args,
             classical_slots=classical_slots,
+            classical_accesses_only=classical_accesses_only,
         )
         # Classical control is a typed JSON record. In particular, the
         # boolean true is not the wire index 1.
@@ -2862,6 +2928,7 @@ def _check_manifest_describes(
                 wires=wires,
                 classical_args=classical_args,
                 classical_slots=classical_slots,
+                classical_accesses_only=classical_accesses_only,
                 written_control=declared_control,
             )
             expected = json.dumps(
@@ -3704,11 +3771,10 @@ def split_into_qpus(
         instruction: CircuitInstruction, wires: list[tuple[int, int]] | None
     ) -> dict[str, Any] | None:
         operation = instruction.operation
-        if (
-            declarations is None
-            or not instruction.clbits
-            or not isinstance(operation, ControlFlowOp)
-        ):
+        if declarations is None or not isinstance(operation, ControlFlowOp):
+            return _control_record(operation, cindex, wires=wires)
+        accesses = _declared_classical_accesses(instruction, declarations)
+        if not instruction.clbits and not accesses:
             return _control_record(operation, cindex, wires=wires)
         classical_args = [declarations[bit] for bit in instruction.clbits]
         classical_slots = {bit: slot for slot, bit in enumerate(classical_args)}
@@ -3718,8 +3784,10 @@ def split_into_qpus(
             wires=wires,
             classical_args=classical_args,
             classical_slots=classical_slots,
+            classical_accesses_only=True,
         )
         assert control is not None
+        control["classical_accesses"] = accesses
         control["source_clbits"] = list(
             zip(
                 (cindex[bit] for bit in instruction.clbits), classical_args, strict=True
