@@ -1783,8 +1783,63 @@ def test_wide_builtin_operations_use_compact_statevector_synthesis(
     assert verify_distributed_program(mapped, {0: expected}, (), arch)
 
 
+@pytest.mark.parametrize("power", [33, -33, 34, -34])
+@pytest.mark.parametrize("controlled", [False, True])
+def test_wide_pauli_powers_verify_without_dense_matrices(
+    power: int, controlled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import PauliGate, XGate, YGate, ZGate
+
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    n_controls = 2 if controlled else 0
+    arch = _arch(n_qpus=1, compute=width + n_controls, comm=0)
+    pauli = PauliGate("I" * width)
+    assert not pauli.definition.data
+    pauli.params = ["Z" + "I" * (width - 4) + "YIX"]
+    if controlled:
+        inner = AnnotatedOperation(pauli, [ControlModifier(1, 0), InverseModifier()])
+        operation = AnnotatedOperation(
+            inner, [PowerModifier(power), ControlModifier(1)]
+        )
+    else:
+        operation = AnnotatedOperation(pauli, PowerModifier(power))
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(operation, mapped.qubits)
+
+    expected = QuantumCircuit(arch.n_phys)
+    if power % 2:
+        if controlled:
+            expected.x(1)
+        for gate, target in [(XGate(), 0), (YGate(), 2), (ZGate(), width - 1)]:
+            if controlled:
+                expected.append(
+                    gate.control(2, annotated=False), [0, 1, target + n_controls]
+                )
+            else:
+                expected.append(gate, [target])
+        if controlled:
+            expected.x(1)
+
+    def forbid_dense_matrix(self: object) -> None:
+        raise AssertionError(f"wide {type(self).__name__} matrix allocation")
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", forbid_dense_matrix)
+    monkeypatch.setattr(PauliGate, "to_matrix", forbid_dense_matrix)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
 def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
-    from qiskit.circuit.library import PermutationGate
+    from qiskit.circuit import AnnotatedOperation, PowerModifier
+    from qiskit.circuit.library import PauliGate, PermutationGate
 
     from quport.protocol import _lower_for_statevector
 
@@ -1792,9 +1847,15 @@ def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
         def to_matrix(self) -> None:
             raise AssertionError("test only checks circuit rewriting")
 
+    class CustomPauliGate(PauliGate):
+        def to_matrix(self) -> None:
+            raise AssertionError("test only checks circuit rewriting")
+
     width = 11
     circuit = QuantumCircuit(width)
     circuit.append(CustomPermutationGate(list(range(width))), circuit.qubits)
+    custom_power = AnnotatedOperation(CustomPauliGate("X" * width), PowerModifier(34))
+    circuit.append(custom_power, circuit.qubits)
 
     assert _lower_for_statevector(circuit) is circuit
 

@@ -769,6 +769,14 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         else:
             return None
 
+    if integer_power and type(base) is PauliGate:
+        pauli = PauliGate(base.params[0])
+        if pauli.num_qubits == base.num_qubits:
+            # A Pauli squares to the identity, even under controls. Rebuild
+            # its definition from the current label before synthesizing it.
+            exponent %= 2
+            base = pauli.definition.to_gate()
+
     if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
         if not controls or base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
             return None
