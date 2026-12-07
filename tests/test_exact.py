@@ -629,6 +629,20 @@ def test_an_exhausted_search_reports_the_nodes_it_explored() -> None:
     assert exact_budget.objective == full.objective
 
 
+def test_budgeted_cut_search_keeps_exact_degree_ordering() -> None:
+    large = 2.0**53
+    weights = {(0, 2): large, (1, 3): large, (2, 4): 1.0}
+
+    # The last edge gives qubit 2 the highest exact degree. First-fit then
+    # groups 2 with 0 and 1 with 3, keeping both heavy edges within a QPU.
+    for edges in (weights, dict(reversed(weights.items()))):
+        result = optimal_partition(5, 3, 2, weights=edges, max_nodes=1)
+        assert result.part == (0, 1, 0, 1, 2)
+        assert result.objective == 1.0
+        assert result.nodes == 1
+        assert not result.proved_optimal
+
+
 def test_cut_search_does_not_prune_on_a_rounded_partial_sum() -> None:
     weights = {
         (1, 3): 2.0,

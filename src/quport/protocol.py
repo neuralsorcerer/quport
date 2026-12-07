@@ -77,6 +77,7 @@ from qiskit.circuit import (
     ControlModifier,
     Delay,
     Gate,
+    Instruction,
     InverseModifier,
     Measure,
     PowerModifier,
@@ -763,7 +764,13 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
             rewritten = _lower_for_statevector(definition)
             if rewritten is definition:
                 continue
-            replacement = operation.copy()
+            # Qiskit's immutable singleton instructions return themselves
+            # from copy(). A definition rewrite needs a mutable instance.
+            replacement = (
+                operation.to_mutable()
+                if isinstance(operation, Instruction)
+                else operation.copy()
+            )
             replacement.definition = rewritten
 
         if replacement.num_qubits != operation.num_qubits:

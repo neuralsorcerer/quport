@@ -1989,6 +1989,40 @@ def test_compact_synthesis_respects_custom_gate_subclasses() -> None:
     assert _lower_for_statevector(circuit) is circuit
 
 
+def test_compact_synthesis_preserves_a_custom_singleton_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qiskit.circuit.library import PauliGate
+    from qiskit.circuit.singleton import SingletonGate
+
+    from quport import protocol
+
+    class SingletonPauli(SingletonGate):
+        def __init__(self) -> None:
+            super().__init__("singleton_pauli", 3, [])
+
+        def _define(self) -> None:
+            circuit = QuantumCircuit(3, global_phase=0.31)
+            circuit.append(PauliGate("XYZ"), circuit.qubits)
+            self.definition = circuit
+
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    gate = SingletonPauli()
+    original = gate.definition
+    assert not gate.mutable
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    mapped = QuantumCircuit(3)
+    mapped.append(gate, mapped.qubits)
+
+    expected = QuantumCircuit(3, global_phase=0.31)
+    expected.z(0)
+    expected.y(1)
+    expected.x(2)
+    assert protocol.verify_telegate_equivalence(mapped, arch)
+    assert protocol.verify_distributed_program(mapped, {0: expected}, (), arch)
+    assert gate.definition is original
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_verifier_uses_custom_annotations_matrix(
     nested: bool, monkeypatch: pytest.MonkeyPatch

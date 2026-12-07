@@ -359,18 +359,21 @@ def _search_order(
     structure the objective is actually costed from, so the e-bit objective is
     not left ordering by index when no interaction weights were supplied.
     """
-    degree = [0.0] * n
+    # The first-fit incumbent groups nearby positions in this order. An
+    # edge smaller than a rounded degree's spacing can change that grouping.
+    degree = [Fraction()] * n
     for i, j, weight in edges:
-        degree[i] += weight
-        degree[j] += weight
+        exact_weight = Fraction(weight)
+        degree[i] += exact_weight
+        degree[j] += exact_weight
 
     if not edges and decomposition is not None:
         for packet in decomposition.packets:
-            degree[packet.root] += float(len(packet.partners))
+            degree[packet.root] += len(packet.partners)
             for partner in packet.partners:
-                degree[partner] += 1.0
+                degree[partner] += 1
         for gate in decomposition.unpackable_gates:
-            span = float(len(gate.qubits) - 1)
+            span = len(gate.qubits) - 1
             for qubit in gate.qubits:
                 degree[qubit] += span
 
