@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
 from sys import float_info
-from typing import Literal, SupportsFloat, SupportsIndex, cast
+from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 
 # The unvalidated e-bit evaluator is used deliberately: the public
 # `ebit_objective` re-validates the partition and distance table on every call,
@@ -42,6 +42,7 @@ from quport.network import (
 #: per cut two-qubit gate; ``"ebits"`` counts one per EPR pair actually
 #: consumed after aggregation, which needs a packet decomposition.
 CongestionSource = Literal["gates", "ebits"]
+_Weight = TypeVar("_Weight", int, float)
 
 
 def _validate_and_normalize_partition_inputs(
@@ -119,11 +120,11 @@ def _validate_and_normalize_partition_inputs(
 
 def _build_weighted_adjacency(
     n: int,
-    normalized_weights: Mapping[tuple[int, int], float],
-) -> list[list[tuple[int, float]]]:
+    edges: Iterable[tuple[int, int, _Weight]],
+) -> list[list[tuple[int, _Weight]]]:
     """Build symmetric adjacency lists of valid edge contributions."""
-    nbrs: list[list[tuple[int, float]]] = [[] for _ in range(n)]
-    for (i, j), w in normalized_weights.items():
+    nbrs: list[list[tuple[int, _Weight]]] = [[] for _ in range(n)]
+    for i, j, w in edges:
         nbrs[i].append((j, w))
         nbrs[j].append((i, w))
     return nbrs
@@ -422,7 +423,9 @@ def _balanced_greedy_partition_from_normalized(
     if n == 0:
         return [], [0] * n_qpus
 
-    nbrs = _build_weighted_adjacency(n, normalized_weights)
+    nbrs = _build_weighted_adjacency(
+        n, ((i, j, weight) for (i, j), weight in normalized_weights.items())
+    )
     deg = degree(normalized_weights, n)
     order = list(range(n))
     order.sort(key=lambda i: deg[i], reverse=True)
@@ -523,26 +526,12 @@ def refine_local_moves(
     rng = _seeded_rng(seed)
     n = len(part)
     n_qpus = len(loads)
-
-    def delta_move(v: int, new_q: int) -> float:
-        """Cut change if v moved to new_q. Negative is good."""
-        old_q = part[v]
-        if old_q == new_q:
-            return 0.0
-        changes: list[float] = []
-        for u, w in nbrs[v]:
-            if part[u] == old_q:
-                # edge (v,u) was internal, becomes cut
-                changes.append(w)
-            elif part[u] == new_q:
-                # edge was cut, becomes internal
-                changes.append(-w)
-        # Signed edge contributions can nearly cancel. Rounding partial sums
-        # can reverse the sign of the cut change.
-        try:
-            return math.fsum(changes)
-        except OverflowError:
-            return _objective_float(sum((Fraction(w) for w in changes), Fraction()))
+    exact_nbrs = []
+    for neighbors in nbrs:
+        _, units = _binary_weight_units(float(weight) for _, weight in neighbors)
+        exact_nbrs.append(
+            tuple((u, unit) for (u, _), unit in zip(neighbors, units, strict=True))
+        )
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -552,16 +541,15 @@ def refine_local_moves(
         for v in order:
             old_q = part[v]
             best_q = old_q
-            best_delta = 0.0
+            # The cut improves by the increase in internal weight for v.
+            # Compare in common integer units so a small edge can distinguish
+            # two large gains before a move fills the stronger destination.
+            affinity = [0] * n_qpus
+            for u, unit in exact_nbrs[v]:
+                affinity[part[u]] += unit
 
-            for q in range(n_qpus):
-                if q == old_q:
-                    continue
-                if loads[q] >= capacity:
-                    continue
-                d = delta_move(v, q)
-                if d < best_delta:
-                    best_delta = d
+            for q, load in enumerate(loads):
+                if load < capacity and affinity[q] > affinity[best_q]:
                     best_q = q
 
             if best_q != old_q:
@@ -646,15 +634,21 @@ def _objective_float(value: Fraction) -> float:
         return math.inf if value >= 0 else -math.inf
 
 
+def _binary_weight_units(weights: Iterable[float]) -> tuple[int, list[int]]:
+    """Express float weights in common integer units before a placement search."""
+    ratios = [weight.as_integer_ratio() for weight in weights]
+    scale = max((denominator for _, denominator in ratios), default=1)
+    return scale, [
+        numerator * (scale // denominator) for numerator, denominator in ratios
+    ]
+
+
 def _distance_weight_units(
     edges: Sequence[tuple[int, int, float]],
 ) -> tuple[int, tuple[tuple[int, int, int], ...]]:
-    """Express binary weights in common integer units before a placement search."""
-    ratios = [weight.as_integer_ratio() for _, _, weight in edges]
-    scale = max((denominator for _, denominator in ratios), default=1)
+    scale, units = _binary_weight_units(weight for _, _, weight in edges)
     return scale, tuple(
-        (i, j, numerator * (scale // denominator))
-        for (i, j, _), (numerator, denominator) in zip(edges, ratios, strict=True)
+        (i, j, unit) for (i, j, _), unit in zip(edges, units, strict=True)
     )
 
 
@@ -1141,10 +1135,10 @@ def _tpccap_partition_from_normalized(
         alpha_balance=0.25,
     )
 
-    nbrs = _build_weighted_adjacency(n, normalized_weights)
     prepared = _prepare_objective_inputs(
         normalized_weights, n, n_qpus, sp, congestion_routing
     )
+    nbrs = _build_weighted_adjacency(n, prepared.distance_edges)
     precision = _search_precision(
         normalized_weights, sp, w_dist, w_port, w_cong, w_ebit, congestion_source
     )
@@ -1168,30 +1162,15 @@ def _tpccap_partition_from_normalized(
     best_score = _search_score(best_obj, best_diag, report_weights, part)
 
     topk = min(max_candidate_qpus, n_qpus)
-    exact_affinity = [False] * n
-    for vertex, neighbors in enumerate(nbrs):
-        if len(neighbors) < 2:
-            continue
-        largest = max(weight for _, weight in neighbors)
-        smallest = min(weight for _, weight in neighbors)
-        exact_affinity[vertex] = largest > float_info.max / len(
-            neighbors
-        ) or smallest < largest * (float_info.epsilon * len(neighbors))
 
     def candidate_qpus(v: int) -> list[int]:
         cur = part[v]
         available = (q for q in range(n_qpus) if q != cur and loads[q] < capacity)
-        if exact_affinity[v]:
-            # A rounded tie at the shortlist cutoff can hide the strongest
-            # destination before the optimizer scores its placement.
-            precise = [Fraction()] * n_qpus
-            for u, weight in nbrs[v]:
-                precise[part[u]] += Fraction(weight)
-            return heapq.nlargest(topk, available, key=precise.__getitem__)
-
-        affinity = [0.0] * n_qpus
-        for u, weight in nbrs[v]:
-            affinity[part[u]] += weight
+        # Compare the complete affinity in exact units before the candidate
+        # limit discards any of the destinations.
+        affinity = [0] * n_qpus
+        for u, unit in nbrs[v]:
+            affinity[part[u]] += unit
         return heapq.nlargest(topk, available, key=affinity.__getitem__)
 
     order = list(range(n))

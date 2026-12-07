@@ -1480,6 +1480,36 @@ def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:
     assert loads == [5, 2]
 
 
+def test_refinement_compares_close_gains_before_filling_a_destination() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    large = 2.0**53
+    weights = {
+        (0, 2): large,
+        (0, 4): large,
+        (0, 5): 1.0,
+        (1, 3): 16.0,
+        (1, 5): 1.0,
+        (2, 3): 2 * large,
+        (4, 5): 2 * large,
+    }
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in range(6)]
+    for (left, right), weight in weights.items():
+        neighbors[left].append((right, weight))
+        neighbors[right].append((left, weight))
+
+    # Qubit 0 moves first. Its extra unit of affinity toward QPU 2 keeps the
+    # last slot in QPU 1 open for qubit 1's much stronger connection there.
+    part, loads = refine_local_moves(
+        [0, 0, 1, 1, 2, 2], [2, 2, 2], neighbors, capacity=3, seed=1
+    )
+
+    assert part == [2, 1, 1, 1, 2, 2]
+    assert loads == [0, 3, 3]
+    assert cut_weight(weights, part) == large
+
+
 def test_tpccap_candidate_budget_counts_only_feasible_destinations() -> None:
     weights = {
         (0, 3): 5.0,
@@ -1532,6 +1562,45 @@ def test_tpccap_shortlist_preserves_small_affinity_contributions() -> None:
 
     assert result.part[4] == result.part[5] == result.part[6]
     assert diagnostics.port_overflow_l2 == 1.0
+
+
+def test_tpccap_shortlist_compares_close_sums_of_same_scale_weights() -> None:
+    large = 2.0**52
+    weights = {
+        (0, 3): large + 2,
+        (0, 6): large + 1,
+        (1, 3): large + 2,
+        (1, 5): large,
+        (1, 6): large,
+        (2, 6): large,
+        (3, 4): large,
+        (3, 5): large + 2,
+        (3, 6): large + 1,
+        (3, 7): large + 1,
+        (3, 8): large,
+        (4, 7): large,
+        (4, 8): large,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1, 3], [2]])
+    result, diagnostics = tpccap_partition(
+        9,
+        weights,
+        4,
+        3,
+        1,
+        paths,
+        seed=4,
+        max_candidate_qpus=1,
+        max_passes=1,
+        w_dist=0.0,
+        w_port=1.0,
+        w_cong=0.0,
+    )
+
+    # Qubit 3 has affinity 2*large+3 to QPU 2 and 2*large+4 to QPU 3.
+    # Both sums round to the same float, but only QPU 3 improves port pressure.
+    assert result.part[3] == 3
+    assert diagnostics.port_overflow_l2 == 3.0
 
 
 def test_heavy_edge_clustering_keeps_the_heaviest_edge_local() -> None:
