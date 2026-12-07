@@ -48,24 +48,37 @@ def _comparison_operands(
     return None
 
 
-class _ConditionLoops(QASMVisitor):
-    """Find loops whose indices need to be real-time classical variables."""
+class _UintLoopUsage(QASMVisitor):
+    """Find unsigned binders that can be represented as real-time variables."""
 
     def __init__(self) -> None:
-        self.selected: set[int] = set()
+        self.explicit_uint: set[int] = set()
+        self.referenced: set[int] = set()
+        self.compared: set[int] = set()
+        self.capturing: set[int] = set()
         self._binders: dict[str, ast.ForInLoop | None] = {}
+        self._loops: list[ast.ForInLoop] = []
 
     def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
+        self.visit(node.type)
+        self.visit(node.set_declaration)
         name = node.identifier.name
         previous = self._binders.get(name)
-        self._binders[name] = (
-            node
-            if isinstance(node.type, ast.UintType) and node.type.size is not None
-            else None
-        )
+        if isinstance(node.type, ast.UintType) and node.type.size is not None:
+            self.explicit_uint.add(id(node))
+            self._binders[name] = node
+        else:
+            self._binders[name] = None
+        self._loops.append(node)
         for statement in node.block:
             self.visit(statement)
+        self._loops.pop()
         self._binders[name] = previous
+
+    def visit_Identifier(self, node: ast.Identifier) -> None:
+        binder = self._binders.get(node.name)
+        if binder is not None:
+            self.referenced.add(id(binder))
 
     def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
         self._select(node.condition)
@@ -80,7 +93,11 @@ class _ConditionLoops(QASMVisitor):
             if isinstance(operand, ast.Identifier):
                 binder = self._binders.get(operand.name)
                 if binder is not None:
-                    self.selected.add(id(binder))
+                    self.compared.add(id(binder))
+                    for loop in reversed(self._loops):
+                        if loop is binder:
+                            break
+                        self.capturing.add(id(loop))
 
 
 def _fits_uint(value: int, width: int) -> bool:
@@ -91,6 +108,7 @@ class _UintLoopConverter(ConvertVisitor):
     def __init__(self, selected: set[int]) -> None:
         super().__init__()
         self._selected = selected
+        self._active: dict[expr.Var, bool] = {}
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         if id(node) not in self._selected:
@@ -122,14 +140,27 @@ class _UintLoopConverter(ConvertVisitor):
         name = node.identifier.name
         variable = expr.Var.new(name, types.Uint(width))
         with context.circuit.for_loop(indexset, variable):
-            with LocalScope(context) as inner:
-                inner.symbol_table.insert(
-                    Symbol(
-                        name, variable, import_types.Uint(size=width), Scope.LOCAL, node
+            self._active[variable] = False
+            try:
+                with LocalScope(context) as inner:
+                    inner.symbol_table.insert(
+                        Symbol(
+                            name,
+                            variable,
+                            import_types.Uint(size=width),
+                            Scope.LOCAL,
+                            node,
+                        )
                     )
-                )
-                for statement in node.block:
-                    self.visit(statement, inner)
+                    for statement in node.block:
+                        self.visit(statement, inner)
+                if self._active[variable] and not _supports_uint_loop_captures():
+                    raise QASM3ImporterError(
+                        f"This Qiskit version cannot represent the unsigned loop {name!r} "
+                        "with both its own typed index and a captured outer loop index."
+                    )
+            finally:
+                del self._active[variable]
         return context
 
     def _resolve_condition(self, node: ast.Expression, context: State) -> object:
@@ -155,7 +186,13 @@ class _UintLoopConverter(ConvertVisitor):
                             node,
                             "a comparison operand does not fit the loop variable type",
                         )
-                return _COMPARISONS[node.op.name](*values)
+                comparison = _COMPARISONS[node.op.name](*values)
+                for variable in variables:
+                    for loop_variable in reversed(self._active):
+                        if loop_variable == variable:
+                            break
+                        self._active[loop_variable] = True
+                return comparison
         return super()._resolve_condition(node, context)
 
 
@@ -169,8 +206,25 @@ def _supports_uint_loop_variables() -> bool:
     return True
 
 
-def load_uint_loop_qasm(source: str) -> QuantumCircuit | None:
-    """Load supported typed-loop comparisons after the ordinary importer fails."""
+@cache
+def _supports_uint_loop_captures() -> bool:
+    index = expr.Var.new("index", types.Uint(1))
+    outer = expr.Var.new("outer", types.Uint(1))
+    circuit = QuantumCircuit()
+    try:
+        with circuit.for_loop((), outer):
+            with circuit.for_loop((), index):
+                with circuit.if_test(expr.equal(index, outer)):
+                    pass
+    except CircuitError:
+        return False
+    return True
+
+
+def load_uint_loop_qasm(
+    source: str, *, required_comparisons: bool
+) -> QuantumCircuit | None:
+    """Preserve unused unsigned indices and resolve supported loop comparisons."""
     if not all(
         callable(getattr(ConvertVisitor, attr, None))
         for attr in (
@@ -186,12 +240,19 @@ def load_uint_loop_qasm(source: str) -> QuantumCircuit | None:
         program = openqasm3.parse(source)
     except QASM3ParsingError:
         return None
-    collector = _ConditionLoops()
+    collector = _UintLoopUsage()
     collector.visit(program)
-    if not collector.selected:
+    selected = set(collector.compared) if required_comparisons else set()
+    unused = collector.explicit_uint - collector.referenced
+    if unused and _supports_uint_loop_variables():
+        if not _supports_uint_loop_captures():
+            # A legacy unused index leaves the parent variables capturable.
+            unused.difference_update(collector.capturing)
+        selected.update(unused)
+    if not selected:
         return None
     try:
-        return _UintLoopConverter(collector.selected).convert(program).circuit
+        return _UintLoopConverter(selected).convert(program).circuit
     except (
         ConversionError,
         CircuitError,

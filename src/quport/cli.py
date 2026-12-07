@@ -281,17 +281,25 @@ def _load_qasm_circuit(
         return circuit
 
     def parse_qasm3() -> QuantumCircuit:
-        try:
-            return qasm3.loads(source)
-        except QASM3ImporterError:
+        def parse_uint_loops(*, required_comparisons: bool) -> QuantumCircuit | None:
+            if "uint" not in source:
+                return None
             try:
                 from quport._qasm_import import load_uint_loop_qasm
             except ImportError:
-                pass
-            else:
-                if (circuit := load_uint_loop_qasm(source)) is not None:
-                    return circuit
+                return None
+            return load_uint_loop_qasm(
+                source, required_comparisons=required_comparisons
+            )
+
+        try:
+            circuit = qasm3.loads(source)
+        except QASM3ImporterError:
+            if (typed := parse_uint_loops(required_comparisons=True)) is not None:
+                return typed
             raise
+        typed = parse_uint_loops(required_comparisons=False)
+        return circuit if typed is None else typed
 
     version = _qasm_version(source)
     if version == 2:
