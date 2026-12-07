@@ -160,16 +160,31 @@ def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
 
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
 @pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("form", ["top-level", "custom", "loop", "empty-branch"])
 def test_qasm_bundle_preserves_small_symbolic_phase_offsets(
-    tmp_path: Path, command: str, optimization_level: int
+    tmp_path: Path, command: str, optimization_level: int, form: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
     from qiskit.quantum_info import Operator
 
+    statements = {
+        "top-level": "qubit q; gphase(theta + 1e-15); x q;",
+        "custom": (
+            "gate phaseful(p) a {gphase(p + 1e-15); x a;} "
+            "gate outer(p) a { phaseful(p) a; } qubit q; outer(theta) q;"
+        ),
+        "loop": (
+            "qubit[3] q; bit flag; for int i in [0:1] {"
+            "gphase(theta + 1e-15); if (flag) { break; } cx q[0], q[2];}"
+        ),
+        "empty-branch": "qubit q; bit flag; if (flag) {gphase(theta + 1e-15);} x q;",
+    }
     source = tmp_path / "phase.qasm"
     source.write_text(
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
-        "qubit q; gphase(theta + 1e-15); x q;",
+        + statements[form],
         encoding="utf-8",
     )
     config = tmp_path / "config.json"
@@ -177,8 +192,9 @@ def test_qasm_bundle_preserves_small_symbolic_phase_offsets(
         json.dumps(
             {
                 "n_qpus": 1,
-                "compute_qubits_per_qpu": 1,
+                "compute_qubits_per_qpu": 3 if form == "loop" else 1,
                 "comm_qubits_per_qpu": 0,
+                "intra_topology": "line",
                 "optimization_level": optimization_level,
             }
         ),
@@ -200,7 +216,123 @@ def test_qasm_bundle_preserves_small_symbolic_phase_offsets(
     assert result.exit_code == 0, result.output
     (program,) = output.glob("qpu*.qasm")
     circuit = _load_qasm_circuit(str(program)).assign_parameters({"theta": 0})
-    assert Operator(circuit).data[0, 1] == pytest.approx(1 + 1e-15j, rel=0, abs=1e-18)
+    if form in {"top-level", "custom"}:
+        assert Operator(circuit).data[0, 1] == pytest.approx(
+            1 + 1e-15j, rel=0, abs=1e-18
+        )
+        return
+
+    block_type = ForLoopOp if form == "loop" else IfElseOp
+    control = next(
+        item.operation
+        for item in circuit.data
+        if isinstance(item.operation, block_type)
+    )
+    block = control.blocks[0]
+    assert circuit.global_phase == 0.0
+    assert not any(isinstance(item.operation, GlobalPhaseGate) for item in circuit.data)
+    boundary = next(
+        (
+            i
+            for i, item in enumerate(block.data)
+            if isinstance(item.operation, IfElseOp)
+        ),
+        len(block.data),
+    )
+    offsets = [
+        (i, item.operation.params[0])
+        for i, item in enumerate(block.data)
+        if isinstance(item.operation, GlobalPhaseGate)
+    ]
+    assert all(i < boundary for i, _ in offsets)
+    assert float(block.global_phase) + sum(
+        float(value) for _, value in offsets
+    ) == pytest.approx(1e-15, rel=0, abs=1e-18)
+    if form == "empty-branch":
+        assert block.num_qubits == 0
+
+
+def test_input_qasm_loader_keeps_an_ordinary_numeric_phase_in_its_branch(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "numeric_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit flag; '
+        "if (flag) {gphase(0.125); x q;}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    block = circuit.data[0].operation.blocks[0]
+    assert circuit.global_phase == 0.0
+    assert block.global_phase == 0.125
+    assert [item.operation.name for item in block.data] == ["x"]
+
+
+def test_input_qasm_loader_keeps_preceding_phase_before_a_possible_loop_exit(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ParameterExpression
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport._qasm_import import _loses_small_symbolic_phases
+    from quport.pipeline import _translate_to_basis
+
+    if not _loses_small_symbolic_phases():
+        pytest.skip("this Qiskit version does not need the scalar phase repair")
+    path = tmp_path / "late_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit q; bit flag; '
+        "for int i in [0:1] {gphase(0.125); rx(i) q; if (flag) {break;} "
+        "gphase(theta + 1e-15);}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    block = circuit.data[0].operation.blocks[0]
+    assert circuit.global_phase == 0.0
+    assert float(block.global_phase) == 0.125
+    assert [item.operation.name for item in block.data] == [
+        "rx",
+        "if_else",
+        "global_phase",
+        "global_phase",
+    ]
+    assert type(block.data[2].operation) is GlobalPhaseGate
+    assert isinstance(block.data[2].operation.params[0], ParameterExpression)
+    assert block.data[3].operation.params == [1e-15]
+    with pytest.raises(ValueError, match="phase after a possible loop exit"):
+        _translate_to_basis(circuit, ["x", "cx"], seed=0)
+
+
+@pytest.mark.parametrize("alteration", ["missing", "moved", "duplicated"])
+def test_transpilation_validates_that_a_scoped_phase_marker_survived(
+    alteration: str,
+) -> None:
+    from qiskit.circuit import Barrier
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.if_test((circuit.clbits[0], True)):
+        circuit.append(GlobalPhaseGate(0.125), [])
+        circuit.x(0)
+
+    def invalid_transpilation(prepared: QuantumCircuit) -> QuantumCircuit:
+        branch = prepared.data[0]
+        marker = branch.operation.blocks[0].data[0]
+        assert isinstance(marker.operation, Barrier)
+        invalid = prepared.copy_empty_like()
+        if alteration == "moved":
+            invalid.append(marker)
+        elif alteration == "duplicated":
+            invalid.append(branch)
+            invalid.append(branch)
+        return invalid
+
+    with pytest.raises(ValueError, match="transpilation .*phase offset's scope"):
+        _transpile_preserving_residual_phases(circuit, invalid_transpilation)
 
 
 def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:

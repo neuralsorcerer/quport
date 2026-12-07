@@ -5890,9 +5890,7 @@ def test_bundle_checks_explicit_offsets_against_remote_marker_labels(
         qpu1_marker=record["qpu1_marker"],
         markers=tuple((m["qpu"], m["marker"]) for m in record["markers"]),
     )
-    restored = reassemble_distributed_program(
-        mapped, reloaded, [reloaded_remote], arch
-    )
+    restored = reassemble_distributed_program(mapped, reloaded, [reloaded_remote], arch)
     assert Operator(restored).equiv(Operator(mapped))
     rewrite = write_distributed_program(
         DistributedProgram(reloaded, [reloaded_remote]), tmp_path

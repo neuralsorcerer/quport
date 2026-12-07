@@ -26,6 +26,7 @@ from qiskit.circuit import (
     ParameterExpression,
 )
 from qiskit.circuit.classical import expr, types
+from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
@@ -44,6 +45,10 @@ _COMPARISONS = {
     ">=": expr.greater_equal,
 }
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
+_SCOPE_EXIT_OPERATIONS = (CONTROL_FLOW_OP_NAMES - {"for_loop", "while_loop"}) | {
+    "break_loop",
+    "continue_loop",
+}
 
 
 def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
@@ -155,7 +160,7 @@ class _CompatibilityConverter(ConvertVisitor):
         # turn a previously invalid expression into a series of valid angles.
         angle = self._resolve_angle(node.argument, context)
         phase = context.circuit.global_phase
-        addends = self._phase_addends(node.argument, angle, context)
+        addends = tuple(self._phase_addends(node.argument, angle, context))
         residuals = []
         for addend in addends:
             combined = phase + addend
@@ -174,14 +179,29 @@ class _CompatibilityConverter(ConvertVisitor):
         if not residuals:
             return super().visit_QuantumPhase(node, context)
 
-        # Qiskit's parameter arithmetic can simplify away a small nonzero
-        # constant. Keep the residual at the start of the scope alongside the
-        # imported global phase so it applies before any loop exit as well.
-        context.circuit.global_phase = phase
-        for residual in residuals:
-            context.circuit.data.insert(
-                0, CircuitInstruction(GlobalPhaseGate(residual))
+        circuit = context.circuit
+        if context.scope is Scope.LOCAL:
+            # QuantumCircuit.append targets the active builder. Updating data
+            # directly instead would attach these phases to the program root.
+            scope = getattr(circuit, "_current_scope", None)
+            instructions = getattr(
+                scope() if callable(scope) else None, "instructions", None
             )
+            if instructions is None or any(
+                item.operation.name in _SCOPE_EXIT_OPERATIONS for item in instructions
+            ):
+                # Keep preceding phases intact. Both the symbolic and numeric
+                # parts of this statement must run after any earlier exit.
+                for addend in addends:
+                    circuit.append(GlobalPhaseGate(addend), [])
+            else:
+                circuit.global_phase = phase
+                for residual in residuals:
+                    circuit.append(GlobalPhaseGate(residual), [])
+        else:
+            circuit.global_phase = phase
+            for residual in residuals:
+                circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
         self.phase_repaired = True
         return context
 

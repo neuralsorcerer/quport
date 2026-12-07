@@ -4300,33 +4300,182 @@ def _unbox_loop_routing(circuit: QuantumCircuit, label: str) -> QuantumCircuit:
 def _transpile_preserving_residual_phases(
     circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
 ) -> QuantumCircuit:
-    """Carry scalar offsets that Qiskit would erase from a symbolic phase."""
-    phase = circuit.global_phase
-    if not isinstance(phase, ParameterExpression):
+    """Keep scalar offsets and phases owned by their control-flow scopes."""
+    if not circuit.parameters and not any(
+        isinstance(item.operation, ControlFlowOp) for item in circuit.data
+    ):
         return run(circuit)
 
-    residuals = []
-    instructions = []
-    for instruction in circuit.data:
-        operation = instruction.operation
-        if type(operation) is GlobalPhaseGate:
-            value = operation.params[0]
-            if isinstance(value, (int, float)) and value and phase + value == phase:
+    scope_path = tuple[tuple[str, int], ...]
+    markers: dict[str, tuple[scope_path, list[CircuitInstruction]]] = {}
+    top_level: list[CircuitInstruction] = []
+    used_labels: set[str] = set()
+    pending = [circuit]
+    while pending:
+        for instruction in pending.pop().data:
+            operation = instruction.operation
+            if operation.label is not None:
+                used_labels.add(operation.label)
+            if isinstance(operation, ControlFlowOp):
+                pending.extend(operation.blocks)
+
+    def copy_body(
+        body: QuantumCircuit, instructions: Iterable[CircuitInstruction]
+    ) -> QuantumCircuit:
+        out = body.copy_empty_like()
+        for instruction in instructions:
+            out.append(instruction)
+        return out
+
+    def is_residual(body: QuantumCircuit, operation: Any) -> bool:
+        phase = body.global_phase
+        if type(operation) is not GlobalPhaseGate or not isinstance(
+            phase, ParameterExpression
+        ):
+            return False
+        value = operation.params[0]
+        return (
+            isinstance(value, (int, float)) and bool(value) and phase + value == phase
+        )
+
+    def factor_gate(
+        gate: Gate, active: frozenset[int] = frozenset()
+    ) -> tuple[Gate, list[CircuitInstruction]]:
+        # A scalar factor of an unconditional plain gate applies to its
+        # caller too. Do not factor controlled or custom-override operations.
+        body = gate.definition
+        if (
+            body is None
+            or id(body) in active
+            or body.num_clbits
+            or not all(isinstance(item.operation, Gate) for item in body.data)
+        ):
+            return gate, []
+        residuals = []
+        instructions = []
+        active = active | {id(body)}
+        for instruction in body.data:
+            operation = instruction.operation
+            if is_residual(body, operation):
                 residuals.append(instruction)
                 continue
-        instructions.append(instruction)
-    if not residuals:
+            if type(operation) is Gate:
+                stripped, offsets = factor_gate(operation, active)
+                residuals.extend(offsets)
+                if stripped is not operation:
+                    instruction = instruction.replace(operation=stripped)
+            instructions.append(instruction)
+        if not residuals:
+            return gate, []
+        stripped = gate.copy()
+        stripped.definition = copy_body(body, instructions)
+        return stripped, residuals
+
+    def can_leave_scope(operation: object) -> bool:
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            return True
+        return (
+            isinstance(operation, ControlFlowOp)
+            and not isinstance(operation, (ForLoopOp, WhileLoopOp))
+            and any(
+                can_leave_scope(item.operation)
+                for block in operation.blocks
+                for item in block.data
+            )
+        )
+
+    def prepare(body: QuantumCircuit, path: scope_path) -> QuantumCircuit:
+        residuals = []
+        instructions = []
+        can_leave_early = False
+        changed = False
+        for instruction in body.data:
+            operation = instruction.operation
+            if (path and type(operation) is GlobalPhaseGate) or is_residual(
+                body, operation
+            ):
+                offsets = [instruction]
+            else:
+                offsets = []
+                if isinstance(operation, ControlFlowOp):
+                    blocks = tuple(
+                        prepare(block, (*path, (operation.name, index)))
+                        for index, block in enumerate(operation.blocks)
+                    )
+                    if any(a is not b for a, b in zip(blocks, operation.blocks)):
+                        updated = operation.replace_blocks(blocks)
+                        updated.label = operation.label
+                        instruction = instruction.replace(operation=updated)
+                        changed = True
+                elif type(operation) is Gate:
+                    stripped, offsets = factor_gate(operation)
+                    if stripped is not operation:
+                        instruction = instruction.replace(operation=stripped)
+                        changed = True
+                instructions.append(instruction)
+            if offsets and can_leave_early:
+                raise ValueError("cannot preserve a phase after a possible loop exit")
+            residuals.extend(offsets)
+            can_leave_early = can_leave_early or can_leave_scope(operation)
+        if not changed and not residuals:
+            return body
+        if residuals:
+            if path:
+                label = _fresh_register_name("quport_phase", used_labels)
+                used_labels.add(label)
+                markers[label] = (path, residuals)
+                instructions.insert(0, CircuitInstruction(Barrier(0, label)))
+            else:
+                top_level.extend(residuals)
+        return copy_body(body, instructions)
+
+    prepared = prepare(circuit, ())
+    if prepared is circuit:
         return run(circuit)
 
-    # Global-phase instructions commute with every other top-level operation.
-    # Expose the remaining circuit to the normal transpiler so that it cannot
-    # fold these offsets into a ParameterExpression and simplify them away.
-    prepared = circuit.copy_empty_like()
-    for instruction in instructions:
-        prepared.append(instruction)
+    # QuantumCircuit metadata is lost when some native passes rebuild nested
+    # blocks. Zero-wire barriers keep the scope identity through transpilation.
+    # Restore every offset to the scope's entry and verify marker coverage.
+    restored: set[str] = set()
+
+    def restore(body: QuantumCircuit, path: scope_path) -> QuantumCircuit:
+        residuals = [] if path else top_level
+        instructions = []
+        changed = bool(residuals)
+        for instruction in body.data:
+            operation = instruction.operation
+            label = operation.label
+            if label in markers:
+                if (
+                    not isinstance(operation, Barrier)
+                    or operation.num_qubits
+                    or label in restored
+                    or markers[label][0] != path
+                ):
+                    raise ValueError(
+                        "transpilation changed a symbolic phase offset's scope"
+                    )
+                residuals.extend(markers[label][1])
+                restored.add(label)
+                changed = True
+                continue
+            if isinstance(operation, ControlFlowOp):
+                blocks = tuple(
+                    restore(block, (*path, (operation.name, index)))
+                    for index, block in enumerate(operation.blocks)
+                )
+                if any(a is not b for a, b in zip(blocks, operation.blocks)):
+                    updated = operation.replace_blocks(blocks)
+                    updated.label = operation.label
+                    instruction = instruction.replace(operation=updated)
+                    changed = True
+            instructions.append(instruction)
+        return copy_body(body, (*residuals, *instructions)) if changed else body
+
     result = run(prepared)
-    for residual in reversed(residuals):
-        result.data.insert(0, residual)
+    result = restore(result, ())
+    if restored != markers.keys():
+        raise ValueError("transpilation lost a symbolic phase offset's scope")
     return result
 
 
