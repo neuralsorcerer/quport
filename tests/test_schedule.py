@@ -1365,9 +1365,62 @@ def test_estimators_agree_on_remote_count_for_multi_qubit_cross_qpu_gates() -> N
         estimate_parallel_makespan_layered(circuit, arch, latency).remote_ops
         == expected
     )
-    summary = estimate_topology_schedule_plan(circuit, arch, latency).summary
-    assert summary.remote_ops == expected
-    assert summary.remote_rounds >= 1
+    plan = estimate_topology_schedule_plan(circuit, arch, latency)
+    assert plan.summary.remote_ops == expected
+    assert plan.summary.remote_rounds >= 1
+    assert plan.layers[0].remote_rounds[0].qpu_pairs == ((0, 1),)
+    assert audit_topology_schedule_plan(plan, arch, latency, circuit) == ()
+
+
+@pytest.mark.parametrize("control_flow", [False, True])
+def test_topology_penalizes_remote_composites_with_an_unreachable_operand(
+    control_flow: bool,
+) -> None:
+    from qiskit.circuit import IfElseOp
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="degree_d",
+            inter_degree=1,
+        )
+    )
+    circuit = QuantumCircuit(arch.n_phys, 1)
+    # QPUs 0 and 2 are connected. The third operand belongs to QPU 1,
+    # which is in the other component with QPU 3.
+    if control_flow:
+        body = QuantumCircuit(3, 1)
+        body.ccx(0, 1, 2)
+        operation = IfElseOp((circuit.clbits[0], True), body)
+        circuit.append(operation, [0, 4, 2], [0])
+    else:
+        circuit.ccx(0, 4, 2)
+
+    latency = LatencyModel()
+    plan = estimate_topology_schedule_plan(circuit, arch, latency)
+    (layer,) = plan.layers
+    (penalty,) = layer.remote_rounds
+    assert plan.summary.remote_ops == 1
+    assert plan.summary.makespan == UNSCHEDULABLE_PENALTY
+    assert penalty.qpu_pairs == ((0, 1),)
+    assert penalty.unschedulable_ops == 1
+    assert penalty.qpu_ports_used == (0, 0, 0, 0)
+    assert penalty.link_utilization == ()
+    assert audit_topology_schedule_plan(plan, arch, latency) == ()
+    assert audit_topology_schedule_plan(plan, arch, latency, circuit) == ()
+
+    first_pair_only = QuantumCircuit(arch.n_phys)
+    first_pair_only.cx(0, 4)
+    legacy = estimate_topology_schedule_plan(first_pair_only, arch, latency)
+    assert legacy.layers[0].remote_rounds[0].qpu_pairs == ((0, 2),)
+    assert audit_topology_schedule_plan(legacy, arch, latency) == ()
+    problems = audit_topology_schedule_plan(legacy, arch, latency, circuit)
+    assert any("the circuit uses [(0, 1)]" in problem for problem in problems)
+    assert estimate_parallel_makespan_layered(
+        circuit, arch, latency
+    ) == estimate_parallel_makespan_layered(first_pair_only, arch, latency)
 
 
 def test_linear_makespan_waits_for_every_qpu_a_wide_remote_gate_touches() -> None:

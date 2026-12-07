@@ -34,7 +34,7 @@ from quport.config import (
     validate_epr_success_prob,
 )
 from quport.entanglement import is_directive, is_standard_gate
-from quport.network import UNREACHABLE_DISTANCE, QpuEdge, path_edges
+from quport.network import UNREACHABLE_DISTANCE, QpuEdge, QpuShortestPaths, path_edges
 
 UNSCHEDULABLE_PENALTY: float = float(UNREACHABLE_DISTANCE)
 
@@ -236,9 +236,18 @@ def _first_remote_partner(qpus: Sequence[int]) -> int | None:
 
 
 def _dag_layer_work(
-    mapped: QuantumCircuit, arch: MultiQPUArchitecture, lat: _ValidatedLatencyValues
+    mapped: QuantumCircuit,
+    arch: MultiQPUArchitecture,
+    lat: _ValidatedLatencyValues,
+    *,
+    shortest_paths: QpuShortestPaths | None = None,
 ) -> Iterator[tuple[float, list[QpuEdge]]]:
-    """Yield the longest local gate and the remote pairs in each DAG layer."""
+    """Yield local duration and one representative pair per remote operation.
+
+    With a topology, a gate spanning disconnected QPUs names the host and
+    the first unreachable operand so its penalty round records the failed
+    route. Reachable gates keep their first remote pair.
+    """
     from qiskit.converters import circuit_to_dag
 
     global_barriers = [
@@ -268,7 +277,18 @@ def _dag_layer_work(
             qpus = _instruction_qpus(node.qargs, qindex, phys_to_qpu)
             partner = _first_remote_partner(qpus)
             if partner is not None:
-                remote_pairs.append((min(qpus[0], partner), max(qpus[0], partner)))
+                host = qpus[0]
+                if shortest_paths is not None and len(qpus) > 2:
+                    distances = shortest_paths.dist[host]
+                    partner = next(
+                        (
+                            qpu
+                            for qpu in qpus[1:]
+                            if distances[qpu] >= UNREACHABLE_DISTANCE
+                        ),
+                        partner,
+                    )
+                remote_pairs.append((min(host, partner), max(host, partner)))
                 continue
             if len(qpus) == 1:
                 duration = lat.oneq
@@ -571,7 +591,8 @@ class RemoteRoundTrace:
         A penalty round for an operation no port, link, or route could serve:
         ``unschedulable_ops`` is 1, and the round lasts one
         :data:`UNSCHEDULABLE_PENALTY`. ``qpu_pairs`` still names the operation,
-        so the count of operations a round accounts for is ``unschedulable_ops
+        recording the first unreachable pair for a disconnected composite.
+        The count of operations a round accounts for is ``unschedulable_ops
         or len(qpu_pairs)`` -- never their sum, which would count a penalty
         operation twice.
     """
@@ -921,7 +942,9 @@ def _topology_schedule_plan(
             )
         )
 
-    for layer_local, remote_pairs in _dag_layer_work(mapped, arch, lat):
+    for layer_local, remote_pairs in _dag_layer_work(
+        mapped, arch, lat, shortest_paths=sp
+    ):
         layer_start_ticks = total_ticks
         local_ticks = _time_ticks(layer_local) * scale
         layers += 1
@@ -1305,8 +1328,8 @@ def audit_topology_schedule_plan(
     - the six summary fields agree with the trace they summarise.
 
     Passing ``mapped`` also checks each layer's local duration and the multiset
-    of QPU pairs the rounds must serve, counted the way
-    :func:`quport.distributed.split_into_qpus` counts remote operations.
+    of representative QPU pairs the rounds must account for. Each spanning
+    operation counts once, including a composite with an unreachable operand.
 
     What this does *not* re-derive is the cost model itself -- per-hop EPR time,
     classical-RTT overlap, and the round-packing policy are taken as given, since
@@ -1637,7 +1660,7 @@ def audit_topology_schedule_plan(
         )
 
     if mapped is not None:
-        circuit_layers = list(_dag_layer_work(mapped, arch, lat))
+        circuit_layers = list(_dag_layer_work(mapped, arch, lat, shortest_paths=sp))
         actual = sum(len(pairs) for _local, pairs in circuit_layers)
         if summary.remote_ops != actual:
             problems.append(
