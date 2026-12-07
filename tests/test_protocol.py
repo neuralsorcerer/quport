@@ -2103,6 +2103,27 @@ def test_annotation_synthesis_stops_at_a_cyclic_gate_definition() -> None:
     assert _base_for_annotation_synthesis(gate) is None
 
 
+def test_verifiers_reject_a_cyclic_definition_before_simulation() -> None:
+    from qiskit.circuit import Gate
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    gate = Gate("cyclic", 1, [])
+    definition = QuantumCircuit(1)
+    definition.append(gate, [0], copy=False)
+    gate.definition = definition
+    mapped = QuantumCircuit(1)
+    mapped.append(gate, [0], copy=False)
+
+    with pytest.raises(ValueError, match=r"cyclic definition \(cyclic\)"):
+        verify_telegate_equivalence(mapped, arch)
+    with pytest.raises(ValueError, match=r"cyclic definition \(cyclic\)"):
+        verify_distributed_program(mapped, {0: mapped}, [], arch)
+    with pytest.raises(ValueError, match=r"cyclic definition \(cyclic\)"):
+        verify_distributed_program(QuantumCircuit(1), {0: mapped}, [], arch)
+
+
 def test_a_wide_matrix_only_inverse_keeps_the_existing_simulation_path() -> None:
     import numpy as np
     from qiskit.circuit import AnnotatedOperation, Gate, PowerModifier

@@ -1908,7 +1908,8 @@ def test_annealing_can_weight_traffic_when_trial_link_load_overflows() -> None:
 
 
 @pytest.mark.parametrize(
-    ("weight_exponent", "coefficient_exponent"), [(540, -1020), (-1020, 1023)]
+    ("weight_exponent", "coefficient_exponent"),
+    [(540, -1020), (-1020, 1023), (0, 1023)],
 )
 def test_annealing_compares_rescaled_congestion_without_rounding_ecmp_loads(
     weight_exponent: int, coefficient_exponent: int
@@ -1938,11 +1939,16 @@ def test_annealing_compares_rescaled_congestion_without_rounding_ecmp_loads(
     # edge directly. Swapping those routes increases true congestion by
     # (heavy**2 - light**2) / 3 despite the rounded loads suggesting a gain.
     a, b = Fraction(heavy), Fraction(light)
-    expected = Fraction(coefficient) * (2 * a * a / 3 + 2 * a * b / 3 + b * b)
+    expected_congestion = 2 * a * a / 3 + 2 * a * b / 3 + b * b
     assert result.part == [3, 1, 4, 2, 0]
     assert anneal.improved == 0
-    assert anneal.best_objective == float(expected)
-    assert diagnostics.congestion_l2 == (float("inf") if weight_exponent > 0 else 0.0)
+    for actual, expected in (
+        (diagnostics.congestion_l2, expected_congestion),
+        (anneal.best_objective, Fraction(coefficient) * expected_congestion),
+    ):
+        assert actual == (
+            float("inf") if expected > float_info.max else float(expected)
+        )
 
 
 def test_congestion_weights_finite_pair_traffic_on_an_overflowing_shared_link() -> None:
@@ -2530,7 +2536,12 @@ def test_ebit_congestion_diagnostics_come_from_epr_demand() -> None:
     assert diag.congestion_l2 == pytest.approx(expected.l2_load)
 
 
-def test_exact_ebit_congestion_keeps_ecmp_placements_tied() -> None:
+@pytest.mark.parametrize(
+    ("coefficient", "precision"), [(ulp(0.0), "exact"), (2.0**1023, "auto")]
+)
+def test_exact_ebit_congestion_keeps_ecmp_placements_tied(
+    coefficient: float, precision: str
+) -> None:
     from qiskit import QuantumCircuit
 
     from quport.hypergraph import build_distributable_packets
@@ -2542,8 +2553,6 @@ def test_exact_ebit_congestion_keeps_ecmp_placements_tied() -> None:
     circuit.cx(0, 2)
     circuit.cx(1, 3)
     packets = build_distributable_packets(circuit)
-    coefficient = ulp(0.0)
-
     # Both placements have exact congestion 4. The second routes one pair
     # over three shortest paths, so squaring rounded link loads breaks the tie.
     for part in ([0, 2, 3, 4, 1], [0, 1, 4, 3, 2]):
@@ -2559,7 +2568,7 @@ def test_exact_ebit_congestion_keeps_ecmp_placements_tied() -> None:
             congestion_routing="ecmp",
             congestion_source="ebits",
             packets=packets,
-            precision="exact",
+            precision=precision,
         )
         assert score == 4 * Fraction(coefficient)
         assert diagnostics.congestion_l2 == 4.0

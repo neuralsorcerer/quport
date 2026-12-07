@@ -766,14 +766,16 @@ def _search_precision(
             congestion_floor = -link_exponent
         elif largest_weight:
             congestion_floor = 2 * smallest_edge_exponent - link_exponent
-            # The weighted term can remain normal even when its unweighted
-            # congestion falls outside the normal range. The squared total
-            # routed load bounds the sum of squared loads from above.
+            # Either the raw congestion or its weighted contribution can
+            # leave the normal range. The squared total routed load is an
+            # upper bound, including the load on virtual unreachable links.
             traffic_ceiling = largest_edge_scale + (len(weights) - 1).bit_length()
             hop_ceiling = (max_distance - 1).bit_length()
+            coefficient_ceiling = max(0, math.frexp(w_cong)[1])
             if (
                 congestion_floor < float_info.min_exp - 1
-                or 2 * (traffic_ceiling + hop_ceiling) >= float_info.max_exp
+                or 2 * (traffic_ceiling + hop_ceiling) + coefficient_ceiling
+                >= float_info.max_exp
             ):
                 return "exact"
 
@@ -945,15 +947,7 @@ def _objective_tpccap(
     # can make some candidate cuts unroutable; remove that traffic before
     # invoking strict shortest-path routing and add virtual high-cost loads to
     # the diagnostics/objective instead.
-    unrounded_congestion = None
-    wide_weights = (
-        _congestion_can_erase_demand(weights)
-        if prepared is None
-        else prepared.congestion_can_erase_demand
-    )
-    if (precision == "exact" and w_cong) or (
-        ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
-    ):
+    def exact_route() -> tuple[Fraction, Fraction]:
         # No QPU pair or link is rounded before an exact score uses it.
         # This also avoids overflow in either intermediate load.
         if ebit_traffic is None:
@@ -975,10 +969,19 @@ def _objective_tpccap(
             if prepared is None
             else prepared.tables
         )
-        unrounded_congestion, peak = _exact_routed_congestion(pairs, sp, tables)
-        congestion_max = _objective_float(peak)
-        congestion_l2 = _objective_float(unrounded_congestion)
-        congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
+        return _exact_routed_congestion(pairs, sp, tables)
+
+    exact_metrics = None
+    wide_weights = (
+        _congestion_can_erase_demand(weights)
+        if prepared is None
+        else prepared.congestion_can_erase_demand
+    )
+    if (precision == "exact" and w_cong) or (
+        ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
+    ):
+        exact_metrics = exact_route()
+        congestion_term = _objective_float(Fraction(w_cong) * exact_metrics[0])
     else:
         if ebit_traffic is not None:
             traffic = ebit_traffic
@@ -1006,19 +1009,18 @@ def _objective_tpccap(
             cong = congestion_metrics(loads)
             congestion_l2, congestion_max = cong.l2_load, cong.max_load
             congestion_term = w_cong * congestion_l2 if w_cong else 0.0
-        # A small coefficient can bring an overflowing diagnostic back into
-        # range, and a large one can recover squares lost in a subnormal sum.
-        if (
-            unrounded_congestion is None
-            and w_cong
-            and loads
-            and (
-                congestion_l2 < float_info.min
-                or (w_cong < 1.0 and math.isinf(congestion_l2))
-            )
-        ):
-            unrounded_congestion = _exact_congestion(loads.values(), ())
-            congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
+            # A small coefficient can recover an overflowing diagnostic,
+            # and a large one can recover squares lost in a subnormal sum.
+            if (
+                w_cong
+                and loads
+                and (
+                    congestion_l2 < float_info.min
+                    or (w_cong < 1.0 and math.isinf(congestion_l2))
+                )
+            ):
+                exact_metrics = exact_route()
+                congestion_term = _objective_float(Fraction(w_cong) * exact_metrics[0])
 
     obj: float | Fraction = (
         distance_term
@@ -1032,17 +1034,17 @@ def _objective_tpccap(
         distance = Fraction(distance_numerator, distance_denominator)
         congestion = Fraction()
         if w_cong:
-            congestion = (
-                unrounded_congestion
-                if unrounded_congestion is not None
-                else _exact_congestion(loads.values(), unroutable)
-            )
+            if exact_metrics is None:
+                exact_metrics = exact_route()
+            congestion = exact_metrics[0]
         obj = (
             distance
             + Fraction(w_port) * Fraction(port_overflow_l2)
             + Fraction(w_cong) * congestion
             + Fraction(w_ebit) * int(hop_count)
         )
+    if exact_metrics is not None:
+        congestion_l2, congestion_max = map(_objective_float, exact_metrics)
     diag = PartitionDiagnostics(
         weighted_cut_distance=wcd,
         port_overflow_l2=port_overflow_l2,

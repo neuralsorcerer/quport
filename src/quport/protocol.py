@@ -489,6 +489,9 @@ def verify_telegate_equivalence(
         raise ValueError("mapped must be a QuantumCircuit")
     tolerance = _validated_atol(atol)
     _require_bound_parameters(mapped)
+    # Validate definitions before aggregation tries to inspect their unitary
+    # and diagonality to decide which operands can be copied.
+    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
     program = _build_telegate_circuit(
         mapped,
         arch,
@@ -503,7 +506,6 @@ def verify_telegate_equivalence(
             "architecture enough comm ports first"
         )
 
-    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
     unitary_program = _unitary_part(program.circuit, label="the emitted protocol")
     active = _acted_on_qubits(unitary_mapped, unitary_program)
     data_qubits = [qubit for qubit in active if qubit < program.n_data]
@@ -653,8 +655,14 @@ _NON_UNITARY_KINDS = (
 )
 
 
-def _unsupported_simulation_work(operation: Any) -> tuple[str, str] | None:
+def _unsupported_simulation_work(
+    operation: Any, ancestors: frozenset[int] = frozenset()
+) -> tuple[str, str] | None:
     """Identify work the verifier cannot simulate, including inside definitions."""
+    if id(operation) in ancestors:
+        raise ValueError(
+            f"cannot verify an operation with a cyclic definition ({operation.name})"
+        )
     for kind, name in _NON_UNITARY_KINDS:
         if isinstance(operation, kind):
             return "nonunitary", name
@@ -675,8 +683,9 @@ def _unsupported_simulation_work(operation: Any) -> tuple[str, str] | None:
         definition = getattr(operation, "definition", None)
         if isinstance(definition, QuantumCircuit):
             nested = (instruction.operation for instruction in definition.data)
+    parents = ancestors | {id(operation)}
     for child in nested:
-        if unsupported := _unsupported_simulation_work(child):
+        if unsupported := _unsupported_simulation_work(child, parents):
             category, name = unsupported
             return category, f"{name} (inside {operation.name})"
     if operation.num_clbits:
