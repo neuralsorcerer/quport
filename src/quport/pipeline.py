@@ -311,21 +311,6 @@ def _translate_to_basis(
     )
 
 
-def _refuse_classical_register_named_q(qc: QuantumCircuit) -> None:
-    """Refuse a classical register named ``q`` before laying the circuit out.
-
-    Qiskit's layout stage always names the physical register ``q``, and a
-    circuit cannot hold two registers of one name, so such a circuit fails
-    inside Qiskit once a layout is applied. Renaming it is not an option: a
-    condition on the register refers to it as it is.
-    """
-    if any(creg.name == "q" for creg in qc.cregs):
-        raise ValueError(
-            "the circuit has a classical register named 'q', which collides with "
-            "the physical register Qiskit's layout creates; rename it"
-        )
-
-
 def _normalize_basis_input(circuit: QuantumCircuit) -> QuantumCircuit:
     """Inline standard namesakes and give global barriers explicit operands.
 
@@ -760,7 +745,6 @@ def map_and_transpile(
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    _refuse_classical_register_named_q(qc)
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
@@ -911,7 +895,6 @@ def transpile_baseline(
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    _refuse_classical_register_named_q(qc)
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)

@@ -971,6 +971,7 @@ A remote operation records:
 - the QPU id owning each of those qubits;
 - which barrier in each of those two QPUs' programs marks it (`qpu0_marker`, `qpu1_marker`);
 - every operand with its QPU (`operands`), and the marker on every QPU the operation involves (`markers`);
+- the original physical operands of a control block (`source_operands`), which keep its body tied to the routed markers when a mapped OpenQASM reload changes its formal operand order;
 - gate parameters;
 - classical bit indices the operation reads or writes.
 
@@ -1860,7 +1861,7 @@ python examples/reproduce_readme_figures.py calibration
 - The manifest records remote control operations, their conditions and switch selectors, and the values iterated by their loops. Reassembly checks the record against the mapped circuit, which supplies the executable bodies. Earlier manifests remain readable and can verify the selectors and typed loop values they recorded. They cannot verify the ranges of nested ordinary loops that they left out.
 - The manifest names each remote operation and its parameters but does not define it: a custom gate's definition is in no file, so a consumer of the Python API's bundles needs it from elsewhere. The CLI compiles only to Qiskit's standard gates, which need none.
 - Manifest `clbits` are positions among the source circuit's classical bits. Qiskit's OpenQASM 3 exporter declares bits outside any register first, as `_bit<position>`, and registers after them, so for a circuit with such bits the files declare bits in a different order from those positions.
-- The emitted OpenQASM files retain global phases in programs, control-flow bodies, and custom gate definitions that Qiskit can export.
+- The emitted OpenQASM files retain global phases in programs, control-flow bodies, and custom gate definitions. Zero-qubit gates with scalar definitions are written as `gphase`, and partially bound custom gates retain their argument bindings when the definition parameters can be traced to the call.
 - A circuit whose classical registers share bits is refused by every writer: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in a form OpenQASM 3 parsers cannot read back.
 - Remote-operation manifests are tied to the programs they ship with: `quport split` writes pre-routing indices beside unrouted programs, `quport compile-dist` writes routed indices beside routed programs, and both carry explicit barrier markers so a consumer never has to pair by position.
 - Disconnected QPU pairs and zero-capacity communication resources are penalized rather than silently ignored.

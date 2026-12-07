@@ -280,6 +280,124 @@ def test_input_qasm_loader_round_trips_an_emitted_unsigned_loop(
         assert block.data[0].operation.name == "x"
 
 
+def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    def if_condition(index: expr.Var, bit: object) -> expr.Expr:
+        return expr.logic_and(
+            expr.greater_equal(index, 1),
+            expr.logic_or(expr.logic_not(expr.equal(index, 4)), expr.equal(bit, True)),
+        )
+
+    def while_condition(index: expr.Var, bit: object) -> expr.Expr:
+        return expr.logic_not(expr.logic_or(expr.greater(index, 2), bit))
+
+    original = QuantumCircuit(1, 1)
+    index = expr.Var.new("i", types.Uint(8))
+    with original.for_loop(range(5), index):
+        with original.if_test(if_condition(index, original.clbits[0])):
+            original.x(0)
+        with original.while_loop(while_condition(index, original.clbits[0])):
+            original.h(0)
+            original.break_loop()
+    path = tmp_path / "compound-unsigned.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    values, bound, body = loaded.data[0].operation.params
+    assert values == range(5)
+    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
+    assert body.data[0].operation.condition == if_condition(bound, loaded.clbits[0])
+    assert body.data[1].operation.condition == while_condition(bound, loaded.clbits[0])
+    assert body.data[1].operation.blocks[0].data[1].operation.name == "break_loop"
+
+
+@pytest.mark.parametrize("form", ["widen", "narrow", "truth", "negation"])
+def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
+    tmp_path: Path, form: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    def condition(index: expr.Var) -> expr.Expr:
+        if form == "widen":
+            return expr.less(expr.cast(index, types.Uint(9)), 256)
+        if form == "narrow":
+            return expr.greater(6, expr.cast(index, types.Uint(3)))
+        if form == "truth":
+            return expr.Cast(index, types.Bool(), implicit=True)
+        return expr.logic_not(index)
+
+    original = QuantumCircuit(1)
+    index = expr.Var.new("i", types.Uint(8))
+    with original.for_loop(range(13), index):
+        with original.if_test(condition(index)):
+            original.x(0)
+    path = tmp_path / "unsigned-cast.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    values, bound, body = loaded.data[0].operation.params
+    assert values == range(13)
+    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
+    assert body.data[0].operation.condition == condition(bound)
+
+
+def test_input_qasm_loader_keeps_legacy_condition_for_shadowed_loop_index(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "shadowed-index.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[1] q;
+bit[2] c;
+for uint[8] i in [0:2] {
+  if (i <= 1 && c[0]) { h q[0]; }
+  if (c[0]) {
+    let i = c[0:1];
+    if (i == 1) { x q[0]; }
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(typer.BadParameter, match="cannot represent unsigned loop"):
+            _load_qasm_circuit(str(path))
+        return
+
+    circuit = _load_qasm_circuit(str(path))
+    _, index, body = circuit.data[0].operation.params
+    assert body.data[0].operation.condition == expr.logic_and(
+        expr.less_equal(index, 1), circuit.clbits[0]
+    )
+    alias_test = body.data[1].operation.blocks[0].data[0].operation
+    register, value = alias_test.condition
+    assert list(register) == circuit.clbits
+    assert value == 1
+
+
 @pytest.mark.parametrize(
     ("prefix", "value", "diagnostic"),
     [
@@ -2512,38 +2630,72 @@ def test_a_circuit_with_a_qiskit_export_error_exits_with_a_message(
     assert "Cannot write OpenQASM 3" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("case", ["no-ports", "creg-q"])
-def test_what_the_library_refuses_ends_with_a_message_not_a_traceback(
-    tmp_path: Path, case: str
-) -> None:
-    """A config that cannot route the circuit and an input Qiskit's layout
-    cannot hold surfaced as tracebacks."""
+def test_disconnected_route_ends_with_a_message_not_a_traceback(tmp_path: Path) -> None:
     config = tmp_path / "cfg.json"
-    ports = 0 if case == "no-ports" else 1
     config.write_text(
         json.dumps(
-            {"n_qpus": 2, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": ports}
+            {"n_qpus": 2, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 0}
         ),
         encoding="utf-8",
     )
     out_dir = tmp_path / "bundle"
-    args = ["split", "--config", str(config), "--out-dir", str(out_dir)]
-    if case == "creg-q":
-        source = tmp_path / "input.qasm"
-        source.write_text(
-            'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg r[2];\ncreg q[2];\n'
-            "cx r[0], r[1];\nmeasure r -> q;\n",
-            encoding="utf-8",
-        )
-        args += ["--input-qasm", str(source)]
-    else:
-        args += ["--n-logical", "4", "--depth", "4"]
-
+    args = [
+        "split",
+        "--config",
+        str(config),
+        "--out-dir",
+        str(out_dir),
+        "--n-logical",
+        "4",
+        "--depth",
+        "4",
+    ]
     result = CliRunner().invoke(app, args)
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit)
     assert "Error:" in result.output
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_bundle_commands_keep_a_classical_register_named_q(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    source = tmp_path / "input.qasm"
+    source.write_text(
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg r[2];\ncreg q[2];\n'
+        "h r[0];\nmeasure r[0] -> q[0];\nif(q == 1) x r[1];\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    _run(
+        [
+            command,
+            "--config",
+            str(_small_config(tmp_path)),
+            "--input-qasm",
+            str(source),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    files = sorted(out_dir.glob("qpu_*.qasm"))
+    assert files
+    imported = [qasm3.loads(path.read_text(encoding="utf-8")) for path in files]
+    assert all(
+        (circuit.cregs[0].name, len(circuit.cregs[0])) == ("q", 2)
+        for circuit in imported
+    )
+    conditions = [
+        item.operation.condition
+        for circuit in imported
+        for item in circuit.data
+        if item.operation.name == "if_else"
+    ]
+    assert [(register.name, value) for register, value in conditions] == [("q", 1)]
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import cache
 
 import openqasm3
@@ -15,7 +16,7 @@ from openqasm3 import ast
 from openqasm3.parser import QASM3ParsingError
 from openqasm3.visitor import QASMVisitor
 from qiskit import QuantumCircuit
-from qiskit.circuit import CircuitError, ForLoopOp
+from qiskit.circuit import CircuitError, ClassicalRegister, Clbit, ForLoopOp
 from qiskit.circuit.classical import expr, types
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
@@ -33,19 +34,38 @@ _COMPARISONS = {
     ">": expr.greater,
     ">=": expr.greater_equal,
 }
+_LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
+
+
+def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
+    while (
+        isinstance(node, ast.Cast)
+        and isinstance(node.type, ast.UintType)
+        and node.type.size is not None
+    ):
+        node = node.argument
+    return node if isinstance(node, (ast.Identifier, ast.IntegerLiteral)) else None
 
 
 def _comparison_operands(
     node: ast.Expression,
 ) -> tuple[ast.Expression, ast.Expression] | None:
-    if (
-        isinstance(node, ast.BinaryExpression)
-        and node.op.name in _COMPARISONS
-        and isinstance(node.lhs, (ast.Identifier, ast.IntegerLiteral))
-        and isinstance(node.rhs, (ast.Identifier, ast.IntegerLiteral))
-    ):
-        return node.lhs, node.rhs
+    if isinstance(node, ast.BinaryExpression) and node.op.name in _COMPARISONS:
+        lhs = _unsigned_atom(node.lhs)
+        rhs = _unsigned_atom(node.rhs)
+        if lhs is not None and rhs is not None:
+            return lhs, rhs
     return None
+
+
+def _predicate_leaves(node: ast.Expression) -> Iterator[ast.Expression]:
+    if isinstance(node, ast.BinaryExpression) and node.op.name in _LOGICAL_BINARIES:
+        yield from _predicate_leaves(node.lhs)
+        yield from _predicate_leaves(node.rhs)
+    elif isinstance(node, ast.UnaryExpression) and node.op.name == "!":
+        yield from _predicate_leaves(node.expression)
+    else:
+        yield node
 
 
 class _UintLoopUsage(QASMVisitor):
@@ -54,8 +74,9 @@ class _UintLoopUsage(QASMVisitor):
     def __init__(self) -> None:
         self.explicit_uint: set[int] = set()
         self.referenced: set[int] = set()
-        self.compared: set[int] = set()
+        self.conditional: set[int] = set()
         self.capturing: set[int] = set()
+        self.conditions: set[int] = set()
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
 
@@ -89,15 +110,17 @@ class _UintLoopUsage(QASMVisitor):
         self.generic_visit(node)
 
     def _select(self, condition: ast.Expression) -> None:
-        for operand in _comparison_operands(condition) or ():
-            if isinstance(operand, ast.Identifier):
-                binder = self._binders.get(operand.name)
-                if binder is not None:
-                    self.compared.add(id(binder))
-                    for loop in reversed(self._loops):
-                        if loop is binder:
-                            break
-                        self.capturing.add(id(loop))
+        for leaf in _predicate_leaves(condition):
+            for operand in _comparison_operands(leaf) or (_unsigned_atom(leaf),):
+                if isinstance(operand, ast.Identifier):
+                    binder = self._binders.get(operand.name)
+                    if binder is not None:
+                        self.conditions.add(id(condition))
+                        self.conditional.add(id(binder))
+                        for loop in reversed(self._loops):
+                            if loop is binder:
+                                break
+                            self.capturing.add(id(loop))
 
 
 def _fits_uint(value: int, width: int) -> bool:
@@ -105,9 +128,10 @@ def _fits_uint(value: int, width: int) -> bool:
 
 
 class _UintLoopConverter(ConvertVisitor):
-    def __init__(self, selected: set[int]) -> None:
+    def __init__(self, selected: set[int], conditions: set[int]) -> None:
         super().__init__()
         self._selected = selected
+        self._conditions = conditions
         self._active: dict[expr.Var, bool] = {}
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
@@ -164,36 +188,83 @@ class _UintLoopConverter(ConvertVisitor):
         return context
 
     def _resolve_condition(self, node: ast.Expression, context: State) -> object:
-        operands = _comparison_operands(node)
-        if operands is not None:
-            left, right = (
-                self._resolve_generic(operand, context, strict=True)[0]
-                for operand in operands
-            )
+        if id(node) in self._conditions:
+            condition = self._resolve_predicate(node, context)
             variables = [
-                value for value in (left, right) if isinstance(value, expr.Var)
+                var for var in expr.iter_vars(condition) if var in self._active
             ]
+            for variable in variables:
+                for loop_variable in reversed(self._active):
+                    if loop_variable == variable:
+                        break
+                    self._active[loop_variable] = True
             if variables:
-                width = variables[0].type.width
-                values = []
-                for value in (left, right):
-                    if isinstance(value, expr.Var):
-                        values.append(value)
-                    elif type(value) is int and _fits_uint(value, width):
-                        values.append(expr.Value(value, types.Uint(width)))
-                    else:
+                if condition.type.kind is types.Uint:
+                    return expr.Cast(condition, types.Bool(), implicit=True)
+                return condition
+        return super()._resolve_condition(node, context)
+
+    def _resolve_predicate(self, node: ast.Expression, context: State) -> expr.Expr:
+        if isinstance(node, ast.UnaryExpression) and node.op.name == "!":
+            return expr.logic_not(self._resolve_predicate(node.expression, context))
+        if isinstance(node, ast.BinaryExpression):
+            if node.op.name in _LOGICAL_BINARIES:
+                return _LOGICAL_BINARIES[node.op.name](
+                    self._resolve_predicate(node.lhs, context),
+                    self._resolve_predicate(node.rhs, context),
+                )
+            if node.op.name in _COMPARISONS:
+                return self._resolve_comparison(node, context)
+        value = self._resolve_operand(node, context)
+        if isinstance(value, (expr.Expr, Clbit, bool)):
+            return expr.lift(value)
+        raise_from_node(
+            node, "a logical operand must be a Boolean or unsigned loop index"
+        )
+
+    def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+        if (
+            isinstance(node, ast.Cast)
+            and isinstance(node.type, ast.UintType)
+            and node.type.size is not None
+        ):
+            width = self._resolve_constant_int(node.type.size, context)
+            if width <= 0:
+                raise_from_node(node, "an unsigned cast width must be positive")
+            return expr.cast(
+                self._resolve_operand(node.argument, context), types.Uint(width)
+            )
+        return self._resolve_generic(node, context, strict=True)[0]
+
+    def _resolve_comparison(
+        self, node: ast.BinaryExpression, context: State
+    ) -> expr.Expr:
+        values = [
+            self._resolve_operand(operand, context) for operand in (node.lhs, node.rhs)
+        ]
+        if not all(
+            isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
+            for value in values
+        ):
+            raise_from_node(node, "a comparison operand must be a bit or integer")
+        width = next(
+            (
+                value.type.width
+                for value in values
+                if isinstance(value, expr.Expr) and value.type.kind is types.Uint
+            ),
+            None,
+        )
+        if width is not None:
+            for position, value in enumerate(values):
+                if type(value) is int:
+                    if not _fits_uint(value, width):
                         raise_from_node(
                             node,
                             "a comparison operand does not fit the loop variable type",
                         )
-                comparison = _COMPARISONS[node.op.name](*values)
-                for variable in variables:
-                    for loop_variable in reversed(self._active):
-                        if loop_variable == variable:
-                            break
-                        self._active[loop_variable] = True
-                return comparison
-        return super()._resolve_condition(node, context)
+                    values[position] = expr.Value(value, types.Uint(width))
+        return _COMPARISONS[node.op.name](*values)
 
 
 @cache
@@ -224,7 +295,7 @@ def _supports_uint_loop_captures() -> bool:
 def load_uint_loop_qasm(
     source: str, *, required_comparisons: bool
 ) -> QuantumCircuit | None:
-    """Preserve unused unsigned indices and resolve supported loop comparisons."""
+    """Preserve unused unsigned indices and resolve supported loop conditions."""
     if not all(
         callable(getattr(ConvertVisitor, attr, None))
         for attr in (
@@ -242,7 +313,8 @@ def load_uint_loop_qasm(
         return None
     collector = _UintLoopUsage()
     collector.visit(program)
-    selected = set(collector.compared) if required_comparisons else set()
+    selected = set(collector.conditional) if required_comparisons else set()
+    conditions = collector.conditions if required_comparisons else set()
     unused = collector.explicit_uint - collector.referenced
     if unused and _supports_uint_loop_variables():
         if not _supports_uint_loop_captures():
@@ -252,7 +324,7 @@ def load_uint_loop_qasm(
     if not selected:
         return None
     try:
-        return _UintLoopConverter(selected).convert(program).circuit
+        return _UintLoopConverter(selected, conditions).convert(program).circuit
     except (
         ConversionError,
         CircuitError,

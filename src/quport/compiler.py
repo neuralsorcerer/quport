@@ -36,7 +36,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from qiskit import QuantumCircuit, transpile
+from qiskit import QuantumCircuit
 
 from quport._validation import validate_nonnegative_integral
 from quport.aggregation import AggregationPlan, aggregate_remote_operations
@@ -48,6 +48,7 @@ from quport.distributed import (
     _hold_cross_qpu_order,
     _loop_control_target,
     _release_order_barriers,
+    _route_keeping_order,
     _route_local_program,
     remap_remote_ops_to_routed,
     split_into_qpus,
@@ -76,7 +77,6 @@ from quport.partition import (
 )
 from quport.pipeline import (
     _TOPOLOGY_AWARE_STRATEGIES,
-    _refuse_classical_register_named_q,
     _require_circuit_capacity,
     _require_mapping_strategy,
     _translate_to_basis,
@@ -183,7 +183,6 @@ def compile_distributed(
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    _refuse_classical_register_named_q(qc)
     # Building the architecture validates the config's integer fields, which
     # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
@@ -307,7 +306,7 @@ def compile_distributed(
     # 3) Apply the layout WITHOUT global routing (keeps inter-QPU ops as remote events).
     transpiler_seed = _transpiler_seed(seed)
     target = _loop_control_target(qc_basis, cfg.basis_gates)
-    physical = transpile(
+    physical = _route_keeping_order(
         qc_basis,
         initial_layout=hints.initial_layout,
         basis_gates=list(cfg.basis_gates) if target is None else None,

@@ -1643,24 +1643,64 @@ def test_composite_nested_conditions_keep_their_classical_bit_positions() -> Non
 @pytest.mark.parametrize(
     "entry", ["compile_distributed", "map_and_transpile", "baseline"]
 )
-def test_a_classical_register_named_q_is_refused_before_layout(entry: str) -> None:
-    """Qiskit's layout names the physical register ``q`` and then collides."""
+def test_classical_register_named_q_survives_layout(entry: str) -> None:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
 
     from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
     from quport.pipeline import transpile_baseline
 
-    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
-    qc = QuantumCircuit(QuantumRegister(4, "a"), ClassicalRegister(2, "q"))
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=1,
+    )
+    source = ClassicalRegister(2, "q")
+    # Occupy the preferred aliases to check that neither name is overwritten.
+    spare = ClassicalRegister(1, "quport_physical")
+    qc = QuantumCircuit(QuantumRegister(4, "quport_classical"), source, spare)
+    qc.x(0)
+    qc.cx(0, 3)
+    qc.cx(1, 3)
     qc.cx(0, 2)
     qc.measure(0, 0)
-    run = {
-        "compile_distributed": compile_distributed,
-        "map_and_transpile": map_and_transpile,
-        "baseline": transpile_baseline,
-    }[entry]
-    with pytest.raises(ValueError, match="classical register named 'q'"):
-        run(qc, cfg, seed=0)
+    with qc.if_test((source, 1)):
+        with qc.if_test(expr.equal(source, 1)):
+            qc.cx(0, 3)
+
+    if entry == "compile_distributed":
+        result = compile_distributed(qc, cfg, seed=1)
+        programs = [result.physical_circuit, result.local_routed[0]]
+    elif entry == "map_and_transpile":
+        programs = [map_and_transpile(qc, cfg, seed=1).mapped_circuit]
+    else:
+        programs = [transpile_baseline(qc, cfg, seed=1).mapped_circuit]
+
+    for mapped in programs:
+        assert mapped.cregs == [source, spare]
+        assert mapped.clbits == qc.clbits
+        assert {reg.name for reg in mapped.qregs}.isdisjoint(
+            reg.name for reg in mapped.cregs
+        )
+        condition = next(
+            item.operation for item in mapped.data if item.operation.name == "if_else"
+        )
+        assert condition.condition == (source, 1)
+        nested = next(
+            item.operation
+            for item in condition.blocks[0].data
+            if item.operation.name == "if_else"
+        )
+        assert nested.condition == expr.equal(source, 1)
+        assert "bit[2] q;" in qasm3_text(mapped)
+
+    routed = programs[-1]
+    assert routed.layout.final_index_layout() != routed.layout.initial_index_layout()
+    assert qc.qregs[0].name == "quport_classical"
+    assert qc.cregs == [source, spare]
 
 
 @pytest.mark.parametrize(
