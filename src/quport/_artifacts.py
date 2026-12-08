@@ -302,6 +302,9 @@ def _update_existing_file(
         if recover_partial is True:
             receipt = []
             recovery.enter_context(_restore_on_error(path, receipt, lambda: False))
+        # Keep the verified output location available if its name is redirected
+        # while the original file is still open for writing.
+        destination = path.resolve() if receipt is not None else path
         try:
             with (
                 source.open("rb") as ready,
@@ -347,10 +350,12 @@ def _update_existing_file(
                         except OSError:
                             pass
                     raise
+            if written is not None and not os.path.samestat(written, path.stat()):
+                raise OSError(f"output file changed while writing it: {path}")
         except BaseException as failure:
             if receipt is not None and attempted:
                 receipt.append(
-                    (path, _observed_write(source, path, written, partial=True))
+                    (path, _observed_write(source, destination, written, partial=True))
                 )
             # Closing a buffered stream can also fail while unwinding an
             # earlier write error. Report the original write failure.

@@ -222,14 +222,15 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
-It accepts explicit Boolean casts, whole-register truth tests, and typed
+It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
-It also reloads switches on bit and register selectors, including grouped
-labels and default branches. On Qiskit releases that support typed loop
-variables, QuPort reloads exported switches that read the unsigned loop index
-or a register bit indexed by it. QuPort exports wide unsigned selectors through
-a temporary that has the selector's declared width. Constant classical-register
-indices refer to the selected bit in both selector and access checks.
+It also reloads switches on Boolean literals, bits, and register selectors,
+including grouped labels and default branches. On Qiskit releases that support
+typed loop variables, QuPort reloads exported switches that read the unsigned
+loop index or a register bit indexed by it. QuPort exports wide unsigned
+selectors through a temporary that has the selector's declared width. Constant
+classical-register indices refer to the selected bit in both selector and
+access checks.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
@@ -264,11 +265,12 @@ annotated gate, including phases that become relative when the gate is controlle
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large, bound angles and
-commuting Pauli terms, built-in matrix-exponential synthesis uses the equivalent
-product of range-reduced Pauli rotations. A large, bound matrix exponential
-whose nonidentity terms act on one qubit uses the closed-form Pauli exponential,
-including noncommuting terms and single-qubit projectors. The compiler computes
-the rotation norm before rounding the reduced angles to binary64. A group of
+commuting Pauli terms, built-in matrix-exponential synthesis reduces each
+coefficient-times-duration product before rounding its rotation angle. A large,
+bound matrix exponential whose nonidentity terms act on one qubit uses the
+closed-form Pauli exponential, including noncommuting terms and single-qubit
+projectors. The compiler computes the rotation norm before rounding the
+reduced angles to binary64. A group of
 pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
 with the same angle reduction. When such groups commute with one another,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -638,7 +640,8 @@ satisfy whatever the timing:
   receiver port for a teleport return. For a QPU that only supplies source
   ports, the audit checks its total busy time against setup and return times.
   Host holds, source setups, and returns must also fit as uninterrupted
-  reservations in the same port pool.
+  reservations within the reported peak. Source reservations on one physical
+  qubit cannot overlap.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -746,6 +749,8 @@ optimize_temporal_partition(decomposition, part, n_qpus, capacity, windows, *,
 
 Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
 A zero-cost stationary placement eliminates the need for a multi-window search.
+The optimizer skips full scoring when a candidate's migration charge alone
+reaches the incumbent cost.
 
 - `TemporalWindow(start, stop)` is a half-open instruction range; windows must be
   contiguous and the first must start at 0. `split_windows` cuts the stream into
@@ -885,7 +890,8 @@ tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
 The minimum of `1e-12` allows for floating-point rounding. The verifiers use
 stable angle reduction for supported large matrix-exponential gates, including
 ones inside a custom gate definition with annotated modifiers, before simulating
-the resulting rotations.
+the resulting rotations. A wide controlled power can use a matrix for the
+small, angle-reduced base and synthesize the controls separately.
 
 ### Schedule dataclasses
 

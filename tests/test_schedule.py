@@ -684,6 +684,138 @@ def test_entanglement_audit_ignores_untimed_operations_in_legacy_clock_tolerance
     assert audit_entanglement_schedule(forged, padded, arch, model) == problems
 
 
+@pytest.mark.parametrize("protocol", ["teleport", "cat"])
+def test_entanglement_audit_checks_peak_on_one_physical_source(protocol: str) -> None:
+    from dataclasses import replace
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=2)
+    )
+    model = LatencyModel(epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    first, second = (block.compute[0] for block in arch.all_blocks())
+    if protocol == "teleport":
+        mapped.swap(first, second)
+    else:
+        mapped.cx(first, second)
+        mapped.x(first)
+        mapped.cx(first, second)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.protocol for block in plan.blocks] == [protocol] * (
+        1 if protocol == "teleport" else 2
+    )
+    root = plan.blocks[0].root_qpu
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.peak_ports_in_use[root] == 1
+    assert summary.port_busy_time[root] == 20.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    # There are two positive source holds, but they use the same root.
+    peak = list(summary.peak_ports_in_use)
+    peak[root] = 2
+    forged = replace(summary, peak_ports_in_use=tuple(peak))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert problems == (
+        f"QPU {root} reports a peak of 2 ports, but only 1 can overlap given "
+        "its host holds and distinct source qubits",
+    )
+
+
+def test_entanglement_audit_bounds_port_windows_at_the_reported_peak() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=3,
+            comm_qubits_per_qpu=3,
+            link_capacity=2,
+        )
+    )
+    model = LatencyModel(
+        twoq=0.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    hub = arch.block_of_qpu(0).compute
+    first, second, third = [arch.block_of_qpu(qpu).compute[0] for qpu in (1, 2, 3)]
+    mapped.cx(hub[0], first)
+    mapped.cx(hub[1], second)
+    mapped.cx(third, hub[2])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 100.0
+    assert summary.peak_ports_in_use == (3, 1, 1, 1)
+    assert summary.port_busy_time[0] == 300.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # 2 ports × 150 fits the total, but one port must take two whole holds.
+    forged = replace(summary, makespan=150.0, peak_ports_in_use=(2, 1, 1, 1))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert problems == (
+        "makespan is 150.0, but QPU 0 needs at least 200.0 for its port holds on 2 ports",
+    )
+
+    serialised = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=2)
+    assert serialised.makespan == 200.0
+    assert serialised.peak_ports_in_use == forged.peak_ports_in_use
+    assert audit_entanglement_schedule(serialised, mapped, arch, model) == ()
+
+
+def test_reported_port_peak_preserves_legacy_subnormal_schedule() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=4, compute_qubits_per_qpu=3, comm_qubits_per_qpu=3)
+    )
+    tick = ulp(0.0)
+    model = LatencyModel(
+        oneq=2 * tick,
+        twoq=0.0,
+        epr_gen=tick,
+        epr_success_prob=0.75,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    hub = arch.block_of_qpu(0).compute
+    first, second, third = [arch.block_of_qpu(qpu).compute[0] for qpu in (1, 2, 3)]
+    mapped.x(hub[2])
+    mapped.cx(third, hub[2])
+    mapped.cx(hub[0], first)
+    mapped.cx(hub[1], second)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=2)
+    assert summary.makespan == 3 * tick
+    assert summary.peak_ports_in_use == (2, 1, 1, 1)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Legacy clocks rounded each transfer to one tick. The first host
+    # hold waited two ticks for its local operand, overlapping both setup
+    # holds on the other port.
+    legacy = replace(
+        summary,
+        makespan=2 * tick,
+        entanglement_time=3 * tick,
+        port_busy_time=(4 * tick, tick, tick, tick),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("unit", ["dt", "s"])
 def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> None:
     from qiskit.circuit import Delay, Duration

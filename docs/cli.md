@@ -202,9 +202,11 @@ With `--out` and `--emit-qasm` writing files, QuPort prepares both before
 publishing. If the QASM publication fails, it attempts to restore the prior
 readable plan or remove the newly created plan. For either readable file
 written in place through a link, QuPort attempts to restore the previous
-contents when it can verify the partial write. If the plan's directory alias
-changes after publication, recovery checks the original location. If a saved
-backup cannot be restored safely, the error identifies its location.
+contents when it can verify the partial write. If an output's directory alias
+changes during the write, QuPort checks the original location for recovery.
+It also checks the original plan location when the alias changes after plan
+publication. If a saved backup cannot be restored safely, the error identifies
+its location.
 
 See [Entanglement model](entanglement.md) for what these numbers mean.
 

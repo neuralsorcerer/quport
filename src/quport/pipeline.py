@@ -64,7 +64,6 @@ from qiskit.quantum_info import (
     Clifford,
     Pauli,
     PauliList,
-    SparseObservable,
     SparsePauliOp,
 )
 from qiskit.synthesis import (
@@ -725,14 +724,10 @@ def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | 
         return _single_site_exponential(operation.num_qubits, *angles)
     scale = _pauli_formula_scale(operation)
     if scale is not None:
-        formula = operation
-        if type(operation.synthesis) is MatrixExponential:
-            formula = operation.copy()
-            # Pairwise commutation makes the product the exact exponential.
-            formula.synthesis = LieTrotter()
-        reduced = _range_reduce_pauli_formula(formula, scale)
-        if reduced is not None:
-            return reduced
+        return _range_reduce_pauli_formula(operation, scale)
+    # Dense synthesis needs the exact products of time and coefficients even
+    # for commuting terms. Rounding those angles before reduction can change
+    # the unitary while all the products are still finite.
     plan = _pauli_exponential_plan(operation)
     if isinstance(plan, _PauliSymmetrySectors):
         return _pauli_symmetry_exponential(operation.num_qubits, plan)
@@ -743,16 +738,15 @@ def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | 
 
 
 def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
-    """Find a binary downscale if an eligible product can have large atoms."""
+    """Find a binary downscale for a built-in product formula with large atoms."""
     synthesis = operation.synthesis
-    dense = type(synthesis) is MatrixExponential
     if (
         type(operation) is not PauliEvolutionGate
-        or (not dense and type(synthesis) not in (LieTrotter, SuzukiTrotter))
+        or type(synthesis) not in (LieTrotter, SuzukiTrotter)
         or getattr(synthesis, "atomic_evolution", None) is not None
     ):
         return None
-    reps = 1 if dense else synthesis.reps
+    reps = synthesis.reps
     time = finite_phase_angle(operation.time)
     if time is None or reps < 1:
         return None
@@ -765,33 +759,11 @@ def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
         )
     except (TypeError, ValueError, OverflowError):
         return None
-    # Preserve the dense synthesis until angle-scale roundoff can reach
-    # sqrt(epsilon). The product needs no approximate matrix exponential.
-    threshold = _LARGE_DENSE_ANGLE if dense else tau
-    if not isfinite(peak) or abs(time) / reps * peak < threshold:
-        return None
-    if dense and not _are_commuting_paulis(groups):
+    if not isfinite(peak) or abs(time) / reps * peak < tau:
         return None
     # Bound the coefficient × time × 2 intermediate in Qiskit's expansion.
     exponent = frexp(time)[1] + frexp(peak)[1] + 1
     return max(0, exponent - float_info.max_exp)
-
-
-def _are_commuting_paulis(groups: Sequence[SparsePauliOp | SparseObservable]) -> bool:
-    labels = {
-        (label, tuple(qubits))
-        for group in groups
-        for label, qubits, coeff in group.to_sparse_list()
-        if coeff
-    }
-    if any(set(label) - {"I", "X", "Y", "Z"} for label, _ in labels):
-        return False
-    if len(labels) < 2:
-        return True
-    terms = SparsePauliOp.from_sparse_list(
-        [(label, list(qubits), 1.0) for label, qubits in labels], groups[0].num_qubits
-    )
-    return len(terms.paulis.group_commuting()) == 1
 
 
 def _single_site_exponential_angles(

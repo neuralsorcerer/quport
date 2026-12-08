@@ -2781,7 +2781,9 @@ def audit_entanglement_schedule(
       its peak port count times the makespan in port-busy time; a link with
       ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
       and link transfer also requires one resource for its entire interval.
-      Routes sharing a link are also constrained by its channel capacity;
+      Whole port holds must fit within the reported peak. Source holds for
+      the same physical qubit cannot overlap. Routes sharing a link are also
+      constrained by its channel capacity;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3091,8 +3093,9 @@ def _plan_derived_problems(
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
     port_floor = [0] * n_qpus
-    port_acquisitions = [0] * n_qpus
-    host_qpus: set[int] = set()
+    source_acquisitions = [0] * n_qpus
+    host_acquisitions = [0] * n_qpus
+    source_roots: list[set[int]] = [set() for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
     for block, times in zip(plan.blocks, block_times):
@@ -3136,11 +3139,12 @@ def _plan_derived_problems(
         if host_floor:
             port_windows[block.remote_qpu][host_floor] += 1
             port_steps[block.remote_qpu] += setup_steps + served_steps + return_steps
-        port_acquisitions[block.root_qpu] += int(entangler > 0) + int(
+        source_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
         )
-        port_acquisitions[block.remote_qpu] += 1
-        host_qpus.add(block.remote_qpu)
+        host_acquisitions[block.remote_qpu] += 1
+        if source_hold:
+            source_roots[block.root_qpu].add(block.root_phys)
         port_floor[block.root_qpu] += source_hold
         root_work[block.root_phys] += source_hold
         port_floor[block.remote_qpu] += hold
@@ -3219,7 +3223,9 @@ def _plan_derived_problems(
             )
 
     for qpu, (windows, capacity) in enumerate(zip(port_windows, port_capacities)):
-        if sum(windows.values()) <= capacity:
+        if qpu < len(summary.peak_ports_in_use):
+            capacity = min(capacity, int(summary.peak_ports_in_use[qpu]))
+        if capacity == 0 or sum(windows.values()) <= capacity:
             continue
         floor, rounds = _resource_window_floor(windows, capacity, clock)
         duration = clock.audit_time(floor)
@@ -3242,14 +3248,21 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} gate time, its gates take {duration}"
             )
 
-    for qpu, (peak, acquisitions) in enumerate(
-        zip(summary.peak_ports_in_use, port_acquisitions)
-    ):
+    for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
+        acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
+        # The setup advances the root's clock, and a teleport returns its
+        # state before the next operation on that root can start.
+        simultaneous = len(source_roots[qpu]) + host_acquisitions[qpu]
         if peak > acquisitions:
             label = "acquisition" if acquisitions == 1 else "acquisitions"
             problems.append(
                 f"QPU {qpu} reports a peak of {peak} ports, but its plan has "
                 f"only {acquisitions} port {label}"
+            )
+        elif peak > simultaneous:
+            problems.append(
+                f"QPU {qpu} reports a peak of {peak} ports, but only {simultaneous} "
+                f"can overlap given its host holds and distinct source qubits"
             )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):
         duration = clock.audit_time(held)
@@ -3274,7 +3287,7 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} port-busy time, its blocks hold ports "
                 f"for at least {duration}"
             )
-        elif qpu not in host_qpus and busy > duration and differs:
+        elif host_acquisitions[qpu] == 0 and busy > duration and differs:
             # Only host ports can remain occupied while a gate waits.
             problems.append(
                 f"QPU {qpu} accrues {busy} port-busy time, its source ports "

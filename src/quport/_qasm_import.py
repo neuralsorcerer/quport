@@ -338,7 +338,9 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
-    """Recognize classical operators that can need a typed expression."""
+    """Recognize supported syntax that can need a typed expression."""
+    if isinstance(node, ast.BooleanLiteral):
+        return True
     if isinstance(node, ast.Cast):
         return isinstance(node.type, ast.BoolType) or (
             isinstance(node.type, ast.UintType) and node.type.size is not None
@@ -1149,9 +1151,11 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(node, "switch annotations are unsupported")
         selector = switch_selector.expression
         target = self._resolve_operand(selector, context)
+        if isinstance(target, bool):
+            target = expr.lift(target)
         if not isinstance(target, (Clbit, ClassicalRegister, expr.Expr)):
             raise_from_node(
-                selector, "a switch selector must read bits or a loop index"
+                selector, "a switch selector must be a Boolean or unsigned expression"
             )
         lifted = expr.lift(target)
         variables = tuple(expr.iter_vars(lifted))

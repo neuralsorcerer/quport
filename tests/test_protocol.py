@@ -250,8 +250,9 @@ def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
 
 
 @pytest.mark.parametrize("sector_split", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
-    monkeypatch: pytest.MonkeyPatch, sector_split: bool
+    monkeypatch: pytest.MonkeyPatch, sector_split: bool, wrapped: bool
 ) -> None:
     from qiskit.circuit import AnnotatedOperation, PowerModifier
     from qiskit.circuit.library import PauliEvolutionGate
@@ -266,7 +267,12 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
         time=1e16,
         synthesis=MatrixExponential(),
     )
-    mapped.append(evolution, mapped.qubits)
+    operation = evolution
+    if wrapped:
+        definition = mapped.copy_empty_like()
+        definition.append(operation, definition.qubits)
+        operation = definition.to_gate()
+    mapped.append(operation, mapped.qubits)
 
     def unexpected_matrix(self: PauliEvolutionGate) -> None:
         raise AssertionError("verification formed a full-width evolution matrix")
@@ -276,7 +282,7 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
     assert verify_telegate_equivalence(mapped, arch)
 
     mapped.data[0] = mapped.data[0].replace(
-        operation=AnnotatedOperation(evolution, [PowerModifier(0.5)])
+        operation=AnnotatedOperation(operation, [PowerModifier(0.5)])
     )
     with pytest.raises(ValueError, match="without building a dense matrix"):
         verify_telegate_equivalence(mapped, arch)
@@ -1953,6 +1959,57 @@ def test_wide_controlled_powers_only_synthesize_a_matrix_for_the_base(
     assert verify_distributed_program(
         mapped, program.local_circuits, program.remote_ops, arch
     )
+
+
+@pytest.mark.parametrize("power", [0.5, 47])
+def test_large_evolution_inside_the_base_of_a_wide_controlled_power(
+    power: int | float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport import protocol
+
+    # Trigger the wide path while retaining an independently checkable matrix.
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    time = 1e16
+    body = QuantumCircuit(1, global_phase=0.3125)
+    body.append(
+        PauliEvolutionGate(
+            SparsePauliOp.from_list([("X", 3.0), ("Z", 4.0), ("I", 0.125)]),
+            time=time,
+            synthesis=MatrixExponential(),
+        ),
+        [0],
+    )
+    mapped = QuantumCircuit(3)
+    mapped.append(
+        AnnotatedOperation(
+            body.to_gate(), [ControlModifier(2, 1), PowerModifier(power)]
+        ),
+        mapped.qubits,
+    )
+
+    angle = 5 * time
+    eigenphase = complex(cos(angle), -sin(angle))
+    scalar = complex(cos(time / 8), -sin(time / 8)) * complex(cos(0.3125), sin(0.3125))
+    identity = np.eye(2)
+    axis = np.array([[4, 3], [3, -4]]) / 5
+    powered = (
+        (scalar * eigenphase) ** power * (identity + axis)
+        + (scalar * eigenphase.conjugate()) ** power * (identity - axis)
+    ) / 2
+    matrix = np.eye(8, dtype=complex)
+    matrix[1::4, 1::4] = powered
+    expected = QuantumCircuit(3)
+    expected.unitary(matrix, expected.qubits)
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    assert protocol.verify_distributed_program(mapped, {0: expected}, [], arch)
 
 
 @pytest.mark.parametrize("kind", ["clifford", "pauli", "permutation"])

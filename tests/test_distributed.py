@@ -3657,6 +3657,7 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     tmp_path: Path, offset: int
 ) -> None:
     import json
+    import re
     from dataclasses import replace
 
     pytest.importorskip("qiskit_qasm3_import")
@@ -3696,8 +3697,11 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     local = program.local_circuits
     reassemble_distributed_program(reloaded, local, [manifest], arch)
 
+    division = re.compile(r"/\s*2\b")
     phase_line = next(
-        line for line in original.splitlines() if "gphase(" in line and "/2" in line
+        line
+        for line in original.splitlines()
+        if "gphase(" in line and division.search(line)
     )
     prefix, _, angle = phase_line.partition("gphase(")
     added_pole = original.replace(
@@ -3708,7 +3712,7 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     # Each replacement keeps a symbolic phase at the same position.
     for changed in (
         original.replace("gphase(0.125);", "gphase(0.25);"),
-        original.replace("/2", "/4", 1),
+        division.sub("/4", original, count=1),
         added_pole,
     ):
         assert changed != original
@@ -6826,9 +6830,11 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "subtract_sum",
         "subtract_difference",
         "subtract_sum_with_product",
+        "power_of_grouped_difference",
         "quotient_of_sum",
         "quotient_of_sum_with_product",
         "sine_of_quotient_of_sum",
+        "embedded_quotient_of_sum",
     ],
 )
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
@@ -6867,6 +6873,10 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             a - (b * c + d),
             {"a": 0.125, "b": 1e16, "c": 1, "d": -1e16},
         ),
+        "power_of_grouped_difference": (
+            (a - (b + c)) ** 2,
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
         "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
         "quotient_of_sum_with_product": (
             (a + b * c + 1) / 3,
@@ -6875,6 +6885,10 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "sine_of_quotient_of_sum": (
             ((a + b + 1) / 3).sin(),
             {"a": 1e16, "b": 2},
+        ),
+        "embedded_quotient_of_sum": (
+            a + (b + c + 1) / 3,
+            {"a": -3333333333333334, "b": 1e16, "c": 2},
         ),
     }
     angle, values = cases[case]

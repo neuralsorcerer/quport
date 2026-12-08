@@ -555,11 +555,10 @@ def optimize_temporal_partition(
 
     Notes
     -----
-    Each candidate is scored by re-evaluating the whole cost, which is linear in
-    the circuit's communication gates. That is affordable at the sizes this is
-    meant for and keeps the scoring identical to :func:`temporal_ebit_cost`, so
-    the search cannot optimise a slightly different function from the one that
-    reports the result.
+    A candidate's migration charge is a lower bound on its total cost. The
+    search skips candidates whose charge already reaches the incumbent cost.
+    Other candidates are scored by re-evaluating the whole cost, which keeps
+    scoring identical to :func:`temporal_ebit_cost`.
     """
     if not isinstance(decomposition, PacketDecomposition):
         raise ValueError("decomposition must be a PacketDecomposition")
@@ -723,6 +722,7 @@ def _descend(
     ]
     rng = random.Random(seed)
     best = _cost(decomposition, assignments, starts, last_stop, migration)
+    bound_migrations = migration > 0 and n_windows > 1
     passes = 0
 
     for _ in range(max_passes):
@@ -739,6 +739,11 @@ def _descend(
 
             for qubit in movable:
                 origins = [assignments[w][qubit] for w in span]
+                removed_migrations = (
+                    sum(left != right for left, right in zip(origins, origins[1:]))
+                    if bound_migrations and best.moves
+                    else 0
+                )
                 for target in range(n_qpus):
                     if all(origin == target for origin in origins):
                         continue
@@ -747,6 +752,16 @@ def _descend(
                         for w in span
                     ):
                         continue
+                    if bound_migrations:
+                        moves = (
+                            best.moves
+                            - removed_migrations
+                            + _boundary_migration_delta(
+                                assignments, span, qubit, target, target
+                            )
+                        )
+                        if moves * migration >= best.total:
+                            continue
                     for w in span:
                         assignments[w][qubit] = target
                     candidate = _cost(
@@ -772,6 +787,28 @@ def _descend(
                         continue
                     if all(assignments[w][alpha] == assignments[w][beta] for w in span):
                         continue
+                    if bound_migrations:
+                        # Swapping leaves the combined interior move count
+                        # unchanged. Only the two outer boundaries can change.
+                        moves = (
+                            best.moves
+                            + _boundary_migration_delta(
+                                assignments,
+                                span,
+                                alpha,
+                                assignments[first][beta],
+                                assignments[last][beta],
+                            )
+                            + _boundary_migration_delta(
+                                assignments,
+                                span,
+                                beta,
+                                assignments[first][alpha],
+                                assignments[last][alpha],
+                            )
+                        )
+                        if moves * migration >= best.total:
+                            continue
                     for w in span:
                         assignments[w][alpha], assignments[w][beta] = (
                             assignments[w][beta],
@@ -798,6 +835,26 @@ def _descend(
             break
 
     return assignments, best, passes
+
+
+def _boundary_migration_delta(
+    assignments: Sequence[Sequence[int]],
+    span: range,
+    qubit: int,
+    new_first: int,
+    new_last: int,
+) -> int:
+    """Change in a qubit's migrations into and out of a window interval."""
+    delta = 0
+    if span.start:
+        before = assignments[span.start - 1][qubit]
+        old_first = assignments[span.start][qubit]
+        delta += int(before != new_first) - int(before != old_first)
+    if span.stop < len(assignments):
+        after = assignments[span.stop][qubit]
+        old_last = assignments[span.stop - 1][qubit]
+        delta += int(after != new_last) - int(after != old_last)
+    return delta
 
 
 def _qubits_per_window(

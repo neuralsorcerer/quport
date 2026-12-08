@@ -2141,28 +2141,54 @@ def test_dense_large_pauli_evolution_preserves_a_controlled_inverse(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
 
 
-def test_dense_pauli_evolution_only_uses_the_product_for_large_commuting_angles() -> (
-    None
-):
+@pytest.mark.parametrize("ctrl_state", [None, 0, 1])
+def test_dense_commuting_paulis_reduce_unrounded_angles(ctrl_state: int | None) -> None:
+    from cmath import exp
+    from fractions import Fraction
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
     from qiskit.circuit.library import PauliEvolutionGate
-    from qiskit.quantum_info import SparseObservable, SparsePauliOp
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
 
-    from quport.pipeline import _pauli_formula_scale
+    from quport.pipeline import _translate_to_basis
 
-    synthesis = MatrixExponential()
-    ordinary = PauliEvolutionGate(SparsePauliOp("X"), time=0.5, synthesis=synthesis)
-    noncommuting = PauliEvolutionGate(
-        SparsePauliOp.from_list([("X", 1.0), ("Z", 1.0)]),
-        time=1e16,
-        synthesis=synthesis,
+    time = 1e16
+    terms = [("XX", 0.3), ("ZZ", -0.1), ("II", 0.125)]
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list(terms), time=time, synthesis=MatrixExponential()
     )
-    projector = PauliEvolutionGate(
-        SparseObservable("1"), time=1e16, synthesis=synthesis
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
     )
-    assert _pauli_formula_scale(ordinary) is None
-    assert _pauli_formula_scale(noncommuting) is None
-    assert _pauli_formula_scale(projector) is None
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    identity = np.eye(4)
+    expected = identity
+    for word, coefficient in terms:
+        # Here each exact product is the sum of its rounded float and a
+        # representable correction. Evaluate those two phases independently.
+        rounded = time * coefficient
+        correction = float(Fraction(time) * Fraction(coefficient) - Fraction(rounded))
+        phase = exp(-1j * rounded) * exp(-1j * correction)
+        expected = (
+            phase.real * identity + 1j * phase.imag * Pauli(word).to_matrix()
+        ) @ expected
+    if ctrl_state is not None:
+        active = list(range(ctrl_state, 8, 2))
+        controlled = np.eye(8, dtype=complex)
+        controlled[np.ix_(active, active)] = expected.conj().T
+        expected = controlled
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
 def test_dense_irrational_single_site_evolution_reduces_the_exact_norm() -> None:

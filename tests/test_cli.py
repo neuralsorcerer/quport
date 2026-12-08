@@ -1663,6 +1663,175 @@ def test_qasm_bundle_preserves_unsigned_loop_selectors(
     assert qasm3_text(merged) == reloaded_source
 
 
+@pytest.mark.parametrize("form", ["if", "while", "switch"])
+@pytest.mark.parametrize("value", [False, True])
+def test_persisted_qasm_bundle_preserves_boolean_literal_selectors(
+    tmp_path: Path, form: str, value: bool
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys)
+    selector = expr.lift(value)
+    if form == "switch":
+        with original.switch(selector) as case:
+            with case(1):
+                original.cx(0, 3)
+            with case(case.DEFAULT):
+                original.x(0)
+    elif form == "while":
+        with original.while_loop(selector):
+            original.cx(0, 3)
+            original.break_loop()
+    else:
+        with original.if_test(selector):
+            original.cx(0, 3)
+
+    source = qasm3_text(original)
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    field = "target" if form == "switch" else "condition"
+    assert getattr(mapped.data[0].operation, field) == selector
+    assert qasm3_text(mapped) == source
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    modified = deepcopy(record["control"])
+    modified[field]["value"] = not value
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            mapped, local, [replace(manifest, control=modified)], arch
+        )
+
+
+def test_qasm_loader_preserves_boolean_literals_in_a_typed_loop(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "literal-loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit q;\nint switch_dummy;\n'
+        "for uint[1] offset in {0, 1} { if (offset == 0) {\n"
+        "if (false) { x q; }\n"
+        "switch_dummy = true;\n"
+        "switch (switch_dummy) { case 1 { h q; } } } }\n",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter, match="cannot represent unsigned loop variables"
+        ):
+            _load_qasm_circuit(str(path))
+        return
+
+    mapped = _load_qasm_circuit(str(path))
+    _, index, body = mapped.data[0].operation.params
+    condition = body.data[0].operation
+    assert condition.condition == expr.equal(index, 0)
+    branch = condition.blocks[0]
+    assert branch.data[0].operation.condition == expr.lift(False)
+    assert branch.data[1].operation.target == expr.lift(True)
+
+
+@pytest.mark.parametrize("form", ["if", "while", "switch"])
+def test_persisted_qasm_bundle_preserves_bitwise_negation(
+    tmp_path: Path, form: str
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys, 2)
+    first, second = original.clbits
+    original.measure(0, first)
+    original.measure(2, second)
+    if form == "switch":
+        with original.switch(expr.bit_not(original.cregs[0])) as case:
+            with case(1):
+                original.cx(0, 3)
+    elif form == "while":
+        with original.while_loop(expr.bit_not(first)):
+            original.cx(0, 3)
+            original.break_loop()
+    else:
+        with original.if_test(expr.bit_not(first)):
+            original.cx(0, 3)
+
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(original), encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(mapped)
+
+    field = "target" if form == "switch" else "condition"
+    assert record["control"][field]["operator"] == "BIT_NOT"
+    modified = deepcopy(record["control"])
+    modified[field]["operator"] = "LOGIC_NOT"
+    if form != "switch":
+        equivalent = reassemble_distributed_program(
+            mapped, local, [replace(manifest, control=modified)], arch
+        )
+        assert qasm3_text(equivalent) == qasm3_text(mapped)
+        modified[field]["operand"]["index"] = 1
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            mapped, local, [replace(manifest, control=modified)], arch
+        )
+
+
 def test_qasm_loader_checks_nested_unsigned_loop_switch_captures(
     tmp_path: Path,
 ) -> None:
@@ -5474,6 +5643,72 @@ def test_ebits_restores_original_plan_after_its_directory_alias_changes(
     assert original.samefile(previous)
     if plan_kind == "symlink":
         assert original.is_symlink()
+
+
+@pytest.mark.parametrize("output_kind", ["plan", "companion"])
+def test_ebits_recovers_if_linked_output_directory_changes_during_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_kind: str
+) -> None:
+    import shutil
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    name = "plan.json" if output_kind == "plan" else "protocol.qasm"
+    original = first / name
+    peer = tmp_path / "peer"
+    original.write_bytes(b"previous output")
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+        peer.hardlink_to(original)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support the links: {exc}")
+
+    (second / name).write_bytes(b"unrelated output")
+    output = directory / name
+    plan = output if output_kind == "plan" else tmp_path / "plan.json"
+    program = output if output_kind == "companion" else tmp_path / "protocol.qasm"
+    other = program if output_kind == "plan" else plan
+    other.write_bytes(b"other previous output")
+    identity = original.stat()
+    copy = shutil.copyfileobj
+    redirected = False
+
+    def retarget_after_copy(source, target, length=0):
+        nonlocal redirected
+        copy(source, target, length)
+        if not redirected and os.path.samestat(identity, os.fstat(target.fileno())):
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+            redirected = True
+
+    monkeypatch.setattr(shutil, "copyfileobj", retarget_after_copy)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "output file changed while writing it" in result.output
+    assert redirected and directory.resolve() == second.resolve()
+    assert original.read_bytes() == peer.read_bytes() == b"previous output"
+    assert original.samefile(peer)
+    assert other.read_bytes() == b"other previous output"
+    assert (second / name).read_bytes() == b"unrelated output"
+    assert set(first.iterdir()) == {original}
+    assert set(second.iterdir()) == {second / name}
 
 
 @pytest.mark.parametrize("phase", ["backup", "publish"])

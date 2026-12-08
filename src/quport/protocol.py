@@ -808,9 +808,12 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
                     else operation
                 )
                 wide_gate = _synthesize_wide_annotation(annotation)
-                if wide_gate is None and replacement is not None:
+                if wide_gate is None and (
+                    replacement is not None
+                    or _lower_annotated_definition(operation) is not None
+                ):
                     raise ValueError(
-                        "cannot verify a wide matrix evolution with these modifiers "
+                        "cannot verify a wide annotated gate with these modifiers "
                         "without building a dense matrix"
                     )
                 replacement = wide_gate
@@ -858,7 +861,7 @@ def _with_lowered_simulation_definition(operation: Any) -> Any:
 def _lower_annotated_definition(
     operation: AnnotatedOperation,
 ) -> AnnotatedOperation | None:
-    """Lower a definition before a small annotation converts it to an operator."""
+    """Lower a definition before an annotation converts it to an operator."""
     if type(operation) is not AnnotatedOperation:
         return None
     base = operation.base_op
@@ -1024,7 +1027,9 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         # only the base needs a matrix. Keep the order of its modifiers:
         # principal powers need not combine by multiplying their exponents.
         try:
-            unitary = UnitaryGate(AnnotatedOperation(base, powers).to_matrix())
+            powered = AnnotatedOperation(base, powers)
+            powered = _lower_annotated_definition(powered) or powered
+            unitary = UnitaryGate(powered.to_matrix())
             base = unitary.definition.to_gate()
         except QiskitError:
             return None

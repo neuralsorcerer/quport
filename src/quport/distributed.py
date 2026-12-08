@@ -995,7 +995,7 @@ def _phase_replay_expression(
                     )
                 )
                 continue
-            if legacy and name not in {"ADD", "SUB", "RSUB", "MUL", "DIV"}:
+            if legacy and name not in {"ADD", "SUB", "RSUB", "MUL", "DIV", "POW"}:
                 return None
             operator = _PHASE_REPLAY_BINARY.get(name)
             if operator is None:
@@ -1003,6 +1003,16 @@ def _phase_replay_expression(
             right = operand(rhs, stack)
             left = operand(lhs, stack)
             if left is None or right is None:
+                return None
+            if (
+                legacy
+                and name == "POW"
+                and (
+                    not isinstance(right, ast.Constant)
+                    or type(right.value) is not int
+                    or not 0 < right.value < 2**63
+                )
+            ):
                 return None
             if name.startswith("R"):
                 left, right = right, left
@@ -1027,31 +1037,33 @@ def _qasm_phase_arithmetic_text(
     ]
     if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
         return source
-    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Mult, ast.Div}:
+    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow}:
         return source
     expression = _phase_replay_expression(phase, legacy=legacy)
     if expression is None:
         return source
     if legacy:
         # Integer division has different semantics in OpenQASM. Replay only
-        # a final quotient, optionally wrapped by the recorded functions.
-        arithmetic = expression
-        while isinstance(arithmetic, ast.Call):
-            arithmetic = arithmetic.args[0]
-        if isinstance(arithmetic, ast.BinOp) and isinstance(arithmetic.op, ast.Div):
-            denominator = arithmetic.right
+        # one quotient with a positive integer divisor and a symbolic numerator.
+        quotients = [
+            node
+            for node in ast.walk(expression)
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+        ]
+        if len(quotients) > 1:
+            return source
+        if quotients:
+            (quotient,) = quotients
+            denominator = quotient.right
             if (
                 not isinstance(denominator, ast.Constant)
                 or type(denominator.value) is not int
                 or not 0 < denominator.value < 2**63
                 or not any(
-                    isinstance(node, ast.Name) for node in ast.walk(arithmetic.left)
+                    isinstance(node, ast.Name) for node in ast.walk(quotient.left)
                 )
             ):
                 return source
-            arithmetic = arithmetic.left
-        if any(isinstance(node, ast.Div) for node in ast.walk(arithmetic)):
-            return source
     try:
         rebuilt = ast.unparse(expression)
         parsed = ast.parse(rebuilt, mode="eval").body
@@ -2874,7 +2886,7 @@ def _canonical_selector_record(
     register_layouts: set[tuple[int, ...]],
     indexed_register_bits: set[int],
 ) -> object:
-    """Use a direct bit for a serialized constant register index."""
+    """Normalize selector spellings that an OpenQASM round trip can change."""
     if not isinstance(node, Mapping):
         return node
     kind = node.get("kind")
@@ -2922,6 +2934,16 @@ def _canonical_selector_record(
         for child in children
         if child in node
     }
+    if (
+        kind == "unary"
+        and result.keys() == {"kind", "type", "operator", "operand"}
+        and result["type"] == "Bool"
+        and result["operator"] == "BIT_NOT"
+        and isinstance(operand := result["operand"], Mapping)
+        and operand.get("type") == "Bool"
+    ):
+        # Qiskit's legacy condition importer uses logical negation for ~bit.
+        return result | {"operator": "LOGIC_NOT"}
     if (
         kind == "binary"
         and result.keys() == {"kind", "type", "operator", "left", "right"}
@@ -4395,12 +4417,18 @@ def _symbolic_phase_coefficients(
                     and (emitted := _qasm_phase_text(rebound, wire=True)) != exact
                 ):
                     expression = ast.parse(emitted, mode="eval")
-                    if (
-                        _qasm_phase_coefficients(
-                            expression.body, allow_reciprocals=allow_reciprocals
-                        )
-                        != parsed
-                    ):
+                    emitted_parts = _qasm_phase_coefficients(
+                        expression.body, allow_reciprocals=allow_reciprocals
+                    )
+                    if emitted_parts is None:
+                        return None
+                    if hasattr(rebound, "_symbol_expr"):
+                        # Legacy replay can restore an explicit zero constant.
+                        # Only this constant can be dropped from the comparison.
+                        for record in (parsed, emitted_parts):
+                            if record.get(_CONSTANT_PHASE_FACTORS) == 0:
+                                del record[_CONSTANT_PHASE_FACTORS]
+                    if emitted_parts != parsed:
                         # Without a symbolic quotient an inexact rational
                         # must be rounded to a real literal in the file.
                         return None

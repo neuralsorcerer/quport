@@ -318,6 +318,34 @@ def test_an_expensive_teleport_leaves_only_the_stationary_gain():
     assert result.cost.total == result.stationary_cost
 
 
+def test_migration_lower_bound_skips_full_cost_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quport import temporal
+
+    circuit = QuantumCircuit(3)
+    circuit.swap(0, 1)
+    circuit.swap(1, 2)
+    circuit.swap(0, 2)
+    packets = build_distributable_packets(circuit)
+    windows = split_windows(packets, 3)
+    cost = temporal._cost
+
+    def check_cost(decomposition, assignments, starts, last_stop, migration):
+        # Any migration already costs more than the incumbent's four e-bits.
+        assert all(assignment == assignments[0] for assignment in assignments)
+        return cost(decomposition, assignments, starts, last_stop, migration)
+
+    monkeypatch.setattr(temporal, "_cost", check_cost)
+    result = optimize_temporal_partition(
+        packets, [0, 0, 1], 2, 2, windows, migration_cost=1000, max_passes=1, seed=0
+    )
+
+    assert result.cost.total == result.static_cost == result.stationary_cost == 4
+    assert result.cost.moves == 0
+    assert result.passes == 2
+
+
 def test_optimization_matches_brute_force_on_small_instances():
     """The search is judged against every feasible placement, not against itself."""
     rng = random.Random(777)
