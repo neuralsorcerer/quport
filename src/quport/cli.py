@@ -1203,7 +1203,9 @@ def split(
         f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit)
         for qpu, circuit in prog.local_circuits.items()
     }
-    files["remote_ops.json"] = _render_remote_ops_json(prog.remote_ops)
+    files["remote_ops.json"] = _render_remote_ops_json(
+        prog.remote_ops, circuits=prog.local_circuits
+    )
     files["layout.json"] = _layout_text(
         *_mapped_layouts(res.mapped_circuit),
         routing_permutation=list(range(arch.n_phys)),
@@ -1690,7 +1692,9 @@ def compile_dist(
     }
     # The manifest uses the physical positions in the routed programs. Local
     # routing can permute qubits within a QPU.
-    files["remote_ops.json"] = _render_remote_ops_json(res.routed_remote_ops)
+    files["remote_ops.json"] = _render_remote_ops_json(
+        res.routed_remote_ops, circuits=res.local_routed
+    )
     initial, _ = _mapped_layouts(res.physical_circuit)
     routing_permutation = _local_routing_permutation(res.local_routed, arch)
     files["layout.json"] = _layout_text(

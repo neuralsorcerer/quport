@@ -1103,7 +1103,7 @@ For a transpiled or physical circuit, QuPort computes:
 
 | Metric | Meaning |
 |---|---|
-| `swaps` | Number of `swap` instructions. |
+| `swaps` | Number of standard SWAP instructions. |
 | `depth` | Qiskit circuit depth. |
 | `size` | Qiskit circuit size. |
 | `n_1q` | Number of one-qubit instructions. |
@@ -1119,7 +1119,7 @@ A two-qubit physical operation on physical qubits $p_{0},p_{1}$ is remote when:
 
 `qpu_of_phys`$(p_{0}) \ne$ `qpu_of_phys`$(p_{1})$.
 
-`swaps` counts instructions literally named `swap`, so it is basis-dependent. The
+`swaps` counts standard SWAP instructions, so it is basis-dependent. The
 default `basis_gates` of `("rz", "sx", "x", "cx")` contains no `swap`, so Qiskit
 rewrites every routing SWAP into CX gates and `swaps` reads $0$ for every run
 while the routing overhead shows up inside `n_2q` instead. Add `"swap"` to

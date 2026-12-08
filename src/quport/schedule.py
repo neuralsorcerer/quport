@@ -2138,16 +2138,22 @@ def estimate_entanglement_schedule(
         Returns the actual start, which can be later than ``earliest`` when
         a link along the path is saturated.
         """
-        held: list[tuple[QpuEdge, _ResourcePool, int]] = []
+        if not duration:
+            # A transfer with no elapsed time has no interval that could
+            # overlap another reservation. Retain the route in the summary.
+            for edge in edges:
+                link_busy.setdefault(edge, 0)
+            return earliest
+
+        held: list[tuple[QpuEdge, _ResourcePool]] = []
         start = earliest
         for edge in edges:
             pool = link_pool(edge)
-            available = pool.acquire()
-            start = max(start, available)
-            held.append((edge, pool, available))
+            start = max(start, pool.acquire())
+            held.append((edge, pool))
         finish = start + duration
-        for edge, pool, available in held:
-            pool.release(finish if duration else available)
+        for edge, pool in held:
+            pool.release(finish)
             link_busy[edge] = link_busy.get(edge, 0) + duration
         return start
 
@@ -2178,21 +2184,24 @@ def estimate_entanglement_schedule(
         state.edges = tuple(path_edges(sp, source, host))
 
         host_port = port_pools[host].acquire()
-        source_port = port_pools[source].acquire()
-        earliest = max(qubit_ready[block.root_phys], host_port, source_port)
-
         # Distribute the pair, then run the entangler (a local CX, a Z-basis
         # measurement, and one classical message) plus the protocol overhead.
         distribute = state.distribution
+        setup_time = distribute + clock.classical + overhead
+        # Plan validation still requires a source port. When setup takes no
+        # time, the source has no occupancy interval to schedule.
+        source_port = port_pools[source].acquire() if setup_time else None
+        earliest = max(qubit_ready[block.root_phys], host_port, source_port or 0)
         start = reserve_links(state.edges, earliest, distribute)
-        ready = start + distribute + clock.classical + overhead
+        ready = start + setup_time
 
         state.ready = ready
         state.port_start = start
         state.host_available_at = host_port
         state.holds_port = True
         open_blocks.setdefault(block.root_phys, set()).add(ordinal)
-        free_port(source, start, ready, available_at=source_port)
+        if source_port is not None:
+            free_port(source, start, ready, available_at=source_port)
         qubit_ready[block.root_phys] = ready
 
     def release(ordinal: int) -> None:
@@ -2211,13 +2220,15 @@ def estimate_entanglement_schedule(
             # Keep the host port and take a receiver port on the root QPU for
             # the second distribution, just as the outward trip needs both.
             source = block.root_qpu
-            source_ready = port_pools[source].acquire()
             distribute = state.distribution
+            return_time = distribute + clock.classical
+            source_ready = port_pools[source].acquire() if return_time else None
             start = reserve_links(
-                state.edges, max(state.ready, source_ready), distribute
+                state.edges, max(state.ready, source_ready or 0), distribute
             )
-            finish = start + distribute + clock.classical
-            free_port(source, start, finish, available_at=source_ready)
+            finish = start + return_time
+            if source_ready is not None:
+                free_port(source, start, finish, available_at=source_ready)
         else:
             # Cat-disentangler: an X-basis measurement plus one classical message.
             finish = state.ready + clock.classical

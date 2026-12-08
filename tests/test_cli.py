@@ -59,6 +59,24 @@ def test_scalar_phase_power_loading_leaves_other_gate_arguments_to_qiskit(
         _load_qasm_circuit(str(path))
 
 
+@pytest.mark.parametrize(
+    "gate", ["rx(sin(theta)) q[0];", "ctrl @ gphase(sin(theta)) q[0];"]
+)
+def test_scalar_phase_function_loading_leaves_other_gate_arguments_to_qiskit(
+    tmp_path: Path, gate: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "gate.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "input float[64] theta;\nqubit[1] q;\ngphase(0.25);\n"
+        f"{gate}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="FunctionCall"):
+        _load_qasm_circuit(str(path))
+
+
 def _write_small_config(path: Path) -> None:
     path.write_text(
         json.dumps(
@@ -1319,6 +1337,41 @@ def test_staged_output_preserves_a_destination_changed_during_rendering(
     assert path.read_text(encoding="utf-8") == "retried output"
     if change == "linked":
         assert path.samefile(alias)
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_bench_preserves_a_linked_csv_when_rendering_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+) -> None:
+    from csv import DictWriter
+
+    previous = tmp_path / "previous.csv"
+    previous.write_bytes(b"previous CSV\n")
+    output = tmp_path / "benchmark.csv"
+    try:
+        if link_kind == "symlink":
+            output.symlink_to(previous)
+        else:
+            output.hardlink_to(previous)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    def fail_after_header(self: DictWriter, rows: object) -> None:
+        raise OSError("CSV render failed")
+
+    args = ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    with monkeypatch.context() as patches:
+        patches.setattr(DictWriter, "writerows", fail_after_header)
+        failed = CliRunner().invoke(app, args)
+
+    assert failed.exit_code == 1, failed.output
+    assert "CSV render failed" in failed.output
+    assert output.samefile(previous)
+    assert previous.read_bytes() == b"previous CSV\n"
+
+    _run(args)
+    assert output.samefile(previous)
+    assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
 
 
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
@@ -3764,6 +3817,86 @@ def test_compile_dist_preserves_the_bundle_when_a_schedule_audit_fails(
 
     assert result.exit_code == 1, result.output
     assert "Entanglement schedule is inconsistent" in result.output
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == original
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_cli_preserves_the_bundle_when_a_remote_marker_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from dataclasses import replace
+
+    from quport import cli, distributed
+
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.cx(1, 2)
+    source = tmp_path / "input.qasm"
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 1,
+                "comm_qubits_per_qpu": 1,
+                "optimization_level": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "bundle"
+    args = [
+        command,
+        "--input-qasm",
+        str(source),
+        "--config",
+        str(config),
+        "--out-dir",
+        str(out),
+    ]
+    _run(args)
+    original = {path.name: path.read_bytes() for path in out.iterdir()}
+
+    def with_stale_marker(operations):
+        operation, *rest = operations
+        position = operation.qpu0_marker + len(operations) + 1
+        return [
+            replace(
+                operation,
+                qpu0_marker=position,
+                markers=tuple(
+                    (qpu, position if qpu == operation.qpu0 else marker)
+                    for qpu, marker in operation.markers
+                ),
+            ),
+            *rest,
+        ]
+
+    if command == "split":
+        make_program = distributed.split_into_qpus
+
+        def split_with_stale_marker(*args, **kwargs):
+            program = make_program(*args, **kwargs)
+            return replace(program, remote_ops=with_stale_marker(program.remote_ops))
+
+        monkeypatch.setattr(distributed, "split_into_qpus", split_with_stale_marker)
+    else:
+        compile_program = cli.compile_distributed
+
+        def compile_with_stale_marker(*args, **kwargs):
+            result = compile_program(*args, **kwargs)
+            return replace(
+                result, routed_remote_ops=with_stale_marker(result.routed_remote_ops)
+            )
+
+        monkeypatch.setattr(cli, "compile_distributed", compile_with_stale_marker)
+
+    failed = CliRunner().invoke(app, args)
+
+    assert failed.exit_code == 1, failed.output
+    assert "references missing marker" in failed.output
     assert {path.name: path.read_bytes() for path in out.iterdir()} == original
 
 

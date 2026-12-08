@@ -742,9 +742,15 @@ def _search_precision(
     max_distance = int(max(map(max, sp.dist)))
     hop_scale = max_distance.bit_length() - 1
     # Candidate cuts can differ on a small edge while retaining their large
-    # edges. Include that smaller scale even with a distance-only objective.
+    # edges. Bound the spacing at the sum of those large contributions,
+    # since comparing individual edges alone misses rounded ties in the sum.
     distance_scales = (
-        (smallest_edge_exponent + 1, largest_edge_scale + hop_scale)
+        (
+            smallest_edge_exponent + 1,
+            largest_edge_scale
+            + (max_distance - 1).bit_length()
+            + (len(weights) - 1).bit_length(),
+        )
         if w_dist and largest_weight and max_distance
         else ()
     )
@@ -939,7 +945,7 @@ def _objective_tpccap(
         if congestion_source == "ebits":
             ebit_traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
         ebits, hop_count = _ebit_objective_fast(
-            packets, part, n_qpus, sp.dist, ebit_traffic
+            packets, part, n_qpus, distances, ebit_traffic
         )
         weighted_ebits = float(hop_count)
 

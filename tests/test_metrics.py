@@ -118,8 +118,8 @@ def test_compute_cut_sums_only_cross_partition_weight() -> None:
 def test_swaps_is_basis_dependent_and_reads_zero_under_the_default_basis() -> None:
     """Pin the documented `swaps` semantics, which the published numbers rest on.
 
-    README and docs/api-references.md both state that `swaps` counts instructions
-    literally named `swap`, so the default basis -- which has no `swap` -- rewrites
+    The `swaps` metric counts standard SWAP instructions, so the default basis
+    -- which has no `swap` -- rewrites
     every routing SWAP into CX gates and leaves `swaps` reading 0. Nothing tested
     that, so adding `swap` to the default basis, or changing how `n_2q` treats it,
     would silently make the documentation false.
@@ -188,6 +188,26 @@ def test_a_swap_instruction_counts_toward_both_swaps_and_two_qubit_gates() -> No
     assert metrics.swaps == 1
     assert metrics.n_2q == 1
     assert metrics.n_1q == 0
+
+
+def test_custom_gates_named_swap_do_not_add_swap_cost() -> None:
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys)
+    one_qubit = QuantumCircuit(1, name="swap")
+    one_qubit.x(0)
+    two_qubit = QuantumCircuit(2, name="swap")
+    two_qubit.cx(0, 1)
+    circuit.append(one_qubit.to_gate(), [0])
+    circuit.append(two_qubit.to_gate(), [0, 1])
+    circuit.swap(0, 1)
+
+    metrics = compute_metrics(circuit, arch)
+    assert (metrics.swaps, metrics.n_1q, metrics.n_2q) == (1, 1, 2)
+    model = LatencyModel(oneq=1.0, twoq=2.0, swap=4.0)
+    assert estimate_cost(metrics, model).local == 9.0
 
 
 def test_metrics_count_the_gates_inside_control_flow() -> None:

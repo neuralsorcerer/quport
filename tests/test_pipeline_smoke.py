@@ -1445,6 +1445,185 @@ def test_controlled_custom_gate_keeps_its_relative_phase_after_a_loop_exit(
     assert_allclose(Operator(reached_gate).data, Operator(gate).data, atol=1e-12)
 
 
+@pytest.mark.parametrize("scope", ["top level", "branch", "after exit"])
+@pytest.mark.parametrize("modifier", ["control", "open control", "inverse", "power"])
+def test_basis_translation_keeps_a_raw_phase_under_gate_modifiers(
+    scope: str, modifier: str
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    definition = QuantumCircuit(1, name="phaseful")
+    definition.append(GlobalPhaseGate(1e16), [])
+    definition.h(0)
+    wrapper = QuantumCircuit(1, name="wrapper")
+    wrapper.append(definition.to_gate(), [0])
+    modifiers = {
+        "control": ControlModifier(1, 1),
+        "open control": ControlModifier(1, 0),
+        "inverse": InverseModifier(),
+        "power": PowerModifier(2),
+    }
+    gate = AnnotatedOperation(wrapper.to_gate(), modifiers[modifier])
+    circuit = QuantumCircuit(gate.num_qubits, 1)
+    if scope == "top level":
+        circuit.append(gate, circuit.qubits)
+    elif scope == "branch":
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.append(gate, circuit.qubits)
+    else:
+        with circuit.for_loop(range(2)):
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.break_loop()
+            circuit.append(gate, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    if scope == "branch":
+        translated = translated.data[0].operation.blocks[0]
+    elif scope == "after exit":
+        body = translated.data[0].operation.blocks[0]
+        assert body.global_phase == 0.0
+        assert body.data[0].operation.name == "if_else"
+        translated = body.copy_empty_like()
+        for item in body.data[1:]:
+            translated.append(item)
+
+    assert_allclose(Operator(translated).data, Operator(gate).data, rtol=0, atol=1e-12)
+    assert definition.data[0].operation.params == [1e16]
+
+
+def test_basis_translation_preserves_an_open_definition_under_an_inverse() -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlledGate, InverseModifier
+    from qiskit.circuit.library import GlobalPhaseGate, HGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    definition = QuantumCircuit(2)
+    definition.append(GlobalPhaseGate(1e16), [])
+    definition.ch(0, 1)
+    gate = ControlledGate(
+        "phaseful",
+        2,
+        [],
+        num_ctrl_qubits=1,
+        ctrl_state=0,
+        base_gate=HGate(),
+        definition=definition,
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(AnnotatedOperation(gate, InverseModifier()), [0, 1])
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+
+    assert_allclose(
+        Operator(translated).data, Operator(circuit).data, rtol=0, atol=1e-12
+    )
+    assert gate.ctrl_state == 0
+    assert definition.data[0].operation.params == [1e16]
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+@pytest.mark.parametrize("angle", [-1e-17, 1e-17])
+def test_basis_translation_keeps_a_tiny_controlled_scalar(
+    ctrl_state: int, angle: float
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1)
+    circuit.append(
+        AnnotatedOperation(GlobalPhaseGate(angle), ControlModifier(1, ctrl_state)), [0]
+    )
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+
+    assert_allclose(
+        Operator(translated).data, Operator(circuit).data, rtol=0, atol=1e-30
+    )
+
+
+def test_distributed_bundle_keeps_a_raw_phase_beside_a_controlled_symbolic_phase(
+    tmp_path: Path,
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import (
+        DistributedProgram,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    pytest.importorskip("qiskit_qasm3_import")
+    phase = Parameter("phase")
+    definition = QuantumCircuit(1, name="phaseful")
+    definition.append(GlobalPhaseGate(1e16), [])
+    definition.append(GlobalPhaseGate(phase / 2), [])
+    definition.h(0)
+    circuit = QuantumCircuit(2)
+    circuit.append(
+        AnnotatedOperation(definition.to_gate(), ControlModifier(1, 0)), [0, 1]
+    )
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+    result = compile_distributed(circuit, cfg, seed=0)
+    files = write_distributed_program(
+        DistributedProgram(result.local_routed, result.routed_remote_ops), tmp_path
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"])) for qpu in result.local_routed
+    }
+    merged = reassemble_distributed_program(
+        result.physical_circuit,
+        local,
+        result.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+    assert list(merged.parameters) == [phase]
+    for value in (-0.7, 0.873):
+        assert_allclose(
+            Operator(result.basis_circuit.assign_parameters({phase: value})).data,
+            Operator(circuit.assign_parameters({phase: value})).data,
+            rtol=0,
+            atol=1e-12,
+        )
+        assert_allclose(
+            Operator(merged.assign_parameters({phase: value})).data,
+            Operator(result.physical_circuit.assign_parameters({phase: value})).data,
+            rtol=0,
+            atol=1e-12,
+        )
+
+
 @pytest.mark.parametrize("gate_name", ["x", "phase_gate"])
 @pytest.mark.parametrize("phase_in_definition", [False, True])
 def test_inlining_keeps_tiny_numeric_phase_with_a_symbolic_phase(
@@ -1712,6 +1891,38 @@ def test_basis_translation_normalizes_gates_from_a_custom_pauli_synthesis(
             Operator(expected).data
         )
         assert circuit.count_ops() == {"x": 2}
+
+
+@pytest.mark.parametrize(
+    ("label", "coefficient", "time"),
+    [("I", 1.0, 1e16), ("Z", -0.5, 1e16), ("XY", 1.0, -1e16)],
+)
+@pytest.mark.parametrize("basis", [("u", "cx"), ("rz", "sx", "x", "cx")])
+def test_basis_translation_preserves_a_large_single_pauli_evolution(
+    label: str, coefficient: float, time: float, basis: tuple[str, ...]
+) -> None:
+    import math
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+
+    from quport.pipeline import _translate_to_basis
+
+    qc = QuantumCircuit(len(label))
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([(label, coefficient)]), time
+    )
+    qc.append(evolution, qc.qubits)
+    mapped = _translate_to_basis(qc, basis, seed=0)
+
+    angle = time * coefficient
+    expected = (
+        math.cos(angle) * np.eye(2 ** len(label))
+        - 1j * math.sin(angle) * Pauli(label).to_matrix()
+    )
+    np.testing.assert_allclose(Operator(mapped).data, expected, rtol=0, atol=1e-14)
 
 
 def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:

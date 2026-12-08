@@ -163,7 +163,7 @@ def _update_existing_file(
 def open_text_output(path: Path, *, newline: str | None = None) -> Iterator[TextIO]:
     """Write UTF-8 and publish after a successful close when possible."""
     with (
-        stage_output(path) as staged,
+        stage_output(path, stage_linked_files=True) as staged,
         staged.open("w", encoding="utf-8", newline=newline) as stream,
     ):
         yield stream

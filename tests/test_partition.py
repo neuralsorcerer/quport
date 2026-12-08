@@ -2574,6 +2574,78 @@ def test_exact_ebit_congestion_keeps_ecmp_placements_tied(
         assert diagnostics.congestion_l2 == 4.0
 
 
+def test_tpccap_normalizes_numpy_distances_before_weighting_ebits() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets, ebit_objective
+
+    circuit = QuantumCircuit(2)
+    for _ in range(70):
+        circuit.swap(0, 1)
+    packets = build_distributable_packets(circuit)
+    sp = QpuShortestPaths(
+        dist=[[np.int8(0), np.int8(1)], [np.int8(1), np.int8(0)]],
+        next_hop=[[0, 1], [0, 1]],
+    )
+    options = dict(
+        n=2,
+        weights={(0, 1): 70.0},
+        n_qpus=2,
+        capacity=1,
+        comm_ports_per_qpu=1,
+        sp=sp,
+        seed=0,
+        w_dist=0.0,
+        w_port=0.0,
+        w_cong=0.0,
+        w_ebit=1.0,
+        packets=packets,
+    )
+
+    result, diagnostics = tpccap_partition(**options)
+    annealed_result, annealed_diagnostics, anneal = tpccap_sa_partition(
+        **options, steps=0, anneal_w_cong=None
+    )
+
+    assert ebit_objective(packets, result.part, 2, sp.dist) == (140, 140.0)
+    assert annealed_result == result
+    assert annealed_diagnostics == diagnostics
+    assert diagnostics.weighted_ebit_distance == 140.0
+    assert anneal.best_objective == 140.0
+
+
+def test_tpccap_keeps_small_improvements_in_an_accumulated_distance_score() -> None:
+    from itertools import combinations
+
+    weights = {edge: 1e16 for edge in combinations(range(8), 2)}
+    weights.update(
+        {
+            (4, 0): 15.0,
+            (6, 1): 9.0,
+            (3, 2): 11.0,
+            (5, 3): 15.0,
+            (5, 4): 15.0,
+            (6, 5): 9.0,
+            (7, 5): 15.0,
+        }
+    )
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    result, _ = tpccap_partition(
+        8, weights, 3, 3, 0, sp, seed=0, w_dist=1.0, w_port=0.0, w_cong=0.0
+    )
+
+    # At the local move the full weighted distance has 32 units between
+    # representable floats. Both placements round to the same reported value.
+    expected = 270_000_000_000_000_048
+    assert float(expected) == float(expected + 22)
+    weighted_distance = sum(
+        Fraction(weight) * sp.dist[result.part[u]][result.part[v]]
+        for (u, v), weight in weights.items()
+    )
+    assert weighted_distance == expected
+
+
 @pytest.mark.parametrize("control", ["max_passes", "max_candidate_qpus"])
 def test_tpccap_refuses_none_search_controls_before_searching(control: str) -> None:
     """None means "not supplied" to the shared validator, so it slipped past it."""

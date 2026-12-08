@@ -233,9 +233,9 @@ would otherwise erase part of the sum. When a scope has symbolic and numeric
 phase statements, QuPort can accumulate their numeric terms separately. Large
 finite scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
-recover their binary64 values. Exports containing powers in scalar `gphase`
-arguments can be read with the QuPort loader. Bare inverse and power modifiers
-on scalar phases follow OpenQASM phase semantics.
+recover their binary64 values. The QuPort loader supports powers, trigonometric
+functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
+inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -245,7 +245,10 @@ bodies. Phases after a possible `break` or `continue` stay on the side of the
 exit where they originally execute. Compilation sums explicit numeric offsets
 within each such segment and preserves phases introduced by gate decomposition.
 Compilation reports an error if routing changes the order of the exits or moves
-a protected gate across one.
+a protected gate across one. Basis translation also preserves the phase of an
+annotated gate, including phases that become relative when the gate is controlled.
+For a single Pauli term with one Lie–Trotter step, basis translation also
+reduces large numeric evolution angles before decomposing the rotation.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -386,9 +389,10 @@ Field meanings:
   With `phase_encoding` set to `2`, it also records exact numeric entry
   phases, including the unwrapped sum for entries with large scalar angles.
   It verifies portable affine, bounded polynomial, and bounded rational
-  expressions by coefficient and parameter binding. Rational records retain
-  denominator constraints present in the circuit expression after Qiskit
-  import. Other symbolic expressions are checked for presence and position.
+  expressions by coefficient and parameter binding. When loading a bundle's
+  OpenQASM, QuPort also checks denominator constraints in inline scalar phase
+  statements before Qiskit simplifies them. Other symbolic expressions are
+  checked for presence and position.
   During OpenQASM loading, QuPort can recover an earlier rounded phase entry
   for comparison with an older manifest.
 
@@ -893,13 +897,13 @@ qubits the block applies them to, once each and in every branch, instead of the
 block itself; `depth` and `size` are Qiskit's. `count_ops` likewise tallies
 the instructions inside control-flow bodies as well as the blocks.
 
-`swaps` counts instructions literally named `swap`, which makes it basis-dependent.
+`swaps` counts standard SWAP instructions, which makes it basis-dependent.
 The default `basis_gates` of `("rz", "sx", "x", "cx")` has no `swap`, so Qiskit
 rewrites routing SWAPs into CX gates and `swaps` is `0` for every run, with the
 routing overhead appearing in `n_2q` instead. Include `"swap"` in `basis_gates` to
 keep the instructions and make the metric meaningful.
 
-A `swap` instruction counts toward both `swaps` and `n_2q`, so in `estimate_cost`
+A standard SWAP instruction counts toward both `swaps` and `n_2q`, so in `estimate_cost`
 the `swap` latency is an overhead on top of the two-qubit cost: a surviving SWAP
 costs `twoq + swap`, which is `40` under the default `LatencyModel` rather than `30`.
 

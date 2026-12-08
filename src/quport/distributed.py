@@ -883,9 +883,7 @@ _CONSTANT_PHASE_FACTORS = _PhaseFactors()
 _PhasePolynomial: TypeAlias = dict[_PhaseFactors, Fraction]
 
 
-def _qasm_phase_text(
-    phase: object, *, wire: bool = False, gate_scope: bool = False
-) -> str:
+def _qasm_phase_text(phase: object, *, wire: bool = False) -> str:
     """Print exact scalar phase coefficients or their OpenQASM spelling."""
     if not isinstance(phase, ParameterExpression) or not hasattr(phase, "_symbol_expr"):
         return str(phase)
@@ -897,7 +895,7 @@ def _qasm_phase_text(
 
     class PhasePrinter(StrPrinter):
         def _print_Add(self, expression: Any, order: str | None = None) -> str:
-            if wire and not gate_scope and len(expression.args) == 2:
+            if wire and len(expression.args) == 2:
                 offset, term = expression.as_coeff_Add()
                 coefficient, symbol = term.as_coeff_Mul()
                 if (
@@ -1183,12 +1181,13 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
+            source = _qasm_phase_text(
+                self._rebind_scoped_parameters(phase),
+                wire=True,
+            )
+            # Qiskit prints asin/acos/atan, while OpenQASM spells them with arc.
             expression: ast.Expression = ast.StringifyAndPray(
-                _qasm_phase_text(
-                    self._rebind_scoped_parameters(phase),
-                    wire=True,
-                    gate_scope=bool(self.symbols.parameter_aliases),
-                )
+                re.sub(r"(?<!\w)a(?=(?:sin|cos|tan)\()", "arc", source)
             )
             return expression
 
@@ -1573,8 +1572,6 @@ def _check_bundle_markers(
     circuits: Mapping[int, QuantumCircuit], remote_ops: Sequence[RemoteOp]
 ) -> dict[int, dict[int, int]]:
     """Validate marker references and recover positions supplied only by labels."""
-    if not remote_ops:
-        return {}
     sites = {
         qpu: dict(_positioned_barriers(circuit)) for qpu, circuit in circuits.items()
     }
@@ -1583,6 +1580,11 @@ def _check_bundle_markers(
         for barrier_position, barrier in barriers.items():
             ordinal = _remote_barrier_ordinal(barrier.operation)
             if ordinal is not None:
+                if ordinal >= len(remote_ops):
+                    raise ValueError(
+                        f"program for QPU {qpu} has an unexpected marker for "
+                        f"remote operation {ordinal}"
+                    )
                 labels.setdefault(ordinal, {}).setdefault(qpu, []).append(
                     barrier_position
                 )
@@ -2893,6 +2895,7 @@ def _control_record(
                     phase_names,
                     phase_indices,
                     declared,
+                    block,
                 )
             phase_segments.append(segment)
     if nested:
@@ -2962,23 +2965,22 @@ class _RoundedQasmPhaseEntry:
     residuals: tuple[float, ...]
 
 
-def _qasm_phase_entry(circuit: QuantumCircuit) -> _RoundedQasmPhaseEntry | None:
-    """Read the phase entry and fingerprint its current terms for replay."""
-    from qiskit.qasm3.exceptions import QASM3ExporterError
+@dataclass(frozen=True)
+class _QasmPhaseDivisorSource:
+    divisors: frozenset[_PhaseDenominator] | None
+    parameters: Mapping[str, Parameter]
 
-    terms = [circuit.global_phase]
-    for item in circuit.data:
-        operation = item.operation
-        if _may_exit_control_scope(operation):
-            break
-        if _is_qasm_scalar_gate(operation):
-            try:
-                terms.extend(_qasm_scalar_phases(operation))
-            except QASM3ExporterError:
-                return None
+
+@dataclass(frozen=True)
+class _QasmPhaseDivisorInterval:
+    terms: tuple[_PhaseEntryTerm, ...]
+    sources: tuple[_QasmPhaseDivisorSource, ...]
+
+
+def _phase_term_fingerprint(
+    terms: Iterable[float | ParameterExpression],
+) -> tuple[_PhaseEntryTerm, ...] | None:
     fingerprint: list[_PhaseEntryTerm] = []
-    entry: float | str = 0.0
-    residuals: list[float] = []
     for term in terms:
         value = _control_phase_value(term)
         if isinstance(value, float) and math.isfinite(value):
@@ -2993,8 +2995,146 @@ def _qasm_phase_entry(circuit: QuantumCircuit) -> _RoundedQasmPhaseEntry | None:
             fingerprint.append((_qasm_phase_text(term), parameters))
         else:
             return None
-        entry = _sum_control_phase(entry, value, residuals)
-    return _RoundedQasmPhaseEntry(tuple(fingerprint), entry, tuple(residuals))
+    return tuple(fingerprint)
+
+
+def _qasm_phase_divisor_source(
+    expression: ast.expr | None, parameters: Mapping[str, Parameter]
+) -> _QasmPhaseDivisorSource:
+    """Capture denominator constraints from before Qiskit simplifies phases."""
+    try:
+        coefficients = (
+            None
+            if expression is None
+            else _qasm_phase_coefficients(expression, allow_reciprocals=True)
+        )
+    except (ArithmeticError, RecursionError, TypeError, ValueError):
+        coefficients = None
+    # Zero-valued coefficients also carry domain constraints. The caller
+    # must not mistake an unsupported proof for an empty set of divisors.
+    divisors = (
+        None
+        if coefficients is None
+        else frozenset(
+            factors.denominator for factors in coefficients if factors.denominator
+        )
+    )
+    return _QasmPhaseDivisorSource(divisors, parameters)
+
+
+def _remember_qasm_phase_divisor_sources(
+    circuit: QuantumCircuit, markers: Mapping[str, tuple[_QasmPhaseDivisorSource, ...]]
+) -> bool:
+    """Attach each marked source to its imported scalar phase interval."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    intervals: list[list[float | ParameterExpression]] = [[circuit.global_phase]]
+    sources: list[list[_QasmPhaseDivisorSource]] = [[]]
+    offsets = []
+    replacements = []
+    for offset, item in enumerate(circuit.data):
+        operation = item.operation
+        if (
+            type(operation) is GlobalPhaseGate
+            and operation.label is not None
+            and operation.label in markers
+        ):
+            sources[-1].extend(markers[operation.label])
+            offsets.append(offset)
+            continue
+        if _is_qasm_scalar_gate(operation):
+            try:
+                terms = tuple(_qasm_scalar_phases(operation))
+            except QASM3ExporterError:
+                pass
+            else:
+                intervals[-1].extend(
+                    term
+                    for term in terms
+                    if len(intervals) == 1 or _control_phase_value(term) != 0.0
+                )
+                continue
+        if isinstance(operation, ControlFlowOp):
+            blocks = operation.blocks
+            changed = [
+                _remember_qasm_phase_divisor_sources(block, markers) for block in blocks
+            ]
+            if any(changed):
+                # Reinsert the control operation so Qiskit's native circuit
+                # data also reflects the removal from its child blocks.
+                updated = operation.replace_blocks(blocks)
+                updated.label = operation.label
+                replacements.append((offset, item.replace(operation=updated)))
+        if _may_exit_control_scope(operation):
+            intervals.append([])
+            sources.append([])
+    for offset, instruction in replacements:
+        circuit.data[offset] = instruction
+    for offset in reversed(offsets):
+        del circuit.data[offset]
+    if offsets:
+        circuit._quport_qasm_divisor_sources = {
+            index: _QasmPhaseDivisorInterval(fingerprint, tuple(evidence))
+            for index, (terms, evidence) in enumerate(
+                zip(intervals, sources, strict=True)
+            )
+            if evidence and (fingerprint := _phase_term_fingerprint(terms)) is not None
+        }
+    return bool(offsets or replacements)
+
+
+def _qasm_phase_divisors_match(
+    evidence: _QasmPhaseDivisorInterval,
+    coefficients: _PhasePolynomial,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> bool:
+    actual = {factors.denominator for factors in coefficients if factors.denominator}
+    for source in evidence.sources:
+        if source.divisors is None:
+            return False
+        for denominator in source.divisors:
+            divisor = {}
+            for names, numerator, scale in denominator:
+                labels = [
+                    _phase_parameter_label(
+                        source.parameters[name], phase_names, indices
+                    )
+                    for name in names
+                ]
+                if any(label is None for label in labels):
+                    return False
+                symbols = tuple(sorted(label for label in labels if label is not None))
+                divisor[_PhaseFactors(symbols)] = Fraction(numerator, scale)
+            # Scoped labels can change which coefficient normalizes a divisor.
+            normalized = _normalize_phase_divisor(divisor)
+            if normalized is None or normalized[0] not in actual:
+                return False
+    return True
+
+
+def _qasm_phase_entry(circuit: QuantumCircuit) -> _RoundedQasmPhaseEntry | None:
+    """Read the phase entry and fingerprint its current terms for replay."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    terms = [circuit.global_phase]
+    for item in circuit.data:
+        operation = item.operation
+        if _may_exit_control_scope(operation):
+            break
+        if _is_qasm_scalar_gate(operation):
+            try:
+                terms.extend(_qasm_scalar_phases(operation))
+            except QASM3ExporterError:
+                return None
+    fingerprint = _phase_term_fingerprint(terms)
+    if fingerprint is None:
+        return None
+    entry: float | str = 0.0
+    residuals: list[float] = []
+    for term in terms:
+        entry = _sum_control_phase(entry, _control_phase_value(term), residuals)
+    return _RoundedQasmPhaseEntry(fingerprint, entry, tuple(residuals))
 
 
 def _remember_rounded_qasm_phases(
@@ -3056,12 +3196,16 @@ def _record_phase_expressions(
     phase_names: Callable[[], Mapping[Parameter, str]],
     indices: tuple[Parameter | None, ...],
     declared: Mapping[str, Any] | None,
+    block: QuantumCircuit,
 ) -> None:
     expressions: dict[str, list[list[str | int]]] = {}
     polynomials: dict[str, list[tuple[_PhaseMonomial, int, int]]] = {}
     rationals: dict[str, list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]]] = {}
     wanted: set[str] = set()
     wanted_rationals: set[str] = set()
+    divisor_sources: Mapping[int, _QasmPhaseDivisorInterval] = getattr(
+        block, "_quport_qasm_divisor_sources", {}
+    )
     if declared is not None:
         for field in _PHASE_EXPRESSION_FIELDS:
             items = declared.get(field)
@@ -3081,6 +3225,15 @@ def _record_phase_expressions(
             allow_reciprocals=declared is None or key in wanted_rationals,
         )
         if coefficients is None:
+            continue
+        if (
+            declared is not None
+            and (evidence := divisor_sources.get(interval)) is not None
+            and evidence.terms == _phase_term_fingerprint(terms)
+            and not _qasm_phase_divisors_match(
+                evidence, coefficients, phase_names, indices
+            )
+        ):
             continue
         if any(factors.denominator for factors in coefficients):
             rationals[key] = [
@@ -3268,6 +3421,21 @@ def _power_phase_coefficients(
     return _reciprocal_phase_coefficients(result) if negative else result
 
 
+def _phase_parameter_label(
+    parameter: Parameter,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> str | None:
+    for depth, index in enumerate(reversed(indices)):
+        if index == parameter:
+            return f"loop_{depth}"
+    name = phase_names().get(parameter)
+    if name is None or not name.isascii():
+        # Legacy exporters can keep a name another Qiskit version will escape.
+        return None
+    return "input_" + name.encode("utf-8", errors="surrogatepass").hex()
+
+
 def _symbolic_phase_coefficients(
     terms: Sequence[float | ParameterExpression],
     phase_names: Callable[[], Mapping[Parameter, str]],
@@ -3301,26 +3469,9 @@ def _symbolic_phase_coefficients(
                 assert isinstance(term, ParameterExpression)
                 bindings: dict[Parameter, Parameter] = {}
                 for parameter in term.parameters:
-                    depth = next(
-                        (
-                            d
-                            for d, index in enumerate(reversed(indices))
-                            if index == parameter
-                        ),
-                        None,
-                    )
-                    if depth is None:
-                        name = phase_names()[parameter]
-                        if not name.isascii():
-                            # Legacy exporters can keep a name another Qiskit
-                            # version will escape after reload.
-                            return None
-                        label = (
-                            "input_"
-                            + name.encode("utf-8", errors="surrogatepass").hex()
-                        )
-                    else:
-                        label = f"loop_{depth}"
+                    label = _phase_parameter_label(parameter, phase_names, indices)
+                    if label is None:
+                        return None
                     bindings[parameter] = Parameter(label, uuid=parameter.uuid)
                 rebound = term.subs(bindings)
                 exact = _qasm_phase_text(rebound)

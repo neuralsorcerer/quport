@@ -203,6 +203,44 @@ def test_entanglement_uses_a_custom_distribution_model() -> None:
     assert audit_entanglement_schedule(summary, qc, arch, model) == ()
 
 
+@pytest.mark.parametrize("positive_first", [True, False])
+@pytest.mark.parametrize("comm_ports", [1, 2], ids=["shared-port", "separate-ports"])
+def test_zero_duration_distribution_overlaps_busy_resources(
+    positive_first: bool, comm_ports: int
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return 100.0 if hops == 1 else 0.0
+
+    arch = _arch(
+        n_qpus=4, inter_topology="ring", comm_qubits_per_qpu=comm_ports, link_capacity=1
+    )
+    model = CustomLatency(
+        oneq=20.0, twoq=1.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    long_root, short_root, _ = arch.block_of_qpu(0).compute
+    near = arch.block_of_qpu(1).compute[0]
+    far = arch.block_of_qpu(2).compute[0]
+    gates = [(long_root, near), (short_root, far)]
+    if not positive_first:
+        gates.reverse()
+    for root, target in gates:
+        qc.cx(root, target)
+    qc.x(far)
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    # Both paths use 0--1 and QPU 0's port pool. The two-hop transfer has no
+    # link or source-port occupancy. Its CX and following X finish at t=21,
+    # while the one-hop block finishes at t=101.
+    assert summary.makespan == 101.0
+    assert summary.link_busy_time == (((0, 1), 100.0), ((1, 2), 0.0))
+    assert summary.port_busy_time == (100.0, 101.0, 1.0, 0.0)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
 def test_entanglement_keeps_finite_setup_with_partly_hidden_messages() -> None:
     from sys import float_info
 

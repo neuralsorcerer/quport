@@ -255,9 +255,9 @@ def test_three_qubit_gate_teleports_both_operands_sharing_a_foreign_qpu() -> Non
     )
     assert verify_telegate_equivalence(qc, arch, plan)
 
-    # Same qubit layout with one port: the host has to hold both operands at
-    # once, so a single port serves neither.
-    narrow = aggregate_remote_operations(qc, _arch(compute=4, comm=1))
+    # QPU0 cannot hold both incoming operands, and QPU1 has no ports to
+    # host the gate or send its operands.
+    narrow = aggregate_remote_operations(qc, arch, ports_per_qpu=[1, 0])
     assert narrow.unschedulable_gates == 1
     assert narrow.blocks == ()
 
@@ -480,6 +480,35 @@ def test_a_wide_gate_is_served_or_not_served_as_a_whole() -> None:
     assert roomier.unschedulable_gates == 0
     assert [block.protocol for block in roomier.blocks] == ["teleport", "teleport"]
     assert roomier.epr_pairs == 4
+
+
+def test_a_wide_gate_can_use_another_operands_qpu_as_host() -> None:
+    from quport.config import LatencyModel
+    from quport.protocol import verify_telegate_equivalence
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = _arch(compute=2, comm=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.ccx(0, 3, 4)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert plan.unschedulable_gates == 0
+    (transfer,) = plan.blocks
+    assert (transfer.protocol, transfer.root_phys, transfer.remote_qpu) == (
+        "teleport",
+        0,
+        1,
+    )
+    assert plan.epr_pairs == 2
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+    model = LatencyModel()
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.unschedulable_gates == 0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
 
 
 def test_symmetric_gates_leave_the_two_e_bit_models_free_to_differ() -> None:

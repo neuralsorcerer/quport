@@ -595,31 +595,30 @@ def aggregate_remote_operations(
             for position, qubit in enumerate(qubits):
                 if position not in diagonal:
                     close_root(qubit)
-            host = qpus[0]
-            # Every operand off the host is teleported, including two that share
-            # a QPU: one EPR pair moves one qubit, so gathering only one of them
-            # would leave the gate spanning QPUs still.
-            foreign = [
-                (qubit, qpu)
-                for qubit, qpu in zip(qubits[1:], qpus[1:], strict=True)
-                if qpu != host
-            ]
-            if foreign:
-                remote_gates += 1
-                # Every foreign operand has to sit on the host at the same time,
-                # so the host needs that many free ports at once, and each
-                # operand's own QPU needs one to send it. An operation none of
-                # them can gather is one gate that cannot run, however many
-                # teleports it would have taken.
-                if ports[host] >= len(foreign) and all(
-                    teleport_feasible(qpu, host) for _qubit, qpu in foreign
-                ):
-                    ensure_free_ports(host, len(foreign))
-                    for qubit, qpu in foreign:
-                        emit_teleport(qubit, qpu, host, index)
-                        baseline += 2
-                else:
-                    unschedulable += 1
+            operands_per_qpu = Counter(qpus)
+            if len(operands_per_qpu) == 1:
+                continue
+            remote_gates += 1
+            # The host holds every foreign operand at once, and each source
+            # needs one port to send it. Try the first operand's QPU first.
+            host = None
+            if all(ports[qpu] for qpu in operands_per_qpu):
+                host = next(
+                    (
+                        qpu
+                        for qpu, local_operands in operands_per_qpu.items()
+                        if ports[qpu] >= arity - local_operands
+                    ),
+                    None,
+                )
+            if host is None:
+                unschedulable += 1
+                continue
+            ensure_free_ports(host, arity - operands_per_qpu[host])
+            for qubit, qpu in zip(qubits, qpus, strict=True):
+                if qpu != host:
+                    emit_teleport(qubit, qpu, host, index)
+                    baseline += 2
             continue
 
         first, second = qubits

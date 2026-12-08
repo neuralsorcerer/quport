@@ -75,10 +75,14 @@ hypergraph partitioning: one e-bit per packet per *distinct remote QPU* its part
 occupy.
 
 Two kinds of gate cannot be served by one bipartite copy: two-qubit gates with no
-diagonal operand, and operations on three or more qubits. A gate of either kind runs
-on the QPU of its first operand, and each operand sitting anywhere else is teleported
-there and back, so a gate with `f` operands off that QPU is charged `2 * f` e-bits.
+diagonal operand, and operations on three or more qubits. The packet objective
+places either kind on the QPU of its first operand. Each operand sitting anywhere
+else is teleported there and back, so a gate with `f` operands off that QPU is
+charged `2 * f` e-bits.
 The count is per operand: two operands on the same foreign QPU cost two round trips.
+During physical aggregation, a wide gate uses the first operand's QPU when it
+has enough ports. If that QPU cannot hold all incoming operands, aggregation
+tries the other operand QPUs in order.
 
 Each gate is charged to exactly one root, so the count is exact for that assignment
 and an upper bound over all assignments. Gates with two diagonal operands (`cz`,

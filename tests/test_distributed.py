@@ -3327,10 +3327,20 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     local = program.local_circuits
     reassemble_distributed_program(reloaded, local, [manifest], arch)
 
-    # Both replacements keep a symbolic phase at the same position.
+    phase_line = next(
+        line for line in original.splitlines() if "gphase(" in line and "/2" in line
+    )
+    prefix, _, angle = phase_line.partition("gphase(")
+    added_pole = original.replace(
+        phase_line,
+        f"{prefix}gphase(({angle[:-2]}) * (quport_input_7069 / quport_input_7069));",
+        1,
+    )
+    # Each replacement keeps a symbolic phase at the same position.
     for changed in (
         original.replace("gphase(0.125);", "gphase(0.25);"),
         original.replace("/2", "/4", 1),
+        added_pole,
     ):
         assert changed != original
         path.write_text(changed, encoding="utf-8")
@@ -3450,13 +3460,17 @@ def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
     # Changing the phase on either side of the break keeps its symbolic presence.
     for line in phase_lines:
         prefix, _, angle = line.partition("gphase(")
-        changed = original.replace(line, f"{prefix}gphase(2 * ({angle[:-2]}));", 1)
-        path.write_text(changed, encoding="utf-8")
-        modified = _load_qasm_circuit(str(path))
-        with pytest.raises(
-            ValueError, match="different classical control or scalar phase"
+        for changed_angle in (
+            f"2 * ({angle[:-2]})",
+            f"({angle[:-2]}) * ({theta_name} / {theta_name})",
         ):
-            reassemble_distributed_program(modified, local, [manifest], arch)
+            changed = original.replace(line, f"{prefix}gphase({changed_angle});", 1)
+            path.write_text(changed, encoding="utf-8")
+            modified = _load_qasm_circuit(str(path))
+            with pytest.raises(
+                ValueError, match="different classical control or scalar phase"
+            ):
+                reassemble_distributed_program(modified, local, [manifest], arch)
 
     # Older v2 manifests contained only placement checks for these phases.
     segment.pop("polynomial_expressions")
@@ -3515,7 +3529,9 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
         line.strip() for line in original.splitlines() if "gphase(" in line
     ]
     equivalent = original.replace(
-        entry_phase, "gphase((-2 * theta) / (-2 * index - 2 * drive));"
+        entry_phase,
+        "gphase((-2 * theta) / (-2 * index - 2 * drive)"
+        " + (1 / (drive + index) - 1 / (drive + index)));",
     ).replace(ordered_phase, "gphase(index / 2 / drive / (1 + drive));")
     path.write_text(equivalent, encoding="utf-8")
     reassemble_distributed_program(
@@ -3527,6 +3543,15 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
         (ordered_phase, "gphase(index / (2 * drive));"),
         # This expression agrees where both are defined, but fails at drive=0.
         (entry_phase, "gphase(drive * theta / (drive * drive + drive * index));"),
+        # Qiskit can erase these extra denominator constraints when it loads
+        # a phase, including when consecutive scalar statements cancel.
+        (entry_phase, "gphase((theta / (drive + index)) * (theta / theta));"),
+        (entry_phase, "gphase(theta / (drive + index) + (1 / theta - 1 / theta));"),
+        (
+            entry_phase,
+            "gphase(theta / (drive + index)); gphase(1 / theta); gphase(-1 / theta);",
+        ),
+        (ordered_phase, "gphase(index / (2 * drive * (drive + 1)) * (theta / theta));"),
     ):
         path.write_text(original.replace(previous, changed), encoding="utf-8")
         with pytest.raises(
@@ -6350,6 +6375,135 @@ def test_qasm3_text_reloads_phase_powers_in_custom_gate(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("function", "value"),
+    [
+        ("sin", -0.35),
+        ("cos", -0.35),
+        ("tan", -0.35),
+        ("arcsin", -0.35),
+        ("arccos", -0.35),
+        ("arctan", -0.35),
+        ("exp", -0.35),
+        ("log", 0.35),
+        ("abs", -0.35),
+        ("sign", -0.35),
+        ("conjugate", -0.35),
+    ],
+)
+def test_qasm3_text_reloads_scalar_phase_functions(
+    tmp_path: Path, function: str, value: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=getattr(theta, function)())
+    source = qasm3_text(circuit)
+    if function.startswith("arc"):
+        assert f"gphase({function}(" in source
+    path = tmp_path / "function.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    assert (
+        loaded.assign_parameters({"theta": value}).global_phase
+        == circuit.assign_parameters({theta: value}).global_phase
+    )
+
+
+def test_qasm3_text_reloads_nonlinear_custom_gate_phase(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta, phi = map(Parameter, ("theta", "phi"))
+    phase = theta * phi + 1 / (theta + phi + 1) + (theta - phi).sin()
+    definition = QuantumCircuit(1, name="nonlinear_phase", global_phase=phase)
+    definition.h(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(definition.to_gate(), [0])
+    path = tmp_path / "nonlinear.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    restored = _load_qasm_circuit(str(path))
+
+    for values in ({"theta": 0.7, "phi": -0.2}, {"theta": -0.1, "phi": 0.6}):
+        np.testing.assert_allclose(
+            Operator(restored.assign_parameters(values)).data,
+            Operator(circuit.assign_parameters(values)).data,
+            rtol=0,
+            atol=1e-15,
+        )
+
+
+def test_qasm3_text_preserves_rational_cancellation_inside_custom_gate(
+    tmp_path: Path,
+) -> None:
+    from math import nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    body = QuantumCircuit(1, name="rational_phase", global_phase=(theta + 1) / 3)
+    body.h(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(body.to_gate(), [0])
+    path = tmp_path / "rational.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    restored = _load_qasm_circuit(str(path))
+
+    values = {"theta": nextafter(-1.0, 0.0)}
+    actual_gate = restored.assign_parameters(values).data[0].operation
+    expected_gate = circuit.assign_parameters(values).data[0].operation
+    assert actual_gate.definition.global_phase == expected_gate.definition.global_phase
+
+
+def test_qasm3_text_reloads_function_phase_after_optional_loop_exit(
+    tmp_path: Path,
+) -> None:
+    from math import sin
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta, index = map(Parameter, ("theta", "i"))
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop([1, 2], index):
+        with circuit.if_test((circuit.clbits[0], 1)):
+            circuit.break_loop()
+        circuit.append(GlobalPhaseGate((theta + index).sin()), [])
+        circuit.x(0)
+    path = tmp_path / "phase-after-exit.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+
+    restored = _load_qasm_circuit(str(path))
+    bound = restored.assign_parameters({"theta": 0.125})
+    _, loop_index, block = bound.data[0].operation.params
+    assert block.assign_parameters({loop_index: 2}).global_phase == 0.0
+    assert [item.operation.name for item in block.data] == [
+        "if_else",
+        "global_phase",
+        "x",
+    ]
+    phase = block.data[1].operation.params[0]
+    assert float(phase.bind({loop_index: 2})) == pytest.approx(sin(2.125), abs=1e-15)
+
+
 def test_qasm3_text_keeps_distinct_phases_in_same_name_gate_definitions() -> None:
     pytest.importorskip("qiskit_qasm3_import")
     import numpy as np
@@ -7540,6 +7694,34 @@ def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
 
     with pytest.raises(ValueError, match=message):
         write_distributed_program(program, tmp_path)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("kept", [0, 1])
+def test_bundle_refuses_leftover_remote_markers(tmp_path: Path, kept: int) -> None:
+    from dataclasses import replace
+
+    from quport.distributed import remote_barrier_label, write_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    # Splitting treats ordinary source barriers independently of their label.
+    mapped.barrier(0, label=remote_barrier_label(100))
+    mapped.cx(0, 3)
+    mapped.cx(3, 0)
+    program = split_into_qpus(mapped, arch)
+    assert len(program.remote_ops) == 2
+    program.local_circuits[0].barrier(0, label="quport_remote_note")
+    write_distributed_program(program, tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with pytest.raises(
+        ValueError, match="has an unexpected marker for remote operation"
+    ):
+        write_distributed_program(
+            replace(program, remote_ops=program.remote_ops[:kept]), tmp_path
+        )
+
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 

@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from math import isfinite, tau
+from math import atan2, cos, isfinite, sin, tau
 from pathlib import Path
 from traceback import walk_tb
 from typing import Any, TypeAlias, TypeVar, cast, get_args
@@ -29,6 +29,7 @@ from qiskit.circuit import (
     ContinueLoopOp,
     ControlFlowOp,
     ControlledGate,
+    ControlModifier,
     Gate,
     Instruction,
     ParameterExpression,
@@ -38,13 +39,15 @@ from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate, UnitaryGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
+from qiskit.quantum_info import SparsePauliOp
 from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
-from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
+from qiskit.transpiler import CouplingMap, Layout, PassManager, TranspileLayout
 from qiskit.transpiler.exceptions import TranspilerError
+from qiskit.transpiler.passes import HighLevelSynthesis
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
 from quport._artifacts import is_windows_null, open_text_output
-from quport._phase import split_numeric_phase
+from quport._phase import finite_phase_angle, split_numeric_phase
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
@@ -472,7 +475,13 @@ def _needs_operation_expansion(
         )
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
-        return _needs_operation_expansion(operation.base_op)
+        base = operation.base_op
+        return (
+            in_control_flow
+            or _single_scalar_control(operation) is not None
+            or _needs_operation_expansion(base)
+            or _normalize_annotation_phases(base) is not base
+        )
     if isinstance(operation, PauliEvolutionGate):
         synthesis = operation.synthesis
         # A supplied synthesis can emit arbitrary gates, including namesakes.
@@ -480,6 +489,7 @@ def _needs_operation_expansion(
         if (
             type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
             or getattr(synthesis, "atomic_evolution", None) is not None
+            or _single_pauli_principal_angle(operation) is not None
         ):
             return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -550,6 +560,7 @@ def _append_expanded(
     if isinstance(operation, Barrier) and not qubits and out.num_qubits:
         out.barrier(*out.qubits, label=operation.label)
         return
+    definition = None
     if isinstance(operation, ControlFlowOp):
         original_blocks = operation.blocks
         blocks = [
@@ -564,8 +575,31 @@ def _append_expanded(
             operation = operation.replace_blocks(blocks)
             operation.label = label
     elif isinstance(operation, AnnotatedOperation):
-        if _needs_operation_expansion(operation):
-            operation = _without_namesakes(operation)
+        base = _normalize_annotation_phases(operation.base_op)
+        if _needs_operation_expansion(base):
+            base = _without_namesakes(base)
+        if base is not operation.base_op:
+            operation = AnnotatedOperation(base, operation.modifiers)
+        if (control := _single_scalar_control(operation)) is not None:
+            # Control changes a scalar into a relative phase. Native synthesis
+            # can lose a tiny negative angle while normalizing a circuit phase.
+            definition = QuantumCircuit(1)
+            angle = operation.base_op.params[0]
+            if control.ctrl_state == 0:
+                definition.append(GlobalPhaseGate(angle), [])
+                angle = -angle
+            definition.p(angle, 0)
+        elif in_control_flow:
+            # Older Qiskit leaves annotations inside control flow unsynthesized.
+            annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
+            annotated.append(operation, annotated.qubits, annotated.clbits)
+            synthesized = PassManager(HighLevelSynthesis()).run(annotated)
+            if any(
+                isinstance(item.operation, AnnotatedOperation)
+                for item in synthesized.data
+            ):
+                raise TranspilerError("Unable to synthesize annotation in control flow")
+            definition = _normalize_basis_input(synthesized, in_control_flow=True)
     elif _needs_operation_expansion(
         operation,
         in_control_flow=in_control_flow,
@@ -579,22 +613,23 @@ def _append_expanded(
                 phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None
             ),
         )
-        phase = definition.global_phase
-        current = out.global_phase
-        if (
-            in_control_flow and (isinstance(phase, ParameterExpression) or phase)
-        ) or _loses_numeric_phase(phase, current):
-            # A definition's phase must run at its call site in a block. In
-            # particular, a preceding break or continue can skip that call.
-            out.append(GlobalPhaseGate(phase), [])
-            definition = definition.copy()
-            definition.global_phase = 0.0
-        elif _loses_numeric_phase(current, phase):
-            out.append(GlobalPhaseGate(current), [])
-            out.global_phase = 0.0
-        _inline_definition(out, definition, qubits, clbits)
+    if definition is None:
+        out.append(operation, qubits, clbits)
         return
-    out.append(operation, qubits, clbits)
+    phase = definition.global_phase
+    current = out.global_phase
+    if (
+        in_control_flow and (isinstance(phase, ParameterExpression) or phase)
+    ) or _loses_numeric_phase(phase, current):
+        # A definition's phase must run at its call site in a block. In
+        # particular, a preceding break or continue can skip that call.
+        out.append(GlobalPhaseGate(phase), [])
+        definition = definition.copy()
+        definition.global_phase = 0.0
+    elif _loses_numeric_phase(current, phase):
+        out.append(GlobalPhaseGate(current), [])
+        out.global_phase = 0.0
+    _inline_definition(out, definition, qubits, clbits)
 
 
 def _loses_numeric_phase(
@@ -608,7 +643,15 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
     if isinstance(operation, PauliEvolutionGate):
         # Match Qiskit's high-level synthesis. The definition property can
         # still hold a circuit built before the public time or synthesis changed.
-        evolution = operation.copy()
+        principal = _single_pauli_principal_angle(operation)
+        if principal is None:
+            evolution = operation.copy()
+        else:
+            evolution = PauliEvolutionGate(
+                SparsePauliOp(operation.operator.paulis[0]),
+                time=principal,
+                synthesis=operation.synthesis,
+            )
         definition = evolution.synthesis.synthesize(evolution)
     else:
         definition = getattr(operation, "definition", None)
@@ -618,6 +661,34 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
             "no definition for basis translation. Supply a definition or rename it."
         )
     return definition
+
+
+def _single_pauli_principal_angle(operation: PauliEvolutionGate) -> float | None:
+    """Reduce a single Pauli's evolution angle before generating a circuit phase."""
+    operator = operation.operator
+    synthesis = operation.synthesis
+    if (
+        type(operation) is not PauliEvolutionGate
+        or type(synthesis) is not LieTrotter
+        or synthesis.reps != 1
+        or getattr(synthesis, "atomic_evolution", None) is not None
+        or not isinstance(operator, SparsePauliOp)
+        or len(operator) != 1
+    ):
+        return None
+    time = finite_phase_angle(operation.time)
+    if time is None:
+        return None
+    try:
+        coefficient = complex(operator.coeffs[0])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    angle = time * coefficient.real
+    if coefficient.imag or not isfinite(angle) or abs(angle) < tau:
+        return None
+    # A Pauli squares to identity, so exp(-i angle P) is 2π-periodic in
+    # angle. Binary64 tau is too imprecise for large-angle range reduction.
+    return atan2(sin(angle), cos(angle))
 
 
 def _without_namesakes(operation: Any) -> Any:
@@ -639,6 +710,63 @@ def _without_namesakes(operation: Any) -> Any:
     if isinstance(operation, Gate):
         return expanded.to_gate()
     return expanded.to_instruction()
+
+
+def _normalize_annotation_phases(
+    operation: Any, active: frozenset[int] = frozenset()
+) -> Any:
+    """Range-reduce raw scalar gates before synthesis combines their phases."""
+    if type(operation) is GlobalPhaseGate:
+        angle = finite_phase_angle(operation.params[0])
+        if angle is not None and abs(angle) >= tau:
+            # Native synthesis may normalize a circuit header using binary64
+            # tau. For large angles this changes the controlled unitary.
+            principal = atan2(sin(angle), cos(angle))
+            return GlobalPhaseGate(principal, label=operation.label)
+        return operation
+    if isinstance(operation, AnnotatedOperation):
+        original = operation.base_op
+        base = _normalize_annotation_phases(original, active)
+        if base is not original:
+            return AnnotatedOperation(base, operation.modifiers)
+        return operation
+    source = operation
+    if isinstance(operation, ControlledGate):
+        closed_state = (1 << operation.num_ctrl_qubits) - 1
+        if operation.ctrl_state != closed_state:
+            # The getter wraps an open definition with X gates, but the setter
+            # takes a closed definition. Rewrite that underlying circuit.
+            source = operation.copy()
+            source.ctrl_state = closed_state
+    body = _user_definition(source)
+    if body is None or id(body) in active:
+        return operation
+    descendants = active | {id(body)}
+    instructions = []
+    changed = False
+    for item in body.data:
+        current = item.operation
+        updated = _normalize_annotation_phases(current, descendants)
+        if updated is not current:
+            item = item.replace(operation=updated)
+            changed = True
+        instructions.append(item)
+    if not changed:
+        return operation
+    definition = body.copy_empty_like()
+    for instruction in instructions:
+        definition.append(instruction)
+    result = operation.copy()
+    result.definition = definition
+    return result
+
+
+def _single_scalar_control(operation: AnnotatedOperation) -> ControlModifier | None:
+    if type(operation.base_op) is GlobalPhaseGate and len(operation.modifiers) == 1:
+        (modifier,) = operation.modifiers
+        if isinstance(modifier, ControlModifier) and modifier.num_ctrl_qubits == 1:
+            return modifier
+    return None
 
 
 def validate_transpiler_settings(

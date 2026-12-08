@@ -8,11 +8,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+import ast as python_ast
+import math
+from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
 from functools import cache, partial
 from math import isfinite, pi, remainder, tau
 from sys import float_info
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import openqasm3
 from openqasm3 import ast
@@ -41,6 +45,9 @@ from qiskit_qasm3_import.state import LocalScope, State
 
 from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
 
+if TYPE_CHECKING:
+    from quport.distributed import _QasmPhaseDivisorSource
+
 _COMPARISONS = {
     "==": expr.equal,
     "!=": expr.not_equal,
@@ -56,10 +63,70 @@ _PHASE_VALUE_TYPES = (
     import_types.Float,
     import_types.Angle,
 )
+_PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
+    "abs": abs,
+    "arccos": math.acos,
+    "arcsin": math.asin,
+    "arctan": math.atan,
+    "conjugate": float,
+    "cos": math.cos,
+    "exp": math.exp,
+    "log": math.log,
+    "sign": lambda value: math.copysign(1.0, value) if value else 0.0,
+    "sin": math.sin,
+    "sqrt": math.sqrt,
+    "tan": math.tan,
+}
+_PHASE_FUNCTION_ALIASES = {
+    "Abs": "abs",
+    "acos": "arccos",
+    "asin": "arcsin",
+    "atan": "arctan",
+    "conj": "conjugate",
+}
 
 
-class _ScalarPhasePowerResolver(ValueResolver):
-    """Resolve OpenQASM power operators in scalar phase arguments."""
+class _ScalarPhaseResolver(ValueResolver):
+    """Resolve symbolic phase arithmetic written by the circuit exporter."""
+
+    def visit_Identifier(
+        self, node: ast.Identifier
+    ) -> tuple[object, import_types.Type]:
+        value, value_type = super().visit_Identifier(node)
+        if (
+            self._context.scope is Scope.GATE
+            and isinstance(value, ParameterExpression)
+            and isinstance(value_type, import_types.Angle)
+        ):
+            # Qiskit exports ordinary real parameter expressions using gate
+            # formals, whose OpenQASM Angle type limits arithmetic.
+            value_type = import_types.Float(
+                const=value_type.const, size=value_type.size
+            )
+        return value, value_type
+
+    def visit_FunctionCall(
+        self, node: ast.FunctionCall
+    ) -> tuple[float | ParameterExpression, import_types.Type]:
+        name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        function = _PHASE_FUNCTIONS.get(name)
+        if function is None or len(node.arguments) != 1:
+            raise ConversionError(
+                "a supported scalar phase function takes one argument", node
+            )
+        argument, argument_type = self.visit(node.arguments[0])
+        if not isinstance(argument_type, _PHASE_VALUE_TYPES):
+            raise_from_node(
+                node, "a scalar phase function requires a real numeric operand"
+            )
+        try:
+            if isinstance(argument, ParameterExpression):
+                value = argument**0.5 if name == "sqrt" else getattr(argument, name)()
+            else:
+                value = function(argument)
+        except (ArithmeticError, CircuitError, TypeError, ValueError) as exc:
+            raise_from_node(node, f"invalid scalar phase function: {exc}")
+        return value, import_types.Float(const=argument_type.const)
 
     def visit_BinaryExpression(
         self, node: ast.BinaryExpression
@@ -99,6 +166,28 @@ def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
         modifier.modifier in (ast.GateModifierName.inv, ast.GateModifierName.pow)
         for modifier in node.modifiers
     )
+
+
+class _PhaseQuotientUsage(QASMVisitor):
+    def __init__(self) -> None:
+        self.possible_quotient = False
+
+    def visit_BinaryExpression(self, node: ast.BinaryExpression) -> None:
+        if node.op.name == "/" or (
+            node.op.name == "**" and not isinstance(node.rhs, ast.IntegerLiteral)
+        ):
+            self.possible_quotient = True
+        else:
+            self.generic_visit(node)
+
+
+_PHASE_SOURCE_OPERATORS = {
+    "+": python_ast.Add,
+    "-": python_ast.Sub,
+    "*": python_ast.Mult,
+    "/": python_ast.Div,
+    "**": python_ast.Pow,
+}
 
 
 def _has_turn_constant(node: ast.Expression) -> bool:
@@ -295,6 +384,8 @@ class _CompatibilityConverter(ConvertVisitor):
         ] = {}
         self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
+        self._phase_divisor_sources: dict[str, tuple[_QasmPhaseDivisorSource, ...]] = {}
+        self._phase_divisor_marker = uuid4().hex
         self.phase_repaired = False
         self.numeric_phase_repaired = False
 
@@ -344,6 +435,8 @@ class _CompatibilityConverter(ConvertVisitor):
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         angle = self._resolve_scalar_phase_angle(node.argument, context)
+        if self._exact_numeric and context.scope is Scope.LOCAL:
+            self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
         if (
             not self._exact_numeric
@@ -388,6 +481,115 @@ class _CompatibilityConverter(ConvertVisitor):
         ):
             self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
         return context
+
+    def _mark_phase_divisor_sources(
+        self, node: ast.QuantumPhase, context: State
+    ) -> None:
+        sources = []
+        for argument in (
+            node.argument,
+            *(
+                modifier.argument
+                for modifier in node.modifiers
+                if modifier.argument is not None
+            ),
+        ):
+            usage = _PhaseQuotientUsage()
+            usage.visit(argument)
+            if not usage.possible_quotient:
+                continue
+            from quport.distributed import _qasm_phase_divisor_source
+
+            bindings: dict[str, Parameter] = {}
+            try:
+                source = self._phase_source_expression(argument, context, bindings)
+            except (
+                ConversionError,
+                CircuitError,
+                ArithmeticError,
+                RecursionError,
+                TypeError,
+                ValueError,
+            ):
+                source = None
+            proof = _qasm_phase_divisor_source(source, bindings)
+            if proof.divisors is None or proof.divisors:
+                sources.append(proof)
+        if sources:
+            # The converter's local scopes share the root circuit. A temporary
+            # instruction follows the active builder into the correct block.
+            marker = f"{self._phase_divisor_marker}_{len(self._phase_divisor_sources)}"
+            self._phase_divisor_sources[marker] = tuple(sources)
+            context.circuit.append(GlobalPhaseGate(0.0, label=marker), [])
+
+    def _phase_source_expression(
+        self, node: ast.Expression, context: State, bindings: dict[str, Parameter]
+    ) -> python_ast.expr | None:
+        if isinstance(node, ast.BinaryExpression):
+            left = self._phase_source_expression(node.lhs, context, bindings)
+            right = self._phase_source_expression(node.rhs, context, bindings)
+            if left is None or right is None:
+                return None
+            if not (
+                isinstance(left, python_ast.Constant)
+                and isinstance(right, python_ast.Constant)
+            ):
+                operator = _PHASE_SOURCE_OPERATORS.get(node.op.name)
+                if operator is None:
+                    return None
+                if (
+                    node.op.name == "**"
+                    and isinstance(right, python_ast.Constant)
+                    and type(right.value) is int
+                    and right.value < 0
+                ):
+                    right = python_ast.UnaryOp(
+                        op=python_ast.USub(), operand=python_ast.Constant(-right.value)
+                    )
+                return python_ast.BinOp(left=left, op=operator(), right=right)
+        elif isinstance(node, ast.UnaryExpression):
+            term = self._phase_source_expression(node.expression, context, bindings)
+            if term is None:
+                return None
+            if not isinstance(term, python_ast.Constant):
+                if node.op.name != "-":
+                    return None
+                return python_ast.UnaryOp(op=python_ast.USub(), operand=term)
+        elif isinstance(node, (ast.Cast, ast.FunctionCall)):
+            arguments = (
+                (node.argument,) if isinstance(node, ast.Cast) else node.arguments
+            )
+            if not all(
+                isinstance(
+                    self._phase_source_expression(argument, context, bindings),
+                    python_ast.Constant,
+                )
+                for argument in arguments
+            ):
+                return None
+        elif not isinstance(
+            node, (ast.Identifier, ast.IntegerLiteral, ast.FloatLiteral)
+        ):
+            return None
+
+        # Evaluate only leaves and syntax-proven numeric subtrees. OpenQASM
+        # integer division is distinct from the exact symbolic proof grammar.
+        value = self._resolve_scalar_phase_angle(node, context)
+        if isinstance(value, Parameter):
+            identifier = f"p{value.uuid.hex}"
+            bindings[identifier] = value
+            return python_ast.Name(id=identifier, ctx=python_ast.Load())
+        if isinstance(value, (int, float)) and isfinite(value):
+            return python_ast.Constant(value=value)
+        return None
+
+    def remember_phase_divisor_sources(self, circuit: QuantumCircuit) -> bool:
+        if not self._phase_divisor_sources:
+            return False
+        from quport.distributed import _remember_qasm_phase_divisor_sources
+
+        _remember_qasm_phase_divisor_sources(circuit, self._phase_divisor_sources)
+        return True
 
     def _set_exact_entry_phase(
         self,
@@ -577,9 +779,9 @@ class _CompatibilityConverter(ConvertVisitor):
         try:
             angle: float | ParameterExpression = self._resolve_angle(node, context)
         except ConversionError:
-            resolved, value_type = _ScalarPhasePowerResolver(
-                context, strict=False
-            ).resolve(node)
+            resolved, value_type = _ScalarPhaseResolver(context, strict=False).resolve(
+                node
+            )
             if not isinstance(value_type, _PHASE_VALUE_TYPES):
                 raise_from_node(node, "required an angle-like value")
             angle = resolved
@@ -835,6 +1037,7 @@ def load_compatible_qasm3(
     except conversion_errors:
         # Keep the ordinary importer diagnostic for unsupported input.
         return None
+    has_divisor_sources = converter.remember_phase_divisor_sources(state.circuit)
     if converter.numeric_phase_repaired:
         # An old bundle can record the rounded entry phase from these same
         # statements, before the newer converter exposed a lost correction.
@@ -846,4 +1049,8 @@ def load_compatible_qasm3(
             pass
         else:
             _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
-    return state.circuit if selected or converter.phase_repaired else None
+    return (
+        state.circuit
+        if selected or converter.phase_repaired or has_divisor_sources
+        else None
+    )
