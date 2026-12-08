@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, tau
+from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, sqrt, tau
 from pathlib import Path
 from sys import float_info
 from traceback import walk_tb
@@ -58,6 +58,7 @@ from qiskit.circuit.library import (
 )
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
+from qiskit.quantum_info import SparseObservable, SparsePauliOp
 from qiskit.synthesis import (
     LieTrotter,
     MatrixExponential,
@@ -687,7 +688,13 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         evolution = operation.copy()
         scale = _pauli_formula_scale(evolution)
         if scale is not None:
-            reduced = _range_reduce_pauli_formula(evolution, scale)
+            formula = evolution
+            if type(evolution.synthesis) is MatrixExponential:
+                formula = evolution.copy()
+                # This path has already verified pairwise commutation. The
+                # once-per-term product is the exact matrix exponential.
+                formula.synthesis = LieTrotter()
+            reduced = _range_reduce_pauli_formula(formula, scale)
             if reduced is not None:
                 return reduced
         definition = evolution.synthesis.synthesize(evolution)
@@ -702,17 +709,18 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
 
 
 def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
-    """Find a binary downscale if a built-in Trotter step can have large atoms."""
+    """Find a binary downscale if an eligible product can have large atoms."""
     synthesis = operation.synthesis
+    dense = type(synthesis) is MatrixExponential
     if (
         type(operation) is not PauliEvolutionGate
-        or type(synthesis) not in (LieTrotter, SuzukiTrotter)
-        or synthesis.reps < 1
+        or (not dense and type(synthesis) not in (LieTrotter, SuzukiTrotter))
         or getattr(synthesis, "atomic_evolution", None) is not None
     ):
         return None
+    reps = 1 if dense else synthesis.reps
     time = finite_phase_angle(operation.time)
-    if time is None:
+    if time is None or reps < 1:
         return None
     operator = operation.operator
     groups = operator if isinstance(operator, list) else [operator]
@@ -723,11 +731,33 @@ def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
         )
     except (TypeError, ValueError, OverflowError):
         return None
-    if not isfinite(peak) or abs(time) / synthesis.reps * peak < tau:
+    # Preserve the dense synthesis until angle-scale roundoff can reach
+    # sqrt(epsilon). The product needs no approximate matrix exponential.
+    threshold = 1 / sqrt(float_info.epsilon) if dense else tau
+    if not isfinite(peak) or abs(time) / reps * peak < threshold:
+        return None
+    if dense and not _are_commuting_paulis(groups):
         return None
     # Bound the coefficient × time × 2 intermediate in Qiskit's expansion.
     exponent = frexp(time)[1] + frexp(peak)[1] + 1
     return max(0, exponent - float_info.max_exp)
+
+
+def _are_commuting_paulis(groups: Sequence[SparsePauliOp | SparseObservable]) -> bool:
+    labels = {
+        (label, tuple(qubits))
+        for group in groups
+        for label, qubits, coeff in group.to_sparse_list()
+        if coeff
+    }
+    if any(set(label) - {"I", "X", "Y", "Z"} for label, _ in labels):
+        return False
+    if len(labels) < 2:
+        return True
+    terms = SparsePauliOp.from_sparse_list(
+        [(label, list(qubits), 1.0) for label, qubits in labels], groups[0].num_qubits
+    )
+    return len(terms.paulis.group_commuting()) == 1
 
 
 def _range_reduce_pauli_formula(

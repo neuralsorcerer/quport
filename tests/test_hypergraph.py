@@ -276,6 +276,22 @@ def test_hop_weighted_objective_accepts_unused_large_integer_distances() -> None
     assert ebit_objective(packets, [2, 2], 3, distances) == (0, 0.0)
 
 
+def test_unweighted_ebit_objectives_allow_sparse_qpu_labels() -> None:
+    circuit = QuantumCircuit(4)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.cx(0, 3)
+    circuit.swap(2, 3)
+    packets = build_distributable_packets(circuit)
+    n_qpus = 10**100
+    part = [n_qpus - 1, 0, 0, n_qpus - 2]
+
+    # The three cat gates need two remote copies, and the SWAP needs two
+    # teleports. Unoccupied labels do not contribute to either count.
+    assert ebit_cost(packets, part, n_qpus) == 4
+    assert ebit_objective(packets, part, n_qpus) == (4, 4.0)
+
+
 def test_traffic_matrix_is_symmetric_and_matches_the_ebit_count() -> None:
     qc = QuantumCircuit(4)
     qc.cx(0, 1)

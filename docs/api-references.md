@@ -222,6 +222,10 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
+It accepts explicit Boolean casts and whole-register truth tests on classical
+bits and registers. It also reloads the switch form that Qiskit exports for bit
+and register selectors, including grouped labels and default branches, when the
+selector fits the signed temporary that Qiskit emits.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
@@ -233,7 +237,10 @@ would otherwise erase part of the sum. When a scope has symbolic and numeric
 phase statements, QuPort can accumulate their numeric terms separately. Large
 finite scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
-recover their binary64 values. The QuPort loader supports powers, trigonometric
+recover their binary64 values. It annotates symbolic `gphase` statements with
+comments so the QuPort loader can restore how circuit phases and explicit scalar
+gates respond to later parameter binding. Other OpenQASM readers can parse the
+phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
 A fractional power of an unbound phase requires its value before import can
@@ -249,7 +256,9 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
-the synthesis algorithm's order and step count.
+the synthesis algorithm's order and step count. For large, bound angles and
+commuting Pauli terms, built-in matrix-exponential synthesis uses the equivalent
+product of range-reduced Pauli rotations.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -398,6 +407,9 @@ Field meanings:
   phases, including the unwrapped sum for entries with large scalar angles.
   New entries use `raw_entry` for the exact unwrapped sum or `null` when
   there are no raw contributions.
+  New `symbolic_bindings` records distinguish circuit phases, explicit scalar
+  gates, and scalar gate definitions at each position relative to a loop exit.
+  An empty record verifies the absence of those terms.
   It verifies portable affine, bounded polynomial, and bounded rational
   expressions by coefficient and parameter binding. When loading a bundle's
   OpenQASM, QuPort also checks denominator constraints in inline scalar phase
@@ -577,12 +589,12 @@ satisfy whatever the timing:
   the link totals for `link_busy_time`. The audit verifies both against the
   plan's link traffic. Each transfer needs one channel for its full duration,
   which gives another lower bound on the makespan.
-- every gate on a qubit occupies that qubit's timeline. Teleported operands
+- Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
   dependencies through barriers, classical accesses, and planned cat copies,
-  counting remote gate execution and penalties while omitting protocol setup
-  and returns.
+  including protocol setup, remote gate execution, returns, and unschedulable
+  penalties. Setup may overlap independent work on other qubits.
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
@@ -596,7 +608,8 @@ satisfy whatever the timing:
   hold. This includes the host's port throughout each block and the root QPU's
   receiver port for a teleport return. For a QPU that only supplies source
   ports, the audit checks its total busy time against setup and return times.
-  Serial work and penalties on each qubit also set a lower bound on the makespan.
+  Host holds, source setups, and returns must also fit as uninterrupted
+  reservations in the same port pool.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -649,6 +662,8 @@ uniform weights and gates a cat copy can serve, gate demand upper-bounds EPR dem
 because aggregation only ever removes transactions; a teleported gate costs two EPR
 pairs, and decayed weights shrink gate demand, so neither bounds the other in
 general.
+The search compares congestion scores before rounding the routed demands and
+squared link loads. The published diagnostics remain floating-point values.
 
 `ebit_partition(n, weights, n_qpus, capacity, comm_ports_per_qpu, sp, packets, seed=None)`
 is the `ebit` strategy itself: `tpccap_sa_partition` with `w_dist=0`, `w_ebit=1`,

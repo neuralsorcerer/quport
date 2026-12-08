@@ -327,6 +327,53 @@ def test_input_qasm_fractional_power_uses_the_raw_scalar_unitary(
     assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
 
 
+@pytest.mark.parametrize("binding", ["header", "gate", "wrapped-gate"])
+@pytest.mark.parametrize("offset", [0.0, 2**51 * pi])
+def test_qasm_symbolic_phase_roundtrip_preserves_binding_mode(
+    tmp_path: Path, binding: str, offset: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    angle = theta + offset
+    source = QuantumCircuit(1, global_phase=angle if binding == "header" else 0)
+    if binding == "gate":
+        source.append(GlobalPhaseGate(angle), [])
+    elif binding == "wrapped-gate":
+        source.append(QuantumCircuit(name="scalar", global_phase=angle).to_gate(), [])
+    source.append(GlobalPhaseGate(0.125), [])
+
+    text = qasm3_text(source)
+    assert qasm3.loads(text).num_qubits == source.num_qubits
+    path = tmp_path / "symbolic_phase.qasm"
+    path.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+    loaded = _load_qasm_circuit(str(path))
+    for value in (0.0, 0.125, -(2**51) * pi, 2**51 * pi):
+        expected = Operator(source.assign_parameters({"theta": value})).data[0, 0]
+        actual = Operator(loaded.assign_parameters({"theta": value})).data[0, 0]
+        assert actual == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+def test_qasm_ignores_phase_binding_text_inside_a_block_comment(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "comment.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        "/*\n// quport: phase binding gate\n*/ gphase(theta);\n",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(str(path))
+    assert Operator(loaded.assign_parameters({"theta": 2**51 * pi})).data[0, 0] == 1
+
+
 def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
     tmp_path: Path,
 ) -> None:
@@ -1056,6 +1103,133 @@ def test_persisted_qasm_bundle_keeps_ordinary_compound_conditions(
     assert qasm3_text(merged) == qasm3_text(mapped)
 
 
+@pytest.mark.parametrize("statement", ["if_test", "while_loop"])
+@pytest.mark.parametrize("form", ["bit", "register", "truth", "uint-comparison"])
+def test_input_qasm_loader_preserves_ordinary_classical_casts(
+    tmp_path: Path, statement: str, form: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.distributed import qasm3_text
+
+    def condition(circuit: QuantumCircuit) -> expr.Expr:
+        bit, register = circuit.clbits[0], circuit.cregs[0]
+        if form == "bit":
+            return expr.cast(bit, types.Bool())
+        if form == "register":
+            return expr.cast(register, types.Bool())
+        if form == "truth":
+            return expr.Cast(expr.lift(register), types.Bool(), implicit=True)
+        return expr.equal(expr.cast(bit, types.Uint(3)), 1)
+
+    original = QuantumCircuit(1, 2)
+    with getattr(original, statement)(condition(original)):
+        original.x(0)
+        if statement == "while_loop":
+            original.break_loop()
+    path = tmp_path / "condition.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    (instruction,) = loaded.data
+    assert instruction.operation.condition == condition(loaded)
+    assert qasm3_text(loaded) == path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("form", ["bit", "register", "cast"])
+def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
+    tmp_path: Path, form: str
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys, 2)
+    first, second = original.clbits
+    register = original.cregs[0]
+    original.measure(0, first)
+    original.measure(2, second)
+    target = {
+        "bit": first,
+        "register": register,
+        "cast": expr.cast(first, types.Uint(3)),
+    }[form]
+    with original.switch(target) as case:
+        with case(0, 1):
+            original.cx(0, 3)
+        with case(case.DEFAULT):
+            with original.switch(second) as inner:
+                with inner(0):
+                    original.h(3)
+                with inner(inner.DEFAULT):
+                    with original.if_test(expr.cast(register, types.Bool())):
+                        original.x(3)
+    with original.switch(register) as local_case:
+        with local_case(0):
+            original.z(0)
+
+    source = qasm3_text(original)
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    assert qasm3_text(mapped) == source
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize(
+    "change", ["extra-use", "intervening-gate", "late-declaration", "fixed-width"]
+)
+def test_qasm_loader_does_not_fold_an_unproven_switch_temporary(
+    tmp_path: Path, change: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    declaration = "int switch_dummy;"
+    switch = "switch (switch_dummy) { case 0 { x q[0]; } }"
+    program = f"{declaration}\nswitch_dummy = c;\n{switch}\n"
+    if change == "extra-use":
+        program += "if (switch_dummy == 0) { h q[0]; }\n"
+    elif change == "intervening-gate":
+        program = program.replace(switch, "h q[0];\n" + switch)
+    elif change == "late-declaration":
+        program = program.removeprefix(declaration + "\n") + declaration
+    else:
+        program = program.replace("int switch_dummy", "int[1] switch_dummy")
+    path = tmp_path / "switch.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nbit[2] c;\nqubit[1] q;\n' + program,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(str(path))
+
+
 def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
     tmp_path: Path,
 ) -> None:
@@ -1448,20 +1622,22 @@ def test_staged_output_preserves_a_destination_changed_during_rendering(
         assert path.samefile(alias)
 
 
-@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink", "dangling-symlink"])
 def test_bench_preserves_a_linked_csv_when_rendering_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
 ) -> None:
     from csv import DictWriter
 
     previous = tmp_path / "previous.csv"
-    previous.write_bytes(b"previous CSV\n")
+    dangling = link_kind == "dangling-symlink"
+    if not dangling:
+        previous.write_bytes(b"previous CSV\n")
     output = tmp_path / "benchmark.csv"
     try:
-        if link_kind == "symlink":
-            output.symlink_to(previous)
-        else:
+        if link_kind == "hardlink":
             output.hardlink_to(previous)
+        else:
+            output.symlink_to(previous.name)
     except OSError as exc:
         pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
 
@@ -1475,12 +1651,47 @@ def test_bench_preserves_a_linked_csv_when_rendering_fails(
 
     assert failed.exit_code == 1, failed.output
     assert "CSV render failed" in failed.output
-    assert output.samefile(previous)
-    assert previous.read_bytes() == b"previous CSV\n"
+    if dangling:
+        assert output.is_symlink()
+        assert not previous.exists()
+    else:
+        assert output.samefile(previous)
+        assert previous.read_bytes() == b"previous CSV\n"
 
     _run(args)
     assert output.samefile(previous)
     assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
+
+
+def test_bench_refuses_a_dangling_symlink_retargeted_during_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from csv import DictWriter
+
+    previous = tmp_path / "previous.csv"
+    new = tmp_path / "new.csv"
+    intermediate = tmp_path / "intermediate.csv"
+    output = tmp_path / "benchmark.csv"
+    try:
+        intermediate.symlink_to(previous.name)
+        output.symlink_to(intermediate.name)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support symlinks: {exc}")
+
+    def redirect_after_header(self: DictWriter, rows: object) -> None:
+        intermediate.unlink()
+        intermediate.symlink_to(new.name)
+
+    monkeypatch.setattr(DictWriter, "writerows", redirect_after_header)
+    result = CliRunner().invoke(
+        app, ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "output file changed while preparing it" in result.output
+    assert output.resolve() == new
+    assert not previous.exists()
+    assert not new.exists()
 
 
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
@@ -4042,6 +4253,55 @@ def test_ebits_preserves_outputs_when_verification_fails(
     assert "Verification failed" in result.output
     assert plan.read_text(encoding="utf-8") == "previous plan"
     assert program.read_text(encoding="utf-8") == "previous program"
+
+
+@pytest.mark.parametrize("kind", ["regular", "symlink", "hardlink"])
+def test_ebits_preserves_the_plan_when_its_companion_cannot_be_opened(
+    tmp_path: Path, kind: str
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    target = program if kind == "regular" else tmp_path / "target.qasm"
+    plan.write_bytes(b"previous plan")
+    target.write_bytes(b"previous program")
+    try:
+        if kind == "symlink":
+            program.symlink_to(target.name)
+        elif kind == "hardlink":
+            program.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {kind}: {exc}")
+
+    target.chmod(0o444)
+    try:
+        try:
+            descriptor = os.open(program, os.O_WRONLY)
+        except PermissionError:
+            pass
+        else:
+            os.close(descriptor)
+            pytest.skip("the effective user can write read-only files")
+        failed = CliRunner().invoke(
+            app,
+            [
+                "ebits",
+                "--n-logical",
+                "2",
+                "--depth",
+                "1",
+                "--out",
+                str(plan),
+                "--emit-qasm",
+                str(program),
+            ],
+        )
+    finally:
+        target.chmod(0o644)
+
+    assert failed.exit_code == 1, failed.output
+    assert plan.read_bytes() == b"previous plan"
+    assert target.read_bytes() == b"previous program"
+    assert program.samefile(target)
 
 
 @pytest.mark.parametrize(

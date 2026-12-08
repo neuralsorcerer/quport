@@ -2388,27 +2388,44 @@ def estimate_entanglement_schedule(
     )
 
 
+# Allow for rounding distribution, classical overlap, and phase additions
+# when earlier schedulers accumulated their clock in floats.
+_SETUP_ROUNDING_STEPS = 6
+_RETURN_ROUNDING_STEPS = 5
+
+
+@dataclass(frozen=True)
+class _AuditBlockTimes:
+    distribution: int
+    setup: int
+    return_time: int
+    setup_floor: int
+    return_floor: int
+
+
 def _gate_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
+    clock: _EntanglementClock,
     plan: AggregationPlan,
+    block_times: Sequence[_AuditBlockTimes | None],
     host_of: dict[int, int],
     failed: set[int],
 ) -> tuple[list[int], list[int], list[int], list[tuple[int, list[int]]], int, int]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
     Returns per-qubit and per-QPU local work, local gate counts, cross-QPU
-    ``(index, qubits)`` pairs, the longest gate dependency chain, and the number
-    of timed operations. The chain includes gate execution and penalties.
-    It follows each live cat copy separately from its root and omits protocol
-    setup and return times.
+    ``(index, qubits)`` pairs, the longest gate dependency chain, and its
+    rounding allowance. The chain includes gate execution, penalties and
+    protocol phases. It follows each live remote copy or teleported state
+    separately from its root and omits waits for ports and links.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
-        _time_ticks(lat.oneq),
-        _time_ticks(lat.twoq),
-        _time_ticks(lat.swap),
+        clock.ticks(lat.oneq),
+        clock.ticks(lat.twoq),
+        clock.ticks(lat.swap),
     )
     load = [0] * mapped.num_qubits
     work = [0] * arch.cfg.n_qpus
@@ -2416,18 +2433,23 @@ def _gate_work(
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
     steps = 0
-    copy_starts: dict[int, list[tuple[int, int]]] = {}
-    copy_ends: dict[int, list[tuple[int, int]]] = {}
+    copy_starts: dict[int, list[tuple[int, int, int]]] = {}
+    copy_ends: dict[int, list[tuple[int, int, int]]] = {}
     copy_operands: dict[int, dict[int, int]] = {}
     open_copies: dict[int, set[int]] = {}
-    for block in plan.blocks:
-        if block.protocol == "cat":
-            root, copy = block.root_phys, len(ready)
-            ready.append(0)
-            copy_starts.setdefault(block.start_index, []).append((root, copy))
-            copy_ends.setdefault(block.end_index, []).append((root, copy))
-            for gate_index in block.gate_indices:
-                copy_operands.setdefault(gate_index, {})[root] = copy
+    for block, times in zip(plan.blocks, block_times):
+        root, copy = block.root_phys, len(ready)
+        ready.append(0)
+        setup = return_time = 0
+        if times is not None:
+            setup, return_time = times.setup_floor, times.return_floor
+            steps += _SETUP_ROUNDING_STEPS * int(setup > 0) + (
+                _RETURN_ROUNDING_STEPS * int(return_time > 0)
+            )
+        copy_starts.setdefault(block.start_index, []).append((root, copy, setup))
+        copy_ends.setdefault(block.end_index, []).append((root, copy, return_time))
+        for gate_index in block.gate_indices:
+            copy_operands.setdefault(gate_index, {})[root] = copy
 
     classical_ready: dict[Any, int] = {}
     for index, instruction in enumerate(mapped.data):
@@ -2450,7 +2472,7 @@ def _gate_work(
         if is_remote:
             remote.append((index, qubits))
         if penalized:
-            duration = _PENALTY_TICKS
+            duration = _PENALTY_TICKS * clock.scale
         elif not qubits:
             duration = 0
         elif len(qubits) == 1:
@@ -2463,7 +2485,8 @@ def _gate_work(
         # rounding allowance.
         steps += int(duration > 0)
 
-        for root, copy in copy_starts.get(index, ()):
+        for root, copy, setup in copy_starts.get(index, ()):
+            ready[root] += setup
             ready[copy] = ready[root]
             open_copies.setdefault(root, set()).add(copy)
         substitutions = copy_operands.get(index)
@@ -2489,27 +2512,57 @@ def _gate_work(
             qpu = qpus.pop()
             work[qpu] += duration
             counts[qpu] += int(duration > 0)
-        for root, copy in copy_ends.get(index, ()):
-            ready[root] = max(ready[root], ready[copy])
+        for root, copy, return_time in copy_ends.get(index, ()):
+            ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
     return load, work, counts, remote, max(ready, default=0), steps
 
 
-def _remote_gate_hosts(
-    plan: AggregationPlan, sp: QpuShortestPaths, link_capacity: int
-) -> tuple[dict[int, int], set[int]]:
-    """Find each remote gate's host and any gates with an infeasible block."""
+def _remote_gate_resources(
+    plan: AggregationPlan,
+    sp: QpuShortestPaths,
+    link_capacity: int,
+    clock: _EntanglementClock,
+    overhead: float,
+    previous_classical: float,
+) -> tuple[dict[int, int], set[int], list[_AuditBlockTimes | None]]:
+    """Find remote gate hosts, failures and the modeled times of each block."""
     host_of: dict[int, int] = {}
     failed: set[int] = set()
+    block_times: list[_AuditBlockTimes | None] = []
+    overhead_ticks = clock.ticks(overhead)
     for block in plan.blocks:
         for index in block.gate_indices:
             host_of.setdefault(index, block.remote_qpu)
-        if (
-            link_capacity == 0
-            or sp.dist[block.root_qpu][block.remote_qpu] >= UNREACHABLE_DISTANCE
-        ):
+        hops = sp.dist[block.root_qpu][block.remote_qpu]
+        if link_capacity == 0 or hops >= UNREACHABLE_DISTANCE:
             failed.update(block.gate_indices)
-    return host_of, failed
+            block_times.append(None)
+            continue
+        distribution = clock.distribution(hops)
+        setup = distribution + clock.classical + overhead_ticks
+        teleport = block.protocol == "teleport"
+        return_time = clock.classical + (distribution if teleport else 0)
+        # Earlier clocks rounded protocol times before applying them.
+        previous_distribution = clock.audit_time(distribution)
+        previous_setup = previous_distribution + previous_classical + overhead
+        previous_return = previous_classical + (
+            previous_distribution if teleport else 0
+        )
+        block_times.append(
+            _AuditBlockTimes(
+                distribution=distribution,
+                setup=setup,
+                return_time=return_time,
+                setup_floor=_legacy_phase_floor(clock, setup, previous_setup),
+                return_floor=_legacy_phase_floor(clock, return_time, previous_return),
+            )
+        )
+    return host_of, failed, block_times
+
+
+def _legacy_phase_floor(clock: _EntanglementClock, exact: int, previous: float) -> int:
+    return min(exact, clock.ticks(previous)) if math.isfinite(previous) else exact
 
 
 def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
@@ -2553,13 +2606,14 @@ def audit_entanglement_schedule(
 
     - a QPU cannot hold more ports at once than its budget or accrue more than
       its peak port count times the makespan in port-busy time; a link with
-      ``C`` channels cannot accrue more than ``C * makespan``;
+      ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
+      and link transfer also requires one resource for its entire interval;
     - ``entanglement_time`` is the total link occupancy before individual
-      link times round. The plan determines the total and every link's time.
-      Each transfer needs one channel for its entire duration;
+      link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
-      gate execution and penalties lower-bound the makespan. The bound follows
-      separately tracked cat copies and excludes protocol setup and returns;
+      gate execution, penalties and protocol time lower-bound the makespan.
+      The bound follows separately tracked remote copies and omits waits for
+      network resources;
     - ``remote_gates`` is the number of operations in the circuit that span more
       than one QPU, counted as :func:`quport.distributed.split_into_qpus` counts
       them, and no more gates can be unschedulable than there are remote ones;
@@ -2657,19 +2711,26 @@ def audit_entanglement_schedule(
             return tuple(problems)
 
     sp = arch.qpu_shortest_paths()
-    host_of, failed = _remote_gate_hosts(plan, sp, link_cap)
+    host_of, failed, block_times = _remote_gate_resources(
+        plan,
+        sp,
+        link_cap,
+        clock,
+        lat.remote_gate_overhead,
+        _effective_classical_rtt(arch.cfg, lat),
+    )
     load, local_work, work_counts, remote, dependency_floor, steps = _gate_work(
-        mapped, arch, lat, plan, host_of, failed
+        mapped, arch, lat, clock, plan, block_times, host_of, failed
     )
     local_steps = sum(work_counts)
     load_floor = max(load, default=0)
-    floor = _audit_time(load_floor)
+    floor = clock.audit_time(load_floor)
     if _below_makespan_floor(makespan, floor, local_steps):
         problems.append(
             f"makespan is {makespan}, below the {floor} of work serialised on the "
             f"busiest single qubit"
         )
-    dependency_time = _audit_time(dependency_floor)
+    dependency_time = clock.audit_time(dependency_floor)
     if not math.isfinite(dependency_time):
         problems.append(
             "work along a gate dependency chain exceeds finite makespan range"
@@ -2728,6 +2789,8 @@ def audit_entanglement_schedule(
             (load, local_work, work_counts, remote),
             host_of=host_of,
             failed=failed,
+            block_times=block_times,
+            port_capacities=ports,
             rounding_steps=local_steps,
         )
     )
@@ -2821,6 +2884,8 @@ def _plan_derived_problems(
     *,
     host_of: dict[int, int],
     failed: set[int],
+    block_times: Sequence[_AuditBlockTimes | None],
+    port_capacities: Sequence[int],
     rounding_steps: int,
 ) -> list[str]:
     """Check what the plan fixes whatever the timing: traffic, gate time, holds.
@@ -2839,8 +2904,6 @@ def _plan_derived_problems(
     """
     load, local_work, work_counts, remote = serialised
     n_qpus = len(local_work)
-    classical = clock.classical
-    overhead = clock.ticks(lat.remote_gate_overhead)
     twoq, swap = clock.ticks(lat.twoq), clock.ticks(lat.swap)
     penalty = _PENALTY_TICKS * clock.scale
 
@@ -2850,31 +2913,44 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
+    port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
+    port_steps = [0] * n_qpus
     port_floor = [0] * n_qpus
     port_acquisitions = [0] * n_qpus
     host_qpus: set[int] = set()
     root_work = [0] * len(load)
     longest_hold = (0, 0)
-    for block in plan.blocks:
-        hops = sp.dist[block.root_qpu][block.remote_qpu]
-        if hops >= UNREACHABLE_DISTANCE or link_cap == 0:
+    for block, times in zip(plan.blocks, block_times):
+        if times is None:
             continue
-        distribute = clock.distribution(hops)
+        distribute = times.distribution
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
         for edge in path_edges(sp, block.root_qpu, block.remote_qpu):
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
                 link_windows.setdefault(edge, Counter())[distribute] += trips
-        entangler = distribute + classical + overhead
+        entangler = times.setup
         served = served_steps = 0
         for gate in block.gate_indices:
             served_ticks = penalty if gate in failed else gate_duration(gate)
             served += served_ticks
             served_steps += int(served_ticks > 0)
-        return_time = classical + (distribute if teleport else 0)
+        return_time = times.return_time
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
+        setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
+        return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
+        if times.setup_floor:
+            port_windows[block.root_qpu][times.setup_floor] += 1
+            port_steps[block.root_qpu] += setup_steps
+        if teleport and times.return_floor:
+            port_windows[block.root_qpu][times.return_floor] += 1
+            port_steps[block.root_qpu] += return_steps
+        host_floor = times.setup_floor + served + times.return_floor
+        if host_floor:
+            port_windows[block.remote_qpu][host_floor] += 1
+            port_steps[block.remote_qpu] += setup_steps + served_steps + return_steps
         port_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
         )
@@ -2937,7 +3013,7 @@ def _plan_derived_problems(
     for edge, windows in sorted(link_windows.items()):
         if link_terms[edge] <= link_cap:
             continue
-        floor, rounds = _link_window_floor(windows, link_cap, clock)
+        floor, rounds = _resource_window_floor(windows, link_cap, clock)
         duration = clock.audit_time(floor)
         if rounds > 1 and _below_makespan_floor(makespan, duration, rounds):
             problems.append(
@@ -2945,7 +3021,18 @@ def _plan_derived_problems(
                 f"for its indivisible transfers on {link_cap} channels"
             )
 
-    gate_time = [work * clock.scale for work in local_work]
+    for qpu, (windows, capacity) in enumerate(zip(port_windows, port_capacities)):
+        if sum(windows.values()) <= capacity:
+            continue
+        floor, rounds = _resource_window_floor(windows, capacity, clock)
+        duration = clock.audit_time(floor)
+        if rounds > 1 and _below_makespan_floor(makespan, duration, port_steps[qpu]):
+            problems.append(
+                f"makespan is {makespan}, but QPU {qpu} needs at least {duration} "
+                f"for its port holds on {capacity} ports"
+            )
+
+    gate_time = local_work.copy()
     for gate_index, host in host_of.items():
         if gate_index not in failed:
             gate_ticks = gate_duration(gate_index)
@@ -3009,7 +3096,7 @@ def _plan_derived_problems(
         if block.protocol == "cat":
             for gate_index in block.gate_indices:
                 cat_roots_of.setdefault(gate_index, set()).add(block.root_phys)
-    chain = [work * clock.scale + held for work, held in zip(load, root_work)]
+    chain = [work + held for work, held in zip(load, root_work)]
     for gate_index, qubits in remote:
         if gate_index not in host_of or gate_index in failed:
             rounding_steps += 1
@@ -3031,21 +3118,18 @@ def _plan_derived_problems(
     return problems
 
 
-def _link_window_floor(
-    windows: Counter[int], channels: int, clock: _EntanglementClock
+def _resource_window_floor(
+    windows: Counter[int], capacity: int, clock: _EntanglementClock
 ) -> tuple[int, int]:
-    """Bound how long one channel must serve whole transfers on a link."""
+    """Bound how long one channel or port must hold whole intervals."""
     seen = 0
     floor = (0, 0)
     for duration, count in sorted(windows.items(), reverse=True):
         seen += count
-        # Of these equally long or longer transfers, some channel must
-        # carry at least this many, one after another.
-        rounds = (seen + channels - 1) // channels
-        # Earlier schedulers rounded each distribution before adding it.
-        rounded = clock.audit_time(duration)
-        if math.isfinite(rounded):
-            duration = min(duration, clock.ticks(rounded))
+        # One channel or port must serve at least this many intervals of
+        # this duration or longer, one after another.
+        rounds = (seen + capacity - 1) // capacity
+        duration = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
         floor = max(floor, (duration * rounds, rounds))
     return floor
 

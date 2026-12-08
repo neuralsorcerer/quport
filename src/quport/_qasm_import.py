@@ -11,9 +11,13 @@ from __future__ import annotations
 import ast as python_ast
 import cmath
 import math
+import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, partial
+from itertools import pairwise
 from math import isfinite, pi, remainder, tau
 from sys import float_info
 from typing import TYPE_CHECKING
@@ -44,7 +48,13 @@ from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.expression import ValueResolver
 from qiskit_qasm3_import.state import LocalScope, State
 
-from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
+from quport._phase import (
+    _QASM_PHASE_BINDING_COMMENTS,
+    _PhaseBinding,
+    finite_phase_angle,
+    split_numeric_phase,
+    split_raw_phase,
+)
 
 if TYPE_CHECKING:
     from quport.distributed import _QasmPhaseDivisorSource
@@ -216,10 +226,17 @@ def _has_raw_phase(
     ) and not _has_turn_constant(argument)
 
 
-def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
+def _phase_positions(
+    program: ast.Program, source: str
+) -> tuple[set[int], dict[int, int], dict[int, _PhaseBinding]]:
     """Identify ordered phases and group entry phases in each lexical scope."""
     ordered: set[int] = set()
     groups: dict[int, int] = {}
+    bindings: dict[int, _PhaseBinding] = {}
+    comments = {
+        comment: binding for binding, comment in _QASM_PHASE_BINDING_COMMENTS.items()
+    }
+    lines = source.split("\n")
     switch_type = getattr(ast, "SwitchStatement", ())
     compound_type = getattr(ast, "CompoundStatement", ())
 
@@ -231,9 +248,23 @@ def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
                 may_exit = True
             elif isinstance(statement, ast.QuantumPhase):
                 if _is_scalar_phase(statement):
+                    span = statement.span
+                    binding = (
+                        comments.get(lines[span.start_line - 2].strip())
+                        if (
+                            span is not None
+                            and span.start_line >= 2
+                            and not lines[span.start_line - 1][
+                                : span.start_column
+                            ].strip()
+                        )
+                        else None
+                    )
+                    if binding is not None:
+                        bindings[id(statement)] = binding
                     if may_exit:
                         ordered.add(id(statement))
-                    else:
+                    elif binding is None:
                         entry.append(id(statement))
             elif isinstance(statement, ast.QuantumGateDefinition):
                 scan(statement.body)
@@ -259,7 +290,7 @@ def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
         return may_exit
 
     scan(program.statements)
-    return ordered, groups
+    return ordered, groups, bindings
 
 
 def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
@@ -280,19 +311,23 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
         yield from _predicate_identifiers(node.rhs)
 
 
-def _contains_boolean_connective(node: ast.Expression) -> bool:
-    """Recognize Boolean operators in the predicate forms we resolve."""
+def _contains_condition_extension(node: ast.Expression) -> bool:
+    """Recognize explicit casts or logical operations supported by this loader."""
+    if isinstance(node, ast.Cast):
+        return isinstance(node.type, ast.BoolType) or (
+            isinstance(node.type, ast.UintType) and node.type.size is not None
+        )
     if isinstance(node, ast.UnaryExpression):
         return bool(node.op.name == "!")
     if isinstance(node, ast.BinaryExpression):
         return node.op.name in _LOGICAL_BINARIES or (
             node.op.name in _COMPARISONS
             and (
-                _contains_boolean_connective(node.lhs)
-                or _contains_boolean_connective(node.rhs)
+                _contains_condition_extension(node.lhs)
+                or _contains_condition_extension(node.rhs)
             )
         )
-    return isinstance(node, ast.Cast) and _contains_boolean_connective(node.argument)
+    return False
 
 
 class _ControlFlowUsage(QASMVisitor):
@@ -337,8 +372,19 @@ class _ControlFlowUsage(QASMVisitor):
         self._select(node.while_condition)
         self.generic_visit(node)
 
+    def visit_SwitchStatement(self, node: ast.SwitchStatement) -> None:
+        self.visit(node.target)
+        for labels, branch in node.cases:
+            for label in labels:
+                self.visit(label)
+            self.visit(branch)
+        if node.default is not None:
+            self.visit(node.default)
+
     def _select(self, condition: ast.Expression) -> None:
-        if _contains_boolean_connective(condition):
+        if isinstance(condition, ast.Identifier) or _contains_condition_extension(
+            condition
+        ):
             self.compound_conditions.add(id(condition))
         for name in _predicate_identifiers(condition):
             binder = self._binders.get(name)
@@ -352,6 +398,72 @@ class _ControlFlowUsage(QASMVisitor):
                 self.capturing.add(id(loop))
 
 
+@dataclass(frozen=True)
+class _ExportedSwitches:
+    ignored: set[int]
+    selectors: dict[int, ast.Expression]
+
+
+def _exported_switches(program: ast.Program) -> _ExportedSwitches:
+    """Recognize the single-use selector temporaries emitted by Qiskit."""
+    switch_type = getattr(ast, "SwitchStatement", None)
+    declarations = {
+        node.identifier.name: node
+        for node in program.statements
+        if isinstance(node, ast.ClassicalDeclaration)
+        and isinstance(node.type, ast.IntType)
+        and node.type.size is None
+        and node.init_expression is None
+        and not node.annotations
+        and re.fullmatch(r"switch_dummy(?:_[0-9]+)?", node.identifier.name)
+    }
+    result = _ExportedSwitches(set(), {})
+    if switch_type is None or not declarations:
+        return result
+
+    occurrences: Counter[str] = Counter()
+    pairs: dict[str, tuple[ast.ClassicalAssignment, ast.SwitchStatement]] = {}
+
+    def visit(value: object) -> None:
+        if isinstance(value, ast.Identifier):
+            if value.name in declarations:
+                occurrences[value.name] += 1
+        elif isinstance(value, ast.QASMNode):
+            for child in vars(value).values():
+                visit(child)
+        elif isinstance(value, (list, tuple)):
+            for assignment, switch in pairwise(value):
+                if (
+                    isinstance(assignment, ast.ClassicalAssignment)
+                    and isinstance(assignment.lvalue, ast.Identifier)
+                    and assignment.op.name == "="
+                    and not assignment.annotations
+                    and isinstance(switch, switch_type)
+                    and isinstance(switch.target, ast.Identifier)
+                    and switch.target.name == assignment.lvalue.name
+                    and switch.target.name in declarations
+                ):
+                    pairs[switch.target.name] = assignment, switch
+            # The AST stores switch cases in tuples of labels and bodies.
+            for child in value:
+                visit(child)
+
+    visit(program)
+    for name, (assignment, switch) in pairs.items():
+        declaration = declarations[name]
+        declared_at, assigned_at = declaration.span, assignment.span
+        if (
+            occurrences[name] == 3
+            and declared_at is not None
+            and assigned_at is not None
+            and (declared_at.end_line, declared_at.end_column)
+            < (assigned_at.start_line, assigned_at.start_column)
+        ):
+            result.ignored.update((id(declaration), id(assignment)))
+            result.selectors[id(switch)] = assignment.rvalue
+    return result
+
+
 def _fits_uint(value: int, width: int) -> bool:
     return value >= 0 and value.bit_length() <= width
 
@@ -362,20 +474,25 @@ class _CompatibilityConverter(ConvertVisitor):
         selected: set[int],
         conditions: set[int],
         compound_conditions: set[int],
+        switches: _ExportedSwitches,
         *,
         preserve_phases: bool,
         ordered_phases: set[int],
         phase_groups: dict[int, int],
+        phase_bindings: dict[int, _PhaseBinding],
         exact_numeric: bool = True,
     ) -> None:
         super().__init__()
         self._selected = selected
         self._conditions = conditions
         self._compound_conditions = compound_conditions
+        self._switches = switches
         self._active: dict[expr.Var, bool] = {}
         self._preserve_phases = preserve_phases
         self._ordered_phases = ordered_phases
         self._phase_groups = phase_groups
+        self._phase_bindings = phase_bindings
+        self._symbolic_phase_headers: set[State] = set()
         self._pending_phases: dict[
             int,
             list[
@@ -443,6 +560,29 @@ class _CompatibilityConverter(ConvertVisitor):
         if self._exact_numeric and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
+        if (binding := self._phase_bindings.get(id(node))) is not None:
+            if node.modifiers:
+                raise QASM3ImporterError(
+                    "a QuPort phase binding marker cannot modify a phase"
+                )
+            if binding == "header":
+                if ordered or context in self._symbolic_phase_headers:
+                    raise QASM3ImporterError(
+                        "a QuPort phase header must precede possible loop exits"
+                    )
+                context.circuit.global_phase = angle
+                self._symbolic_phase_headers.add(context)
+            else:
+                gate = (
+                    GlobalPhaseGate(angle)
+                    if binding == "gate"
+                    else QuantumCircuit(
+                        name="quport_scalar", global_phase=angle
+                    ).to_gate()
+                )
+                context.circuit.append(gate, [])
+            self.phase_repaired = True
+            return context
         if (
             not self._exact_numeric
             and context.scope is Scope.LOCAL
@@ -478,13 +618,15 @@ class _CompatibilityConverter(ConvertVisitor):
                 ):
                     for statement, resolved, terms in pending:
                         self._apply_scalar_phase(statement, context, resolved, terms)
-        elif (
-            not self._exact_numeric
-            or ordered
-            or not _has_raw_phase(node, addends)
-            or not self._set_exact_entry_phase(context, addends, raw=True)
-        ):
-            self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
+        else:
+            raw = _has_raw_phase(node, addends)
+            if (
+                not self._exact_numeric
+                or ordered
+                or not (raw or context in self._symbolic_phase_headers)
+                or not self._set_exact_entry_phase(context, addends, raw=raw)
+            ):
+                self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
         return context
 
     def _mark_phase_divisor_sources(
@@ -517,7 +659,9 @@ class _CompatibilityConverter(ConvertVisitor):
                 ValueError,
             ):
                 source = None
-            proof = _qasm_phase_divisor_source(source, bindings)
+            proof = _qasm_phase_divisor_source(
+                source, bindings, self._phase_bindings.get(id(node))
+            )
             if proof.divisors is None or proof.divisors:
                 sources.append(proof)
         if sources:
@@ -615,7 +759,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 if angle is None:
                     return False
                 numeric.append(angle)
-        symbolic_phase = sum(symbolic, 0.0)
+        symbolic_phase = symbolic[0] if len(symbolic) == 1 else sum(symbolic, 0.0)
         separate_symbolic: list[ParameterExpression] = []
         if len(symbolic) > 1:
             try:
@@ -916,10 +1060,63 @@ class _CompatibilityConverter(ConvertVisitor):
             if id(node) not in self._compound_conditions:
                 raise
             condition = self._resolve_predicate(node, context)
-            if condition.type.kind is not types.Bool:
+            if condition.type.kind is types.Uint:
+                condition = expr.Cast(condition, types.Bool(), implicit=True)
+            elif condition.type.kind is not types.Bool:
                 raise_from_node(node, "a compound condition must be Boolean")
             self.compound_condition_repaired = True
             return condition
+
+    def visit_ClassicalDeclaration(
+        self, node: ast.ClassicalDeclaration, context: State
+    ) -> State:
+        if id(node) in self._switches.ignored:
+            return context
+        converted: State = super().visit_ClassicalDeclaration(node, context)
+        return converted
+
+    def visit_ClassicalAssignment(
+        self, node: ast.ClassicalAssignment, context: State
+    ) -> State:
+        if id(node) in self._switches.ignored:
+            return context
+        converted: State = self.generic_visit(node, context)
+        return converted
+
+    def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
+        selector = self._switches.selectors.get(id(node))
+        if selector is None:
+            converted: State = self.generic_visit(node, context)
+            return converted
+        if node.annotations:
+            raise_from_node(node, "switch annotations are unsupported")
+        target = self._resolve_operand(selector, context)
+        if not isinstance(target, (Clbit, ClassicalRegister, expr.Expr)):
+            raise_from_node(selector, "a switch selector must read classical bits")
+        lifted = expr.lift(target)
+        if any(variable.standalone for variable in expr.iter_vars(lifted)):
+            raise_from_node(selector, "a switch selector must read classical bits")
+        if isinstance(lifted.type, types.Uint) and lifted.type.width >= 32:
+            raise_from_node(selector, "a switch selector must fit its signed temporary")
+
+        def import_branch(branch: ast.CompoundStatement) -> None:
+            if branch.annotations:
+                raise_from_node(branch, "switch case annotations are unsupported")
+            with LocalScope(context) as inner:
+                for statement in branch.statements:
+                    self.visit(statement, inner)
+
+        with context.circuit.switch(target) as case:
+            for labels, branch in node.cases:
+                values = [
+                    self._resolve_constant_int(label, context) for label in labels
+                ]
+                with case(*values):
+                    import_branch(branch)
+            if node.default is not None:
+                with case(case.DEFAULT):
+                    import_branch(node.default)
+        return context
 
     def _resolve_predicate(self, node: ast.Expression, context: State) -> expr.Expr:
         value = self._resolve_operand(node, context)
@@ -1026,7 +1223,7 @@ def _loses_small_symbolic_phases() -> bool:
 def load_compatible_qasm3(
     source: str, *, required_comparisons: bool
 ) -> QuantumCircuit | None:
-    """Apply compatibility for typed loops, scalar phases and Boolean conditions."""
+    """Apply compatibility for typed loops, scalar phases, and control flow."""
     if not all(
         callable(getattr(ConvertVisitor, attr, None))
         for attr in (
@@ -1051,6 +1248,11 @@ def load_compatible_qasm3(
     compound_conditions = (
         collector.compound_conditions if required_comparisons else set()
     )
+    switches = (
+        _exported_switches(program)
+        if required_comparisons and "switch" in source
+        else _ExportedSwitches(set(), {})
+    )
     unused = collector.explicit_uint - collector.referenced
     if unused and _supports_uint_loop_variables():
         if not _supports_uint_loop_captures():
@@ -1059,10 +1261,15 @@ def load_compatible_qasm3(
         selected.update(unused)
     has_phases = "gphase" in source
     preserve_phases = has_phases and _loses_small_symbolic_phases()
-    ordered_phases, phase_groups = (
-        _phase_positions(program) if has_phases else (set(), {})
+    ordered_phases, phase_groups, phase_bindings = (
+        _phase_positions(program, source) if has_phases else (set(), {}, {})
     )
-    if not selected and not has_phases and not compound_conditions:
+    if (
+        not selected
+        and not has_phases
+        and not compound_conditions
+        and not switches.selectors
+    ):
         return None
     conversion_errors = (
         ConversionError,
@@ -1077,9 +1284,11 @@ def load_compatible_qasm3(
         selected,
         conditions,
         compound_conditions,
+        switches,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
         phase_groups=phase_groups,
+        phase_bindings=phase_bindings,
     )
     try:
         converter = make_converter()
@@ -1104,5 +1313,6 @@ def load_compatible_qasm3(
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired
+        or switches.selectors
     )
     return state.circuit if repaired else None

@@ -2598,6 +2598,45 @@ def test_exact_ebit_congestion_keeps_ecmp_placements_tied(
         assert diagnostics.congestion_l2 == 4.0
 
 
+def test_annealing_compares_dyadic_congestion_before_rounding() -> None:
+    paths = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
+    unit = ulp(1.0)
+    a, b, c = 1 + 5 * unit, 1 + 7 * unit, 1 + unit
+    weights = {(1, 2): a, (1, 3): b, (2, 3): c}
+    parameters = dict(seed=346, w_dist=0.0, w_port=0.0, w_cong=0.0, p_swap=1.0)
+    before, _, _ = tpccap_sa_partition(
+        4, weights, 4, 1, 0, paths, steps=0, anneal_w_cong=1.0, **parameters
+    )
+    result, diagnostics, annealing = tpccap_sa_partition(
+        4, weights, 4, 1, 0, paths, steps=1, anneal_w_cong=1.0, **parameters
+    )
+
+    # The first proposal swaps QPUs 0 and 3, so b uses the two routes instead
+    # of a. Squaring the exact link loads gives a higher score after the swap.
+    assert before.part == [3, 0, 2, 1]
+    a_exact, b_exact, c_exact = map(Fraction, (a, b, c))
+    before_share, swapped_share = a_exact / 2, b_exact / 2
+    before_score = (
+        (b_exact + before_share) ** 2
+        + (c_exact + before_share) ** 2
+        + 2 * before_share**2
+    )
+    swapped_score = (
+        (a_exact + swapped_share) ** 2
+        + (c_exact + swapped_share) ** 2
+        + 2 * swapped_share**2
+    )
+    assert swapped_score > before_score
+    assert result.part == before.part
+    assert diagnostics.congestion_l2 == float(before_score)
+    assert annealing.improved == 0
+
+    _, disabled_penalty, _ = tpccap_sa_partition(
+        4, weights, 4, 1, 0, paths, steps=0, anneal_w_cong=0.0, **parameters
+    )
+    assert disabled_penalty.congestion_l2 == diagnostics.congestion_l2
+
+
 def test_tpccap_normalizes_numpy_distances_before_weighting_ebits() -> None:
     import numpy as np
     from qiskit import QuantumCircuit

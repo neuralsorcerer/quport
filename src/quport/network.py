@@ -540,12 +540,12 @@ def accumulate_boundary_counts(
     return counts
 
 
-def _validate_ecmp_distance_matrix(
+def _validate_distance_matrix(
     dist: object,
     *,
     n: int,
 ) -> list[list[int]]:
-    """Validate an ECMP shortest-path distance matrix."""
+    """Validate a shortest-path distance matrix."""
     dist_rows = _as_nonstring_sequence(dist, label="shortest-path")
     dist_matrix_raw = _validate_square_rows(
         dist_rows,
@@ -700,13 +700,17 @@ def prepare_routing_tables(
     Performs exactly the checks :func:`route_link_loads` performs inline, in the
     same order, so preparing tables and routing with them reports the same
     errors as routing directly.
+
+    A supplied adjacency list is authoritative for both distances and next
+    hops in single-path routing. Two-table inputs without adjacency route
+    from their next-hop table alone.
     """
     if mode not in ("single_path", "ecmp"):
         raise ValueError("routing mode must be 'single_path' or 'ecmp'")
     n = _require_nonnegative_int(n, label="routing table size")
 
     if mode == "ecmp":
-        dist_matrix = _validate_ecmp_distance_matrix(sp.dist, n=n)
+        dist_matrix = _validate_distance_matrix(sp.dist, n=n)
         neighbors = _neighbors_from_distance_matrix(dist_matrix)
         if sp.adj is not None:
             adj_rows = _as_nonstring_sequence(sp.adj, label="shortest-path adjacency")
@@ -752,6 +756,7 @@ def prepare_routing_tables(
                 cast(Sequence[Sequence[int]], adj_rows),
                 label="shortest-path adjacency",
             ),
+            _validate_distance_matrix(sp.dist, n=n),
         )
     return RoutingTables(
         n=n,
@@ -763,15 +768,16 @@ def prepare_routing_tables(
 
 
 def _require_shortest_next_hops(
-    next_hop: Sequence[Sequence[int]], neighbors: Sequence[Sequence[int]]
+    next_hop: Sequence[Sequence[int]],
+    neighbors: Sequence[Sequence[int]],
+    distances: Sequence[Sequence[int]],
 ) -> None:
-    """Require every next hop to be a neighbour one step closer to its target.
+    """Require both shortest-path tables to agree with the supplied graph.
 
     Single-path routing follows the next-hop table and nothing else, so a table
     that steps across a link the graph lacks, or the long way round, would be
     routed without complaint. When the adjacency is known it is the network,
-    and every route the table describes must be a shortest path through it --
-    what :func:`_require_graph_distances` asks of the distances in ECMP mode.
+    and every route and distance the tables describe must agree with it.
     """
     n = len(next_hop)
     for dst in range(n):
@@ -786,6 +792,16 @@ def _require_shortest_next_hops(
                     found[v] = found[u] + 1
                     queue.append(v)
         for src in range(n):
+            if distances[src][dst] != found[src]:
+                actual = (
+                    "unreachable"
+                    if found[src] == UNREACHABLE_DISTANCE
+                    else str(found[src])
+                )
+                raise ValueError(
+                    f"shortest-path distance {distances[src][dst]} between QPU {src} "
+                    f"and {dst} does not match the graph's distance ({actual})"
+                )
             if src == dst:
                 continue
             hop = next_hop[src][dst]

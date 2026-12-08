@@ -382,6 +382,13 @@ def _ebit_cost_fast(
     n_qpus: int,
 ) -> int:
     """Unvalidated e-bit evaluation for hot loops (partition search)."""
+    if n_qpus > len(part):
+        # Without distances or a traffic matrix only QPU equality matters.
+        # Allocate packet stamps for occupied labels, even when their IDs
+        # are much larger than the number of logical qubits.
+        labels: dict[int, int] = {}
+        part = [labels.setdefault(qpu, len(labels)) for qpu in part]
+        n_qpus = len(labels)
     return _ebit_objective_fast(decomposition, part, n_qpus, None)[0]
 
 
@@ -411,9 +418,12 @@ def ebit_objective(
         part, n_qubits=decomposition.n_qubits, n_qpus=n_qpus_value
     )
     distances = _validate_distances(dist, n_qpus_value)
-    ebits, weighted = _ebit_objective_fast(
-        decomposition, assignments, n_qpus_value, distances
-    )
+    if distances is None:
+        ebits = weighted = _ebit_cost_fast(decomposition, assignments, n_qpus_value)
+    else:
+        ebits, weighted = _ebit_objective_fast(
+            decomposition, assignments, n_qpus_value, distances
+        )
     return ebits, float_count(weighted, label="hop-weighted e-bit cost")
 
 

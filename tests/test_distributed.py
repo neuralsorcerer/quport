@@ -2457,11 +2457,26 @@ def test_persisted_loop_with_rational_phase_keeps_index_usage(
     else:
         # Older writers could label the importer's tracked dummy as active.
         legacy = with_index_record(legacy_index)
+        segments = [
+            {key: value for key, value in segment.items() if key != "symbolic_bindings"}
+            for segment in legacy.control["phase_segments"]
+        ]
+        legacy = replace(legacy, control=legacy.control | {"phase_segments": segments})
+        path.write_text(
+            "\n".join(
+                line
+                for line in qasm3_text(mapped).splitlines()
+                if "quport: phase binding" not in line
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        legacy_reloaded = _load_qasm_circuit(path)
         assert (
             reassemble_distributed_program(
-                reloaded, program.local_circuits, [legacy], arch
+                legacy_reloaded, program.local_circuits, [legacy], arch
             )
-            == reloaded
+            == legacy_reloaded
         )
         with pytest.raises(ValueError, match="gives parameters"):
             reassemble_distributed_program(
@@ -3101,6 +3116,7 @@ def test_persisted_remote_control_accepts_folded_scalar_phases(
             "entry_residuals": [-1e-17] if phase_form == "signed" else [],
             "after_exits": [],
             "raw_entry": None,
+            "symbolic_bindings": {},
         }
     ]
     assert saved["control"]["nested"][0]["instruction"] == 0
@@ -3250,7 +3266,11 @@ def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
     merged = reassemble_distributed_program(
         reloaded, program.local_circuits, [manifest], arch
     )
-    assert merged.data[0].operation.blocks[0].data[0].operation.params == [phase]
+    body = merged.data[0].operation.blocks[0]
+    assert any(
+        type(item.operation) is GlobalPhaseGate and item.operation.params == [phase]
+        for item in body.data
+    )
 
     different = original.replace(f"gphase({angles[0]});", "gphase(0.0);")
     assert different != original
@@ -3271,7 +3291,7 @@ def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
         {
             k: v
             for k, v in old_control["phase_segments"][0].items()
-            if k != "expressions"
+            if k not in {"expressions", "symbolic_bindings"}
         }
     ]
     for legacy in (old_control, legacy_control):
@@ -3308,6 +3328,8 @@ def test_persisted_remote_entry_detects_added_raw_phase(
     control = saved["control"]
     (segment,) = control["phase_segments"]
     assert segment["raw_entry"] is None
+    if not symbolic:
+        assert segment["symbolic_bindings"] == {}
     manifest = replace(operation, params=tuple(saved["params"]), control=control)
     path = tmp_path / "mapped.qasm"
     original = qasm3_text(source)
@@ -3327,6 +3349,102 @@ def test_persisted_remote_entry_detects_added_raw_phase(
 
     segment.pop("raw_entry")
     reassemble_distributed_program(changed, program.local_circuits, [manifest], arch)
+
+
+def test_persisted_remote_entry_checks_symbolic_phase_binding(tmp_path: Path) -> None:
+    import json
+    import math
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta = Parameter("theta")
+    angle = math.ldexp(math.tau, 50)
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(theta + angle), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert set(segment["symbolic_bindings"]["0"]) == {"gate"}
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    merged = reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+    body = merged.assign_parameters({"theta": 0}).data[0].operation.blocks[0]
+    expected = source.assign_parameters({"theta": 0}).data[0].operation.blocks[0]
+    assert Operator(body).data[0, 0] == Operator(expected).data[0, 0]
+
+    marker = "// quport: phase binding gate"
+    phase = next(line.strip() for line in original.splitlines() if "gphase(" in line)
+    for changed in (
+        original.replace(marker, ""),
+        original.replace(marker, "// quport: phase binding header"),
+        original.replace(phase, "gphase(theta);"),
+    ):
+        assert changed != original
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+            )
+
+
+def test_persisted_remote_entry_checks_absence_of_symbolic_phases(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    source.rx(Parameter("theta"), 1)
+    with source.if_test((source.clbits[0], True)):
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    assert control["phase_segments"][0]["symbolic_bindings"] == {}
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    original = qasm3_text(source)
+    changed = original.replace(
+        "  cx ",
+        "  // quport: phase binding header\n"
+        "  gphase(theta);\n"
+        "  // quport: phase binding gate\n"
+        "  gphase(-theta);\n"
+        "  cx ",
+    )
+    assert changed != original
+    path = tmp_path / "mapped.qasm"
+    path.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+        )
 
 
 @pytest.mark.parametrize(
@@ -3382,7 +3500,15 @@ def test_legacy_remote_phase_replays_original_rounding(
         for qpu in program.local_circuits
     }
     path = tmp_path / "mapped.qasm"
-    path.write_text(qasm3_text(source), encoding="utf-8")
+    path.write_text(
+        "\n".join(
+            line
+            for line in qasm3_text(source).splitlines()
+            if "quport: phase binding" not in line
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     reloaded = _load_qasm_circuit(str(path))
 
     merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
@@ -3516,7 +3642,7 @@ def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
         reloaded, program.local_circuits, [manifest], arch
     )
     body = merged.assign_parameters({"theta": 2}).data[0].operation.blocks[0]
-    assert body.global_phase == 3 / denominator
+    assert body.data[0].operation.params == [3 / denominator]
 
 
 def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
@@ -3600,6 +3726,7 @@ def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
 
     # Older v2 manifests contained only placement checks for these phases.
     segment.pop("polynomial_expressions")
+    segment.pop("symbolic_bindings")
     reassemble_distributed_program(
         _load_qasm_circuit(str(path)), local, [manifest], arch
     )
@@ -3696,6 +3823,7 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
 
     # Bundles made before denominator metadata retain their existing checks.
     segment.pop("rational_expressions")
+    segment.pop("symbolic_bindings")
     reassemble_distributed_program(
         _load_qasm_circuit(str(path)), local, [manifest], arch
     )
@@ -3742,6 +3870,9 @@ def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
         *([[[], [], 1, 8]] if add_offset else []),
         [[drive_label, theta_label], denominator, 1, 1],
         [[theta_label], denominator, 1, 1],
+    ]
+    segment["symbolic_bindings"]["0"]["gate"][1] = [
+        term for term in phases["0"] if term[1]
     ]
     manifest = replace(operation, params=tuple(saved["params"]), control=control)
 
@@ -3865,6 +3996,7 @@ def test_persisted_remote_loop_detects_a_phase_moved_across_an_exit(
             "entry_residuals": [],
             "after_exits": [[0.25, -1e-17]],
             "raw_entry": None,
+            "symbolic_bindings": {},
         }
     ]
     manifest = replace(
@@ -6568,8 +6700,6 @@ def test_qasm3_text_keeps_rational_phase_power(tmp_path: Path) -> None:
 
 
 def test_qasm3_text_reloads_reciprocal_loop_index_phase(tmp_path: Path) -> None:
-    import math
-
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
     from qiskit.circuit.library import GlobalPhaseGate
@@ -6588,10 +6718,10 @@ def test_qasm3_text_reloads_reciprocal_loop_index_phase(tmp_path: Path) -> None:
     loaded = _load_qasm_circuit(str(path))
     values, loaded_index, body = loaded.data[0].operation.params
     assert tuple(values) == (2, -2)
-    assert float(body.assign_parameters({loaded_index: 2}).global_phase) == 0.125
-    assert float(
-        body.assign_parameters({loaded_index: -2}).global_phase
-    ) == pytest.approx(math.tau - 0.125)
+    for value, angle in ((2, 0.125), (-2, -0.125)):
+        bound = body.assign_parameters({loaded_index: value})
+        assert float(bound.global_phase) == 0.0
+        assert bound.data[0].operation.params == [angle]
 
 
 def test_qasm3_text_reloads_phase_powers_in_custom_gate(tmp_path: Path) -> None:

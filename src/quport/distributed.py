@@ -61,7 +61,13 @@ from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
-from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
+from quport._phase import (
+    _QASM_PHASE_BINDING_COMMENTS,
+    _PhaseBinding,
+    finite_phase_angle,
+    split_numeric_phase,
+    split_raw_phase,
+)
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_gate, is_standard_namesake
 
@@ -810,7 +816,8 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     control-flow blocks, and exported gate definitions. Preserve symbolic
     phase powers for reload by QuPort and write numeric gate angles with their
     original precision. Export zero-qubit scalar gates as phases, and preserve
-    argument bindings in instantiated custom definitions.
+    argument bindings in instantiated custom definitions. QuPort comments
+    preserve the binding rules for symbolic phase headers and scalar gates.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -949,14 +956,14 @@ def _argument_parameters(gate: Gate) -> set[Parameter]:
     }
 
 
-def _qasm_scalar_phases(
+def _qasm_scalar_phase_terms(
     gate: Gate, active: frozenset[int] = frozenset()
-) -> Iterator[float | ParameterExpression]:
+) -> Iterator[tuple[float | ParameterExpression, _PhaseBinding]]:
     """Expand exactly the expressions emitted for a zero-wire gate."""
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
     if type(gate) is GlobalPhaseGate:
-        yield gate.params[0]
+        yield gate.params[0], "gate"
         return
     if id(gate) in active:
         raise QASM3ExporterError(f"recursive definition of gate {gate.name!r}")
@@ -976,7 +983,7 @@ def _qasm_scalar_phases(
             f"zero-qubit gate '{gate.name}' has unbound parameters outside its call"
         )
     if _has_qasm3_phase(body):
-        yield body.global_phase
+        yield body.global_phase, "wrapped-gate"
     descendants = active | {id(gate)}
     for item in body.data:
         operation = item.operation
@@ -984,7 +991,12 @@ def _qasm_scalar_phases(
             raise QASM3ExporterError(
                 f"zero-qubit gate '{gate.name}' contains a non-scalar instruction"
             )
-        yield from _qasm_scalar_phases(operation, descendants)
+        yield from _qasm_scalar_phase_terms(operation, descendants)
+
+
+def _qasm_scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
+    for phase, _ in _qasm_scalar_phase_terms(gate):
+        yield phase
 
 
 def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
@@ -1154,8 +1166,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return identifier
 
     class QuantumGlobalPhase(ast.QuantumInstruction):
-        def __init__(self, expressions: Iterable[ast.Expression]) -> None:
-            self.expressions = tuple(expressions)
+        def __init__(
+            self, terms: Iterable[tuple[ast.Expression, _PhaseBinding | None]]
+        ) -> None:
+            self.terms = tuple(terms)
 
     class PhaseBuilder(QASM3Builder):
         def define_gate(self, gate: Gate) -> ast.Identifier:
@@ -1191,13 +1205,21 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             )
             return expression
 
+        def _phase_term(
+            self, phase: float | ParameterExpression, binding: _PhaseBinding
+        ) -> tuple[ast.Expression, _PhaseBinding | None]:
+            if not isinstance(phase, ParameterExpression) or not phase.parameters:
+                return self._phase_expression(phase), None
+            return self._phase_expression(phase), binding
+
         def build_current_scope(self) -> list[ast.Statement]:
             body = self.scope.circuit
             statements: list[ast.Statement] = super().build_current_scope()
             if _has_qasm3_phase(body):
                 # An early break or continue must carry the body's phase too.
                 statements.insert(
-                    0, QuantumGlobalPhase([self._phase_expression(body.global_phase)])
+                    0,
+                    QuantumGlobalPhase([self._phase_term(body.global_phase, "header")]),
                 )
             return statements
 
@@ -1207,12 +1229,14 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             branch: ast.BranchingStatement = super().build_if_statement(instruction)
             otherwise = branch.false_body
             if otherwise is not None and all(
-                isinstance(statement, QuantumGlobalPhase) and not statement.expressions
+                isinstance(statement, QuantumGlobalPhase) and not statement.terms
                 for statement in otherwise.statements
             ):
                 # The importer drops an empty else block. A zero phase keeps
                 # it present without adding quantum or classical operands.
-                otherwise.statements.append(QuantumGlobalPhase([ast.IntegerLiteral(0)]))
+                otherwise.statements.append(
+                    QuantumGlobalPhase([(ast.IntegerLiteral(0), None)])
+                )
             return branch
 
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
@@ -1220,8 +1244,8 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             if not operation.num_qubits:
                 # An OpenQASM gate definition must declare at least one wire.
                 return QuantumGlobalPhase(
-                    self._phase_expression(phase)
-                    for phase in _qasm_scalar_phases(operation)
+                    self._phase_term(phase, binding)
+                    for phase, binding in _qasm_scalar_phase_terms(operation)
                 )
             if type(operation) in (Gate, ControlledGate):
                 updated = instantiated_gate(operation)
@@ -1232,7 +1256,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
     class PhasePrinter(BasicPrinter):
         def _visit_QuantumGlobalPhase(self, node: QuantumGlobalPhase) -> None:
-            for expression in node.expressions:
+            for expression, binding in node.terms:
+                if binding is not None:
+                    self._start_line()
+                    self.stream.write(_QASM_PHASE_BINDING_COMMENTS[binding] + "\n")
                 self._start_line()
                 self.stream.write("gphase(")
                 self.visit(expression)
@@ -2807,25 +2834,33 @@ def _control_record(
         after_exits: list[list[float | str]] = []
         entry_terms: list[float | ParameterExpression] = []
         exit_terms: list[list[float | ParameterExpression]] = []
+        phase_bindings: list[list[tuple[ParameterExpression, _PhaseBinding]]] = [[]]
         if phase_aware:
             entry_phase = _sum_control_phase(
                 entry_phase, _control_phase_value(block.global_phase), residuals
             )
             if exact_phases:
                 entry_terms.append(block.global_phase)
+                if isinstance(block.global_phase, ParameterExpression) and isinstance(
+                    _control_phase_value(block.global_phase), str
+                ):
+                    phase_bindings[0].append((block.global_phase, "header"))
         offset = 0
         for raw_offset, instruction in enumerate(block.data):
             if phase_aware and _is_qasm_scalar_gate(instruction.operation):
                 try:
-                    addends = tuple(_qasm_scalar_phases(instruction.operation))
+                    addends = tuple(_qasm_scalar_phase_terms(instruction.operation))
                 except QASM3ExporterError:
                     # Splitting also accepts live gates that cannot be saved.
                     pass
                 else:
                     # Loading can fold these statements into the scope phase.
                     # Keep subsequent statement offsets independent of that.
-                    for term in addends:
+                    for term, binding in addends:
                         angle = _control_phase_value(term)
+                        if exact_phases and isinstance(angle, str):
+                            assert isinstance(term, ParameterExpression)
+                            phase_bindings[-1].append((term, binding))
                         if after_exits:
                             # Ordered phases still have separate instructions
                             # after loading. Preserve their signed magnitudes.
@@ -2895,6 +2930,7 @@ def _control_record(
                 after_exits.append([])
                 if exact_phases:
                     exit_terms.append([])
+                    phase_bindings.append([])
             offset += 1
         if phase_aware:
             declared = _written_phase_segment(written_control, block_index)
@@ -2962,6 +2998,15 @@ def _control_record(
             if exact_phases and phase_names is not None:
                 _record_phase_expressions(
                     segment,
+                    (entry_terms, *exit_terms),
+                    phase_names,
+                    phase_indices,
+                    declared,
+                    block,
+                )
+                _record_phase_bindings(
+                    segment,
+                    phase_bindings,
                     (entry_terms, *exit_terms),
                     phase_names,
                     phase_indices,
@@ -3042,6 +3087,7 @@ class _RoundedQasmPhaseEntry:
 class _QasmPhaseDivisorSource:
     coefficients: _PhasePolynomial | None
     parameters: Mapping[str, Parameter]
+    binding: _PhaseBinding | None = None
 
     @property
     def divisors(self) -> frozenset[_PhaseDenominator] | None:
@@ -3081,7 +3127,9 @@ def _phase_term_fingerprint(
 
 
 def _qasm_phase_divisor_source(
-    expression: ast.expr | None, parameters: Mapping[str, Parameter]
+    expression: ast.expr | None,
+    parameters: Mapping[str, Parameter],
+    binding: _PhaseBinding | None = None,
 ) -> _QasmPhaseDivisorSource:
     """Capture denominator constraints from before Qiskit simplifies phases."""
     try:
@@ -3092,7 +3140,7 @@ def _qasm_phase_divisor_source(
         )
     except (ArithmeticError, RecursionError, TypeError, ValueError):
         coefficients = None
-    return _QasmPhaseDivisorSource(coefficients, parameters)
+    return _QasmPhaseDivisorSource(coefficients, parameters, binding)
 
 
 def _remember_qasm_phase_divisor_sources(
@@ -3289,6 +3337,8 @@ def _qasm_source_phase_coefficients(
     evidence: _QasmPhaseDivisorInterval,
     phase_names: Callable[[], Mapping[Parameter, str]],
     indices: tuple[Parameter | None, ...],
+    *,
+    wrap_constant: bool = True,
 ) -> _PhasePolynomial | None:
     coefficients: _PhasePolynomial = {}
     for source in evidence.sources:
@@ -3308,7 +3358,7 @@ def _qasm_source_phase_coefficients(
             coefficients[scoped] = coefficients.get(scoped, Fraction()) + value / scale
         if len(coefficients) > _MAX_PHASE_POLYNOMIAL_TERMS:
             return None
-    if _CONSTANT_PHASE_FACTORS in coefficients:
+    if wrap_constant and _CONSTANT_PHASE_FACTORS in coefficients:
         coefficients[_CONSTANT_PHASE_FACTORS] %= Fraction(math.tau)
     return {factors: value for factors, value in coefficients.items() if value}
 
@@ -3368,8 +3418,12 @@ def _matching_qasm_source_rational_record(
     phase_names: Callable[[], Mapping[Parameter, str]],
     indices: tuple[Parameter | None, ...],
     declared: object,
+    *,
+    wrap_constant: bool = True,
 ) -> list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]] | None:
-    source = _qasm_source_phase_coefficients(evidence, phase_names, indices)
+    source = _qasm_source_phase_coefficients(
+        evidence, phase_names, indices, wrap_constant=wrap_constant
+    )
     if source is None:
         return None
     # The source evidence can omit separate numeric or polynomial statements.
@@ -3548,6 +3602,86 @@ def _record_phase_expressions(
         segment[_RATIONAL_PHASE_FIELD] = rationals
 
 
+def _record_phase_bindings(
+    segment: dict[str, Any],
+    intervals: Sequence[Sequence[tuple[ParameterExpression, _PhaseBinding]]],
+    phase_terms: Sequence[Sequence[float | ParameterExpression]],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+    declared: Mapping[str, Any] | None,
+    block: QuantumCircuit,
+) -> None:
+    written = None if declared is None else declared.get("symbolic_bindings")
+    if declared is not None and not isinstance(written, Mapping):
+        return
+    sources: Mapping[int, _QasmPhaseDivisorInterval] = getattr(
+        block, "_quport_qasm_divisor_sources", {}
+    )
+    records = {}
+    for index, bindings in enumerate(intervals):
+        key = str(index)
+        roles: dict[_PhaseBinding, list[ParameterExpression]] = {}
+        for term, binding in bindings:
+            roles.setdefault(binding, []).append(term)
+        if not roles:
+            continue
+        recorded = {} if written is None else written.get(key, {})
+        evidence = sources.get(index)
+        if evidence is not None and evidence.terms != _phase_term_fingerprint(
+            phase_terms[index]
+        ):
+            evidence = None
+        bound = {}
+        for binding, terms in roles.items():
+            original = recorded.get(binding) if isinstance(recorded, Mapping) else None
+            original_terms = (
+                original[1]
+                if isinstance(original, (list, tuple)) and len(original) == 2
+                else None
+            )
+            if original is None or original_terms is not None:
+                coefficients = _symbolic_phase_coefficients(
+                    terms,
+                    phase_names,
+                    indices,
+                    portable=declared is None,
+                    allow_reciprocals=True,
+                    wrap_constant=False,
+                )
+            else:
+                coefficients = None
+            record = (
+                None if coefficients is None else _qasm_rational_record(coefficients)
+            )
+            if (
+                evidence is not None
+                and coefficients is not None
+                and original_terms is not None
+                and _json_safe_value(record) != _json_safe_value(original_terms)
+            ):
+                scoped_evidence = replace(
+                    evidence,
+                    sources=tuple(
+                        source
+                        for source in evidence.sources
+                        if source.binding == binding
+                    ),
+                )
+                compatible = _matching_qasm_source_rational_record(
+                    scoped_evidence,
+                    coefficients,
+                    phase_names,
+                    indices,
+                    original_terms,
+                    wrap_constant=False,
+                )
+                if compatible is not None:
+                    record = compatible
+            bound[binding] = [len(terms), record]
+        records[key] = bound
+    segment["symbolic_bindings"] = records
+
+
 def _qasm_phase_coefficients(
     node: ast.expr, *, allow_reciprocals: bool
 ) -> _PhasePolynomial | None:
@@ -3723,6 +3857,7 @@ def _symbolic_phase_coefficients(
     *,
     portable: bool,
     allow_reciprocals: bool,
+    wrap_constant: bool = True,
 ) -> _PhasePolynomial | None:
     """Record portable phase coefficients over scoped QASM parameters."""
     if not any(isinstance(_control_phase_value(term), str) for term in terms):
@@ -3817,7 +3952,7 @@ def _symbolic_phase_coefficients(
         ValueError,
     ):
         return None
-    if _CONSTANT_PHASE_FACTORS in coefficients:
+    if wrap_constant and _CONSTANT_PHASE_FACTORS in coefficients:
         coefficients[_CONSTANT_PHASE_FACTORS] %= tau_exact
     nonzero = {factors: value for factors, value in coefficients.items() if value}
     # Qiskit may erase canceled symbolic terms while summing an entry phase.

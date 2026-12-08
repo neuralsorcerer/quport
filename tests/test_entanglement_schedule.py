@@ -1039,6 +1039,73 @@ def test_audit_ignores_zero_duration_source_port_acquisitions() -> None:
     assert any("only 1 port acquisition" in problem for problem in problems)
 
 
+def test_audit_bounds_makespan_for_mixed_source_and_host_port_holds() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, comm_qubits_per_qpu=2, link_capacity=2)
+    model = LatencyModel(
+        twoq=0.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    first, second, third = arch.block_of_qpu(0).compute
+    mapped.cx(arch.block_of_qpu(1).compute[0], first)
+    mapped.cx(arch.block_of_qpu(2).compute[0], second)
+    mapped.cx(third, arch.block_of_qpu(3).compute[0])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 200.0
+    assert summary.peak_ports_in_use == (2, 1, 1, 1)
+    assert summary.port_busy_time == (300.0, 100.0, 100.0, 100.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Each link has one transfer, and peak times makespan still allows all
+    # 300 units of port-busy time. One port must serve at least two holds.
+    forged = replace(summary, makespan=150.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert len(problems) == 1
+    assert "QPU 0 needs at least 200.0 for its port holds on 2 ports" in problems[0]
+
+
+def test_audit_allows_legacy_subnormal_rounding_in_mixed_port_holds() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    tick = ulp(0.0)
+    arch = _arch(n_qpus=6, compute_qubits_per_qpu=5, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=2 * tick,
+        twoq=0.0,
+        epr_gen=tick,
+        epr_success_prob=0.8,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    hub = arch.block_of_qpu(0).compute
+    leaves = [arch.block_of_qpu(qpu).compute[0] for qpu in range(1, 6)]
+    mapped.x(hub[0])
+    for root, target in zip(leaves[:4], hub[:4]):
+        mapped.cx(root, target)
+    mapped.cx(hub[4], leaves[4])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 4 * tick
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Earlier clocks rounded each transfer to one tick. The first host
+    # hold took two ticks while waiting for its local operand.
+    legacy = replace(
+        summary,
+        makespan=3 * tick,
+        entanglement_time=5 * tick,
+        port_busy_time=(6 * tick,) + (tick,) * 5,
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 def test_audit_bounds_rounding_of_large_link_and_gate_totals() -> None:
     from dataclasses import replace
 
@@ -1185,6 +1252,76 @@ def test_audit_follows_dependencies_through_a_remote_cat_gate() -> None:
     summary = estimate_entanglement_schedule(overlap, arch, model)
     assert summary.makespan == 120.0
     assert audit_entanglement_schedule(summary, overlap, arch, model) == ()
+
+
+@pytest.mark.parametrize(("protocol", "expected"), [("cat", 40.0), ("teleport", 50.0)])
+def test_audit_follows_dependencies_through_communication_phases(
+    protocol: str, expected: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=2 if protocol == "cat" else 3,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=2,
+    )
+    model = LatencyModel(
+        twoq=10.0, swap=10.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    operands = [block.compute[0] for block in arch.all_blocks()]
+    if protocol == "cat":
+        left, right = operands
+        # The second cat setup waits for its root's first gate.
+        mapped.cx(left, right)
+        mapped.cx(right, left)
+    else:
+        left, middle, right = operands
+        # The second setup overlaps the first gate and return, but the
+        # second gate must wait until the middle qubit returns.
+        mapped.swap(left, middle)
+        mapped.swap(middle, right)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.protocol for block in plan.blocks] == [protocol, protocol]
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    forged = replace(summary, makespan=expected - 10.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert len(problems) == 1
+    assert f"below the {expected} of work along a gate dependency chain" in problems[0]
+
+
+def test_audit_allows_legacy_subnormal_rounding_in_communication_phases() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    tick = ulp(0.0)
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=1, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=tick,
+        epr_success_prob=0.8,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    operands = [block.compute[0] for block in arch.all_blocks()]
+    for root, next_root in zip(operands, operands[1:]):
+        mapped.cx(root, next_root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == summary.entanglement_time == 4 * tick
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Earlier clocks rounded each transfer to one tick before adding it.
+    legacy = replace(summary, makespan=3 * tick, entanglement_time=3 * tick)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
 def test_audit_checks_the_full_time_a_teleported_root_is_unavailable() -> None:

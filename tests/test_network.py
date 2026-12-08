@@ -1726,6 +1726,21 @@ def test_single_path_routing_refuses_next_hops_off_the_graph() -> None:
         route_link_loads(traffic, across, "single_path")
 
 
+@pytest.mark.parametrize("claimed", [1, UNREACHABLE_DISTANCE])
+def test_single_path_routing_refuses_distances_inconsistent_with_adjacency(
+    claimed: int,
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    distances = [list(row) for row in paths.dist]
+    distances[0][2] = distances[2][0] = claimed
+    conflicting = QpuShortestPaths(distances, paths.next_hop, paths.adj)
+    traffic = [[0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]
+
+    assert route_link_loads(traffic, paths) == {(0, 1): 5.0, (1, 2): 5.0}
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
+        route_link_loads(traffic, conflicting)
+
+
 def test_single_path_routing_refuses_the_long_way_round() -> None:
     from quport.network import prepare_routing_tables
 

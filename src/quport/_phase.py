@@ -9,9 +9,17 @@
 from fractions import Fraction
 from math import isfinite, tau
 from sys import float_info
+from typing import Literal, TypeAlias
 
 _MAX_FINITE = Fraction(float_info.max)
 _TAU = Fraction(tau)
+
+_PhaseBinding: TypeAlias = Literal["header", "gate", "wrapped-gate"]
+_QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
+    "header": "// quport: phase binding header",
+    "gate": "// quport: phase binding gate",
+    "wrapped-gate": "// quport: phase binding wrapped gate",
+}
 
 
 def finite_phase_angle(value: object) -> float | None:

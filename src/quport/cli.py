@@ -314,14 +314,10 @@ def _load_qasm_circuit(
 
     def parse_qasm3() -> QuantumCircuit:
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
-            may_have_compound_condition = required_comparisons and any(
-                operator in source for operator in ("&&", "||", "!")
+            may_have_control = required_comparisons and (
+                re.search(r"\b(?:if|while|switch)\b", source) is not None
             )
-            if (
-                "uint" not in source
-                and "gphase" not in source
-                and not may_have_compound_condition
-            ):
+            if "uint" not in source and "gphase" not in source and not may_have_control:
                 return None
             try:
                 from quport._qasm_import import load_compatible_qasm3
@@ -1356,12 +1352,23 @@ def ebits(
             console.print("[bold red]Verification failed[/bold red]")
             raise typer.Exit(code=1)
 
-    if out:
-        _write_output_text(out, plan_text)
-        _print_path(f"Wrote entanglement plan to {out}")
+    with ExitStack() as outputs:
+        staged_program = None
+        if out and emit_qasm and not _is_existing_non_file(emit_qasm):
+            # Finish preparing the companion file before publishing the plan.
+            # Devices keep their original sequential stream writes.
+            staged_program = outputs.enter_context(
+                stage_output(Path(emit_qasm), stage_linked_files=True)
+            )
+            staged_program.write_text(text, encoding="utf-8")
+        if out:
+            _write_output_text(out, plan_text)
+            _print_path(f"Wrote entanglement plan to {out}")
+        if emit_qasm:
+            _refuse_replacing("--out", out, emit_qasm)
+            if staged_program is None:
+                _write_output_text(emit_qasm, text)
     if emit_qasm:
-        _refuse_replacing("--out", out, emit_qasm)
-        _write_output_text(emit_qasm, text)
         _print_path(
             f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
             f"to {emit_qasm}"

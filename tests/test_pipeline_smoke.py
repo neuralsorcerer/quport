@@ -2055,6 +2055,117 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
 
 
 @pytest.mark.parametrize(
+    ("terms", "observable", "time"),
+    [
+        ((("X", 1.0),), False, 1e16),
+        ((("XX", 1.0), ("ZZ", -0.25)), True, 1e16),
+        ((("XY", 0.5), ("YZ", -0.125), ("ZX", 0.25)), False, -1e16),
+        ((("I", 1.0), ("Z", -0.5)), False, 1e308),
+    ],
+)
+def test_dense_large_pauli_evolution_matches_the_exact_commuting_product(
+    terms: tuple[tuple[str, float], ...], observable: bool, time: float
+) -> None:
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    width = len(terms[0][0])
+    circuit = QuantumCircuit(width)
+    operator: SparseObservable | SparsePauliOp | list[SparsePauliOp]
+    if observable:
+        operator = SparseObservable.from_list(list(terms))
+    elif len(terms) > 1:
+        operator = [SparsePauliOp.from_list([term]) for term in terms]
+    else:
+        operator = SparsePauliOp.from_list(terms)
+    evolution = PauliEvolutionGate(operator, time=time, synthesis=MatrixExponential())
+    circuit.append(evolution, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    identity = np.eye(2**width)
+    expected = identity
+    for label, coefficient in terms:
+        angle = time * coefficient
+        pauli = Pauli(label).to_matrix()
+        expected = (cos(angle) * identity - 1j * sin(angle) * pauli) @ expected
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
+    assert type(evolution.synthesis) is MatrixExponential
+    assert evolution.time == time
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+def test_dense_large_pauli_evolution_preserves_a_controlled_inverse(
+    ctrl_state: int,
+) -> None:
+    from cmath import exp
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    time = 1e16
+    circuit = QuantumCircuit(2)
+    hamiltonian = SparsePauliOp.from_list([("X", 1.0), ("I", 0.25)])
+    evolution = PauliEvolutionGate(
+        hamiltonian, time=time, synthesis=MatrixExponential()
+    )
+    circuit.append(
+        AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        ),
+        [0, 1],
+    )
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    diagonal, off_diagonal = cos(time), 1j * sin(time)
+    active = [ctrl_state, ctrl_state + 2]
+    expected = np.eye(4, dtype=complex)
+    expected[np.ix_(active, active)] = exp(time * 0.25j) * np.array(
+        [[diagonal, off_diagonal], [off_diagonal, diagonal]]
+    )
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
+
+
+def test_dense_pauli_evolution_only_uses_the_product_for_large_commuting_angles() -> (
+    None
+):
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _pauli_formula_scale
+
+    synthesis = MatrixExponential()
+    ordinary = PauliEvolutionGate(SparsePauliOp("X"), time=0.5, synthesis=synthesis)
+    noncommuting = PauliEvolutionGate(
+        SparsePauliOp.from_list([("X", 1.0), ("Z", 1.0)]),
+        time=1e16,
+        synthesis=synthesis,
+    )
+    projector = PauliEvolutionGate(
+        SparseObservable("1"), time=1e16, synthesis=synthesis
+    )
+    assert _pauli_formula_scale(ordinary) is None
+    assert _pauli_formula_scale(noncommuting) is None
+    assert _pauli_formula_scale(projector) is None
+
+
+@pytest.mark.parametrize(
     "name", ["rz", "rxx", "ryy", "rzz", "rzx", "p", "u1", "cp", "cry"]
 )
 def test_basis_translation_keeps_the_full_unitary_of_a_large_rotation(

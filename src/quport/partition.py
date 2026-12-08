@@ -10,9 +10,8 @@ import heapq
 import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from functools import cached_property
 from numbers import Integral
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
@@ -26,6 +25,7 @@ from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
 from quport.interaction import cut_weight, degree
 from quport.network import (
     UNREACHABLE_DISTANCE,
+    QpuEdge,
     QpuShortestPaths,
     RoutingTables,
     _route_exact_link_pairs,
@@ -672,7 +672,8 @@ def _round_nonnegative_ratio(numerator: int, denominator: int) -> float:
 
 
 def _exact_congestion(
-    loads: Iterable[float | Fraction], unroutable: Iterable[float | Fraction]
+    loads: Iterable[int | float | Fraction],
+    unroutable: Iterable[int | float | Fraction],
 ) -> Fraction:
     return sum((Fraction(load) ** 2 for load in loads), Fraction()) + sum(
         (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
@@ -680,28 +681,45 @@ def _exact_congestion(
 
 
 def _exact_routed_congestion(
-    pairs: Iterable[tuple[int, int, float]],
+    pairs: Iterable[tuple[int, int, int]],
+    scale: int,
     sp: QpuShortestPaths,
     tables: RoutingTables,
+    routes: dict[QpuEdge, dict[QpuEdge, int | Fraction]],
 ) -> tuple[Fraction, Fraction]:
-    """Keep the demands unrounded through all routing and squaring."""
-    routed: list[tuple[int, int, float]] = []
-    virtual: dict[tuple[int, int], Fraction] = {}
-    for a, b, weight in pairs:
-        if a == b or not weight:
+    """Keep demands in their common integer units until after routing."""
+    traffic: dict[QpuEdge, int] = {}
+    for a, b, units in pairs:
+        if a == b or not units:
             continue
-        src, dst = (a, b) if a < b else (b, a)
+        pair = (a, b) if a < b else (b, a)
+        traffic[pair] = traffic.get(pair, 0) + units
+
+    loads: dict[QpuEdge, int | Fraction] = {}
+    virtual: list[int] = []
+    for pair, units in traffic.items():
+        src, dst = pair
         if sp.dist[src][dst] >= UNREACHABLE_DISTANCE:
-            key = (src, dst)
-            virtual[key] = virtual.get(key, Fraction()) + Fraction(weight)
-        else:
-            routed.append((src, dst, weight))
-    loads = _route_exact_link_pairs(routed, tables).values()
+            virtual.append(units)
+            continue
+        if pair not in routes:
+            routes[pair] = {
+                edge: 1 if share == 1 else share
+                for edge, share in _route_exact_link_pairs(
+                    [(src, dst, 1.0)], tables
+                ).items()
+            }
+        for edge, share in routes[pair].items():
+            loads[edge] = loads.get(edge, 0) + units * share
+
     peak = max(
-        max(loads, default=Fraction()),
-        max(virtual.values(), default=Fraction()) * UNREACHABLE_DISTANCE,
+        max(loads.values(), default=0),
+        max(virtual, default=0) * UNREACHABLE_DISTANCE,
     )
-    return _exact_congestion(loads, virtual.values()), peak
+    return (
+        _exact_congestion(loads.values(), virtual) / scale**2,
+        Fraction(peak) / scale,
+    )
 
 
 def _weight_sums_can_lose_small_terms(
@@ -736,116 +754,6 @@ def _search_score(
     return False, objective
 
 
-def _search_precision(
-    weights: Mapping[tuple[int, int], float],
-    sp: QpuShortestPaths,
-    w_dist: float,
-    w_port: float,
-    w_cong: float,
-    w_ebit: float,
-    congestion_source: CongestionSource,
-) -> Literal["auto", "exact"]:
-    """Choose one score representation for the search's objective term scales."""
-    if (
-        w_cong
-        and congestion_source == "gates"
-        and _weight_sums_can_lose_small_terms(weights)
-    ):
-        return "exact"
-    # Congestion squares the total traffic on each routed link. A tiny edge
-    # in an otherwise ordinary graph does not set that term's scale.
-    largest_weight = max(weights.values(), default=0.0)
-    largest_edge_scale = math.frexp(largest_weight)[1]
-    smallest_edge_exponent = math.frexp(min(weights.values(), default=0.0))[1] - 1
-    max_distance = int(max(map(max, sp.dist)))
-    hop_scale = max_distance.bit_length() - 1
-    # Candidate cuts can differ on a small edge while retaining their large
-    # edges. Bound the spacing at the sum of those large contributions,
-    # since comparing individual edges alone misses rounded ties in the sum.
-    distance_scales = (
-        (
-            smallest_edge_exponent + 1,
-            largest_edge_scale
-            + (max_distance - 1).bit_length()
-            + (len(weights) - 1).bit_length(),
-        )
-        if w_dist and largest_weight and max_distance
-        else ()
-    )
-    congestion_scales: tuple[int, ...] = (
-        ((2 * largest_edge_scale,) if largest_weight else ())
-        if congestion_source == "gates"
-        else (0,)
-    )
-    if congestion_scales and max_distance == UNREACHABLE_DISTANCE:
-        congestion_scales += (congestion_scales[-1] + 2 * hop_scale,)
-    congestion_floor = None
-    n_qpus = len(sp.dist)
-    if w_cong and n_qpus > 1:
-        # Even if ECMP spreads one demand over every possible link, the
-        # sum of squared loads is at least demand**2 / number of links.
-        max_links = n_qpus * (n_qpus - 1) // 2
-        link_exponent = (max_links - 1).bit_length()
-        if congestion_source == "ebits":
-            congestion_floor = -link_exponent
-        elif largest_weight:
-            congestion_floor = 2 * smallest_edge_exponent - link_exponent
-            # Either the raw congestion or its weighted contribution can
-            # leave the normal range. The squared total routed load is an
-            # upper bound, including the load on virtual unreachable links.
-            traffic_ceiling = largest_edge_scale + (len(weights) - 1).bit_length()
-            hop_ceiling = (max_distance - 1).bit_length()
-            coefficient_ceiling = max(0, math.frexp(w_cong)[1])
-            if (
-                congestion_floor < float_info.min_exp - 1
-                or 2 * (traffic_ceiling + hop_ceiling) + coefficient_ceiling
-                >= float_info.max_exp
-            ):
-                return "exact"
-
-    scales: list[int] = []
-    for coefficient, exponents, floor in (
-        (w_dist, distance_scales, smallest_edge_exponent if distance_scales else None),
-        (w_cong, congestion_scales, congestion_floor),
-        (w_port, (0,), 0),
-        (w_ebit, (0,), 0),
-    ):
-        if coefficient:
-            coefficient_exponent = math.frexp(coefficient)[1]
-            if floor is not None and coefficient_exponent + floor < float_info.min_exp:
-                # A positive term can lose its ordering or round all the
-                # way to zero even when it is the only term in the score.
-                return "exact"
-            scales.extend(coefficient_exponent + exponent for exponent in exponents)
-    if scales and max(scales) - min(scales) >= float_info.mant_dig - 1:
-        # A candidate can eliminate a smaller term entirely, so choose the
-        # precision before evaluating any candidate.
-        return "exact"
-    return "auto"
-
-
-def _ecmp_has_nondyadic_shares(tables: RoutingTables) -> bool:
-    """Detect when a shortest-path share can have an odd denominator factor."""
-    if tables.mode != "ecmp":
-        return False
-    for source, distances in enumerate(tables.dist):
-        counts = [0] * tables.n
-        counts[source] = 1
-        pending = [source]
-        # Visit each hop layer after all shortest paths reaching it have
-        # been counted. Dividing by a power of two keeps every share binary.
-        for node in pending:
-            paths = counts[node]
-            if paths & (paths - 1):
-                return True
-            for neighbor in tables.neighbors[node]:
-                if distances[neighbor] == distances[node] + 1:
-                    if not counts[neighbor]:
-                        pending.append(neighbor)
-                    counts[neighbor] += paths
-    return False
-
-
 @dataclass(frozen=True)
 class _ObjectiveInputs:
     """Everything the TPCCAP objective needs that does not depend on the partition.
@@ -863,10 +771,9 @@ class _ObjectiveInputs:
     n_logical: int
     tables: RoutingTables
     congestion_can_erase_demand: bool
-
-    @cached_property
-    def ecmp_has_nondyadic_shares(self) -> bool:
-        return _ecmp_has_nondyadic_shares(self.tables)
+    exact_routes: dict[QpuEdge, dict[QpuEdge, int | Fraction]] = field(
+        default_factory=dict
+    )
 
 
 def _prepare_objective_inputs(
@@ -943,16 +850,10 @@ def _objective_tpccap(
       gate demand, and decayed weights shrink gate demand below one per gate.
     """
     tables = prepared.tables if prepared is not None else None
-    if precision == "auto" and w_cong and congestion_routing == "ecmp":
-        if prepared is None:
-            tables = prepare_routing_tables(sp, n_qpus, congestion_routing)
-            nondyadic = _ecmp_has_nondyadic_shares(tables)
-        else:
-            nondyadic = prepared.ecmp_has_nondyadic_shares
-        if nondyadic:
-            # Use one representation for the whole search: rounding either
-            # routes or scores before a comparison can reverse its ordering.
-            precision = "exact"
+    if precision == "auto" and w_cong:
+        # Rounded demands and link loads can reverse the ordering of scores
+        # even with dyadic routes and similarly sized weights.
+        precision = "exact"
 
     # Fold the hop weights and the objective coefficient into integer units
     # before rounding, including when the unscaled diagnostic would overflow.
@@ -977,7 +878,11 @@ def _objective_tpccap(
     coefficient_numerator, coefficient_denominator = w_dist.as_integer_ratio()
     distance_numerator = total_units * coefficient_numerator
     distance_denominator = distance_scale * coefficient_denominator
-    distance_term = _round_nonnegative_ratio(distance_numerator, distance_denominator)
+    distance_term = 0.0
+    if precision != "exact":
+        distance_term = _round_nonnegative_ratio(
+            distance_numerator, distance_denominator
+        )
 
     # Port pressure (boundary unique counts)
     if prepared is None:
@@ -986,10 +891,8 @@ def _objective_tpccap(
         boundary = accumulate_boundary_counts(
             prepared.edges, part, n_qpus, prepared.n_logical
         )
-    port_overflow_l2 = 0.0
-    for q in range(n_qpus):
-        overflow = max(0, boundary[q] - comm_ports_per_qpu)
-        port_overflow_l2 += float(overflow * overflow)
+    port_overflow = sum(max(0, count - comm_ports_per_qpu) ** 2 for count in boundary)
+    port_overflow_l2 = float(port_overflow)
 
     # E-bit demand under cat-entanglement aggregation.  Evaluated whenever a
     # packet decomposition is available so the diagnostic is populated even for
@@ -1015,21 +918,19 @@ def _objective_tpccap(
         # No QPU pair or link is rounded before an exact score uses it.
         # This also avoids overflow in either intermediate load.
         if ebit_traffic is None:
-            edges = (
-                ((i, j, float(w)) for (i, j), w in weights.items())
-                if prepared is None
-                else prepared.edges
-            )
-            pairs = ((part[i], part[j], weight) for i, j, weight in edges)
+            pairs = ((part[i], part[j], units) for i, j, units in distance_edges)
+            scale = distance_scale
         else:
             pairs = (
-                (a, b, row[b])
+                (a, b, int(row[b]))
                 for a, row in enumerate(ebit_traffic)
                 for b in range(a + 1, n_qpus)
                 if row[b]
             )
+            scale = 1
         routing = tables or prepare_routing_tables(sp, n_qpus, congestion_routing)
-        return _exact_routed_congestion(pairs, sp, routing)
+        routes = {} if prepared is None else prepared.exact_routes
+        return _exact_routed_congestion(pairs, scale, sp, routing, routes)
 
     exact_metrics = None
     wide_weights = (
@@ -1037,11 +938,15 @@ def _objective_tpccap(
         if prepared is None
         else prepared.congestion_can_erase_demand
     )
-    if (precision == "exact" and w_cong) or (
+    if precision == "exact" or (
         ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
     ):
         exact_metrics = exact_route()
-        congestion_term = _objective_float(Fraction(w_cong) * exact_metrics[0])
+        congestion_term = (
+            0.0
+            if precision == "exact"
+            else _objective_float(Fraction(w_cong) * exact_metrics[0])
+        )
     else:
         if ebit_traffic is not None:
             traffic = ebit_traffic
@@ -1099,7 +1004,7 @@ def _objective_tpccap(
             congestion = exact_metrics[0]
         obj = (
             distance
-            + Fraction(w_port) * Fraction(port_overflow_l2)
+            + Fraction(w_port) * port_overflow
             + Fraction(w_cong) * congestion
             + Fraction(w_ebit) * int(hop_count)
         )
@@ -1211,10 +1116,6 @@ def _tpccap_partition_from_normalized(
         normalized_weights, n, n_qpus, sp, congestion_routing
     )
     nbrs = _build_weighted_adjacency(n, prepared.distance_edges)
-    precision = _search_precision(
-        normalized_weights, sp, w_dist, w_port, w_cong, w_ebit, congestion_source
-    )
-
     best_obj, best_diag = _objective_tpccap(
         weights=normalized_weights,
         part=part,
@@ -1229,7 +1130,7 @@ def _tpccap_partition_from_normalized(
         w_ebit=w_ebit,
         congestion_source=congestion_source,
         prepared=prepared,
-        precision=precision,
+        precision="exact",
     )
     best_score = _search_score(best_obj, best_diag, report_weights, part)
 
@@ -1276,7 +1177,7 @@ def _tpccap_partition_from_normalized(
                     w_ebit=w_ebit,
                     congestion_source=congestion_source,
                     prepared=prepared,
-                    precision=precision,
+                    precision="exact",
                 )
                 score = _search_score(obj, diag, report_weights, part)
 
@@ -1608,9 +1509,6 @@ def tpccap_sa_partition(
 
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
     prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
-    precision = _search_precision(
-        normalized_weights, sp, w_dist, w_port, anneal_cong, w_ebit, congestion_source
-    )
 
     def objective(
         part_: list[int],
@@ -1629,7 +1527,7 @@ def tpccap_sa_partition(
             w_ebit=w_ebit,
             congestion_source=congestion_source,
             prepared=prepared,
-            precision=precision,
+            precision="exact",
         )
         return _search_score(value, diagnostics, weights, part_), diagnostics
 
