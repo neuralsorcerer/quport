@@ -29,7 +29,12 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from quport._artifacts import is_windows_null, open_text_output, stage_output
+from quport._artifacts import (
+    is_windows_null,
+    open_text_output,
+    stage_output,
+    stage_output_with_rollback,
+)
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
 from quport.config import (
@@ -1352,22 +1357,44 @@ def ebits(
             console.print("[bold red]Verification failed[/bold red]")
             raise typer.Exit(code=1)
 
-    with ExitStack() as outputs:
+    rollback_plan = False
+    companion_committed = False
+
+    def mark_companion_committed(_path: Path, _observed: os.stat_result) -> None:
+        nonlocal companion_committed
+        companion_committed = True
+
+    with ExitStack() as recovery, ExitStack() as outputs:
         staged_program = None
         if out and emit_qasm and not _is_existing_non_file(emit_qasm):
             # Finish preparing the companion file before publishing the plan.
             # Devices keep their original sequential stream writes.
             staged_program = outputs.enter_context(
-                stage_output(Path(emit_qasm), stage_linked_files=True)
+                stage_output(
+                    Path(emit_qasm),
+                    stage_linked_files=True,
+                    _published=mark_companion_committed,
+                )
             )
             staged_program.write_text(text, encoding="utf-8")
         if out:
-            _write_output_text(out, plan_text)
-            _print_path(f"Wrote entanglement plan to {out}")
+            rollback_plan = staged_program is not None and not _is_existing_non_file(
+                out
+            )
+            if rollback_plan:
+                with stage_output_with_rollback(
+                    Path(out), recovery, lambda: companion_committed
+                ) as staged_plan:
+                    staged_plan.write_text(plan_text, encoding="utf-8")
+            else:
+                _write_output_text(out, plan_text)
+                _print_path(f"Wrote entanglement plan to {out}")
         if emit_qasm:
             _refuse_replacing("--out", out, emit_qasm)
             if staged_program is None:
                 _write_output_text(emit_qasm, text)
+    if rollback_plan:
+        _print_path(f"Wrote entanglement plan to {out}")
     if emit_qasm:
         _print_path(
             f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "

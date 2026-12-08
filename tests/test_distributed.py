@@ -3447,6 +3447,123 @@ def test_persisted_remote_entry_checks_absence_of_symbolic_phases(
         )
 
 
+def test_persisted_remote_phase_binding_checks_independent_term_binds(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    theta, delta, drive = map(Parameter, ("theta", "delta", "drive"))
+    source = QuantumCircuit(arch.n_phys, 1)
+    source.rx(theta, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(theta + delta), [])
+        source.append(GlobalPhaseGate(drive - theta), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    bindings = control["phase_segments"][0]["symbolic_bindings"]["0"]
+    assert len(bindings["gate"][2]) == 2
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    original = qasm3_text(source)
+    lines = original.splitlines()
+    first, second = [index for index, line in enumerate(lines) if "gphase(" in line]
+    path = tmp_path / "mapped.qasm"
+    bindings_at_execution = {"theta": 1e16, "delta": 0.125, "drive": 0.0}
+
+    def reassembled_entry(with_manifest: RemoteOp) -> complex:
+        loaded = _load_qasm_circuit(path)
+        merged = reassemble_distributed_program(
+            loaded, program.local_circuits, [with_manifest], arch
+        ).assign_parameters(bindings_at_execution)
+        body = next(
+            item.operation.blocks[0]
+            for item in merged.data
+            if item.operation.name == "if_else"
+        )
+        return complex(Operator(body).data[0, 0])
+
+    path.write_text(original, encoding="utf-8")
+    expected = reassembled_entry(manifest)
+    lines[first], lines[second] = lines[second], lines[first]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert reassembled_entry(manifest) == pytest.approx(expected)
+
+    lines[first], lines[second] = "  gphase(delta);", "  gphase(drive);"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassembled_entry(manifest)
+
+    # Older binding records only attested to the total coefficients.
+    bindings["gate"].pop()
+    altered = reassembled_entry(manifest)
+    assert abs(altered - expected) > 0.1
+
+
+def test_persisted_remote_phase_binding_checks_cancelled_denominator_terms(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    theta, drive, delta = map(Parameter, ("theta", "drive", "delta"))
+    source = QuantumCircuit(arch.n_phys, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(theta / drive), [])
+        source.append(GlobalPhaseGate(delta - theta / drive), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert "rational_expressions" not in segment
+    binding = segment["symbolic_bindings"]["0"]["gate"]
+    assert binding[1] is None
+    assert all(term is not None for term in binding[2])
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+
+    first = next(line.strip() for line in original.splitlines() if "gphase(" in line)
+    tampered = original.replace(
+        first, "gphase(theta / drive + (1 / delta - 1 / delta));", 1
+    )
+    assert tampered != original
+    path.write_text(tampered, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [manifest], arch
+        )
+
+    binding.pop()
+    reassemble_distributed_program(reloaded, program.local_circuits, [manifest], arch)
+
+
 @pytest.mark.parametrize(
     ("terms", "legacy_entry"),
     [
@@ -3830,8 +3947,9 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
 
 
 @pytest.mark.parametrize("add_offset", [False, True])
+@pytest.mark.parametrize("add_symbolic_term", [False, True])
 def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
-    tmp_path: Path, add_offset: bool
+    tmp_path: Path, add_offset: bool, add_symbolic_term: bool
 ) -> None:
     import json
     from dataclasses import replace
@@ -3848,6 +3966,8 @@ def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
     theta, drive = map(Parameter, ("theta", "drive"))
     with source.if_test((source.clbits[0], True)):
         source.append(GlobalPhaseGate(theta / (1 + drive)), [])
+        if add_symbolic_term:
+            source.append(GlobalPhaseGate(2 * drive), [])
         if add_offset:
             source.append(GlobalPhaseGate(0.125), [])
         source.cx(0, 3)
@@ -3866,14 +3986,16 @@ def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
         [[drive_label], 2, 1],
         [[drive_label, drive_label], 1, 1],
     ]
-    phases["0"] = [
-        *([[[], [], 1, 8]] if add_offset else []),
+    rational = [
         [[drive_label, theta_label], denominator, 1, 1],
         [[theta_label], denominator, 1, 1],
     ]
-    segment["symbolic_bindings"]["0"]["gate"][1] = [
-        term for term in phases["0"] if term[1]
-    ]
+    extra = [[[drive_label], [], 2, 1]] if add_symbolic_term else []
+    phases["0"] = [*([[[], [], 1, 8]] if add_offset else []), *extra, *rational]
+    gate_binding = segment["symbolic_bindings"]["0"]["gate"]
+    gate_binding[1] = [*extra, *rational]
+    if add_symbolic_term:
+        gate_binding[2] = [rational, extra]
     manifest = replace(operation, params=tuple(saved["params"]), control=control)
 
     original = qasm3_text(source)

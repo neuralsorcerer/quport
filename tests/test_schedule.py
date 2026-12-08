@@ -555,6 +555,71 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     assert padded.count_ops()["delay"] == 2
 
 
+@pytest.mark.parametrize(
+    ("form", "zero"),
+    [
+        ("left_factor", True),
+        ("right_factor", True),
+        ("same_stretch", True),
+        ("dt_addition", True),
+        ("wall_time_addition", True),
+        ("other_stretch", False),
+        ("zero_divisor", False),
+        ("mixed_units", False),
+    ],
+)
+def test_stretch_delay_scanning_only_skips_proven_zeros(form: str, zero: bool) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=20.0)
+    reference = QuantumCircuit(arch.n_phys)
+    reference.h(0)
+    reference.cx(0, 3)
+    mapped = reference.copy()
+    stretch = mapped.add_stretch("extension")
+    if form == "left_factor":
+        duration = expr.mul(0, stretch)
+    elif form == "right_factor":
+        duration = expr.mul(stretch, expr.sub(1, 1))
+    elif form == "same_stretch":
+        duration = expr.sub(stretch, stretch)
+    elif form == "dt_addition":
+        duration = expr.add(Duration.dt(0), expr.sub(stretch, stretch))
+    elif form == "wall_time_addition":
+        duration = expr.add(expr.mul(stretch, 0), Duration.ns(0))
+    elif form == "other_stretch":
+        duration = expr.sub(stretch, mapped.add_stretch("other"))
+    elif form == "zero_divisor":
+        duration = expr.mul(0, expr.div(stretch, 0))
+    else:
+        duration = expr.mul(0, expr.sub(Duration.dt(1), Duration.ns(1)))
+    mapped.delay(duration, 0)
+    mapped.cx(0, 4)
+    reference.cx(0, 4)
+
+    for estimate in (estimate_parallel_makespan, estimate_parallel_makespan_layered):
+        assert (
+            estimate(mapped, arch, model) == estimate(reference, arch, model)
+        ) is zero
+    topology = estimate_topology_schedule_plan(mapped, arch, model)
+    assert (topology == estimate_topology_schedule_plan(reference, arch, model)) is zero
+    assert audit_topology_schedule_plan(topology, arch, model, mapped) == ()
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert (summary == estimate_entanglement_schedule(reference, arch, model)) is zero
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("padding", ["delay", "phase", "barrier", "zero_cost_gate"])
 def test_entanglement_audit_ignores_untimed_operations_in_legacy_clock_tolerance(
     padding: str,

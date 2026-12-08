@@ -423,6 +423,74 @@ def test_audit_allows_legacy_rounding_in_indivisible_link_windows() -> None:
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("capacity", "conflicting", "expected"),
+    [(1, True, 300.0), (2, True, 100.0), (1, False, 50.0)],
+)
+def test_audit_checks_pairwise_conflicting_multihop_routes(
+    capacity: int, conflicting: bool, expected: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=9,
+        compute_qubits_per_qpu=1,
+        link_capacity=capacity,
+        inter_topology="ring",
+    )
+    model = LatencyModel(
+        twoq=0.0, epr_gen=25.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    pairs = ((0, 4), (3, 7), (6, 1)) if conflicting else ((0, 2), (3, 5), (6, 8))
+    for root, target in pairs:
+        mapped.cx(
+            arch.block_of_qpu(root).compute[0], arch.block_of_qpu(target).compute[0]
+        )
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if capacity == 1 and conflicting:
+        # Different links enforce exclusion between each pair of transfers.
+        # No link alone accounts for all three 100-unit routes.
+        forged = replace(summary, makespan=200.0)
+        problems = audit_entanglement_schedule(forged, mapped, arch, model)
+        assert len(problems) == 1
+        assert "pairwise conflicting routes need at least 300.0" in problems[0]
+
+
+def test_audit_allows_legacy_rounding_in_conflicting_routes() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    tick = ulp(0.0)
+    arch = _arch(n_qpus=9, compute_qubits_per_qpu=1, inter_topology="ring")
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=tick,
+        epr_success_prob=0.95,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for root, target in ((0, 4), (3, 7), (6, 1)):
+        mapped.cx(
+            arch.block_of_qpu(root).compute[0], arch.block_of_qpu(target).compute[0]
+        )
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 13 * tick
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Each four-hop transfer formerly rounded to four ticks before summing.
+    legacy = replace(summary, makespan=12 * tick, entanglement_time=48 * tick)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 def test_unreachable_qpus_are_reported_as_unschedulable() -> None:
     arch = _arch(inter_topology="degree_d", inter_degree=0)
     qc = QuantumCircuit(arch.n_phys)

@@ -55,12 +55,12 @@ from qiskit.circuit.controlflow import (
     CASE_DEFAULT,
     condition_resources,
     get_control_flow_name_mapping,
-    node_resources,
 )
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
+from quport._classical import iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
     _PhaseBinding,
@@ -888,6 +888,9 @@ class _PhaseFactors:
 
 _CONSTANT_PHASE_FACTORS = _PhaseFactors()
 _PhasePolynomial: TypeAlias = dict[_PhaseFactors, Fraction]
+_PhaseCoefficientRecord: TypeAlias = list[
+    tuple[_PhaseMonomial, _PhaseDenominator, int, int]
+]
 
 
 def _qasm_phase_text(phase: object, *, wire: bool = False) -> str:
@@ -2434,6 +2437,10 @@ def reassemble_distributed_program(
     return out
 
 
+def _expression_classical_bits(node: expr.Expr) -> Iterator[Clbit]:
+    yield from (wire for wire in iter_expression_wires(node) if isinstance(wire, Clbit))
+
+
 def _classical_accesses(
     instruction: CircuitInstruction, *, include_idle: bool = True
 ) -> tuple[Clbit, ...]:
@@ -2441,11 +2448,16 @@ def _classical_accesses(
     clbits: tuple[Clbit, ...] = instruction.clbits
     operation = instruction.operation
     if isinstance(operation, IfElseOp | WhileLoopOp):
-        reads = condition_resources(operation.condition).clbits
+        condition = operation.condition
+        reads = (
+            tuple(dict.fromkeys(_expression_classical_bits(condition)))
+            if isinstance(condition, expr.Expr)
+            else condition_resources(condition).clbits
+        )
     elif isinstance(operation, SwitchCaseOp):
         target = operation.target
         if isinstance(target, expr.Expr):
-            reads = node_resources(target).clbits
+            reads = tuple(dict.fromkeys(_expression_classical_bits(target)))
         elif isinstance(target, Clbit):
             reads = (target,)
         else:
@@ -2633,6 +2645,127 @@ def _classical_expression_record(
             "index": _classical_expression_record(node.index, positions, indices),
         }
     raise ValueError(f"unsupported expression in remote control: {type(node).__name__}")
+
+
+def _canonical_selector_record(
+    node: object,
+    register_layouts: set[tuple[int, ...]],
+    indexed_register_bits: set[int],
+) -> object:
+    """Use a direct bit for a serialized constant register index."""
+    if not isinstance(node, Mapping):
+        return node
+    kind = node.get("kind")
+    if kind == "index" and node.keys() == {"kind", "type", "target", "index"}:
+        target, index = node["target"], node["index"]
+        if (
+            node["type"] == "Bool"
+            and isinstance(target, Mapping)
+            and target.keys() == {"kind", "type", "width", "indices"}
+            and target["kind"] == "register"
+            and target["type"] == "Uint"
+            and isinstance(index, Mapping)
+            and index.keys() == {"kind", "type", "width", "value"}
+            and index["kind"] == "value"
+            and index["type"] == "Uint"
+        ):
+            bits, slot = target["indices"], index["value"]
+            if (
+                isinstance(bits, (list, tuple))
+                and type(target["width"]) is int
+                and target["width"] == len(bits)
+                and all(type(bit) is int and bit >= 0 for bit in bits)
+                and tuple(bits) in register_layouts
+                and type(slot) is int
+                and 0 <= slot < len(bits)
+                and type(index["width"]) is int
+                and index["width"] >= max(1, slot.bit_length())
+            ):
+                indexed_register_bits.update(bits)
+                return {"kind": "bit", "type": "Bool", "index": bits[slot]}
+
+    children: tuple[str, ...]
+    if kind == "cast" or kind == "unary":
+        children = ("operand",)
+    elif kind == "binary":
+        children = ("left", "right")
+    elif kind == "index":
+        children = ("target", "index")
+    else:
+        return node
+    result = dict(node) | {
+        child: _canonical_selector_record(
+            node[child], register_layouts, indexed_register_bits
+        )
+        for child in children
+        if child in node
+    }
+    if (
+        kind == "binary"
+        and result.keys() == {"kind", "type", "operator", "left", "right"}
+        and result["type"] == "Bool"
+        and result["operator"] in ("EQUAL", "NOT_EQUAL")
+    ):
+        bit, literal = result["left"], result["right"]
+        if isinstance(bit, Mapping) and bit.get("kind") == "value":
+            bit, literal = literal, bit
+        if (
+            isinstance(bit, Mapping)
+            and bit.keys() == {"kind", "type", "index"}
+            and bit["kind"] == "bit"
+            and bit["type"] == "Bool"
+            and type(bit["index"]) is int
+            and bit["index"] >= 0
+            and isinstance(literal, Mapping)
+            and literal.keys() == {"kind", "type", "value"}
+            and literal["kind"] == "value"
+            and literal["type"] == "Bool"
+            and type(literal["value"]) in (bool, int)
+            and literal["value"] in (0, 1)
+        ):
+            # The legacy importer represents a Boolean equality as a bit
+            # condition, with a negation when the bit must be false.
+            if literal["value"] == (result["operator"] == "EQUAL"):
+                return bit
+            return {
+                "kind": "unary",
+                "type": "Bool",
+                "operator": "LOGIC_NOT",
+                "operand": bit,
+            }
+    return result
+
+
+def _canonical_control_indices(
+    record: object,
+    register_layouts: set[tuple[int, ...]],
+    indexed_register_bits: set[int],
+) -> object:
+    """Normalize selectors in control scopes while leaving gate payloads intact."""
+    if not isinstance(record, Mapping):
+        return record
+    result = dict(record)
+    for selector in ("condition", "target"):
+        if selector in result:
+            result[selector] = _canonical_selector_record(
+                result[selector], register_layouts, indexed_register_bits
+            )
+    nested = result.get("nested")
+    if isinstance(nested, (tuple, list)):
+        result["nested"] = [
+            (
+                dict(child)
+                | {
+                    "control": _canonical_control_indices(
+                        child["control"], register_layouts, indexed_register_bits
+                    )
+                }
+                if isinstance(child, Mapping) and "control" in child
+                else child
+            )
+            for child in nested
+        ]
+    return result
 
 
 def _qasm3_padding_offsets(blocks: tuple[QuantumCircuit, ...]) -> set[int]:
@@ -3405,7 +3538,7 @@ def _qasm_rational_equivalent(
 
 def _qasm_rational_record(
     coefficients: _PhasePolynomial,
-) -> list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]]:
+) -> _PhaseCoefficientRecord:
     return [
         (factors.symbols, factors.denominator, value.numerator, value.denominator)
         for factors, value in sorted(coefficients.items())
@@ -3631,14 +3764,23 @@ def _record_phase_bindings(
             phase_terms[index]
         ):
             evidence = None
-        bound = {}
+        bound: dict[_PhaseBinding, list[object]] = {}
         for binding, terms in roles.items():
             original = recorded.get(binding) if isinstance(recorded, Mapping) else None
+            original_parts = original if isinstance(original, (list, tuple)) else ()
             original_terms = (
-                original[1]
-                if isinstance(original, (list, tuple)) and len(original) == 2
-                else None
+                original_parts[1] if len(original_parts) in (2, 3) else None
             )
+            scoped_evidence = None
+            if evidence is not None:
+                scoped_evidence = replace(
+                    evidence,
+                    sources=tuple(
+                        source
+                        for source in evidence.sources
+                        if source.binding == binding
+                    ),
+                )
             if original is None or original_terms is not None:
                 coefficients = _symbolic_phase_coefficients(
                     terms,
@@ -3654,19 +3796,11 @@ def _record_phase_bindings(
                 None if coefficients is None else _qasm_rational_record(coefficients)
             )
             if (
-                evidence is not None
+                scoped_evidence is not None
                 and coefficients is not None
                 and original_terms is not None
                 and _json_safe_value(record) != _json_safe_value(original_terms)
             ):
-                scoped_evidence = replace(
-                    evidence,
-                    sources=tuple(
-                        source
-                        for source in evidence.sources
-                        if source.binding == binding
-                    ),
-                )
                 compatible = _matching_qasm_source_rational_record(
                     scoped_evidence,
                     coefficients,
@@ -3678,8 +3812,105 @@ def _record_phase_bindings(
                 if compatible is not None:
                     record = compatible
             bound[binding] = [len(terms), record]
+            if (declared is None and len(terms) > 1) or len(original_parts) == 3:
+                bound[binding].append(
+                    _phase_binding_term_records(
+                        terms,
+                        phase_names,
+                        indices,
+                        portable=declared is None,
+                        written=original_parts[2] if len(original_parts) == 3 else None,
+                        evidence=scoped_evidence,
+                    )
+                )
         records[key] = bound
     segment["symbolic_bindings"] = records
+
+
+def _phase_binding_term_key(record: object) -> str:
+    return json.dumps(_json_safe_value(record), sort_keys=True, allow_nan=False)
+
+
+def _phase_binding_term_records(
+    terms: Sequence[ParameterExpression],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+    *,
+    portable: bool,
+    written: object,
+    evidence: _QasmPhaseDivisorInterval | None,
+) -> Sequence[object] | None:
+    """Describe separate binds without constraining the order of scalar factors."""
+    coefficients = [
+        _symbolic_phase_coefficients(
+            (term,),
+            phase_names,
+            indices,
+            portable=portable,
+            allow_reciprocals=True,
+            wrap_constant=False,
+        )
+        for term in terms
+    ]
+    records = [
+        None if term is None else _qasm_rational_record(term) for term in coefficients
+    ]
+    if not isinstance(written, (list, tuple)) or len(written) != len(terms):
+        return sorted(records, key=_phase_binding_term_key)
+
+    if evidence is not None and all(term is not None for term in written):
+        # Individual proofs can retain poles that would disappear from the
+        # interval's sum when opposite terms cancel.
+        divisors: _PhasePolynomial = {}
+        for term in coefficients:
+            if term is None:
+                break
+            divisors.update(term)
+        else:
+            if not _qasm_phase_divisors_match(evidence, divisors, phase_names, indices):
+                return None
+
+    wanted = Counter(
+        _phase_binding_term_key(term) for term in written if term is not None
+    )
+    unmatched = []
+    for record, term in zip(records, coefficients, strict=True):
+        key = _phase_binding_term_key(record)
+        if wanted[key]:
+            wanted[key] -= 1
+        elif term is not None:
+            unmatched.append(term)
+    missing = list(wanted.elements())
+    if not missing:
+        return written
+    if evidence is None or len(unmatched) > _MAX_PHASE_POLYNOMIAL_TERMS:
+        return None
+
+    # Qiskit can cancel a repeated factor when parsing a term. Compare its
+    # original QASM expression to that term only, with the same poles.
+    original: dict[str, _PhasePolynomial] = {}
+    required = set(missing)
+    for source in evidence.sources:
+        coefficients_from_qasm = _qasm_source_phase_coefficients(
+            replace(evidence, sources=(source,)),
+            phase_names,
+            indices,
+            wrap_constant=False,
+        )
+        if coefficients_from_qasm is not None:
+            key = _phase_binding_term_key(_qasm_rational_record(coefficients_from_qasm))
+            if key in required:
+                original[key] = coefficients_from_qasm
+    for key in missing:
+        if key not in original:
+            return None
+        for index, term in enumerate(unmatched):
+            if _qasm_rational_equivalent(original[key], term):
+                unmatched.pop(index)
+                break
+        else:
+            return None
+    return written
 
 
 def _qasm_phase_coefficients(
@@ -4345,17 +4576,34 @@ def _check_manifest_describes(
             op.clbits, label=f"remote_ops[{entry}].clbits"
         )
     ]
-    declared_control = op.control
+    declared_control: object = op.control
     positions = None
     classical_args = None
     classical_slots = None
     classical_accesses_only = False
     matching_clbits = manifest_clbits == clbits
+    has_control = op.control is not None or _has_typed_loop(source.operation)
     if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
         if declarations is None or not isinstance(source.operation, ControlFlowOp):
             raise ValueError(
                 f"remote_ops[{entry}] has ambiguous classical declarations"
             )
+        positions = declarations
+    elif has_control:
+        positions = {bit: position for position, bit in enumerate(mapped.clbits)}
+
+    indexed_register_bits: set[int] = set()
+    register_layouts: set[tuple[int, ...]] = set()
+    if positions is not None:
+        register_layouts = {
+            tuple(positions[bit] for bit in register) for register in mapped.cregs
+        }
+        declared_control = _canonical_control_indices(
+            declared_control, register_layouts, indexed_register_bits
+        )
+
+    if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
+        assert declarations is not None
         bindings = _validate_manifest_pairs(
             declared_control["source_clbits"], label="source_clbits"
         )
@@ -4377,7 +4625,11 @@ def _check_manifest_describes(
                     declared_control["classical_accesses"], label="classical_accesses"
                 )
             ]
-            if declared_accesses != actual_accesses:
+            legacy_accesses = sorted(set(actual_accesses) | indexed_register_bits)
+            if declared_accesses != actual_accesses and not (
+                max(indexed_register_bits, default=-1) < mapped.num_clbits
+                and declared_accesses == legacy_accesses
+            ):
                 raise ValueError(
                     f"remote_ops[{entry}] gives different classical control from "
                     f"instruction {index}"
@@ -4395,7 +4647,6 @@ def _check_manifest_describes(
                 and bool(source_bits)
                 and sorted(declared_bits) == sorted(classical_args)
             )
-        positions = declarations
         declared_control = {
             key: value
             for key, value in declared_control.items()
@@ -4406,9 +4657,8 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names classical bits {manifest_clbits}, but "
             f"instruction {index} uses {clbits}"
         )
-    if op.control is not None or _has_typed_loop(source.operation):
-        if positions is None:
-            positions = {bit: position for position, bit in enumerate(mapped.clbits)}
+    if has_control:
+        assert positions is not None
         control = _control_record(
             source.operation,
             positions,
@@ -4428,7 +4678,10 @@ def _check_manifest_describes(
         # boolean true is not the wire index 1.
         declared, expected = (
             json.dumps(_json_safe_value(record), sort_keys=True, allow_nan=False)
-            for record in (declared_control, control)
+            for record in (
+                declared_control,
+                _canonical_control_indices(control, register_layouts, set()),
+            )
         )
         if (
             declared != expected
@@ -4452,7 +4705,11 @@ def _check_manifest_describes(
                 trim_padding=True,
             )
             expected = json.dumps(
-                _json_safe_value(unpadded), sort_keys=True, allow_nan=False
+                _json_safe_value(
+                    _canonical_control_indices(unpadded, register_layouts, set())
+                ),
+                sort_keys=True,
+                allow_nan=False,
             )
         if declared != expected:
             raise ValueError(

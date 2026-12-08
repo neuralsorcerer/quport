@@ -680,14 +680,17 @@ def _exact_congestion(
     )
 
 
+_RouteUnits = tuple[int, tuple[tuple[QpuEdge, int], ...]]
+
+
 def _exact_routed_congestion(
     pairs: Iterable[tuple[int, int, int]],
     scale: int,
     sp: QpuShortestPaths,
     tables: RoutingTables,
-    routes: dict[QpuEdge, dict[QpuEdge, int | Fraction]],
+    routes: dict[QpuEdge, _RouteUnits],
 ) -> tuple[Fraction, Fraction]:
-    """Keep demands in their common integer units until after routing."""
+    """Square unrounded link loads using common integer units."""
     traffic: dict[QpuEdge, int] = {}
     for a, b, units in pairs:
         if a == b or not units:
@@ -695,30 +698,46 @@ def _exact_routed_congestion(
         pair = (a, b) if a < b else (b, a)
         traffic[pair] = traffic.get(pair, 0) + units
 
-    loads: dict[QpuEdge, int | Fraction] = {}
+    routed: list[tuple[int, _RouteUnits]] = []
     virtual: list[int] = []
+    route_scale = 1
     for pair, units in traffic.items():
         src, dst = pair
         if sp.dist[src][dst] >= UNREACHABLE_DISTANCE:
             virtual.append(units)
             continue
         if pair not in routes:
-            routes[pair] = {
-                edge: 1 if share == 1 else share
-                for edge, share in _route_exact_link_pairs(
-                    [(src, dst, 1.0)], tables
-                ).items()
-            }
-        for edge, share in routes[pair].items():
-            loads[edge] = loads.get(edge, 0) + units * share
+            shares = _route_exact_link_pairs([(src, dst, 1.0)], tables)
+            denominator = math.lcm(*(share.denominator for share in shares.values()))
+            routes[pair] = denominator, tuple(
+                (edge, share.numerator * (denominator // share.denominator))
+                for edge, share in shares.items()
+            )
+        route = routes[pair]
+        routed.append((units, route))
+        route_scale = math.lcm(route_scale, route[0])
 
+    # Every contribution now uses the same scale, including different
+    # ECMP fractions that share one physical link.
+    loads: dict[QpuEdge, int] = {}
+    for units, (denominator, contributions) in routed:
+        scaled_units = units * (route_scale // denominator)
+        for edge, numerator in contributions:
+            loads[edge] = loads.get(edge, 0) + scaled_units * numerator
+
+    virtual_scale = UNREACHABLE_DISTANCE * route_scale
     peak = max(
         max(loads.values(), default=0),
-        max(virtual, default=0) * UNREACHABLE_DISTANCE,
+        max(virtual, default=0) * virtual_scale,
     )
+    squared = (
+        sum(load * load for load in loads.values())
+        + sum(load * load for load in virtual) * virtual_scale**2
+    )
+    combined_scale = scale * route_scale
     return (
-        _exact_congestion(loads.values(), virtual) / scale**2,
-        Fraction(peak) / scale,
+        Fraction(squared, combined_scale**2),
+        Fraction(peak, combined_scale),
     )
 
 
@@ -771,9 +790,7 @@ class _ObjectiveInputs:
     n_logical: int
     tables: RoutingTables
     congestion_can_erase_demand: bool
-    exact_routes: dict[QpuEdge, dict[QpuEdge, int | Fraction]] = field(
-        default_factory=dict
-    )
+    exact_routes: dict[QpuEdge, _RouteUnits] = field(default_factory=dict)
 
 
 def _prepare_objective_inputs(

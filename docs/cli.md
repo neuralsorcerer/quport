@@ -195,6 +195,11 @@ it reproduces the mapped circuit, exiting non-zero if it does not; it reports a
 clear error when the architecture has too few comm ports for the plan to be
 runnable, or when the circuit is too wide to simulate.
 
+With `--out` and `--emit-qasm` writing files, QuPort prepares both before
+publishing. If the QASM publication fails, it attempts to restore the prior
+readable plan or remove the newly created plan. If a saved backup cannot be
+restored safely, the error identifies its location.
+
 See [Entanglement model](entanglement.md) for what these numbers mean.
 
 ## `quport optimal`

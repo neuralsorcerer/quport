@@ -286,6 +286,32 @@ def _constant_duration_value(
     left = _constant_duration_value(node.left)
     right = _constant_duration_value(node.right)
     if left is None or right is None:
+        if node.type.kind is not types.Duration:
+            return None
+        if (
+            node.op is expr.Binary.Op.SUB
+            and isinstance(node.left, expr.Stretch)
+            and node.left == node.right
+        ):
+            return Fraction(0), 0, None
+        if node.op is expr.Binary.Op.MUL:
+            numeric_types = {types.Float, types.Uint}
+            if (
+                isinstance(node.left, expr.Stretch)
+                and node.right.type.kind in numeric_types
+            ):
+                scalar = right
+            elif (
+                isinstance(node.right, expr.Stretch)
+                and node.left.type.kind in numeric_types
+            ):
+                scalar = left
+            else:
+                scalar = None
+            # A bare stretch represents a finite duration. Other unknown
+            # expressions can contain invalid arithmetic such as division by zero.
+            if scalar is not None and scalar == (0, 0, None):
+                return Fraction(0), 0, None
         return None
     left_exact, left_rounded, left_unit = left
     right_exact, right_rounded, right_unit = right
@@ -2607,7 +2633,8 @@ def audit_entanglement_schedule(
     - a QPU cannot hold more ports at once than its budget or accrue more than
       its peak port count times the makespan in port-busy time; a link with
       ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
-      and link transfer also requires one resource for its entire interval;
+      and link transfer also requires one resource for its entire interval.
+      Routes sharing a single-channel link cannot transfer simultaneously;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -2913,6 +2940,7 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
+    route_work: dict[tuple[QpuEdge, ...], tuple[int, int]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
     port_floor = [0] * n_qpus
@@ -2926,10 +2954,20 @@ def _plan_derived_problems(
         distribute = times.distribution
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
-        for edge in path_edges(sp, block.root_qpu, block.remote_qpu):
+        edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
+        for edge in edges:
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
                 link_windows.setdefault(edge, Counter())[distribute] += trips
+        # A one-edge path can only form a conflict group whose traffic is
+        # already included in that link's occupancy.
+        if link_cap == 1 and distribute and len(edges) > 1:
+            route = tuple(sorted(edges))
+            work, transfers = route_work.get(route, (0, 0))
+            window = _legacy_phase_floor(
+                clock, distribute, clock.audit_time(distribute)
+            )
+            route_work[route] = (work + window * trips, transfers + trips)
         entangler = times.setup
         served = served_steps = 0
         for gate in block.gate_indices:
@@ -3019,6 +3057,15 @@ def _plan_derived_problems(
             problems.append(
                 f"makespan is {makespan}, but link {edge} needs at least {duration} "
                 f"for its indivisible transfers on {link_cap} channels"
+            )
+
+    if len(route_work) >= 3:
+        floor, transfers = _conflicting_route_floor(route_work)
+        duration = clock.audit_time(floor)
+        if _below_makespan_floor(makespan, duration, transfers):
+            problems.append(
+                f"makespan is {makespan}, but pairwise conflicting routes "
+                f"need at least {duration} for their transfers"
             )
 
     for qpu, (windows, capacity) in enumerate(zip(port_windows, port_capacities)):
@@ -3132,6 +3179,51 @@ def _resource_window_floor(
         duration = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
         floor = max(floor, (duration * rounds, rounds))
     return floor
+
+
+def _conflicting_route_floor(
+    route_work: dict[tuple[QpuEdge, ...], tuple[int, int]],
+) -> tuple[int, int]:
+    """Find serial work on pairwise conflicting single-channel routes.
+
+    Group heavier routes first. Link masks keep the remaining candidates
+    adjacent to every chosen route, without enumerating all route subsets.
+    """
+    routes = sorted(
+        route_work, key=lambda route: (route_work[route][0], route), reverse=True
+    )
+    link_routes: dict[QpuEdge, int] = {}
+    for index, route in enumerate(routes):
+        bit = 1 << index
+        for edge in route:
+            link_routes[edge] = link_routes.get(edge, 0) | bit
+
+    best = (0, 0)
+    remaining = (1 << len(routes)) - 1
+    while remaining:
+        candidates = remaining
+        shared_links: set[QpuEdge] | None = None
+        total = transfers = count = 0
+        while candidates:
+            bit = candidates & -candidates
+            route = routes[bit.bit_length() - 1]
+            work, terms = route_work[route]
+            total += work
+            transfers += terms
+            count += 1
+            if shared_links is None:
+                shared_links = set(route)
+            else:
+                shared_links.intersection_update(route)
+            conflicting = 0
+            for edge in route:
+                conflicting |= link_routes[edge]
+            remaining ^= bit
+            candidates &= conflicting & remaining
+        if count >= 3 and not shared_links:
+            best = max(best, (total, -transfers))
+    duration, negative_transfers = best
+    return duration, -negative_transfers
 
 
 def _normalized_port_budget(

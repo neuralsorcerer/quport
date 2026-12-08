@@ -13,8 +13,9 @@ import stat
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
-from functools import partial
+from functools import cache, partial
 from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, sqrt, tau
 from pathlib import Path
 from sys import float_info
@@ -124,6 +125,15 @@ _MAPPING_STRATEGIES = tuple(
 )
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
 _BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
+_LARGE_DENSE_ANGLE = 1 / sqrt(float_info.epsilon)
+_PAULI_PROJECTORS = {
+    "+": ("X", 1),
+    "-": ("X", -1),
+    "r": ("Y", 1),
+    "l": ("Y", -1),
+    "0": ("Z", 1),
+    "1": ("Z", -1),
+}
 _PAULI_ROTATIONS = (
     RXGate,
     RYGate,
@@ -528,6 +538,7 @@ def _needs_operation_expansion(
             type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
+            or _single_site_exponential_angles(operation) is not None
             or _qdrift_scale(operation) is not None
         ):
             return True
@@ -686,6 +697,9 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         # Match Qiskit's high-level synthesis. The definition property can
         # still hold a circuit built before the public time or synthesis changed.
         evolution = operation.copy()
+        angles = _single_site_exponential_angles(evolution)
+        if angles is not None:
+            return _single_site_exponential(evolution.num_qubits, *angles)
         scale = _pauli_formula_scale(evolution)
         if scale is not None:
             formula = evolution
@@ -733,7 +747,7 @@ def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
         return None
     # Preserve the dense synthesis until angle-scale roundoff can reach
     # sqrt(epsilon). The product needs no approximate matrix exponential.
-    threshold = 1 / sqrt(float_info.epsilon) if dense else tau
+    threshold = _LARGE_DENSE_ANGLE if dense else tau
     if not isfinite(peak) or abs(time) / reps * peak < threshold:
         return None
     if dense and not _are_commuting_paulis(groups):
@@ -758,6 +772,115 @@ def _are_commuting_paulis(groups: Sequence[SparsePauliOp | SparseObservable]) ->
         [(label, list(qubits), 1.0) for label, qubits in labels], groups[0].num_qubits
     )
     return len(terms.paulis.group_commuting()) == 1
+
+
+def _single_site_exponential_angles(
+    evolution: PauliEvolutionGate,
+) -> tuple[int | None, Fraction, tuple[Fraction, ...]] | None:
+    """Return time-scaled coefficients of a large, at most one-site generator."""
+    if (
+        type(evolution) is not PauliEvolutionGate
+        or type(evolution.synthesis) is not MatrixExponential
+    ):
+        return None
+    time = finite_phase_angle(evolution.time)
+    if not time:
+        return None
+    generator = evolution.operator
+    groups = generator if isinstance(generator, list) else [generator]
+    scalar = Fraction()
+    largest_term = Fraction()
+    sites: dict[int, dict[str, Fraction]] = {}
+    for group in groups:
+        for label, qubits, coeff in group.to_sparse_list():
+            try:
+                coefficient = complex(coeff)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if coefficient.imag or not isfinite(coefficient.real):
+                return None
+            if not coefficient.real:
+                continue
+            value = Fraction(coefficient.real)
+            largest_term = max(largest_term, abs(value))
+            if label in ("", "I"):
+                scalar += value
+                continue
+            if len(qubits) != 1:
+                return None
+            if label in _PAULI_PROJECTORS:
+                label, sign = _PAULI_PROJECTORS[label]
+                scalar += value / 2
+                value *= Fraction(sign, 2)
+            elif label not in ("X", "Y", "Z"):
+                return None
+            axes = sites.setdefault(qubits[0], {})
+            axes[label] = axes.get(label, Fraction()) + value
+
+    active = [(qubit, axes) for qubit, axes in sites.items() if any(axes.values())]
+    if len(active) > 1:
+        return None
+    target, axes = active[0] if active else (None, {})
+    duration = Fraction(time)
+    scalar *= duration
+    vector = tuple(axes.get(axis, Fraction()) * duration for axis in "XYZ")
+    largest_angle = max(abs(duration) * largest_term, abs(scalar), *map(abs, vector))
+    if largest_angle < _LARGE_DENSE_ANGLE:
+        return None
+    return target, scalar, vector
+
+
+@cache
+def _decimal_full_turn(precision: int) -> Decimal:
+    """Compute 2π with guard digits for reducing large Decimal angles."""
+    with localcontext(Context(prec=precision + 8)):
+
+        def arctangent(inverse: int) -> Decimal:
+            term = Decimal(1) / inverse
+            ratio = -(term**2)
+            partial = term
+            denominator = 3
+            while True:
+                term *= ratio
+                updated = partial + term / denominator
+                if updated == partial:
+                    return partial
+                partial = updated
+                denominator += 2
+
+        # Machin's identity: π = 16 atan(1/5) − 4 atan(1/239).
+        return 32 * arctangent(5) - 8 * arctangent(239)
+
+
+def _single_site_exponential(
+    width: int, target: int | None, scalar: Fraction, vector: tuple[Fraction, ...]
+) -> QuantumCircuit:
+    """Evaluate the closed-form exponential of a one-qubit Pauli generator."""
+    # In a large-angle exponential, even the rounding of sqrt(x²+y²+z²)
+    # before range reduction would change the answer. Retain extra decimal
+    # digits beyond the integer part and round only the reduced angles.
+    peak = max(map(abs, (scalar, *vector)))
+    digits = len(str(peak.numerator)) - len(str(peak.denominator))
+    precision = ((max(64, digits + 48) + 31) // 32) * 32
+    turn = _decimal_full_turn(precision)
+    body = QuantumCircuit(width)
+    with localcontext(Context(prec=precision)):
+        phase = -Decimal(scalar.numerator) / Decimal(scalar.denominator)
+        phase_value = float(phase.remainder_near(turn))
+        if phase_value:
+            body.append(GlobalPhaseGate(phase_value), [])
+        if target is not None:
+            axes = tuple(
+                Decimal(value.numerator) / value.denominator for value in vector
+            )
+            radius = sum((value**2 for value in axes), Decimal()).sqrt()
+            angle = float(radius.remainder_near(turn))
+            sine = sin(angle)
+            x, y, z = (sine * float(value / radius) for value in axes)
+            # The SU(2) entries use sin(angle) times the unit rotation axis.
+            a, b = complex(cos(angle), -z), complex(-y, -x)
+            body.unitary([[a, b], [-b.conjugate(), a.conjugate()]], [target])
+    return body
 
 
 def _range_reduce_pauli_formula(

@@ -225,7 +225,8 @@ also preserves the declared width of unused indices when their scope allows it.
 It accepts explicit Boolean casts and whole-register truth tests on classical
 bits and registers. It also reloads the switch form that Qiskit exports for bit
 and register selectors, including grouped labels and default branches, when the
-selector fits the signed temporary that Qiskit emits.
+selector fits the signed temporary that Qiskit emits. Constant classical-register
+indices refer to the selected bit in both selector and access checks.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
@@ -258,7 +259,10 @@ For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation als
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large, bound angles and
 commuting Pauli terms, built-in matrix-exponential synthesis uses the equivalent
-product of range-reduced Pauli rotations.
+product of range-reduced Pauli rotations. A large, bound matrix exponential
+whose nonidentity terms act on one qubit uses the closed-form Pauli exponential,
+including noncommuting terms and single-qubit projectors. The compiler computes
+the rotation norm before rounding the reduced angles to binary64.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -409,7 +413,9 @@ Field meanings:
   there are no raw contributions.
   New `symbolic_bindings` records distinguish circuit phases, explicit scalar
   gates, and scalar gate definitions at each position relative to a loop exit.
-  An empty record verifies the absence of those terms.
+  An empty record verifies the absence of those terms. When several statements
+  share a binding mode, the record checks each phase term and detects coefficients
+  moved between statements.
   It verifies portable affine, bounded polynomial, and bounded rational
   expressions by coefficient and parameter binding. When loading a bundle's
   OpenQASM, QuPort also checks denominator constraints in inline scalar phase
@@ -472,7 +478,8 @@ outputs without re-deriving file names.
 ## Scheduling API
 
 Zero-duration delays add no modeled work or DAG layers. This includes
-constant duration expressions with compatible units whose value is zero.
+constant duration expressions with compatible units whose value is zero,
+and a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
 
@@ -588,7 +595,9 @@ satisfy whatever the timing:
 - `entanglement_time` is the total occupation of all links before rounding
   the link totals for `link_busy_time`. The audit verifies both against the
   plan's link traffic. Each transfer needs one channel for its full duration,
-  which gives another lower bound on the makespan.
+  which gives another lower bound on the makespan. With one channel per link,
+  transfers on pairwise-conflicting routes must also run in separate time windows,
+  even when they conflict on different links.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows

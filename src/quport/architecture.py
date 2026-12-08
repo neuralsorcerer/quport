@@ -308,12 +308,9 @@ class MultiQPUArchitecture:
         edges.extend(self._inter_edges())
 
         cm = CouplingMap(edges)
-        # CouplingMap only creates qubit nodes that appear in an edge.  Preserve
-        # isolated physical qubits (for example a single-qubit QPU, or QPUs with
-        # zero comm ports) so transpilation and metrics still see the full device.
-        for p in range(self.n_phys):
-            if p not in cm.physical_qubits:
-                cm.add_physical_qubit(p)
+        # Qiskit adds isolated gaps up to the highest edge endpoint. Add the
+        # trailing isolated nodes in bulk while the map's caches are empty.
+        cm.graph.add_nodes_from(range(cm.graph.num_nodes(), self.n_phys))
         return cm
 
     # -------------------------
@@ -335,16 +332,9 @@ class MultiQPUArchitecture:
         The returned coupling map is defined over the full physical index range
         ``0..n_phys-1``, but contains edges only within ``block_of_qpu(qpu_id)``.
         """
-        cm = CouplingMap()
-        blk = self.block_of_qpu(qpu_id)
-        phys = list(range(self.n_phys))
-        # Ensure nodes exist even if isolated (CouplingMap lazily adds nodes)
-        for p in phys:
-            if p not in cm.physical_qubits:
-                cm.add_physical_qubit(p)
-        for u, v in self._intra_edges(blk):
-            cm.add_edge(u, v)
-        return cm
+        return self._coupling_map_over_device(
+            self._intra_edges(self.block_of_qpu(qpu_id))
+        )
 
     def build_interconnect_coupling_map(self) -> CouplingMap:
         """Coupling map with only inter-QPU edges between comm qubits.
@@ -352,13 +342,17 @@ class MultiQPUArchitecture:
         This is mostly for analysis; global transpilation can also use
         :func:`build_coupling_map`.
         """
+        return self._coupling_map_over_device(self._inter_edges())
+
+    def _coupling_map_over_device(
+        self, edges: Iterable[tuple[int, int]]
+    ) -> CouplingMap:
+        """Build a map with every physical node before adding the supplied edges."""
         cm = CouplingMap()
-        for q in range(self.cfg.n_qpus):
-            blk = self.block_of_qpu(q)
-            for p in blk.compute + blk.comm:
-                cm.add_physical_qubit(p)
-        for u, v in self._inter_edges():
-            cm.add_edge(u, v)
+        # Adding nodes one at a time rebuilds Qiskit's physical-qubit list
+        # for every insertion. Bulk insertion preserves node IDs and labels.
+        cm.graph.add_nodes_from(range(self.n_phys))
+        cm.graph.add_edges_from_no_data(edges)
         return cm
 
     def qpu_shortest_paths(self) -> QpuShortestPaths:

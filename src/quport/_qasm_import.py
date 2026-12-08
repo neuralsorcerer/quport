@@ -312,7 +312,7 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
-    """Recognize explicit casts or logical operations supported by this loader."""
+    """Recognize casts, logical operations, and comparisons we can resolve."""
     if isinstance(node, ast.Cast):
         return isinstance(node.type, ast.BoolType) or (
             isinstance(node.type, ast.UintType) and node.type.size is not None
@@ -320,13 +320,7 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
     if isinstance(node, ast.UnaryExpression):
         return bool(node.op.name == "!")
     if isinstance(node, ast.BinaryExpression):
-        return node.op.name in _LOGICAL_BINARIES or (
-            node.op.name in _COMPARISONS
-            and (
-                _contains_condition_extension(node.lhs)
-                or _contains_condition_extension(node.rhs)
-            )
-        )
+        return node.op.name in _LOGICAL_BINARIES or node.op.name in _COMPARISONS
     return False
 
 

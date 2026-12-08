@@ -1104,8 +1104,19 @@ def test_persisted_qasm_bundle_keeps_ordinary_compound_conditions(
 
 
 @pytest.mark.parametrize("statement", ["if_test", "while_loop"])
-@pytest.mark.parametrize("form", ["bit", "register", "truth", "uint-comparison"])
-def test_input_qasm_loader_preserves_ordinary_classical_casts(
+@pytest.mark.parametrize(
+    "form",
+    [
+        "bit",
+        "register",
+        "truth",
+        "uint-comparison",
+        "register-order",
+        "register-inequality",
+        "bit-equality",
+    ],
+)
+def test_input_qasm_loader_preserves_ordinary_classical_conditions(
     tmp_path: Path, statement: str, form: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
@@ -1121,6 +1132,12 @@ def test_input_qasm_loader_preserves_ordinary_classical_casts(
             return expr.cast(register, types.Bool())
         if form == "truth":
             return expr.Cast(expr.lift(register), types.Bool(), implicit=True)
+        if form == "register-order":
+            return expr.less(register, 1)
+        if form == "register-inequality":
+            return expr.not_equal(register, 2)
+        if form == "bit-equality":
+            return expr.equal(bit, circuit.clbits[1])
         return expr.equal(expr.cast(bit, types.Uint(3)), 1)
 
     original = QuantumCircuit(1, 2)
@@ -1200,6 +1217,105 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
     }
     merged = reassemble_distributed_program(mapped, local, [manifest], arch)
     assert qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize("form", ["if", "switch", "indexed-equal", "direct-equal"])
+def test_persisted_qasm_bundle_preserves_constant_register_index_access(
+    tmp_path: Path, form: str
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import ClassicalRegister
+    from qiskit.circuit import Clbit
+    from qiskit.circuit.classical import expr
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys)
+    selected, unrelated, extra = Clbit(), Clbit(), Clbit()
+    original.add_bits([selected, unrelated, extra])
+    flags = ClassicalRegister(bits=[unrelated, selected], name="flags")
+    original.add_register(flags, ClassicalRegister(bits=[extra], name="extra"))
+
+    indexed = expr.index(flags, 1)
+    original.measure(2, selected)
+    with original.if_test(indexed):
+        original.x(0)
+    original.measure(1, unrelated)
+    with original.if_test((unrelated, 1)):
+        original.h(3)
+    if form == "switch":
+        with original.switch(indexed) as case:
+            with case(1):
+                original.cx(0, 3)
+    else:
+        condition = {
+            "if": indexed,
+            "indexed-equal": expr.equal(indexed, True),
+            "direct-equal": expr.equal(selected, True),
+        }[form]
+        with original.if_test(condition):
+            original.cx(0, 3)
+
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(original), encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    (live,) = program.remote_ops
+    manifest = replace(live, params=tuple(record["params"]), control=record["control"])
+    assert record["control"]["classical_accesses"] == [1]
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+
+    for source, remote in ((original, live), (mapped, manifest)):
+        merged = reassemble_distributed_program(source, local, [remote], arch)
+        assert len(merged.data) == 5
+        positions = {
+            tuple(merged.find_bit(qubit).index for qubit in instruction.qubits): index
+            for index, instruction in enumerate(merged.data)
+        }
+        assert positions[(2,)] < positions[(0,)] < positions[(0, 3)]
+        assert positions[(1,)] < positions[(3,)] < positions[(0, 3)]
+
+    if form != "direct-equal":
+        legacy_control = deepcopy(record["control"])
+        legacy_control["classical_accesses"] = [0, 1]
+        legacy_manifest = replace(manifest, control=legacy_control)
+        legacy = reassemble_distributed_program(mapped, local, [legacy_manifest], arch)
+        assert qasm3_text(legacy) == qasm3_text(merged)
+
+    if form == "if":
+        for register, index, accesses in (
+            ([0, 1], 0, [0, 1]),
+            ([0, 1], True, [0, 1]),
+            ([2, 1], 1, [1, 2]),
+            ([1, 0], 0, [0, 1]),
+            ([0, 1], 1, [0, 1, 2]),
+        ):
+            modified = deepcopy(record["control"])
+            modified["condition"]["target"]["indices"] = register
+            modified["condition"]["index"]["value"] = index
+            modified["classical_accesses"] = accesses
+            with pytest.raises(ValueError, match="different classical control"):
+                reassemble_distributed_program(
+                    mapped, local, [replace(manifest, control=modified)], arch
+                )
 
 
 @pytest.mark.parametrize(
@@ -4302,6 +4418,152 @@ def test_ebits_preserves_the_plan_when_its_companion_cannot_be_opened(
     assert plan.read_bytes() == b"previous plan"
     assert target.read_bytes() == b"previous program"
     assert program.samefile(target)
+
+
+@pytest.mark.parametrize(
+    "kind", ["regular", "absent", "symlink", "hardlink", "dangling"]
+)
+def test_ebits_restores_the_plan_if_final_companion_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    known_plan = kind not in {"absent", "dangling"}
+    target = plan if kind in {"regular", "absent"} else tmp_path / "target.json"
+    if known_plan:
+        target.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    try:
+        if kind in {"symlink", "dangling"}:
+            plan.symlink_to(target.name)
+        elif kind == "hardlink":
+            plan.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {kind}: {exc}")
+
+    before = set(tmp_path.iterdir())
+    original_replace = Path.replace
+
+    def fail_to_publish(source: Path, destination: Path) -> Path:
+        if destination == program:
+            raise OSError("could not publish companion program")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_to_publish)
+    failed = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert failed.exit_code == 1, failed.output
+    assert "could not publish companion program" in failed.output
+    assert set(tmp_path.iterdir()) == before
+    if known_plan:
+        assert target.read_bytes() == b"previous plan"
+        assert plan.samefile(target)
+    else:
+        assert not target.exists()
+    if kind in {"symlink", "dangling"}:
+        assert plan.is_symlink()
+    assert program.read_bytes() == b"previous program"
+
+
+@pytest.mark.parametrize("change", ["edit-in-place", "replace-with-same-bytes"])
+def test_ebits_does_not_restore_over_a_changed_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    replaced = Path.replace
+    concurrent_contents = b""
+
+    def change_plan_and_fail(source: Path, destination: Path) -> Path:
+        nonlocal concurrent_contents
+        if destination == program:
+            if change == "edit-in-place":
+                concurrent_contents = b"edited plan"
+                plan.write_bytes(concurrent_contents)
+            else:
+                concurrent_contents = plan.read_bytes()
+                newer = tmp_path / "other-plan.json"
+                newer.write_bytes(concurrent_contents)
+                replaced(newer, plan)
+            raise OSError("could not publish companion program")
+        return replaced(source, destination)
+
+    monkeypatch.setattr(Path, "replace", change_plan_and_fail)
+    failed = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert failed.exit_code == 1, failed.output
+    assert "could not publish companion program" in failed.output
+    assert "the output changed before rollback" in " ".join(failed.output.split())
+    assert plan.read_bytes() == concurrent_contents
+    assert program.read_bytes() == b"previous program"
+    (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
+    assert backup.read_bytes() == b"previous plan"
+
+
+def test_ebits_keeps_both_files_if_companion_error_follows_its_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    original_replace = Path.replace
+
+    def replace_then_fail(source: Path, destination: Path) -> Path:
+        replaced = original_replace(source, destination)
+        if destination == program:
+            raise OSError("companion rename took effect before the error")
+        return replaced
+
+    monkeypatch.setattr(Path, "replace", replace_then_fail)
+    failed = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert failed.exit_code == 1, failed.output
+    assert "companion rename took effect" in failed.output
+    assert json.loads(plan.read_text(encoding="utf-8"))["aggregation"]
+    assert program.read_text(encoding="utf-8").startswith("OPENQASM 3.0;")
+    assert set(tmp_path.iterdir()) == {plan, program}
 
 
 @pytest.mark.parametrize(
