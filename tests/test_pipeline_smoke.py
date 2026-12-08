@@ -1472,39 +1472,48 @@ def test_inlining_keeps_tiny_numeric_phase_with_a_symbolic_phase(
 
 
 @pytest.mark.parametrize(
-    "placement", ["scope", "siblings", "nested", "wrap", "partial_rounding"]
+    "placement", ["scope", "siblings", "nested", "wrap", "partial_rounding", "symbolic"]
 )
+@pytest.mark.parametrize("as_instruction", [False, True])
 def test_compilation_preserves_phase_after_numeric_gate_cancellation(
-    placement: str,
+    placement: str, as_instruction: bool
 ) -> None:
     from math import nextafter, ulp
 
     from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
     from qiskit.quantum_info import Operator
 
     from quport.compiler import compile_distributed
     from quport.pipeline import transpile_baseline
 
-    def phased_gate(name: str, phase: float) -> QuantumCircuit:
+    convert = (
+        QuantumCircuit.to_instruction if as_instruction else QuantumCircuit.to_gate
+    )
+
+    def phased_definition(name: str, phase: float) -> QuantumCircuit:
         body = QuantumCircuit(1, name=name, global_phase=phase)
         body.x(0)
         body.x(0)
         return body
 
-    offset = 1e-15 if placement == "partial_rounding" else 1e-17
-    small = phased_gate("small_phase", offset).to_gate()
-    negated = phased_gate("negative_phase", -1.0).to_gate()
+    offset = {"partial_rounding": 1e-15, "symbolic": 1.9e-15}.get(placement, 1e-17)
+    small = convert(phased_definition("small_phase", offset))
+    negated = convert(phased_definition("negative_phase", -1.0))
+    angle = Parameter("angle")
     circuit = QuantumCircuit(1)
     if placement in ("scope", "partial_rounding"):
         circuit.global_phase = 1.0
         circuit.append(small, [0])
-    elif placement == "siblings":
-        circuit.append(phased_gate("positive_phase", 1.0).to_gate(), [0])
+    elif placement in ("siblings", "symbolic"):
+        if placement == "symbolic":
+            circuit.global_phase = angle
+        circuit.append(convert(phased_definition("positive_phase", 1.0)), [0])
         circuit.append(small, [0])
     elif placement == "nested":
         wrapper = QuantumCircuit(1, name="nested_phase", global_phase=1.0)
         wrapper.append(small, [0])
-        circuit.append(wrapper.to_gate(), [0])
+        circuit.append(convert(wrapper), [0])
     else:
         circuit.global_phase = nextafter(1.0, 2.0)
         offset = ulp(1.0)
@@ -1518,9 +1527,44 @@ def test_compilation_preserves_phase_after_numeric_gate_cancellation(
         compiled.local_routed[0],
         baseline.mapped_circuit,
     ):
-        assert Operator(output).data[0, 0].imag == pytest.approx(
+        bound = output.assign_parameters({angle: 0}, strict=False)
+        assert Operator(bound).data[0, 0].imag == pytest.approx(
             offset, rel=0, abs=1e-20
         )
+
+
+def test_instruction_definition_phase_stays_after_an_early_loop_exit() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.pipeline import _translate_to_basis
+
+    subroutine = QuantumCircuit(2, 2, name="subroutine", global_phase=0.25)
+    subroutine.x(0)
+    subroutine.measure(1, 0)
+    wrapper = QuantumCircuit(2, 2, name="wrapper")
+    wrapper.append(subroutine.to_instruction(), [0, 1], [0, 1])
+    circuit = QuantumCircuit(2, 3)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.break_loop()
+        circuit.append(wrapper.to_instruction(), [1, 0], [2, 0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    (loop,) = translated.data
+    (block,) = loop.operation.blocks
+    qubits = dict(zip(block.qubits, loop.qubits, strict=True))
+    clbits = dict(zip(block.clbits, loop.clbits, strict=True))
+    early_exit, phase, flip, measure = block.data
+    assert block.global_phase == 0.0
+    assert early_exit.operation.name == "if_else"
+    assert type(phase.operation) is GlobalPhaseGate
+    assert phase.operation.params == [0.25]
+    assert flip.operation.name == "x"
+    assert qubits[flip.qubits[0]] == translated.qubits[1]
+    assert measure.operation.name == "measure"
+    assert qubits[measure.qubits[0]] == translated.qubits[0]
+    assert clbits[measure.clbits[0]] == translated.clbits[2]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

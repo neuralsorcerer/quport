@@ -30,6 +30,7 @@ from qiskit.circuit import (
     ControlFlowOp,
     ControlledGate,
     Gate,
+    Instruction,
     ParameterExpression,
     Store,
 )
@@ -96,6 +97,7 @@ _MAPPING_STRATEGIES = tuple(
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
 _BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
 _FULL_TURN = Fraction(tau)
+_UNCONDITIONAL_DEFINITIONS = (Gate, Instruction)
 
 
 def _names_a_directory(name: str) -> bool:
@@ -338,8 +340,9 @@ def _normalize_basis_input(
     own ``swap`` loads as exactly such a gate. A zero-operand barrier needs
     explicit wires for Qiskit's dependency graph and physical-address QASM,
     so it names every wire of its containing circuit. A scope containing no
-    quantum wires needs no barrier expansion. Inlining defined custom gates in
-    control blocks also covers Qiskit releases that leave those gates intact.
+    quantum wires needs no barrier expansion. Inlining defined custom
+    instructions in control blocks also covers Qiskit releases that leave
+    those definitions intact and keeps their phases at the call site.
     When an unconditional scope would lose definition phases during unrolling,
     collect their numeric terms before native translation folds them.
     """
@@ -388,7 +391,7 @@ def _scope_phase_terms(
     active = active | {id(circuit)}
     for instruction in circuit.data:
         operation = instruction.operation
-        if type(operation) is Gate:
+        if type(operation) in _UNCONDITIONAL_DEFINITIONS:
             definition = _user_definition(operation)
             if definition is not None and id(definition) not in active:
                 yield from _scope_phase_terms(definition, active)
@@ -405,27 +408,24 @@ def _scope_phase_terms(
 def _loses_definition_phase(circuit: QuantumCircuit) -> bool:
     """Check whether native numeric folding loses a definition phase."""
     accumulated: float | ParameterExpression = 0.0
-    exact: Fraction | None = Fraction()
+    numeric_phase = 0.0
+    exact = Fraction()
     loses_phase = False
     for term in _scope_phase_terms(circuit):
         if isinstance(term, (int, float)):
             if not isfinite(term):
                 return False
-            if exact is not None:
-                exact += Fraction(term)
-        else:
-            if exact is not None and accumulated != float(exact % _FULL_TURN):
-                loses_phase = True
-            exact = None
+            # Numeric terms can lose part of their sum even when an earlier
+            # symbolic phase prevents their sum from being inspected directly.
+            numeric_phase = (numeric_phase + term) % tau
+            exact += Fraction(term)
         combined = accumulated + term
         loses_phase = loses_phase or (
             _loses_numeric_phase(term, accumulated)
             or _loses_numeric_phase(accumulated, term)
         )
         accumulated = combined % tau if isinstance(combined, (int, float)) else combined
-    return loses_phase or (
-        exact is not None and accumulated != float(exact % _FULL_TURN)
-    )
+    return loses_phase or numeric_phase != float(exact % _FULL_TURN)
 
 
 def _needs_basis_normalization(
@@ -502,14 +502,14 @@ def _needs_operation_expansion(
         return False
     if (
         collect_definition_phases
-        and type(operation) is Gate
+        and type(operation) in _UNCONDITIONAL_DEFINITIONS
         and any(
             isinstance(phase, (int, float)) and phase
             for phase in _scope_phase_terms(definition)
         )
     ):
         return True
-    if type(operation) in (Gate, ControlledGate):
+    if type(operation) in (Gate, Instruction, ControlledGate):
         phase = definition.global_phase
         if (
             in_control_flow
@@ -575,7 +575,9 @@ def _append_expanded(
         definition = _normalize_basis_input(
             _definition_to_expand(operation),
             in_control_flow=in_control_flow,
-            phase_terms=phase_terms if type(operation) is Gate else None,
+            phase_terms=(
+                phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None
+            ),
         )
         phase = definition.global_phase
         current = out.global_phase

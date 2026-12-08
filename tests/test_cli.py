@@ -175,6 +175,30 @@ def test_input_qasm_loader_preserves_numeric_phase_cancellation(
 
 
 @pytest.mark.parametrize(
+    ("statements", "offset"),
+    [
+        ("gphase(theta); gphase(1); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(1); gphase(theta); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(theta + 1); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(theta); gphase(0.1); gphase(0.2); gphase(-0.3);", 2**-55),
+    ],
+)
+def test_input_qasm_loader_keeps_cancelling_offsets_beside_symbolic_phases(
+    tmp_path: Path, statements: str, offset: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "mixed_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + statements,
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": 0})
+    assert Operator(circuit).data[0, 0].imag == offset
+
+
+@pytest.mark.parametrize(
     ("phase", "theta", "expected"),
     [
         ("pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
@@ -441,6 +465,48 @@ def _late_phase_bundle(
         ]
     )
     return source, config, output
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_qasm_bundle_keeps_cancelling_mixed_phase_before_loop_exit(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "qubit[3] q; bit flag; for int i in [0:1] { "
+        "gphase(theta + 1); gphase(-0.9999999999999999); cx q[0], q[2]; "
+        "if (flag) { break; } gphase(0.25); }",
+        n_qpus=1,
+        optimization_level=0,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program)).assign_parameters({"theta": 0})
+    block = next(
+        instruction.operation.blocks[0]
+        for instruction in circuit.data
+        if isinstance(instruction.operation, ForLoopOp)
+    )
+    exit_index = next(
+        index
+        for index, instruction in enumerate(block.data)
+        if isinstance(instruction.operation, IfElseOp)
+    )
+
+    def phases(instructions: list) -> float:
+        return sum(
+            float(instruction.operation.params[0])
+            for instruction in instructions
+            if isinstance(instruction.operation, GlobalPhaseGate)
+        )
+
+    assert float(block.global_phase) + phases(block.data[:exit_index]) == 2**-53
+    assert phases(block.data[exit_index + 1 :]) == 0.25
 
 
 @pytest.mark.parametrize("command", ["split", "compile-dist"])

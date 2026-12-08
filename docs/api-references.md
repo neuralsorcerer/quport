@@ -229,8 +229,10 @@ The QASM loader also keeps small additive offsets to symbolic global phases
 and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
 statements retain corrections when wrapping or adding their binary64 angles
-would otherwise erase part of the sum. OpenQASM export writes symbolic phase
-coefficients with enough digits to recover their binary64 values. Bare
+would otherwise erase part of the sum. When a scope has symbolic and numeric
+phase statements, QuPort can accumulate their numeric terms separately.
+OpenQASM export writes symbolic phase coefficients with enough digits to
+recover their binary64 values. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
@@ -379,8 +381,9 @@ Field meanings:
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   With `phase_encoding` set to `2`, it also records exact numeric entry
-  phases and verifies supported affine expressions by coefficient and
-  parameter binding.
+  phases and verifies portable affine and bounded polynomial expressions by
+  coefficient and parameter binding. During OpenQASM loading, QuPort can
+  recover an earlier rounded phase entry for comparison with an older manifest.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,

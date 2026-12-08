@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from fractions import Fraction
-from functools import cache
+from functools import cache, partial
 from math import isfinite, pi, remainder, tau
 
 import openqasm3
@@ -57,20 +57,27 @@ def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
     )
 
 
-def _phases_after_possible_exits(program: ast.Program) -> set[int]:
-    """Find phases that must execute at their statement instead of scope entry."""
-    phases: set[int] = set()
+def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
+    """Identify ordered phases and group entry phases in each lexical scope."""
+    ordered: set[int] = set()
+    groups: dict[int, int] = {}
     switch_type = getattr(ast, "SwitchStatement", ())
     compound_type = getattr(ast, "CompoundStatement", ())
 
     def scan(statements: list[ast.Statement]) -> bool:
         may_exit = False
+        entry = []
         for statement in statements:
             if isinstance(statement, (ast.BreakStatement, ast.ContinueStatement)):
                 may_exit = True
             elif isinstance(statement, ast.QuantumPhase):
-                if may_exit and _is_scalar_phase(statement):
-                    phases.add(id(statement))
+                if _is_scalar_phase(statement):
+                    if may_exit:
+                        ordered.add(id(statement))
+                    else:
+                        entry.append(id(statement))
+            elif isinstance(statement, ast.QuantumGateDefinition):
+                scan(statement.body)
             elif isinstance(statement, (ast.ForInLoop, ast.WhileLoop)):
                 # Break and continue stop at their own loop. Its body still
                 # needs a separate scan for phases in that loop's scope.
@@ -88,10 +95,12 @@ def _phases_after_possible_exits(program: ast.Program) -> set[int]:
                     may_exit = scan(statement.default.statements) or may_exit
             elif isinstance(statement, compound_type):
                 may_exit = scan(statement.statements) or may_exit
+        if len(entry) > 1:
+            groups.update(dict.fromkeys(entry, entry[-1]))
         return may_exit
 
     scan(program.statements)
-    return phases
+    return ordered, groups
 
 
 def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
@@ -192,6 +201,8 @@ class _CompatibilityConverter(ConvertVisitor):
         *,
         preserve_phases: bool,
         ordered_phases: set[int],
+        phase_groups: dict[int, int],
+        exact_numeric: bool = True,
     ) -> None:
         super().__init__()
         self._selected = selected
@@ -199,8 +210,21 @@ class _CompatibilityConverter(ConvertVisitor):
         self._active: dict[expr.Var, bool] = {}
         self._preserve_phases = preserve_phases
         self._ordered_phases = ordered_phases
+        self._phase_groups = phase_groups
+        self._pending_phases: dict[
+            int,
+            list[
+                tuple[
+                    ast.QuantumPhase,
+                    float | ParameterExpression,
+                    tuple[float | ParameterExpression, ...],
+                ]
+            ],
+        ] = {}
+        self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
         self.phase_repaired = False
+        self.numeric_phase_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
         converted: State = super().visit(node, context)
@@ -248,21 +272,90 @@ class _CompatibilityConverter(ConvertVisitor):
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         angle = self._resolve_angle(node.argument, context)
-        circuit = context.circuit
         ordered = id(node) in self._ordered_phases
-        phase = 0.0 if ordered else circuit.global_phase
+        if (
+            not self._exact_numeric
+            and context.scope is Scope.LOCAL
+            and not ordered
+            and not node.modifiers
+            and isinstance(angle, (int, float))
+            and isfinite(angle)
+        ):
+            # Replay the original entry terms for the legacy writer's phase
+            # record. The stock parser and writer can round at different points.
+            context.circuit.append(GlobalPhaseGate(angle), [])
+            return context
+        group = self._phase_groups.get(id(node)) if self._exact_numeric else None
         addends: tuple[float | ParameterExpression, ...] = (
             tuple(self._phase_addends(node.argument, angle, context))
-            if self._preserve_phases
+            if self._preserve_phases or group is not None
             else (angle,)
         )
         if node.modifiers:
             addends = self._modify_scalar_phase(node, addends, context)
+        if group is not None:
+            pending = self._pending_phases.setdefault(group, [])
+            pending.append((node, angle, addends))
+            if id(node) == group:
+                del self._pending_phases[group]
+                if not self._set_mixed_entry_phase(context, pending):
+                    for statement, resolved, terms in pending:
+                        self._apply_scalar_phase(statement, context, resolved, terms)
+        else:
+            self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
+        return context
+
+    def _set_mixed_entry_phase(
+        self,
+        context: State,
+        pending: list[
+            tuple[
+                ast.QuantumPhase,
+                float | ParameterExpression,
+                tuple[float | ParameterExpression, ...],
+            ]
+        ],
+    ) -> bool:
+        """Keep constant terms out of symbolic arithmetic until they have summed."""
+        circuit = context.circuit
+        terms = [
+            circuit.global_phase,
+            *(term for _, _, items in pending for term in items),
+        ]
+        symbolic = [term for term in terms if isinstance(term, ParameterExpression)]
+        numeric = [term for term in terms if isinstance(term, (int, float)) and term]
+        if not symbolic or not numeric or not all(map(isfinite, numeric)):
+            return False
+
+        phase, corrections = split_numeric_phase(
+            sum(map(Fraction, numeric), Fraction())
+        )
+        circuit.global_phase = sum(symbolic, 0.0)
+        self._append_entry_phases(
+            context, [term for term in (phase, *corrections) if term]
+        )
+        if context.scope is Scope.LOCAL:
+            self.numeric_phase_repaired = True
+        self.phase_repaired = True
+        return True
+
+    def _apply_scalar_phase(
+        self,
+        node: ast.QuantumPhase,
+        context: State,
+        angle: float | ParameterExpression,
+        addends: tuple[float | ParameterExpression, ...],
+        *,
+        ordered: bool = False,
+    ) -> None:
+        circuit = context.circuit
+        phase = 0.0 if ordered else circuit.global_phase
         residuals: list[float] = []
         numeric_repair = False
         for addend in addends:
             if (
-                not ordered
+                self._exact_numeric
+                and not ordered
                 and len(addends) == 1
                 and isinstance(phase, (int, float))
                 and isinstance(addend, (int, float))
@@ -278,6 +371,8 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
                 residuals.extend(corrections)
                 numeric_repair = phase != stock
+                if context.scope is Scope.LOCAL and (corrections or numeric_repair):
+                    self.numeric_phase_repaired = True
                 continue
             if isinstance(addend, (int, float)) and addend % tau == tau:
                 # Wrapping a tiny negative angle to an unsigned phase can
@@ -305,7 +400,7 @@ class _CompatibilityConverter(ConvertVisitor):
             ):
                 circuit.append(GlobalPhaseGate(addend), [])
             self.phase_repaired = True
-            return context
+            return
         if context.scope is Scope.LOCAL and isinstance(phase, (int, float)):
             # The loss occurs at builder exit. Preserve the phase here so its
             # effect is still present if a later statement exits the loop.
@@ -318,9 +413,18 @@ class _CompatibilityConverter(ConvertVisitor):
                 residuals.append(wrapped)
                 phase = 0.0
         if not residuals and not numeric_repair and not node.modifiers:
-            return super().visit_QuantumPhase(node, context)
+            # The argument has already been resolved at its source statement.
+            # Match the ordinary converter's unsigned wrapping of scalars.
+            circuit.global_phase += QuantumCircuit(global_phase=angle).global_phase
+            return
 
         circuit.global_phase = phase
+        self._append_entry_phases(context, residuals)
+        self.phase_repaired = True
+
+    @staticmethod
+    def _append_entry_phases(context: State, residuals: list[float]) -> None:
+        circuit = context.circuit
         if context.scope is Scope.LOCAL:
             # QuantumCircuit.append targets the active builder. Updating data
             # directly instead would attach these phases to the program root.
@@ -329,8 +433,6 @@ class _CompatibilityConverter(ConvertVisitor):
         else:
             for residual in residuals:
                 circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
-        self.phase_repaired = True
-        return context
 
     def _modify_scalar_phase(
         self,
@@ -591,25 +693,42 @@ def load_compatible_qasm3(
         selected.update(unused)
     has_phases = "gphase" in source
     preserve_phases = has_phases and _loses_small_symbolic_phases()
-    ordered_phases = _phases_after_possible_exits(program) if has_phases else set()
+    ordered_phases, phase_groups = (
+        _phase_positions(program) if has_phases else (set(), {})
+    )
     if not selected and not has_phases:
         return None
-    try:
-        converter = _CompatibilityConverter(
-            selected,
-            conditions,
-            preserve_phases=preserve_phases,
-            ordered_phases=ordered_phases,
-        )
-        state = converter.convert(program)
-        return state.circuit if selected or converter.phase_repaired else None
-    except (
+    conversion_errors = (
         ConversionError,
         CircuitError,
         AttributeError,
         TypeError,
         ValueError,
         OverflowError,
-    ):
+    )
+    make_converter = partial(
+        _CompatibilityConverter,
+        selected,
+        conditions,
+        preserve_phases=preserve_phases,
+        ordered_phases=ordered_phases,
+        phase_groups=phase_groups,
+    )
+    try:
+        converter = make_converter()
+        state = converter.convert(program)
+    except conversion_errors:
         # Keep the ordinary importer diagnostic for unsupported input.
         return None
+    if converter.numeric_phase_repaired:
+        # An old bundle can record the rounded entry phase from these same
+        # statements, before the newer converter exposed a lost correction.
+        from quport.distributed import _remember_rounded_qasm_phases
+
+        try:
+            rounded = make_converter(exact_numeric=False).convert(program)
+        except conversion_errors:
+            pass
+        else:
+            _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
+    return state.circuit if selected or converter.phase_repaired else None
