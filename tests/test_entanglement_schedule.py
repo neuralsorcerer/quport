@@ -352,6 +352,77 @@ def test_link_capacity_serialises_concurrent_entanglement() -> None:
     assert narrow_summary.entanglement_time == wide_summary.entanglement_time
 
 
+@pytest.mark.parametrize("mixed_hops", [False, True])
+def test_audit_bounds_makespan_for_indivisible_link_windows(mixed_hops: bool) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4 if mixed_hops else 2,
+        inter_topology="ring" if mixed_hops else "switch",
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=4,
+        link_capacity=2,
+    )
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=50.0 if mixed_hops else 100.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots = arch.block_of_qpu(0).compute
+    target_qpu = 2 if mixed_hops else 1
+    for root, target in zip(roots[:3], arch.block_of_qpu(target_qpu).compute):
+        mapped.cx(root, target)
+    if mixed_hops:
+        mapped.cx(roots[3], arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 200.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Three transfers each need a full 100 time units on the same channel
+    # throughout their window. The raw two-channel utilization bound passes
+    # even with a fourth, shorter transfer on the first edge.
+    forged = replace(summary, makespan=175.0 if mixed_hops else 150.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any(
+        "link (0, 1) needs at least 200.0 for its indivisible transfers" in problem
+        for problem in problems
+    )
+
+
+def test_audit_allows_legacy_rounding_in_indivisible_link_windows() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=10)
+    model = LatencyModel(
+        twoq=0.0, epr_gen=0.1, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    previous_time = 0.0
+    roots = arch.block_of_qpu(0).compute
+    targets = arch.block_of_qpu(1).compute
+    for root, target in zip(roots, targets):
+        mapped.cx(root, target)
+        previous_time += model.expected_epr_time()
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert previous_time < summary.makespan == 1.0
+    legacy = replace(
+        summary,
+        makespan=previous_time,
+        entanglement_time=previous_time,
+        port_busy_time=(previous_time, previous_time),
+        link_busy_time=(((0, 1), previous_time),),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 def test_unreachable_qpus_are_reported_as_unschedulable() -> None:
     arch = _arch(inter_topology="degree_d", inter_degree=0)
     qc = QuantumCircuit(arch.n_phys)
@@ -900,6 +971,72 @@ def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
     forged = replace(summary, peak_ports_in_use=(3, 3))
     problems = audit_entanglement_schedule(forged, mapped, arch, model)
     assert any("only 2 port acquisitions" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(("operation", "trips"), [("cx", 1), ("swap", 2)])
+@pytest.mark.parametrize("epr_gen", [0.0, 10.0])
+def test_audit_rejects_excess_busy_time_on_source_only_ports(
+    operation: str, trips: int, epr_gen: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=200.0,
+        twoq=100.0,
+        swap=100.0,
+        epr_gen=epr_gen,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    first = arch.block_of_qpu(0).compute[0]
+    second = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    # The host port stays occupied while its operand finishes this gate.
+    mapped.x(second if operation == "cx" else first)
+    getattr(mapped, operation)(first, second)
+    plan = aggregate_remote_operations(mapped, arch)
+    (block,) = plan.blocks
+    root, host = block.root_qpu, block.remote_qpu
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.port_busy_time[root] == trips * epr_gen
+    assert summary.port_busy_time[host] > model.twoq + trips * epr_gen
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    busy = list(summary.port_busy_time)
+    peak = list(summary.peak_ports_in_use)
+    busy[root] = summary.makespan
+    peak[root] = 1
+    forged = replace(summary, port_busy_time=tuple(busy), peak_ports_in_use=tuple(peak))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("its source ports are occupied for" in problem for problem in problems)
+
+
+def test_audit_ignores_zero_duration_source_port_acquisitions() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=2)
+    model = LatencyModel(epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=10.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.swap(0, arch.block_of_qpu(1).compute[0])
+    plan = aggregate_remote_operations(mapped, arch)
+    (block,) = plan.blocks
+    assert block.protocol == "teleport"
+    root = block.root_qpu
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.peak_ports_in_use[root] == 1
+    assert summary.port_busy_time[root] == 10.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    peak = list(summary.peak_ports_in_use)
+    peak[root] = 2
+    forged = replace(summary, peak_ports_in_use=tuple(peak))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("only 1 port acquisition" in problem for problem in problems)
 
 
 def test_audit_bounds_rounding_of_large_link_and_gate_totals() -> None:

@@ -308,6 +308,25 @@ def test_input_qasm_requires_qubits_for_a_nonzero_phase_control(tmp_path: Path) 
         _load_qasm_circuit(str(path))
 
 
+@pytest.mark.parametrize("angle", [1e16, 2**51 * pi, -pi])
+def test_input_qasm_fractional_power_uses_the_raw_scalar_unitary(
+    tmp_path: Path, angle: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "raw_power.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; pow(0.5) @ gphase({angle});", encoding="utf-8"
+    )
+    source = QuantumCircuit(1)
+    source.append(GlobalPhaseGate(angle), [])
+    expected = Operator(source).data[0, 0] ** 0.5
+    loaded = _load_qasm_circuit(str(path))
+    assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
+
+
 def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
     tmp_path: Path,
 ) -> None:
@@ -979,6 +998,62 @@ def test_input_qasm_loader_round_trips_an_emitted_unsigned_loop(
         assert block.data[0].operation.condition == expr.equal(reloaded, 7)
     else:
         assert block.data[0].operation.name == "x"
+
+
+def test_persisted_qasm_bundle_keeps_ordinary_compound_conditions(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys, 2)
+    first, second = original.clbits
+    original.measure(1, first)
+    original.measure(2, second)
+    with original.if_test(expr.logic_and(first, expr.logic_not(second))):
+        original.cx(0, 3)
+    with original.while_loop(expr.logic_or(first, second)):
+        original.x(3)
+        original.break_loop()
+    with original.if_test((first, 1)):
+        original.x(1)
+
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(original), encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    first, second = mapped.clbits
+    assert mapped.data[2].operation.condition == expr.logic_and(
+        first, expr.logic_not(second)
+    )
+    assert mapped.data[3].operation.condition == expr.logic_or(first, second)
+    assert mapped.data[4].operation.condition == (first, 1)
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(mapped)
 
 
 def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(

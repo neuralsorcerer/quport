@@ -2054,6 +2054,128 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
     np.testing.assert_allclose(Operator(mapped).data, step @ step, rtol=0, atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    "name", ["rz", "rxx", "ryy", "rzz", "rzx", "p", "u1", "cp", "cry"]
+)
+def test_basis_translation_keeps_the_full_unitary_of_a_large_rotation(
+    name: str,
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    operation_type = type(get_standard_gate_name_mapping()[name])
+    options = {"ctrl_state": 0} if name in {"cp", "cry"} else {}
+    operation = operation_type(1e16, **options)
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    basis = ("rz", "sx", "x", "cx") if name in {"p", "u1", "cp", "cry"} else ("u", "cx")
+
+    translated = _translate_to_basis(circuit, basis, seed=0)
+
+    assert_allclose(
+        Operator(translated).data, Operator(circuit).data, rtol=0, atol=1e-14
+    )
+    assert circuit.data[0].operation.params == [1e16]
+
+
+def test_large_custom_rotation_keeps_its_inverse_phase_after_a_loop_exit() -> None:
+    from cmath import exp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    custom = QuantumCircuit(1, name="large_rotation")
+    custom.rz(1e16, 0)
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.break_loop()
+        circuit.append(AnnotatedOperation(custom.to_gate(), InverseModifier()), [0])
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    body = translated.data[0].operation.blocks[0]
+    assert body.global_phase == 0.0
+    assert body.data[0].operation.name == "if_else"
+    executed = body.copy_empty_like()
+    for item in body.data[1:]:
+        executed.append(item)
+    expected = np.diag([exp(5e15j), exp(-5e15j)])
+    np.testing.assert_allclose(Operator(executed).data, expected, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("time", [1e200, 1e-200])
+def test_qdrift_rescales_an_extreme_time_and_weight(time: float) -> None:
+    from cmath import exp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import QDrift
+
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1)
+    weight = 0.5 / time
+    hamiltonian = SparsePauliOp.from_list([("Z", weight)])
+    evolution = PauliEvolutionGate(hamiltonian, time=time, synthesis=QDrift(seed=1))
+    circuit.append(evolution, [0])
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    phase = exp(-0.5j)
+    expected = np.diag([phase, phase.conjugate()])
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
+    assert evolution.time == time
+    assert evolution.operator.coeffs[0] == weight
+
+
+@pytest.mark.parametrize("exponent", [700, -700])
+def test_qdrift_reciprocal_scaling_preserves_the_seeded_samples(exponent: int) -> None:
+    from math import ldexp
+
+    from qiskit import QuantumCircuit, qasm3
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
+    from qiskit.synthesis import QDrift
+
+    from quport.pipeline import _translate_to_basis
+
+    def translated(power: int) -> QuantumCircuit:
+        hamiltonian = [
+            SparseObservable.from_list([("ZZ", ldexp(0.5, -power))]),
+            SparsePauliOp.from_list(
+                [("XX", ldexp(-0.75, -power)), ("IX", ldexp(0.25, -power))]
+            ),
+        ]
+        synthesis = QDrift(
+            seed=27,
+            reps=2,
+            cx_structure="fountain",
+            wrap=True,
+            preserve_order=False,
+            insert_barriers=True,
+        )
+        circuit = QuantumCircuit(2)
+        evolution = PauliEvolutionGate(
+            hamiltonian, time=ldexp(1.0, power), synthesis=synthesis
+        )
+        for _ in range(3):
+            circuit.append(evolution, [0, 1])
+        return _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    assert qasm3.dumps(translated(exponent)) == qasm3.dumps(translated(0))
+
+
 def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import Parameter

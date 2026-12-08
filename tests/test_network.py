@@ -391,6 +391,48 @@ def test_traffic_accumulates_small_weights_before_rounding() -> None:
     assert traffic == [[0.0, large + 2.0], [large + 2.0, 0.0]]
 
 
+def test_graph_aggregates_round_finite_totals_at_the_float_ceiling() -> None:
+    from quport.exact import optimal_partition
+    from quport.interaction import cut_weight, degree
+
+    largest = float_info.max
+    # The exact sum is half a spacing above the largest float minus 2**865.
+    # A rounded intermediate partial can hit the overflow threshold first.
+    terms = (
+        largest - 2.0**971,
+        math.nextafter(2.0**971, 0.0),
+        math.nextafter(2.0**918, 0.0),
+        2.0**970,
+    )
+    weights = {(0, node): weight for node, weight in enumerate(terms, 1)}
+    separate = list(range(5))
+    assert cut_weight(weights, separate) == largest
+    assert degree(weights, 5)[0] == largest
+    result = optimal_partition(5, 5, 1, weights=weights)
+    assert result.proved_optimal and result.objective == largest
+
+    together = [0, 1, 1, 1, 1]
+    assert compute_traffic_matrix(weights, together, 2) == [
+        [0.0, largest],
+        [largest, 0.0],
+    ]
+    paths = all_pairs_shortest_paths([[1], [0, 2, 3, 4], [1], [1], [1]])
+    traffic = compute_traffic_matrix(weights, separate, 5)
+    for mode in ("single_path", "ecmp"):
+        assert route_link_loads(traffic, paths, mode)[(0, 1)] == largest
+
+    weights[0, 4] = math.nextafter(terms[-1], math.inf)
+    assert math.isinf(degree(weights, 5)[0])
+    with pytest.raises(ValueError, match="cut weight must be finite"):
+        optimal_partition(5, 5, 1, weights=weights)
+    with pytest.raises(ValueError, match="traffic between QPU .* must be finite"):
+        compute_traffic_matrix(weights, together, 2)
+    traffic = compute_traffic_matrix(weights, separate, 5)
+    for mode in ("single_path", "ecmp"):
+        with pytest.raises(ValueError, match=r"routed load for link \(0, 1\)"):
+            route_link_loads(traffic, paths, mode)
+
+
 @pytest.mark.parametrize("mode", ["single_path", "ecmp"])
 def test_routing_preserves_tiny_positive_load(
     mode: Literal["single_path", "ecmp"],

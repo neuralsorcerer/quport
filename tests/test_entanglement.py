@@ -215,6 +215,20 @@ def test_acts_diagonally_rejects_non_integer_positions() -> None:
         acts_diagonally(CXGate(), "0")  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("width", [1, 7])
+def test_diagonal_positions_refuses_a_cyclic_gate_definition(width: int) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+
+    gate = Gate("cyclic", width, [])
+    definition = QuantumCircuit(width)
+    definition.append(gate, range(width), copy=False)
+    gate.definition = definition
+
+    with pytest.raises(ValueError, match=r"cyclic gate definition \(cyclic\)"):
+        diagonal_positions(gate)
+
+
 def test_barriers_are_transparent_to_cat_copies() -> None:
     from qiskit.circuit import Barrier
 

@@ -2058,6 +2058,28 @@ def test_verifier_uses_custom_annotations_matrix(
     assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
 
 
+def test_aggregation_uses_a_custom_annotation_actual_matrix() -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import SwapGate, XGate
+
+    class CustomAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+        def to_matrix(self):
+            return SwapGate().to_matrix()
+
+    arch = _arch(n_qpus=2, compute=1, comm=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    operation = CustomAnnotation(XGate(), ControlModifier(1))
+    circuit.append(operation, [0, arch.block_of_qpu(1).compute[0]])
+
+    plan = aggregate_remote_operations(circuit, arch)
+    (block,) = plan.blocks
+    assert block.protocol == "teleport"
+    assert verify_telegate_equivalence(circuit, arch, plan)
+
+
 @pytest.mark.parametrize(
     ("base_width", "controlled"), [(1, True), (3, True), (3, False)]
 )

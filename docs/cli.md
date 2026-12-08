@@ -45,8 +45,8 @@ custom workflows, use the Python API documented in [API reference](api-reference
   benchmark with `--n-logical` or
   load a user OpenQASM 2/3 circuit with `--input-qasm path/to/circuit.qasm`.
   OpenQASM 2 loads with Qiskit's built-in parser. OpenQASM 3 requires Qiskit's
-  optional `qiskit_qasm3_import` package and follows its supported syntax.
-  That importer rejects compound conditions such as `a && !b`.
+  optional `qiskit_qasm3_import` package. QuPort also loads Boolean predicates
+  using `&&`, `||`, and `!` in `if` and `while` statements.
   As with `QuantumCircuit.from_qasm_file`,
   gates Qiskit's exporter writes but `qelib1.inc` lacks (`sx`, `swap`, `cp`, ...)
   read as Qiskit's, while a program's own `gate` definition of any name is kept.

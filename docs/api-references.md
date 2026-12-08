@@ -250,6 +250,9 @@ annotated gate, including phases that become relative when the gate is controlle
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count.
+Large bound angles in standard rotation and phase gates are reduced before
+basis translation. Built-in QDrift can balance very small or large weights
+against the evolution time while keeping its sampling settings.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -385,10 +388,16 @@ Field meanings:
   the order of nested writes.
   Records without `source_clbits` use bit positions in the containing scope.
   A typed remote loop requires its binding metadata.
+  `body_gates` records portable standard gates by block and statement
+  position, including inside nested control blocks. Each record gives the gate
+  name and its `angles`, with `null` for any argument without a finite
+  numeric value.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   With `phase_encoding` set to `2`, it also records exact numeric entry
   phases, including the unwrapped sum for entries with large scalar angles.
+  New entries use `raw_entry` for the exact unwrapped sum or `null` when
+  there are no raw contributions.
   It verifies portable affine, bounded polynomial, and bounded rational
   expressions by coefficient and parameter binding. When loading a bundle's
   OpenQASM, QuPort also checks denominator constraints in inline scalar phase
@@ -566,7 +575,8 @@ satisfy whatever the timing:
   rounding in the reported times.
 - `entanglement_time` is the total occupation of all links before rounding
   the link totals for `link_busy_time`. The audit verifies both against the
-  plan's link traffic.
+  plan's link traffic. Each transfer needs one channel for its full duration,
+  which gives another lower bound on the makespan.
 - every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -584,8 +594,9 @@ satisfy whatever the timing:
   unserved or routes through a block no link can serve, the traffic its blocks put
   on every link, the gate time on each QPU, and at least the port time its blocks
   hold. This includes the host's port throughout each block and the root QPU's
-  receiver port for a teleport return. Serial work and penalties on each qubit
-  also set a lower bound on the makespan.
+  receiver port for a teleport return. For a QPU that only supplies source
+  ports, the audit checks its total busy time against setup and return times.
+  Serial work and penalties on each qubit also set a lower bound on the makespan.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the

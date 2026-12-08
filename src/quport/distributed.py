@@ -63,7 +63,7 @@ from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 from quport._artifacts import open_text_output
 from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
 from quport.architecture import MultiQPUArchitecture
-from quport.entanglement import is_directive, is_standard_namesake
+from quport.entanglement import is_directive, is_standard_gate, is_standard_namesake
 
 _PathLike: TypeAlias = str | os.PathLike[str]
 
@@ -2646,6 +2646,41 @@ def _qasm3_padding_offsets(blocks: tuple[QuantumCircuit, ...]) -> set[int]:
     }
 
 
+# Gates emitted as OpenQASM stdgates.inc calls or the built-in U operation.
+# Other Qiskit gates can reload as custom definitions without their class.
+_QASM_BODY_GATES = frozenset(
+    (
+        "ccx ch cp crx cry crz cswap cu cx cy cz h id p rx ry rz "
+        "s sdg swap sx t tdg u u1 u2 u3 x y z"
+    ).split()
+)
+
+
+def _control_gate_angle(argument: object) -> float | None:
+    if isinstance(argument, ParameterExpression):
+        try:
+            # A canceled parameter or prior binding can leave a constant
+            # expression that OpenQASM reloads directly as a number.
+            argument = float(argument)
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+    angle = finite_phase_angle(argument)
+    return 0.0 if angle == 0.0 else angle
+
+
+def _control_body_gate(operation: Any) -> dict[str, Any] | None:
+    """Record a portable gate's name and any finite numeric arguments."""
+    if not is_standard_gate(operation) or operation.name not in _QASM_BODY_GATES:
+        return None
+    if operation.name == "id":
+        # The OpenQASM importer constructs U(0, 0, 0) for stdgates.inc id.
+        return {"gate": "u", "angles": [0.0, 0.0, 0.0]}
+    return {
+        "gate": operation.name,
+        "angles": [_control_gate_angle(argument) for argument in operation.params],
+    }
+
+
 def _control_record(
     operation: object,
     positions: Mapping[Clbit, int],
@@ -2657,6 +2692,7 @@ def _control_record(
     classical_slots: Mapping[int, int] | None = None,
     classical_accesses_only: bool = False,
     phase_aware: bool = True,
+    record_body_gates: bool = True,
     written_control: Mapping[str, Any] | None = None,
     trim_padding: bool = False,
     phase_names: Callable[[], Mapping[Parameter, str]] | None = None,
@@ -2734,6 +2770,7 @@ def _control_record(
             control["index_set"] = _loop_values(values)
 
     nested = []
+    body_gates = []
     phase_segments: list[dict[str, Any]] = []
     blocks = operation.blocks
     exact_phases = phase_aware and (
@@ -2831,6 +2868,7 @@ def _control_record(
                 trim_padding=trim_padding,
                 classical_accesses_only=classical_accesses_only,
                 phase_aware=phase_aware,
+                record_body_gates=record_body_gates,
                 phase_names=phase_names,
                 phase_indices=phase_indices,
                 classical_args=(
@@ -2848,6 +2886,11 @@ def _control_record(
                 nested.append(
                     {"block": block_index, "instruction": offset, "control": child}
                 )
+            if (
+                record_body_gates
+                and (gate := _control_body_gate(instruction.operation)) is not None
+            ):
+                body_gates.append({"block": block_index, "instruction": offset, **gate})
             if phase_aware and _may_exit_control_scope(instruction.operation):
                 after_exits.append([])
                 if exact_phases:
@@ -2856,27 +2899,35 @@ def _control_record(
         if phase_aware:
             declared = _written_phase_segment(written_control, block_index)
             raw_entry = None
-            if exact_phases and not isinstance(entry_phase, str):
-                numeric = [_control_phase_value(term) for term in entry_terms]
-                if all(
-                    isinstance(term, float) and math.isfinite(term) for term in numeric
-                ):
+            record_raw_entry_absence = False
+            if exact_phases:
+                numeric = [
+                    value
+                    for term in entry_terms
+                    if isinstance(value := _control_phase_value(term), float)
+                ]
+                if all(map(math.isfinite, numeric)):
                     total = sum(map(Fraction, numeric), Fraction())
-                    entry_phase, corrections = split_numeric_phase(total)
-                    residuals = list(corrections)
+                    principal, corrections = split_numeric_phase(total)
+                    if not isinstance(entry_phase, str):
+                        entry_phase = principal
+                        residuals = list(corrections)
                     needs_raw = (
-                        "raw_entry" in declared
-                        if declared is not None
-                        else abs(total) >= math.tau
-                        or any(
-                            isinstance(term, float) and abs(term) >= math.tau
-                            for term in numeric
-                        )
+                        abs(total) >= math.tau
+                        or any(abs(term) >= math.tau for term in numeric)
                         or (
                             total < 0
-                            and Fraction(entry_phase) + sum(map(Fraction, corrections))
+                            and Fraction(principal) + sum(map(Fraction, corrections))
                             != total
                         )
+                    )
+                    if declared is not None:
+                        if "raw_entry" not in declared:
+                            needs_raw = False
+                        elif declared["raw_entry"] is not None:
+                            needs_raw = True
+                    record_raw_entry_absence = (
+                        declared is None or "raw_entry" in declared
                     )
                     if needs_raw:
                         raw_entry = [total.numerator, total.denominator]
@@ -2906,7 +2957,7 @@ def _control_record(
                 "entry_residuals": residuals,
                 "after_exits": after_exits,
             }
-            if raw_entry is not None:
+            if raw_entry is not None or record_raw_entry_absence:
                 segment["raw_entry"] = raw_entry
             if exact_phases and phase_names is not None:
                 _record_phase_expressions(
@@ -2920,6 +2971,8 @@ def _control_record(
             phase_segments.append(segment)
     if nested:
         control["nested"] = nested
+    if record_body_gates:
+        control["body_gates"] = body_gates
     if phase_aware:
         control["phase_segments"] = phase_segments
         if exact_phases:
@@ -4134,6 +4187,7 @@ def _check_manifest_describes(
     # every control node. Older records only named selectors and typed loops.
     include_structure = isinstance(op.control, Mapping) and "operation" in op.control
     phase_aware = isinstance(op.control, Mapping) and "phase_segments" in op.control
+    record_body_gates = isinstance(op.control, Mapping) and "body_gates" in op.control
     params = _remote_parameters(
         source.operation,
         include_structure=include_structure,
@@ -4229,6 +4283,7 @@ def _check_manifest_describes(
             classical_slots=classical_slots,
             classical_accesses_only=classical_accesses_only,
             phase_aware=phase_aware,
+            record_body_gates=record_body_gates,
             phase_names=phase_names,
             written_control=(
                 declared_control if isinstance(declared_control, Mapping) else None
@@ -4256,6 +4311,7 @@ def _check_manifest_describes(
                 classical_slots=classical_slots,
                 classical_accesses_only=classical_accesses_only,
                 phase_aware=phase_aware,
+                record_body_gates=record_body_gates,
                 phase_names=phase_names,
                 written_control=declared_control,
                 trim_padding=True,
@@ -4265,8 +4321,8 @@ def _check_manifest_describes(
             )
         if declared != expected:
             raise ValueError(
-                f"remote_ops[{entry}] gives different classical control or scalar phase from "
-                f"instruction {index}"
+                f"remote_ops[{entry}] gives different classical control or scalar phase "
+                f"or body gates from instruction {index}"
             )
 
 

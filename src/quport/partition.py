@@ -21,7 +21,7 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 # `ebit_objective` re-validates the partition and distance table on every call,
 # which the annealing loop invokes thousands of times per run. Inputs are
 # validated once at the public partitioner boundary instead.
-from quport._validation import is_boolean
+from quport._validation import _sum_finite_floats, is_boolean
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
 from quport.interaction import cut_weight, degree
 from quport.network import (
@@ -728,7 +728,9 @@ def _search_score(
     # Every cut edge contributes at least once to weighted cut distance.
     if diagnostics.weighted_cut_distance > float_info.max / 2:
         try:
-            math.fsum(float(w) for (i, j), w in weights.items() if part[i] != part[j])
+            _sum_finite_floats(
+                [float(w) for (i, j), w in weights.items() if part[i] != part[j]]
+            )
         except OverflowError:
             return True, objective
     return False, objective

@@ -45,8 +45,10 @@ Ten gates from one control into one QPU therefore cost ten units of cut weight a
 `quport.entanglement.diagonal_positions(operation)` returns the operand positions on
 which an operation commutes with `Z`. It uses the following rules.
 
-1. An annotated operation's control modifiers add diagonal operands. Inverse and
-   power modifiers preserve established diagonal operands.
+1. For Qiskit's standard annotation class, control modifiers add diagonal
+   operands. Inverse and power modifiers preserve established diagonal operands.
+   For annotation subclasses, QuPort uses the actual matrix when it can build
+   one for at most six qubits.
 2. Tables for Qiskit's standard gates identify diagonal operands for operations
    such as `rzz`, `rzx`, `z`, and `p`.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
@@ -59,6 +61,7 @@ which an operation commutes with `Z`. It uses the following rules.
    QuPort checks that matrix directly at any width.
 
 An operand whose diagonality remains unproven closes a cat copy on that operand.
+A cyclic gate definition raises `ValueError` during analysis.
 `tests/test_entanglement.py` checks the standard gate classifications against their
 unitaries.
 

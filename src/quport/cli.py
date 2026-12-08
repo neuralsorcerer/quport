@@ -314,7 +314,14 @@ def _load_qasm_circuit(
 
     def parse_qasm3() -> QuantumCircuit:
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
-            if "uint" not in source and "gphase" not in source:
+            may_have_compound_condition = required_comparisons and any(
+                operator in source for operator in ("&&", "||", "!")
+            )
+            if (
+                "uint" not in source
+                and "gphase" not in source
+                and not may_have_compound_condition
+            ):
                 return None
             try:
                 from quport._qasm_import import load_compatible_qasm3

@@ -19,6 +19,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
 from quport._validation import (
+    _sum_finite_floats,
     is_boolean,
     validate_finite_result,
     validate_nonnegative_integral,
@@ -144,10 +145,10 @@ def extract_twoq_weights(
     return dict(weights)
 
 
-def _sum_weights(weights: Iterable[float]) -> float:
+def _sum_weights(weights: Sequence[float]) -> float:
     """Round a sum of nonnegative edge weights once."""
     try:
-        return math.fsum(weights)
+        return _sum_finite_floats(weights)
     except OverflowError:
         return math.inf
 
@@ -183,9 +184,11 @@ def cut_weight(
             raise ValueError(f"part[{idx}] must be non-negative")
 
     cut = _sum_weights(
-        weight
-        for i, j, weight in _iter_validated_weights(weights, len(part))
-        if int(part[i]) != int(part[j])
+        [
+            weight
+            for i, j, weight in _iter_validated_weights(weights, len(part))
+            if int(part[i]) != int(part[j])
+        ]
     )
     return validate_finite_result(cut, label="cut weight")
 

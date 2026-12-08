@@ -32,7 +32,7 @@ from numbers import Integral
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
 
-from quport._validation import is_boolean
+from quport._validation import _sum_finite_floats, is_boolean
 from quport.config import InterTopology, MultiQPUConfig
 
 QpuEdge = tuple[int, int]  # undirected edge (min, max)
@@ -474,13 +474,13 @@ def accumulate_traffic(
         for b, weights in by_destination.items():
             previous_forward, previous_backward = traffic[a][b], traffic[b][a]
             try:
-                forward = math.fsum(
+                forward = _sum_finite_floats(
                     [previous_forward, *weights] if previous_forward else weights
                 )
                 backward = (
                     forward
                     if previous_backward == previous_forward
-                    else math.fsum([previous_backward, *weights])
+                    else _sum_finite_floats([previous_backward, *weights])
                 )
             except OverflowError:
                 raise ValueError(
@@ -598,7 +598,7 @@ def _round_link_loads(
         exact = exact_shares.get(edge)
         try:
             load = (
-                math.fsum(terms)
+                _sum_finite_floats(terms)
                 if exact is None
                 else float(sum(map(Fraction, terms), exact))
             )

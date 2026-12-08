@@ -228,9 +228,10 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
 
     The result is derived from five rules, in order:
 
-    1. An annotated operation's controls are diagonal. Inversion and powers
-       preserve the base operation's diagonal positions. The modifiers are
-       applied in order so each control shifts the preceding operand positions.
+    1. A Qiskit annotation's controls are diagonal. Inversion and powers
+       preserve the base operation's diagonal positions. Each control shifts
+       the preceding positions. For annotation subclasses, inspect the actual
+       matrix when it is small enough to build.
     2. An explicit entry in :data:`DIAGONAL_QARG_POSITIONS`, for Qiskit's own
        gate of that name -- a custom gate that merely shares the name gets
        none of the tables' entries.
@@ -250,12 +251,23 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
 
     Anything else is reported as non-diagonal on every operand.
     """
+    return _diagonal_positions(operation, frozenset())
+
+
+def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[int]:
+    if id(operation) in ancestors:
+        raise ValueError(f"cannot classify a cyclic gate definition ({operation.name})")
+
     if is_directive(operation):
         # A barrier applies no unitary, so it trivially commutes with every Z.
         return frozenset(range(_num_qubits(operation)))
 
     if isinstance(operation, AnnotatedOperation):
-        annotated_positions = diagonal_positions(operation.base_op)
+        if type(operation) is not AnnotatedOperation:
+            return _unitary_diagonal_positions(operation) or frozenset()
+        annotated_positions = _diagonal_positions(
+            operation.base_op, ancestors | {id(operation)}
+        )
         width = _num_qubits(operation.base_op)
         for modifier in operation.modifiers:
             if isinstance(modifier, ControlModifier):
@@ -280,7 +292,7 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     if isinstance(operation, ControlledGate):
         if not _is_qiskit_operation(operation) or _uses_cached_definition(operation):
             # The executed definition can differ from the nominal base gate.
-            return _definition_diagonal_positions(operation)
+            return _definition_diagonal_positions(operation, ancestors)
         num_ctrl = operation.num_ctrl_qubits
         if type(num_ctrl) is bool or not isinstance(num_ctrl, int) or num_ctrl < 0:
             return frozenset()
@@ -288,7 +300,10 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
         base_gate = getattr(operation, "base_gate", None)
         if base_gate is not None:
             positions.update(
-                num_ctrl + position for position in diagonal_positions(base_gate)
+                num_ctrl + position
+                for position in _diagonal_positions(
+                    base_gate, ancestors | {id(operation)}
+                )
             )
         return frozenset(positions)
 
@@ -299,7 +314,7 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     if isinstance(operation, UnitaryGate):
         return _unitary_diagonal_positions(operation) or frozenset()
     if isinstance(operation, Gate) and not _is_qiskit_operation(operation):
-        return _definition_diagonal_positions(operation)
+        return _definition_diagonal_positions(operation, ancestors)
 
     return frozenset()
 
@@ -356,7 +371,9 @@ def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
     )
 
 
-def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
+def _definition_diagonal_positions(
+    operation: Any, ancestors: frozenset[int] = frozenset()
+) -> frozenset[int]:
     """Diagonal operands of an operation, from what its definition does.
 
     A narrow enough operation with bound parameters is judged by its unitary.
@@ -378,9 +395,10 @@ def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
     if definition.num_qubits != num_qubits:
         return frozenset()
     index = {qubit: position for position, qubit in enumerate(definition.qubits)}
+    parents = ancestors | {id(operation)}
     disturbed: set[int] = set()
     for instruction in definition.data:
-        diagonal = diagonal_positions(instruction.operation)
+        diagonal = _diagonal_positions(instruction.operation, parents)
         disturbed.update(
             index[qubit]
             for position, qubit in enumerate(instruction.qubits)

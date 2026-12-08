@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast as python_ast
+import cmath
 import math
 from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
@@ -279,8 +280,23 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
         yield from _predicate_identifiers(node.rhs)
 
 
-class _UintLoopUsage(QASMVisitor):
-    """Find unsigned binders that can be represented as real-time variables."""
+def _contains_boolean_connective(node: ast.Expression) -> bool:
+    """Recognize Boolean operators in the predicate forms we resolve."""
+    if isinstance(node, ast.UnaryExpression):
+        return bool(node.op.name == "!")
+    if isinstance(node, ast.BinaryExpression):
+        return node.op.name in _LOGICAL_BINARIES or (
+            node.op.name in _COMPARISONS
+            and (
+                _contains_boolean_connective(node.lhs)
+                or _contains_boolean_connective(node.rhs)
+            )
+        )
+    return isinstance(node, ast.Cast) and _contains_boolean_connective(node.argument)
+
+
+class _ControlFlowUsage(QASMVisitor):
+    """Find real-time unsigned binders and compound conditions."""
 
     def __init__(self) -> None:
         self.explicit_uint: set[int] = set()
@@ -288,6 +304,7 @@ class _UintLoopUsage(QASMVisitor):
         self.conditional: set[int] = set()
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
+        self.compound_conditions: set[int] = set()
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
 
@@ -321,6 +338,8 @@ class _UintLoopUsage(QASMVisitor):
         self.generic_visit(node)
 
     def _select(self, condition: ast.Expression) -> None:
+        if _contains_boolean_connective(condition):
+            self.compound_conditions.add(id(condition))
         for name in _predicate_identifiers(condition):
             binder = self._binders.get(name)
             if binder is None:
@@ -342,6 +361,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self,
         selected: set[int],
         conditions: set[int],
+        compound_conditions: set[int],
         *,
         preserve_phases: bool,
         ordered_phases: set[int],
@@ -351,6 +371,7 @@ class _CompatibilityConverter(ConvertVisitor):
         super().__init__()
         self._selected = selected
         self._conditions = conditions
+        self._compound_conditions = compound_conditions
         self._active: dict[expr.Var, bool] = {}
         self._preserve_phases = preserve_phases
         self._ordered_phases = ordered_phases
@@ -371,6 +392,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._phase_divisor_marker = uuid4().hex
         self.phase_repaired = False
         self.numeric_phase_repaired = False
+        self.compound_condition_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
         converted: State = super().visit(node, context)
@@ -766,8 +788,22 @@ class _CompatibilityConverter(ConvertVisitor):
                     modifier,
                     "nonconstant or fractional power of a symbolic phase is unsupported",
                 )
-            angle = remainder(sum(float(term) for term in addends), tau)
-            addends = (exponent * (pi if angle == -pi else angle),)
+            angles = tuple(float(term) for term in addends)
+            if not all(map(isfinite, angles)):
+                raise_from_node(modifier, "'pow' requires a finite scalar angle")
+            if _has_turn_constant(node.argument):
+                angle = remainder(sum(angles), tau)
+                principal = pi if angle == -pi else angle
+            else:
+                # A binary approximation to a full turn can give the wrong
+                # branch for raw angles. Use the phase of the actual unitary.
+                exact = sum(map(Fraction, angles), Fraction())
+                scalar = math.prod(
+                    (cmath.rect(1, term) for term in split_raw_phase(exact)),
+                    start=1 + 0j,
+                )
+                principal = cmath.phase(scalar)
+            addends = (exponent * principal,)
         return addends
 
     def _resolve_scalar_phase_angle(
@@ -874,14 +910,23 @@ class _CompatibilityConverter(ConvertVisitor):
                 if condition.type.kind is types.Uint:
                     return expr.Cast(condition, types.Bool(), implicit=True)
                 return condition
-        return super()._resolve_condition(node, context)
+        try:
+            return super()._resolve_condition(node, context)
+        except ConversionError:
+            if id(node) not in self._compound_conditions:
+                raise
+            condition = self._resolve_predicate(node, context)
+            if condition.type.kind is not types.Bool:
+                raise_from_node(node, "a compound condition must be Boolean")
+            self.compound_condition_repaired = True
+            return condition
 
     def _resolve_predicate(self, node: ast.Expression, context: State) -> expr.Expr:
         value = self._resolve_operand(node, context)
-        if isinstance(value, (expr.Expr, Clbit, bool)):
+        if isinstance(value, (expr.Expr, Clbit, ClassicalRegister, bool)):
             return expr.lift(value)
         raise_from_node(
-            node, "a logical operand must be a Boolean or unsigned loop index"
+            node, "a logical operand must be a Boolean or unsigned classical value"
         )
 
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
@@ -981,7 +1026,7 @@ def _loses_small_symbolic_phases() -> bool:
 def load_compatible_qasm3(
     source: str, *, required_comparisons: bool
 ) -> QuantumCircuit | None:
-    """Apply the compatibility path for typed loops and scalar phases."""
+    """Apply compatibility for typed loops, scalar phases and Boolean conditions."""
     if not all(
         callable(getattr(ConvertVisitor, attr, None))
         for attr in (
@@ -999,10 +1044,13 @@ def load_compatible_qasm3(
         program = openqasm3.parse(source)
     except QASM3ParsingError:
         return None
-    collector = _UintLoopUsage()
+    collector = _ControlFlowUsage()
     collector.visit(program)
     selected = set(collector.conditional) if required_comparisons else set()
     conditions = collector.conditions if required_comparisons else set()
+    compound_conditions = (
+        collector.compound_conditions if required_comparisons else set()
+    )
     unused = collector.explicit_uint - collector.referenced
     if unused and _supports_uint_loop_variables():
         if not _supports_uint_loop_captures():
@@ -1014,7 +1062,7 @@ def load_compatible_qasm3(
     ordered_phases, phase_groups = (
         _phase_positions(program) if has_phases else (set(), {})
     )
-    if not selected and not has_phases:
+    if not selected and not has_phases and not compound_conditions:
         return None
     conversion_errors = (
         ConversionError,
@@ -1028,6 +1076,7 @@ def load_compatible_qasm3(
         _CompatibilityConverter,
         selected,
         conditions,
+        compound_conditions,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
         phase_groups=phase_groups,
@@ -1050,8 +1099,10 @@ def load_compatible_qasm3(
             pass
         else:
             _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
-    return (
-        state.circuit
-        if selected or converter.phase_repaired or has_divisor_sources
-        else None
+    repaired = (
+        selected
+        or converter.phase_repaired
+        or has_divisor_sources
+        or converter.compound_condition_repaired
     )
+    return state.circuit if repaired else None

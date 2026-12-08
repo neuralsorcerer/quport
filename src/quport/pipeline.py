@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from math import atan2, cos, frexp, isfinite, ldexp, sin, tau
+from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, tau
 from pathlib import Path
 from sys import float_info
 from traceback import walk_tb
@@ -37,7 +37,25 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
-from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate, UnitaryGate
+from qiskit.circuit.library import (
+    CPhaseGate,
+    CRXGate,
+    CRYGate,
+    CRZGate,
+    CU1Gate,
+    GlobalPhaseGate,
+    PauliEvolutionGate,
+    PhaseGate,
+    RXGate,
+    RXXGate,
+    RYGate,
+    RYYGate,
+    RZGate,
+    RZXGate,
+    RZZGate,
+    U1Gate,
+    UnitaryGate,
+)
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
 from qiskit.synthesis import (
@@ -105,6 +123,19 @@ _MAPPING_STRATEGIES = tuple(
 )
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
 _BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
+_PAULI_ROTATIONS = (
+    RXGate,
+    RYGate,
+    RZGate,
+    RXXGate,
+    RYYGate,
+    RZZGate,
+    RZXGate,
+    CRXGate,
+    CRYGate,
+    CRZGate,
+)
+_PHASE_ROTATIONS = (PhaseGate, U1Gate, CPhaseGate, CU1Gate)
 _FULL_TURN = Fraction(tau)
 _UNCONDITIONAL_DEFINITIONS = (Gate, Instruction)
 
@@ -472,7 +503,7 @@ def _needs_operation_expansion(
     namesake used inside another custom gate reaches the name-keyed lookup
     just as surely as one written at the top level.
     """
-    if is_standard_namesake(operation):
+    if is_standard_namesake(operation) or _bounded_rotation(operation) is not operation:
         return True
     if isinstance(operation, ControlFlowOp):
         return any(
@@ -496,6 +527,7 @@ def _needs_operation_expansion(
             type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
+            or _qdrift_scale(operation) is not None
         ):
             return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -566,6 +598,9 @@ def _append_expanded(
     if isinstance(operation, Barrier) and not qubits and out.num_qubits:
         out.barrier(*out.qubits, label=operation.label)
         return
+    operation = _bounded_rotation(operation)
+    if isinstance(operation, PauliEvolutionGate):
+        operation = _balance_qdrift(operation)
     definition = None
     if isinstance(operation, ControlFlowOp):
         original_blocks = operation.blocks
@@ -728,6 +763,73 @@ def _range_reduce_pauli_formula(
     return ExpandedFormula(**options).synthesize(evolution)
 
 
+def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
+    """Balance QDrift's weights and time before it squares them separately."""
+    synthesis = evolution.synthesis
+    if (
+        type(evolution) is not PauliEvolutionGate
+        or type(synthesis) is not QDrift
+        or synthesis.reps < 1
+        or synthesis.atomic_evolution is not None
+    ):
+        return None
+    time = finite_phase_angle(evolution.time)
+    if not time:
+        return None
+    operator = evolution.operator
+    groups = operator if isinstance(operator, list) else [operator]
+    try:
+        weights = [
+            abs(complex(coeff).real) for group in groups for coeff in group.coeffs
+        ]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    peak = max(weights, default=0.0)
+    if not peak or not all(map(isfinite, weights)):
+        return None
+    peak_exponent = frexp(peak)[1]
+    scaled_total = fsum(ldexp(weight, -peak_exponent) for weight in weights)
+    weight_exponent = frexp(scaled_total)[1] + peak_exponent
+    time_exponent = frexp(time)[1]
+    # QDrift computes 2 * sum(weights)**2 * time**2, starting with the
+    # individual squares. Leave inputs with normal intermediates untouched.
+    minimum = (float_info.min_exp - 1) // 2 + 1
+    maximum = float_info.max_exp // 2
+    if minimum <= weight_exponent < maximum and minimum <= time_exponent <= maximum:
+        return None
+    shift = (time_exponent - weight_exponent) // 2
+    shift = min(
+        float_info.max_exp - 1, max(float_info.min_exp - float_info.mant_dig, shift)
+    )
+    if not (
+        minimum <= weight_exponent + shift < maximum
+        and minimum <= time_exponent - shift <= maximum
+    ):
+        return None
+    return shift
+
+
+def _balance_qdrift(evolution: PauliEvolutionGate) -> PauliEvolutionGate:
+    shift = _qdrift_scale(evolution)
+    if shift is None:
+        return evolution
+    factor = ldexp(1.0, shift)
+    operator = evolution.operator
+    scaled = (
+        [term * factor for term in operator]
+        if isinstance(operator, list)
+        else operator * factor
+    )
+    # Keep the native synthesis path and its shared generator. Expanding
+    # here would change when repeated gates consume their random samples.
+    return PauliEvolutionGate(
+        scaled,
+        time=ldexp(float(evolution.time), -shift),
+        label=evolution.label,
+        synthesis=evolution.synthesis,
+    )
+
+
 def _without_namesakes(operation: Any) -> Any:
     """An equivalent of ``operation`` that holds no namesake, kept whole.
 
@@ -761,6 +863,11 @@ def _normalize_annotation_phases(
             principal = atan2(sin(angle), cos(angle))
             return GlobalPhaseGate(principal, label=operation.label)
         return operation
+    if isinstance(operation, PauliEvolutionGate):
+        return _balance_qdrift(operation)
+    bounded = _bounded_rotation(operation)
+    if bounded is not operation:
+        return bounded
     if isinstance(operation, AnnotatedOperation):
         original = operation.base_op
         base = _normalize_annotation_phases(original, active)
@@ -796,6 +903,28 @@ def _normalize_annotation_phases(
     result = operation.copy()
     result.definition = definition
     return result
+
+
+def _bounded_rotation(operation: Any) -> Any:
+    """Reduce bound one-angle gates without changing their full unitary."""
+    if type(operation) in _PAULI_ROTATIONS:
+        # These gates evolve a Pauli by half their rotation parameter. A full
+        # turn of the parameter would change the sign of their unitary.
+        factor = 2
+    elif type(operation) in _PHASE_ROTATIONS:
+        factor = 1
+    else:
+        return operation
+    angle = finite_phase_angle(operation.params[0])
+    if angle is None or abs(angle) < factor * tau:
+        return operation
+    angle /= factor
+    principal = factor * atan2(sin(angle), cos(angle))
+    if isinstance(operation, ControlledGate):
+        return type(operation)(
+            principal, label=operation.label, ctrl_state=operation.ctrl_state
+        )
+    return type(operation)(principal, label=operation.label)
 
 
 def _single_scalar_control(operation: AnnotatedOperation) -> ControlModifier | None:

@@ -2555,7 +2555,8 @@ def audit_entanglement_schedule(
       its peak port count times the makespan in port-busy time; a link with
       ``C`` channels cannot accrue more than ``C * makespan``;
     - ``entanglement_time`` is the total link occupancy before individual
-      link times round. The plan determines the total and every link's time;
+      link times round. The plan determines the total and every link's time.
+      Each transfer needs one channel for its entire duration;
     - gates, barriers, and classical accesses form dependency chains whose
       gate execution and penalties lower-bound the makespan. The bound follows
       separately tracked cat copies and excludes protocol setup and returns;
@@ -2573,9 +2574,11 @@ def audit_entanglement_schedule(
       port time its blocks hold -- a host's port from the entangler through
       every gate its copy serves, in turn, to the disentangler -- which no
       makespan can be shorter than either, nor than the gates and penalties
-      the plan serialises on any one qubit. These exact floors are rounded to
-      the same public float format as the reported times, with a small tolerance
-      for floating-point drift in summaries persisted by earlier versions.
+      the plan serialises on any one qubit. A QPU that only supplies source
+      ports cannot accrue more than its setup and return times. These exact
+      bounds are rounded to the same public float format as the reported times,
+      with a small tolerance for floating-point drift in summaries persisted
+      by earlier versions.
 
     ``plan`` and ``ports_per_qpu`` must be whatever the schedule was produced
     with; the defaults rebuild the plan and read the architecture's own port
@@ -2846,9 +2849,10 @@ def _plan_derived_problems(
         return swap if is_standard_gate(operation, "swap") else twoq
 
     links: dict[QpuEdge, int] = {}
-    link_terms: Counter[QpuEdge] = Counter()
+    link_windows: dict[QpuEdge, Counter[int]] = {}
     port_floor = [0] * n_qpus
     port_acquisitions = [0] * n_qpus
+    host_qpus: set[int] = set()
     root_work = [0] * len(load)
     longest_hold = (0, 0)
     for block in plan.blocks:
@@ -2861,7 +2865,7 @@ def _plan_derived_problems(
         for edge in path_edges(sp, block.root_qpu, block.remote_qpu):
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
-                link_terms[edge] += trips
+                link_windows.setdefault(edge, Counter())[distribute] += trips
         entangler = distribute + classical + overhead
         served = served_steps = 0
         for gate in block.gate_indices:
@@ -2871,8 +2875,11 @@ def _plan_derived_problems(
         return_time = classical + (distribute if teleport else 0)
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
-        port_acquisitions[block.root_qpu] += 2 if teleport else 1
+        port_acquisitions[block.root_qpu] += int(entangler > 0) + int(
+            teleport and return_time > 0
+        )
         port_acquisitions[block.remote_qpu] += 1
+        host_qpus.add(block.remote_qpu)
         port_floor[block.root_qpu] += source_hold
         root_work[block.root_phys] += source_hold
         port_floor[block.remote_qpu] += hold
@@ -2902,12 +2909,13 @@ def _plan_derived_problems(
         )
 
     reported = dict(summary.link_busy_time)
+    link_terms = {edge: sum(windows.values()) for edge, windows in link_windows.items()}
     for edge in sorted(links.keys() | reported.keys()):
         busy = clock.audit_time(links.get(edge, 0))
         if (
             edge not in links
             or edge not in reported
-            or not matches_work(reported[edge], busy, link_terms[edge])
+            or not matches_work(reported[edge], busy, link_terms.get(edge, 0))
         ):
             problems.append(
                 f"link {edge} accrues {reported.get(edge, 0.0)} busy time, the "
@@ -2925,6 +2933,18 @@ def _plan_derived_problems(
             f"per-link busy times sum to {total_link}"
         )
 
+    makespan = summary.makespan
+    for edge, windows in sorted(link_windows.items()):
+        if link_terms[edge] <= link_cap:
+            continue
+        floor, rounds = _link_window_floor(windows, link_cap, clock)
+        duration = clock.audit_time(floor)
+        if rounds > 1 and _below_makespan_floor(makespan, duration, rounds):
+            problems.append(
+                f"makespan is {makespan}, but link {edge} needs at least {duration} "
+                f"for its indivisible transfers on {link_cap} channels"
+            )
+
     gate_time = [work * clock.scale for work in local_work]
     for gate_index, host in host_of.items():
         if gate_index not in failed:
@@ -2938,14 +2958,14 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} gate time, its gates take {duration}"
             )
 
-    makespan = summary.makespan
     for qpu, (peak, acquisitions) in enumerate(
         zip(summary.peak_ports_in_use, port_acquisitions)
     ):
         if peak > acquisitions:
+            label = "acquisition" if acquisitions == 1 else "acquisitions"
             problems.append(
                 f"QPU {qpu} reports a peak of {peak} ports, but its plan has "
-                f"only {acquisitions} port acquisitions"
+                f"only {acquisitions} port {label}"
             )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):
         duration = clock.audit_time(held)
@@ -2962,13 +2982,19 @@ def _plan_derived_problems(
         # Historical summaries subtracted rounded absolute times to measure a
         # hold. Allow slight drift at the hold's scale, including far into a
         # schedule, where a tolerance tied to makespan could hide a missing hold.
-        if busy < duration and (
-            math.ulp(duration) == math.ulp(0.0)
-            or not math.isclose(busy, duration, rel_tol=1e-9)
-        ):
+        differs = math.ulp(duration) == math.ulp(0.0) or not math.isclose(
+            busy, duration, rel_tol=1e-9
+        )
+        if busy < duration and differs:
             problems.append(
                 f"QPU {qpu} accrues {busy} port-busy time, its blocks hold ports "
                 f"for at least {duration}"
+            )
+        elif qpu not in host_qpus and busy > duration and differs:
+            # Only host ports can remain occupied while a gate waits.
+            problems.append(
+                f"QPU {qpu} accrues {busy} port-busy time, its source ports "
+                f"are occupied for {duration}"
             )
     hold, hold_steps = longest_hold
     hold_duration = clock.audit_time(hold)
@@ -3003,6 +3029,25 @@ def _plan_derived_problems(
             "teleport returns and penalties the plan serialises on one qubit"
         )
     return problems
+
+
+def _link_window_floor(
+    windows: Counter[int], channels: int, clock: _EntanglementClock
+) -> tuple[int, int]:
+    """Bound how long one channel must serve whole transfers on a link."""
+    seen = 0
+    floor = (0, 0)
+    for duration, count in sorted(windows.items(), reverse=True):
+        seen += count
+        # Of these equally long or longer transfers, some channel must
+        # carry at least this many, one after another.
+        rounds = (seen + channels - 1) // channels
+        # Earlier schedulers rounded each distribution before adding it.
+        rounded = clock.audit_time(duration)
+        if math.isfinite(rounded):
+            duration = min(duration, clock.ticks(rounded))
+        floor = max(floor, (duration * rounds, rounds))
+    return floor
 
 
 def _normalized_port_budget(

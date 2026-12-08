@@ -2972,6 +2972,74 @@ def test_reassembly_preserves_an_operandless_barrier_in_a_remote_loop(
         reassemble_distributed_program(tampered, local, [manifest], arch)
 
 
+def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    theta = Parameter("theta")
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.cx(0, other)
+        mapped.rx(0.125, 0)
+        mapped.rx(theta - theta, 0)
+        mapped.id(0)
+        mapped.ry(theta, 0)
+
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert saved["control"]["body_gates"] == [
+        {"block": 0, "instruction": 0, "gate": "cx", "angles": []},
+        {"block": 0, "instruction": 1, "gate": "rx", "angles": [0.125]},
+        {"block": 0, "instruction": 2, "gate": "rx", "angles": [0.0]},
+        {"block": 0, "instruction": 3, "gate": "u", "angles": [0.0, 0.0, 0.0]},
+        {"block": 0, "instruction": 4, "gate": "ry", "angles": [None]},
+    ]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(saved["params"]), control=saved["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    original = qasm3_text(mapped)
+    path = tmp_path / "mapped.qasm"
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert merged.data[0].operation == reloaded.data[0].operation
+
+    legacy_control = {
+        key: value for key, value in saved["control"].items() if key != "body_gates"
+    }
+    legacy = replace(manifest, control=legacy_control)
+    assert reassemble_distributed_program(reloaded, local, [legacy], arch) == merged
+
+    for changed in (
+        original.replace("  cx ", "  cz "),
+        original.replace("rx(0.125)", "rx(0.25)"),
+    ):
+        assert changed != original
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                _load_qasm_circuit(path), local, [manifest], arch
+            )
+
+
 def test_persisted_control_rejects_a_boolean_wire_index() -> None:
     import json
     from dataclasses import replace
@@ -3032,6 +3100,7 @@ def test_persisted_remote_control_accepts_folded_scalar_phases(
             "entry": 0.0 if phase_form == "signed" else 0.25,
             "entry_residuals": [-1e-17] if phase_form == "signed" else [],
             "after_exits": [],
+            "raw_entry": None,
         }
     ]
     assert saved["control"]["nested"][0]["instruction"] == 0
@@ -3075,7 +3144,7 @@ def test_persisted_remote_control_accepts_folded_scalar_phases(
     legacy_control = {
         key: value
         for key, value in saved["control"].items()
-        if key not in {"phase_segments", "phase_encoding"}
+        if key not in {"body_gates", "phase_segments", "phase_encoding"}
     }
     legacy_control["nested"] = [
         saved["control"]["nested"][0] | {"instruction": len(body.data) - 1}
@@ -3140,14 +3209,16 @@ def test_persisted_remote_numeric_phase_keeps_exact_entry_sum(
 
 
 @pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("symbolic", [False, True])
 def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
-    tmp_path: Path, combined: bool
+    tmp_path: Path, combined: bool, symbolic: bool
 ) -> None:
     import json
     import math
     from dataclasses import replace
 
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
     from qiskit.circuit.library import GlobalPhaseGate
 
     from quport.cli import _load_qasm_circuit
@@ -3158,6 +3229,8 @@ def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
     phase = math.tau if combined else math.ldexp(math.tau, 50)
     angles = (math.pi, math.pi) if combined else (phase,)
     with source.if_test((source.clbits[0], True)):
+        if symbolic:
+            source.append(GlobalPhaseGate(Parameter("theta")), [])
         for angle in angles:
             source.append(GlobalPhaseGate(angle), [])
         source.cx(0, 3)
@@ -3167,7 +3240,7 @@ def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
     saved = json.loads(json.dumps(operation.to_dict()))
     control = saved["control"]
     (segment,) = control["phase_segments"]
-    assert segment["entry"] == 0.0
+    assert segment["entry"] == ("symbolic" if symbolic else 0.0)
     assert segment["raw_entry"] == list(phase.as_integer_ratio())
     manifest = replace(operation, params=tuple(saved["params"]), control=control)
     path = tmp_path / "mapped.qasm"
@@ -3193,14 +3266,67 @@ def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
             {key: value for key, value in segment.items() if key != "raw_entry"}
         ]
     }
-    for legacy in (
-        old_control,
-        {k: v for k, v in old_control.items() if k != "phase_encoding"},
-    ):
+    legacy_control = {k: v for k, v in old_control.items() if k != "phase_encoding"}
+    legacy_control["phase_segments"] = [
+        {
+            k: v
+            for k, v in old_control["phase_segments"][0].items()
+            if k != "expressions"
+        }
+    ]
+    for legacy in (old_control, legacy_control):
         old_manifest = replace(manifest, control=legacy)
         reassemble_distributed_program(
             changed, program.local_circuits, [old_manifest], arch
         )
+
+
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_persisted_remote_entry_detects_added_raw_phase(
+    tmp_path: Path, symbolic: bool
+) -> None:
+    import json
+    import math
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    with source.if_test((source.clbits[0], True)):
+        if symbolic:
+            source.append(GlobalPhaseGate(Parameter("theta")), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert segment["raw_entry"] is None
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+
+    edited = original.replace("  cx ", f"  gphase({math.ldexp(math.tau, 50)});\n  cx ")
+    assert edited != original
+    path.write_text(edited, encoding="utf-8")
+    changed = _load_qasm_circuit(path)
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            changed, program.local_circuits, [manifest], arch
+        )
+
+    segment.pop("raw_entry")
+    reassemble_distributed_program(changed, program.local_circuits, [manifest], arch)
 
 
 @pytest.mark.parametrize(
@@ -3734,7 +3860,12 @@ def test_persisted_remote_loop_detects_a_phase_moved_across_an_exit(
     files = write_distributed_program(program, tmp_path / "bundle")
     (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
     assert saved["control"]["phase_segments"] == [
-        {"entry": 0.125, "entry_residuals": [], "after_exits": [[0.25, -1e-17]]}
+        {
+            "entry": 0.125,
+            "entry_residuals": [],
+            "after_exits": [[0.25, -1e-17]],
+            "raw_entry": None,
+        }
     ]
     manifest = replace(
         program.remote_ops[0], params=tuple(saved["params"]), control=saved["control"]

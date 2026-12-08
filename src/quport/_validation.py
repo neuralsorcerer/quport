@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from fractions import Fraction
 from numbers import Integral
 from typing import SupportsFloat, SupportsIndex, cast
 
@@ -65,3 +67,13 @@ def validate_finite_result(value: float, *, label: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{label} must be finite")
     return value
+
+
+def _sum_finite_floats(terms: Sequence[float]) -> float:
+    """Sum finite floats, recovering from overflow in a rounded partial sum."""
+    try:
+        return math.fsum(terms)
+    except OverflowError:
+        # A partial can round up to the overflow threshold even when its
+        # low-order correction would keep the final rounded sum finite.
+        return float(sum((Fraction(float(term)) for term in terms), Fraction()))

@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from quport._artifacts import open_text_output
 from quport._validation import (
+    _sum_finite_floats,
     validate_finite_result,
     validate_nonnegative_finite_float,
     validate_nonnegative_integral,
@@ -73,7 +74,7 @@ def validate_epr_success_prob(
 def _sum_latency_terms(*terms: float, label: str) -> float:
     """Add nonnegative costs without rounding away smaller terms."""
     try:
-        total = math.fsum(terms)
+        total = _sum_finite_floats(terms)
     except OverflowError:
         raise ValueError(f"{label} must be finite") from None
     return validate_finite_result(total, label=label)
