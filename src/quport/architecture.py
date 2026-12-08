@@ -66,11 +66,27 @@ def _validate_architecture_config(cfg: MultiQPUConfig) -> None:
 def validate_architecture_config(cfg: MultiQPUConfig) -> None:
     """Check a config describes a buildable architecture, without building one.
 
-    ``MultiQPUArchitecture`` runs the same checks in its constructor. Callers
-    that only read the inter-QPU graph never reach that, so this gives them the
-    invariants without the cost of deriving every coupling map.
+    It runs the checks ``MultiQPUArchitecture`` runs in its constructor, plus
+    the two the constructor leaves to the build itself: the ``grid2d``
+    dimensions and, for a ``degree_d`` interconnect, ``inter_degree``. They
+    are checked only for the topologies and QPU counts that use them.
+    Callers that only read the inter-QPU graph never construct an
+    architecture, so this gives them the invariants without the cost of
+    deriving every coupling map.
     """
     _validate_architecture_config(cfg)
+    if cfg.intra_topology == "grid2d":
+        _grid_dimensions(
+            cfg.compute_qubits_per_qpu + cfg.comm_qubits_per_qpu,
+            cfg.grid_rows,
+            cfg.grid_cols,
+        )
+    if (
+        cfg.inter_topology == "degree_d"
+        and cfg.n_qpus > 1
+        and cfg.comm_qubits_per_qpu > 0
+    ):
+        _coerce_integral(cfg.inter_degree, label="inter_degree")
 
 
 def _add_bidir(edges: list[tuple[int, int]], a: int, b: int) -> None:
@@ -115,14 +131,14 @@ def _grid_dimensions(
         return 0, 0
 
     if rows is None and cols is None:
-        resolved_rows = max(1, int(math.sqrt(n)))
-        resolved_cols = max(1, math.ceil(n / resolved_rows))
+        resolved_rows = math.isqrt(n)
+        resolved_cols = -(-n // resolved_rows)
     elif rows is None:
         resolved_cols = _validate_positive_int(cols, label="grid_cols")
-        resolved_rows = math.ceil(n / resolved_cols)
+        resolved_rows = -(-n // resolved_cols)
     elif cols is None:
         resolved_rows = _validate_positive_int(rows, label="grid_rows")
-        resolved_cols = math.ceil(n / resolved_rows)
+        resolved_cols = -(-n // resolved_rows)
     else:
         resolved_rows = _validate_positive_int(rows, label="grid_rows")
         resolved_cols = _validate_positive_int(cols, label="grid_cols")

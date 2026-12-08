@@ -85,15 +85,104 @@ def test_benchmark_writes_header_for_zero_trials(tmp_path: Path) -> None:
     assert out.read_text(encoding="utf-8").startswith("trial,seed,method,strategy")
 
 
+@pytest.mark.parametrize("seed", [2**53, 2**64])
+def test_benchmark_records_large_seeds_exactly(tmp_path: Path, seed: int) -> None:
+    import csv
+
+    from quport.pipeline import benchmark_random_circuits
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    out = tmp_path / "large-seeds.csv"
+    rows = benchmark_random_circuits(
+        cfg,
+        n_logical=2,
+        depth=3,
+        trials=2,
+        seed=seed,
+        out_csv=str(out),
+        strategies=("baseline",),
+    )
+
+    assert [row["seed"] for row in rows] == [seed, seed + 1]
+    with out.open(encoding="utf-8", newline="") as csvfile:
+        assert [int(row["seed"]) for row in csv.DictReader(csvfile)] == [seed, seed + 1]
+
+
+def test_benchmark_checks_capacity_before_generating_a_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import quport.pipeline as pipeline
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("generated a circuit that could never fit the architecture")
+
+    monkeypatch.setattr(pipeline, "random_benchmark_circuit", unexpected)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    with pytest.raises(ValueError, match="Logical qubits=3 exceed physical qubits=2"):
+        pipeline.benchmark_random_circuits(cfg, n_logical=3, depth=1, trials=1)
+
+
+def test_benchmark_keeps_a_previous_csv_if_writing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import csv
+
+    from quport.pipeline import benchmark_random_circuits
+
+    def fail(*args: object) -> None:
+        raise OSError("CSV write failed")
+
+    out = tmp_path / "previous.csv"
+    out.write_text("previous results\n", encoding="utf-8")
+    monkeypatch.setattr(csv.DictWriter, "writerows", fail)
+
+    with pytest.raises(OSError, match="CSV write failed"):
+        benchmark_random_circuits(
+            MultiQPUConfig(), n_logical=0, depth=0, trials=0, out_csv=str(out)
+        )
+
+    assert out.read_text(encoding="utf-8") == "previous results\n"
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("width", [0, 4])
+def test_qiskit_routing_is_reproducible_with_a_seed_wider_than_64_bits(
+    width: int,
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    seed = 2**65 + 1
+    qc = random_benchmark_circuit(width, 4, seed)
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+    )
+
+    first = transpile_baseline(qc, cfg, seed=seed)
+    assert first.mapped_circuit == transpile_baseline(qc, cfg, seed=seed).mapped_circuit
+    mapped = map_and_transpile(qc, cfg, seed=seed)
+    assert mapped.mapped_circuit == map_and_transpile(qc, cfg, seed=seed).mapped_circuit
+    compiled = compile_distributed(qc, cfg, seed=seed, strategy="balanced")
+    assert (
+        compiled.local_routed
+        == compile_distributed(qc, cfg, seed=seed, strategy="balanced").local_routed
+    )
+
+
 def test_sweep_writes_reproducible_topology_labels(tmp_path: Path) -> None:
     from quport.pipeline import sweep_topologies
 
     out = tmp_path / "sweep.csv"
 
+    # One trivial trial: a sweep with no trials writes no summary rows, since a
+    # row of zeros would read as a measured cost.
     sweep_topologies(
         n_logical=1,
         depth=0,
-        trials=0,
+        trials=1,
         seed=5,
         out_csv=str(out),
         intra_topologies=("clique",),
@@ -259,6 +348,11 @@ def test_benchmark_rejects_non_string_strategy_entry() -> None:
             {"inter_topologies": ("switch", 3)},
             r"inter_topologies\[1\] must be a string",
         ),
+        ({"intra_topologies": ("typo",)}, r"Unknown intra_topologies\[0\]"),
+        (
+            {"n_logical": 3, "trials": 1, "inter_topologies": ("typo",)},
+            r"Unknown inter_topologies\[0\]",
+        ),
     ],
 )
 def test_sweep_rejects_invalid_api_inputs(
@@ -298,6 +392,31 @@ def test_mapping_entrypoints_reject_invalid_optional_seeds(seed: object) -> None
         transpile_baseline(qc, cfg, seed=seed)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize(
+    ("strategy", "decay", "message"),
+    [
+        ("unknown", 1.0, "Unknown strategy"),
+        ([], 1.0, "Unknown strategy"),
+        ("tpccap", 1.5, "temporal_decay"),
+    ],
+)
+def test_mapping_strategies_are_validated_before_basis_translation(
+    distributed: bool, strategy: object, decay: float, message: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+
+    from quport.compiler import compile_distributed
+
+    qc = QuantumCircuit(1)
+    qc.append(Gate("opaque_unsupported", 1, []), [0])
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    run = compile_distributed if distributed else map_and_transpile
+    with pytest.raises(ValueError, match=message):
+        run(qc, cfg, strategy=strategy, temporal_decay=decay)  # type: ignore[arg-type]
+
+
 def test_benchmark_supports_tpccap_sa_strategy() -> None:
     from quport.pipeline import benchmark_random_circuits
 
@@ -331,7 +450,7 @@ def test_sweep_can_include_tpccap_sa_strategy(tmp_path: Path) -> None:
     sweep_topologies(
         n_logical=1,
         depth=0,
-        trials=0,
+        trials=1,
         seed=5,
         out_csv=str(out),
         intra_topologies=("clique",),
@@ -342,7 +461,8 @@ def test_sweep_can_include_tpccap_sa_strategy(tmp_path: Path) -> None:
         strategies=("tpccap_sa",),
     )
 
-    assert "3.0" in out.read_text(encoding="utf-8")
+    rows = out.read_text(encoding="utf-8").splitlines()[1:]
+    assert [row.split(",")[3] for row in rows] == ["3.0"]
 
 
 def test_benchmark_preserves_requested_strategy_order() -> None:
@@ -453,10 +573,43 @@ def test_benchmark_method_labels_are_stable_copy() -> None:
     assert benchmark_method_labels()[4.0] == "cluster"
 
 
-def test_sweep_supports_cluster_strategy_with_zero_trials(tmp_path: Path) -> None:
+def test_sweep_supports_cluster_strategy(tmp_path: Path) -> None:
     from quport.pipeline import sweep_topologies
 
     out = tmp_path / "sweep_cluster.csv"
+
+    sweep_topologies(
+        n_logical=1,
+        depth=0,
+        trials=1,
+        seed=5,
+        out_csv=str(out),
+        intra_topologies=("clique",),
+        inter_topologies=("switch",),
+        comm_ports=(0,),
+        compute_per_qpu=1,
+        n_qpus=1,
+        strategies=("cluster",),
+    )
+
+    header, *rows = out.read_text(encoding="utf-8").splitlines()
+    assert header == (
+        "intra,inter,ports,method,swaps_mean,remote_2q_mean,depth_mean,"
+        "cost_mean,cost_median,transpile_time_mean"
+    )
+    # A one-qubit, depth-0 circuit: nothing to swap, route, or pay for.
+    assert len(rows) == 1
+    assert rows[0].startswith("clique,switch,0.0,4.0,0.0,0.0,0.0,0.0,0.0,")
+
+
+def test_sweep_with_zero_trials_writes_no_summary_rows(tmp_path: Path) -> None:
+    """No trials means no sample; a row of zeros would read as a measured cost.
+
+    ``benchmark_random_circuits`` writes only its header in the same case.
+    """
+    from quport.pipeline import sweep_topologies
+
+    out = tmp_path / "sweep_empty.csv"
 
     sweep_topologies(
         n_logical=1,
@@ -475,7 +628,6 @@ def test_sweep_supports_cluster_strategy_with_zero_trials(tmp_path: Path) -> Non
     assert out.read_text(encoding="utf-8") == (
         "intra,inter,ports,method,swaps_mean,remote_2q_mean,depth_mean,"
         "cost_mean,cost_median,transpile_time_mean\n"
-        "clique,switch,0.0,4.0,0.0,0.0,0.0,0.0,0.0,0.0\n"
     )
 
 
@@ -813,3 +965,1593 @@ def test_sweep_reports_a_real_cost_median(tmp_path: Path, trials: int) -> None:
             disagreed = True
 
     assert disagreed, "expected the median and mean to differ on at least one row"
+
+
+@pytest.mark.parametrize("entry", ["map_and_transpile", "transpile_baseline"])
+def test_global_routing_refuses_a_machine_it_cannot_route_on(entry: str) -> None:
+    """With no comm ports no path joins the QPUs, and Qiskit failed deep inside."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+    qc = QuantumCircuit(4)
+    for qubit in range(3):
+        qc.cx(qubit, qubit + 1)
+
+    with pytest.raises(ValueError, match="global routing cannot connect QPUs"):
+        if entry == "map_and_transpile":
+            map_and_transpile(qc, cfg, seed=0)
+        else:
+            transpile_baseline(qc, cfg, seed=0)
+
+
+def test_global_routing_accepts_a_disconnected_machine_it_does_not_route_across() -> (
+    None
+):
+    """Only operations whose operands land in different parts are refused."""
+    from qiskit import QuantumCircuit
+
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+    qc = QuantumCircuit(2)
+    qc.cx(0, 1)
+
+    res = map_and_transpile(qc, cfg, seed=0, strategy="cluster")
+    assert res.metrics.remote_2q == 0
+
+
+def test_sweep_names_a_setting_global_routing_cannot_connect(tmp_path: Path) -> None:
+    """The failure says which setting of the grid could not be routed."""
+    from quport.pipeline import sweep_topologies
+
+    out = tmp_path / "sweep.csv"
+    with pytest.raises(
+        ValueError,
+        match=r"\(intra=clique, inter=ring, ports=0\): global routing cannot connect",
+    ):
+        sweep_topologies(
+            n_logical=4,
+            depth=3,
+            trials=1,
+            seed=0,
+            out_csv=str(out),
+            intra_topologies=("clique",),
+            inter_topologies=("ring",),
+            comm_ports=(1, 0),
+            compute_per_qpu=2,
+            n_qpus=2,
+        )
+    assert not out.exists()
+
+
+def test_a_zero_qubit_benchmark_circuit_is_empty_and_maps() -> None:
+    from quport.compiler import compile_distributed
+
+    qc = random_benchmark_circuit(n_logical=0, depth=5, seed=0)
+    assert qc.num_qubits == 0
+    assert qc.size() == 0
+
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1, optimization_level=0
+    )
+    assert map_and_transpile(qc, cfg, seed=0).metrics.remote_2q == 0
+    assert compile_distributed(qc, cfg, seed=0).routed_remote_ops == []
+
+
+@pytest.mark.parametrize("compute_qubits", [0, 2])
+def test_classical_only_mapping_preserves_stores_and_the_empty_input_layout(
+    compute_qubits: int,
+) -> None:
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(
+        QuantumRegister(0, "q"), ClassicalRegister(2, "q_1"), global_phase=0.25
+    )
+    qc.store(qc.clbits[0], True)
+    with qc.if_test(expr.lift(qc.clbits[0])):
+        qc.store(qc.clbits[1], True)
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=compute_qubits, comm_qubits_per_qpu=0
+    )
+
+    for run in (map_and_transpile, transpile_baseline):
+        mapped = run(qc, cfg, seed=0).mapped_circuit
+        assert mapped.num_qubits == cfg.total_physical_qubits()
+        assert mapped.global_phase == 0.25
+        assert mapped.clbits == qc.clbits
+        assert list(mapped.data) == list(qc.data)
+        if compute_qubits:
+            assert mapped.layout.initial_index_layout(filter_ancillas=True) == []
+            assert mapped.layout.final_index_layout() == []
+
+
+def test_zero_qubit_architecture_keeps_local_classical_control() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+
+    qc = QuantumCircuit(0, 1, global_phase=0.125)
+    with qc.if_test((qc.clbits[0], 0)):
+        with qc.box():
+            pass
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=0, comm_qubits_per_qpu=0)
+
+    result = compile_distributed(qc, cfg, seed=0)
+
+    assert result.partition == []
+    assert result.routed_remote_ops == []
+    assert result.local_metrics == {0: {"if_else": 1, "box": 1}, 1: {}}
+    assert result.local_routed[0].num_qubits == 0
+    assert result.local_routed[0].global_phase == 0.125
+    assert result.local_routed[1].global_phase == 0.0
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("routing_method", "missing_plugin", "routing_method"),
+        ("basis_gates", ("x", "ccx"), "basis_gates entry 'ccx'"),
+    ],
+)
+def test_zero_quantum_wires_still_require_valid_routing_settings(
+    key: str, value: object, message: str
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=0,
+        comm_qubits_per_qpu=0,
+        **{key: value},  # type: ignore[arg-type]
+    )
+    qc = QuantumCircuit(0)
+    for run in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(ValueError, match=message):
+            run(qc, cfg, seed=0)
+
+
+def test_zero_quantum_wire_compilation_validates_its_own_layout_method() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=0,
+        comm_qubits_per_qpu=0,
+        layout_method="missing_plugin",
+    )
+    qc = QuantumCircuit(0)
+    for run in (map_and_transpile, transpile_baseline):
+        with pytest.raises(ValueError, match="layout_method"):
+            run(qc, cfg, seed=0)
+    assert compile_distributed(qc, cfg, seed=0).partition == []
+
+
+@pytest.mark.parametrize(
+    ("n_logical", "strategies"),
+    [(1, ("baseline", "balanced", "tpccap")), (4, ("baseline",))],
+)
+def test_sweep_runs_a_disconnected_setting_its_circuits_never_cross(
+    tmp_path: Path, n_logical: int, strategies: tuple[str, ...]
+) -> None:
+    """One qubit has nothing to route; the identity layout keeps four on QPU 0."""
+    from quport.pipeline import benchmark_random_circuits, sweep_topologies
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        inter_topology="ring",
+    )
+    assert benchmark_random_circuits(
+        cfg, n_logical, 5, 2, seed=0, strategies=strategies
+    )
+
+    out = tmp_path / "sweep.csv"
+    sweep_topologies(
+        n_logical=n_logical,
+        depth=5,
+        trials=2,
+        seed=0,
+        out_csv=str(out),
+        intra_topologies=("line",),
+        inter_topologies=("ring",),
+        comm_ports=(0,),
+        compute_per_qpu=4,
+        n_qpus=2,
+        strategies=strategies,
+    )
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 1 + len(strategies)
+
+
+def _disconnected_cfg(**overrides: object) -> MultiQPUConfig:
+    settings: dict[str, object] = dict(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        basis_gates=("rz", "sx", "x", "cx", "if_else", "measure"),
+    )
+    settings.update(overrides)
+    return MultiQPUConfig(**settings)  # type: ignore[arg-type]
+
+
+def test_global_routing_accepts_a_block_that_only_acts_locally_on_each_side() -> None:
+    """A control-flow block spans both QPUs but couples nothing across them."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, 1)
+    qc.h(0)
+    qc.cx(0, 1)
+    qc.cx(2, 3)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.x(1)
+        qc.x(2)
+
+    cfg = _disconnected_cfg()
+    assert (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit.count_ops()["if_else"] == 1
+    )
+    assert map_and_transpile(qc, cfg, seed=0, strategy="cluster").partition == [
+        0,
+        0,
+        1,
+        1,
+    ]
+
+
+def test_global_routing_explains_a_gate_inside_a_block_it_cannot_route() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, 1)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.cx(1, 2)
+
+    with pytest.raises(ValueError, match=r"cannot connect QPUs \[0, 1\]"):
+        transpile_baseline(qc, _disconnected_cfg(), seed=0)
+
+
+@pytest.mark.parametrize("entry", ["baseline", "map"])
+@pytest.mark.parametrize("loop_exit", [None, "break_loop", "continue_loop"])
+def test_global_routing_rejects_a_disconnected_gate_left_in_a_loop(
+    entry: str, loop_exit: str | None
+) -> None:
+    """A loop can survive Qiskit's routing with a gate on isolated qubits."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2, 1)
+    with qc.for_loop(range(1)):
+        qc.cx(0, 1)
+        qc.measure(0, 0)
+        if loop_exit is not None:
+            getattr(qc, loop_exit)()
+
+    cfg = _disconnected_cfg(compute_qubits_per_qpu=1, optimization_level=0)
+    transpile = transpile_baseline if entry == "baseline" else map_and_transpile
+    with pytest.raises(ValueError, match=r"cannot connect QPUs \[0, 1\]"):
+        transpile(qc, cfg, seed=0)
+
+
+def test_global_routing_allows_an_early_exit_on_both_isolated_qubits() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2)
+    with qc.for_loop(range(1)):
+        qc.x(0)
+        qc.x(1)
+        qc.break_loop()
+
+    cfg = _disconnected_cfg(compute_qubits_per_qpu=1, optimization_level=0)
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    (loop,) = mapped.data
+    (body,) = loop.operation.blocks
+    assert body.count_ops() == {"x": 2, "break_loop": 1}
+
+
+def test_global_routing_explains_a_box_qiskit_panics_on() -> None:
+    """Qiskit's SABRE router panics, rather than raising, on a box whose gates
+    span disconnected QPUs, and the Rust panic reached the caller as is."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import map_and_transpile, transpile_baseline
+
+    qc = QuantumCircuit(4)
+    with qc.box():
+        qc.cx(0, 1)
+        qc.cx(1, 2)
+        qc.cx(2, 3)
+        qc.cx(3, 0)
+
+    with pytest.raises(ValueError, match="cannot connect QPUs"):
+        transpile_baseline(qc, _disconnected_cfg(), seed=0)
+    with pytest.raises(ValueError, match="cannot connect QPUs"):
+        map_and_transpile(qc, _disconnected_cfg(), seed=0, strategy="balanced")
+
+
+def test_global_routing_leaves_a_gate_qiskit_optimizes_away_to_qiskit() -> None:
+    """A self-cancelling pair across the gap never reaches routing at level 3."""
+    from qiskit import QuantumCircuit
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4)
+    qc.h(0)
+    qc.cx(0, 1)
+    qc.cx(1, 2)
+    qc.cx(1, 2)
+
+    mapped = transpile_baseline(qc, _disconnected_cfg(optimization_level=3), seed=0)
+    assert mapped.metrics.remote_2q == 0
+
+
+def test_a_config_holding_numpy_integers_compiles_everywhere() -> None:
+    """Validators accepted it, but the partitioners require a plain int."""
+    import numpy as np
+
+    from quport.compiler import compile_distributed
+
+    cfg = MultiQPUConfig(
+        n_qpus=np.int64(2),  # type: ignore[arg-type]
+        compute_qubits_per_qpu=np.int32(3),  # type: ignore[arg-type]
+        comm_qubits_per_qpu=np.uint8(1),  # type: ignore[arg-type]
+        link_capacity=np.int64(2),  # type: ignore[arg-type]
+    )
+    assert type(cfg.n_qpus) is int and type(cfg.comm_qubits_per_qpu) is int
+
+    qc = random_benchmark_circuit(n_logical=4, depth=4, seed=0)
+    for strategy in ("balanced", "cluster", "ebit", "tpccap", "tpccap_sa"):
+        map_and_transpile(qc, cfg, seed=0, strategy=strategy)
+    compile_distributed(qc, cfg, seed=0)
+
+    with pytest.raises(ValueError, match="n_qpus"):
+        map_and_transpile(qc, MultiQPUConfig(n_qpus=True), seed=0)  # type: ignore[arg-type]
+
+
+def test_basis_translation_keeps_a_custom_gate_that_shares_a_standard_name() -> None:
+    """Qiskit translates by name: a custom ``swap`` that is one CX became three."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import _translate_to_basis
+
+    swap_body = QuantumCircuit(2, name="swap")
+    swap_body.cx(0, 1)
+    rzz_body = QuantumCircuit(2, name="rzz")  # no parameter, unlike Qiskit's rzz
+    rzz_body.cz(0, 1)
+    qc = QuantumCircuit(3)
+    qc.x(0)
+    qc.append(swap_body.to_gate(), [0, 1])
+    qc.append(rzz_body.to_gate(), [1, 2])
+    expected = QuantumCircuit(3)
+    expected.x(0)
+    expected.cx(0, 1)
+    expected.cz(1, 2)
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    assert not translated.parameters
+    assert Operator(translated).equiv(Operator(expected))
+
+    cfg = MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    compiled = compile_distributed(qc, cfg, seed=0)
+    assert not compiled.basis_circuit.parameters
+    assert Operator(compiled.basis_circuit).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize("gate_name", ["x", "phase_gate"])
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+def test_custom_gate_phases_follow_loop_exits_in_basis_and_local_routing(
+    gate_name: str, exit_name: str
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+
+    angle = Parameter("angle")
+    qc = QuantumCircuit(1, 1)
+    with qc.for_loop(range(2)) as index:
+        with qc.if_test((qc.clbits[0], True)):
+            getattr(qc, exit_name)()
+        inner = QuantumCircuit(1, name=gate_name, global_phase=(angle + index) / 2)
+        inner.h(0)
+        outer = QuantumCircuit(1, name="wrapper", global_phase=1e-15)
+        outer.append(inner.to_gate(), [0])
+        qc.append(outer.to_gate(), [0])
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+    compiled = compile_distributed(qc, cfg, seed=0)
+    expected = QuantumCircuit(1, global_phase=0.7 + 1e-15)
+    expected.h(0)
+    for circuit in (compiled.basis_circuit, compiled.local_routed[0]):
+        (loop,) = circuit.data
+        (body,) = loop.operation.blocks
+        exit_branch, *tail = body.data
+        assert body.global_phase == 0.0
+        assert exit_branch.operation.name == "if_else"
+        (exit_body,) = exit_branch.operation.blocks
+        assert exit_body.data[0].operation.name == exit_name
+        assert any(
+            type(item.operation) is GlobalPhaseGate
+            and item.operation.params[0] == 1e-15
+            for item in tail
+        )
+        reached_call = body.copy_empty_like()
+        for item in tail:
+            reached_call.append(item)
+        bound = reached_call.assign_parameters({angle: 0.4, index: 1})
+        assert_allclose(Operator(bound).data, Operator(expected).data, atol=1e-12)
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+def test_controlled_custom_gate_keeps_its_relative_phase_after_a_loop_exit(
+    ctrl_state: int,
+) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    definition = QuantumCircuit(1, name="phased", global_phase=0.375)
+    definition.h(0)
+    gate = definition.to_gate().control(ctrl_state=ctrl_state, annotated=False)
+    qc = QuantumCircuit(2, 1)
+    with qc.for_loop(range(2)):
+        with qc.if_test((qc.clbits[0], True)):
+            qc.break_loop()
+        qc.append(gate, [0, 1])
+
+    translated = _translate_to_basis(qc, ("u", "cx"), 0)
+    (loop,) = translated.data
+    (body,) = loop.operation.blocks
+    branch, *tail = body.data
+    assert body.global_phase == 0.0
+    assert branch.operation.name == "if_else"
+    reached_gate = body.copy_empty_like()
+    for item in tail:
+        reached_gate.append(item)
+    assert_allclose(Operator(reached_gate).data, Operator(gate).data, atol=1e-12)
+
+
+@pytest.mark.parametrize("gate_name", ["x", "phase_gate"])
+@pytest.mark.parametrize("phase_in_definition", [False, True])
+def test_inlining_keeps_tiny_numeric_phase_with_a_symbolic_phase(
+    gate_name: str,
+    phase_in_definition: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    phase = 1e-15
+    definition = QuantumCircuit(
+        1, name=gate_name, global_phase=phase if phase_in_definition else angle
+    )
+    definition.x(0)
+    qc = QuantumCircuit(1, global_phase=angle if phase_in_definition else phase)
+    qc.append(definition.to_gate(), [0])
+
+    translated = _translate_to_basis(qc, ("u", "cx"), 0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[1, 0].imag == pytest.approx(phase, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize(
+    "placement", ["scope", "siblings", "nested", "wrap", "partial_rounding", "symbolic"]
+)
+@pytest.mark.parametrize("as_instruction", [False, True])
+def test_compilation_preserves_phase_after_numeric_gate_cancellation(
+    placement: str, as_instruction: bool
+) -> None:
+    from math import nextafter, ulp
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    convert = (
+        QuantumCircuit.to_instruction if as_instruction else QuantumCircuit.to_gate
+    )
+
+    def phased_definition(name: str, phase: float) -> QuantumCircuit:
+        body = QuantumCircuit(1, name=name, global_phase=phase)
+        body.x(0)
+        body.x(0)
+        return body
+
+    offset = {"partial_rounding": 1e-15, "symbolic": 1.9e-15}.get(placement, 1e-17)
+    small = convert(phased_definition("small_phase", offset))
+    negated = convert(phased_definition("negative_phase", -1.0))
+    angle = Parameter("angle")
+    circuit = QuantumCircuit(1)
+    if placement in ("scope", "partial_rounding"):
+        circuit.global_phase = 1.0
+        circuit.append(small, [0])
+    elif placement in ("siblings", "symbolic"):
+        if placement == "symbolic":
+            circuit.global_phase = angle
+        circuit.append(convert(phased_definition("positive_phase", 1.0)), [0])
+        circuit.append(small, [0])
+    elif placement == "nested":
+        wrapper = QuantumCircuit(1, name="nested_phase", global_phase=1.0)
+        wrapper.append(small, [0])
+        circuit.append(convert(wrapper), [0])
+    else:
+        circuit.global_phase = nextafter(1.0, 2.0)
+        offset = ulp(1.0)
+    circuit.append(negated, [0])
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    compiled = compile_distributed(circuit, cfg, seed=0)
+    baseline = transpile_baseline(circuit, cfg, seed=0)
+    for output in (
+        compiled.basis_circuit,
+        compiled.local_routed[0],
+        baseline.mapped_circuit,
+    ):
+        bound = output.assign_parameters({angle: 0}, strict=False)
+        assert Operator(bound).data[0, 0].imag == pytest.approx(
+            offset, rel=0, abs=1e-20
+        )
+
+
+def test_instruction_definition_phase_stays_after_an_early_loop_exit() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.pipeline import _translate_to_basis
+
+    subroutine = QuantumCircuit(2, 2, name="subroutine", global_phase=0.25)
+    subroutine.x(0)
+    subroutine.measure(1, 0)
+    wrapper = QuantumCircuit(2, 2, name="wrapper")
+    wrapper.append(subroutine.to_instruction(), [0, 1], [0, 1])
+    circuit = QuantumCircuit(2, 3)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.break_loop()
+        circuit.append(wrapper.to_instruction(), [1, 0], [2, 0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    (loop,) = translated.data
+    (block,) = loop.operation.blocks
+    qubits = dict(zip(block.qubits, loop.qubits, strict=True))
+    clbits = dict(zip(block.clbits, loop.clbits, strict=True))
+    early_exit, phase, flip, measure = block.data
+    assert block.global_phase == 0.0
+    assert early_exit.operation.name == "if_else"
+    assert type(phase.operation) is GlobalPhaseGate
+    assert phase.operation.params == [0.25]
+    assert flip.operation.name == "x"
+    assert qubits[flip.qubits[0]] == translated.qubits[1]
+    assert measure.operation.name == "measure"
+    assert qubits[measure.qubits[0]] == translated.qubits[0]
+    assert clbits[measure.clbits[0]] == translated.clbits[2]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_inlining_preserves_small_numeric_and_symbolic_sibling_phases(
+    reverse: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    offset = 1e-15
+    symbolic = QuantumCircuit(1, name="symbolic_phase", global_phase=angle)
+    numeric = QuantumCircuit(1, name="numeric_phase", global_phase=offset)
+    symbolic.x(0)
+    numeric.x(0)
+    circuit = QuantumCircuit(1)
+    gates = (numeric, symbolic) if reverse else (symbolic, numeric)
+    for gate in gates:
+        circuit.append(gate.to_gate(), [0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[0, 0].imag == pytest.approx(offset, rel=0, abs=1e-18)
+
+
+def test_inlining_keeps_offset_with_explicit_symbolic_definition_phase() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    offset = 1e-15
+    phased = QuantumCircuit(1, name="explicit_symbolic", global_phase=offset)
+    phased.append(GlobalPhaseGate(angle), [])
+    phased.x(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(phased.to_gate(), [0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[1, 0].imag == pytest.approx(offset, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
+def test_basis_translation_expands_directive_and_control_flow_namesakes(
+    name: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    body = QuantumCircuit(2, name=name)
+    body.cx(0, 1)
+    qc = QuantumCircuit(2)
+    qc.append(body.to_gate(), [1, 0])
+    expected = QuantumCircuit(2)
+    expected.cx(1, 0)
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    assert translated.count_ops() == {"cx": 1}
+    assert Operator(translated).equiv(Operator(expected))
+
+
+def test_compilation_inlines_a_custom_gate_named_unitary() -> None:
+    """Qiskit 2.0's synthesis expects a matrix for every gate named unitary."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    body = QuantumCircuit(2, name="unitary")
+    body.x(0)
+    circuit = QuantumCircuit(2)
+    circuit.append(body.to_gate(), [1, 0])
+    expected = QuantumCircuit(2)
+    expected.x(1)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    compiled = compile_distributed(circuit, cfg, seed=0, strategy="balanced")
+    assert compiled.routed_remote_ops == []
+    assert Operator(compiled.basis_circuit).equiv(Operator(expected))
+    for run in (map_and_transpile, transpile_baseline):
+        mapped = run(circuit, cfg, seed=0).mapped_circuit
+        assert Operator.from_circuit(mapped).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize("customize", ["synthesis", "atomic_evolution"])
+def test_basis_translation_normalizes_gates_from_a_custom_pauli_synthesis(
+    customize: str,
+) -> None:
+    import math
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import EvolutionSynthesis, LieTrotter
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    # exp(-i pi XX / 2) = -i XX. The synthesis uses a custom gate named
+    # "swap" to apply that operation. A standard SWAP computes something else.
+    expected = QuantumCircuit(2, global_phase=-math.pi / 2)
+    expected.x([0, 1])
+    namesake = expected.copy(name="swap").to_gate()
+
+    def append_evolution(circuit: QuantumCircuit, _pauli: object, time: float) -> None:
+        circuit.append(namesake, [0, 1])
+
+    class CustomSynthesis(EvolutionSynthesis):
+        def synthesize(self, evolution: PauliEvolutionGate) -> QuantumCircuit:
+            circuit = QuantumCircuit(evolution.num_qubits)
+            append_evolution(circuit, evolution.operator, time=evolution.time)
+            return circuit
+
+    synthesis = (
+        CustomSynthesis()
+        if customize == "synthesis"
+        else LieTrotter(
+            atomic_evolution=append_evolution,
+            atomic_evolution_sparse_observable=True,
+        )
+    )
+    qc = QuantumCircuit(2)
+    qc.append(
+        PauliEvolutionGate(SparsePauliOp("XX"), math.pi / 2, synthesis=synthesis),
+        [0, 1],
+    )
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        compile_distributed(qc, cfg, seed=0).basis_circuit,
+    ):
+        assert Operator.from_circuit(circuit).data == pytest.approx(
+            Operator(expected).data
+        )
+        assert circuit.count_ops() == {"x": 2}
+
+
+def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import EvolutionSynthesis
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class ExactXSynthesis(EvolutionSynthesis):
+        def synthesize(self, evolution: PauliEvolutionGate) -> QuantumCircuit:
+            circuit = QuantumCircuit(1)
+            circuit.rx(2 * evolution.time, 0)
+            return circuit
+
+    evolution = PauliEvolutionGate(SparsePauliOp("X"), 0.2, synthesis=ExactXSynthesis())
+    assert evolution.definition.data[0].operation.params == [0.4]
+    duration = Parameter("duration")
+    evolution.time = duration
+    qc = QuantumCircuit(1)
+    qc.append(evolution, [0])
+    expected = QuantumCircuit(1)
+    expected.rx(1.8, 0)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        compile_distributed(qc, cfg, seed=0).basis_circuit,
+    ):
+        assert list(circuit.parameters) == [duration]
+        bound = circuit.assign_parameters({duration: 0.9})
+        assert Operator.from_circuit(bound).data == pytest.approx(
+            Operator(expected).data
+        )
+
+
+def test_a_defined_snapshot_instruction_is_expanded_before_partitioning() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(3, 1)
+    definition.x(0)
+    definition.measure(0, 0)
+    instruction = Instruction("snapshot", 3, 1, [])
+    instruction.definition = definition
+    wrapped = QuantumCircuit(3, 1)
+    wrapped.append(instruction, [2, 0, 1], [0])
+    explicit = QuantumCircuit(3, 1)
+    explicit.x(2)
+    explicit.measure(2, 0)
+
+    # The wrapper has more operands than fit on one QPU, but its definition
+    # acts on only one. Normalize before interpreting it as a remote gate.
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=0,
+    )
+    distributed = compile_distributed(wrapped, cfg, seed=0, strategy="balanced")
+    assert distributed.basis_circuit == explicit
+    assert distributed.routed_remote_ops == []
+    assert distributed.aggregation.remote_gates == 0
+    for run in (map_and_transpile, transpile_baseline):
+        assert (
+            run(wrapped, cfg, seed=0).mapped_circuit
+            == run(explicit, cfg, seed=0).mapped_circuit
+        )
+
+
+def test_an_opaque_snapshot_instruction_is_rejected_before_splitting() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2)
+    qc.append(Instruction("snapshot", 2, 0, []), [0, 1])
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    for run in (transpile_baseline, map_and_transpile, compile_distributed):
+        with pytest.raises(ValueError, match="snapshot.*has no definition"):
+            run(qc, cfg, seed=0)
+
+
+@pytest.mark.parametrize("instruction_name", ["measure", "custom_wrapper"])
+@pytest.mark.parametrize("condition_kind", ["bit", "register", "expression"])
+def test_inlining_custom_instructions_remaps_classical_conditions(
+    instruction_name: str, condition_kind: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ClassicalRegister, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(1, 1)
+    if condition_kind == "register":
+        condition = (definition.cregs[0], 1)
+    elif condition_kind == "expression":
+        condition = expr.lift(definition.clbits[0])
+    else:
+        condition = (definition.clbits[0], 1)
+    with definition.if_test(condition):
+        definition.x(0)
+
+    instruction = Instruction(instruction_name, 1, 1, [])
+    instruction.definition = definition
+    qc = QuantumCircuit(2, 3)
+    qc.append(instruction, [1], [2])
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        optimization_level=0,
+    )
+
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    conditional = mapped.data[0]
+    target = mapped.clbits[2]
+    assert conditional.clbits == (target,)
+    mapped_condition = conditional.operation.condition
+    if condition_kind == "expression":
+        assert mapped_condition == expr.lift(target)
+    elif condition_kind == "register":
+        register, value = mapped_condition
+        assert isinstance(register, ClassicalRegister)
+        assert list(register) == [target]
+        assert value == 1
+    else:
+        assert mapped_condition == (target, 1)
+
+
+def test_composite_nested_conditions_keep_their_classical_bit_positions() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(2, 2, global_phase=0.125)
+    with definition.if_test(expr.lift(definition.clbits[0])):
+        with definition.if_test((definition.clbits[1], 0)):
+            definition.x(0)
+    wrapper = Instruction("custom_wrapper", 2, 2, [])
+    wrapper.definition = definition
+    qc = QuantumCircuit(4, 4)
+    qc.x(0)
+    qc.measure(0, 3)
+    qc.append(wrapper, [2, 1], [3, 1])
+    qc.measure(2, 0)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+
+    distributed = compile_distributed(qc, cfg, seed=0)
+    assert distributed.global_metrics.n_1q == 4
+    for circuit in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        distributed.basis_circuit,
+    ):
+        (outer,) = [
+            item for item in circuit.data if isinstance(item.operation, IfElseOp)
+        ]
+        assert outer.operation.condition == expr.lift(circuit.clbits[3])
+        body = outer.operation.blocks[0]
+        (inner,) = body.data
+        target, expected = inner.operation.condition
+        assert outer.clbits[body.find_bit(target).index] == circuit.clbits[1]
+        assert expected == 0
+        assert circuit.global_phase == 0.125
+
+
+@pytest.mark.parametrize(
+    "entry", ["compile_distributed", "map_and_transpile", "baseline"]
+)
+def test_classical_register_named_q_survives_layout(entry: str) -> None:
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=1,
+    )
+    source = ClassicalRegister(2, "q")
+    # Occupy the preferred aliases to check that neither name is overwritten.
+    spare = ClassicalRegister(1, "quport_physical")
+    qc = QuantumCircuit(QuantumRegister(4, "quport_classical"), source, spare)
+    qc.x(0)
+    qc.cx(0, 3)
+    qc.cx(1, 3)
+    qc.cx(0, 2)
+    qc.measure(0, 0)
+    with qc.if_test((source, 1)):
+        with qc.if_test(expr.equal(source, 1)):
+            qc.cx(0, 3)
+
+    if entry == "compile_distributed":
+        result = compile_distributed(qc, cfg, seed=1)
+        programs = [result.physical_circuit, result.local_routed[0]]
+    elif entry == "map_and_transpile":
+        programs = [map_and_transpile(qc, cfg, seed=1).mapped_circuit]
+    else:
+        programs = [transpile_baseline(qc, cfg, seed=1).mapped_circuit]
+
+    for mapped in programs:
+        assert mapped.cregs == [source, spare]
+        assert mapped.clbits == qc.clbits
+        assert {reg.name for reg in mapped.qregs}.isdisjoint(
+            reg.name for reg in mapped.cregs
+        )
+        condition = next(
+            item.operation for item in mapped.data if item.operation.name == "if_else"
+        )
+        assert condition.condition == (source, 1)
+        nested = next(
+            item.operation
+            for item in condition.blocks[0].data
+            if item.operation.name == "if_else"
+        )
+        assert nested.condition == expr.equal(source, 1)
+        assert "bit[2] q;" in qasm3_text(mapped)
+
+    routed = programs[-1]
+    assert routed.layout.final_index_layout() != routed.layout.initial_index_layout()
+    assert qc.qregs[0].name == "quport_classical"
+    assert qc.cregs == [source, spare]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("n_qpus", None), ("n_qpus", "3"), ("compute_qubits_per_qpu", None)],
+)
+def test_pipelines_report_a_non_numeric_size_as_a_value_error(
+    field: str, value: object
+) -> None:
+    """The capacity check ran first and tripped over it as a TypeError."""
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    cfg = MultiQPUConfig(**{field: value})  # type: ignore[arg-type]
+    qc = QuantumCircuit(2)
+    qc.cx(0, 1)
+    for run in (compile_distributed, map_and_transpile, transpile_baseline):
+        with pytest.raises(ValueError, match=f"{field} must be an integer"):
+            run(qc, cfg, seed=0)
+
+
+@pytest.mark.parametrize("entry", ["sweep", "benchmark"])
+def test_an_unusable_out_csv_is_refused_before_any_trial_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    import quport.pipeline as pipeline
+
+    calls = []
+    real = pipeline.map_and_transpile
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline, "map_and_transpile", counting)
+    with pytest.raises(ValueError, match="names a directory"):
+        if entry == "sweep":
+            pipeline.sweep_topologies(
+                n_logical=4,
+                depth=3,
+                trials=1,
+                seed=0,
+                out_csv=str(tmp_path),
+                intra_topologies=("clique",),
+                inter_topologies=("switch",),
+                comm_ports=(1,),
+                compute_per_qpu=2,
+                n_qpus=3,
+                strategies=("balanced",),
+            )
+        else:
+            pipeline.benchmark_random_circuits(
+                MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2),
+                4,
+                3,
+                2,
+                out_csv=str(tmp_path),
+                strategies=("balanced",),
+            )
+    assert calls == []
+
+    with pytest.raises(ValueError, match="filesystem path"):
+        pipeline.sweep_topologies(
+            n_logical=4, depth=3, trials=1, seed=0, out_csv=None  # type: ignore[arg-type]
+        )
+
+
+def test_an_empty_benchmark_out_csv_does_not_skip_the_requested_write() -> None:
+    from quport.pipeline import benchmark_random_circuits
+
+    with pytest.raises(ValueError, match="out_csv must be a non-empty path"):
+        benchmark_random_circuits(
+            MultiQPUConfig(), n_logical=0, depth=0, trials=0, out_csv=""
+        )
+
+
+def test_basis_translation_keeps_a_namesake_nested_in_another_custom_gate() -> None:
+    """Qiskit unrolls the wrapper and then translates what it holds by name,
+    so a nested custom ``swap`` became a real SWAP and a nested parameterless
+    ``rzz`` came out as ``rzz(theta)`` with ``theta`` unbound."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import _translate_to_basis
+
+    def custom(name: str, definition: QuantumCircuit) -> object:
+        gate = definition.to_gate()
+        gate.name = name
+        return gate
+
+    one_cx = QuantumCircuit(2)
+    one_cx.cx(0, 1)
+    one_cz = QuantumCircuit(2)
+    one_cz.cz(0, 1)
+    wrapped = QuantumCircuit(2)
+    wrapped.append(custom("swap", one_cx), [0, 1])
+    wrapped.append(custom("rzz", one_cz), [0, 1])
+    deeper = QuantumCircuit(2)
+    deeper.append(custom("wrap", wrapped), [0, 1])
+    qc = QuantumCircuit(2)
+    qc.x(0)
+    qc.append(custom("outer", deeper), [0, 1])
+    expected = QuantumCircuit(2)
+    expected.x(0)
+    expected.cx(0, 1)
+    expected.cz(0, 1)
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    assert not translated.parameters
+    assert Operator(translated).equiv(Operator(expected))
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    compiled = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+    assert not compiled.basis_circuit.parameters
+    assert Operator(compiled.basis_circuit).equiv(Operator(expected))
+    mapped = map_and_transpile(qc, cfg, seed=0, strategy="balanced").mapped_circuit
+    assert not mapped.parameters
+    assert Operator.from_circuit(mapped).equiv(Operator(expected))
+
+
+def test_global_routing_reports_a_failure_that_is_not_disconnection() -> None:
+    """Routing method ``basic`` cannot handle control flow on any machine;
+    the failure was blamed on the disconnected QPUs instead."""
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, 1)
+    qc.cx(0, 2)
+    qc.cx(0, 2)
+    qc.measure(1, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.x(1)
+
+    with pytest.raises(TranspilerError, match="control flow"):
+        transpile_baseline(
+            qc, _disconnected_cfg(routing_method="basic", optimization_level=1), seed=0
+        )
+
+
+@pytest.mark.parametrize(
+    "routing_method, target", [("sabre", 3), ("sabre", 1), ("none", 1)]
+)
+def test_global_routing_preserves_or_diagnoses_nested_classical_scope(
+    routing_method: str, target: int
+) -> None:
+    import qiskit
+    from qiskit.circuit.classical import types
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import transpile_baseline
+
+    qc = qiskit.QuantumCircuit(4)
+    flag = qc.add_input("flag", types.Bool())
+    with qc.for_loop(range(1)):
+        with qc.if_test(flag):
+            qc.h(0)
+            qc.cx(0, target)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        routing_method=routing_method,
+        optimization_level=0,
+    )
+    version = qiskit.__version__.partition("+")[0]
+    if target == 3 and version in {"2.0.0", "2.0.1", "2.0.2"}:
+        with pytest.raises(ValueError, match=r"SABRE.*control-flow.*Qiskit 2\.0\.3"):
+            transpile_baseline(qc, cfg, seed=0)
+        return
+
+    mapped = transpile_baseline(qc, cfg, seed=0).mapped_circuit
+    (loop,) = mapped.data
+    (body,) = loop.operation.blocks
+    (conditional,) = body.data
+    (branch,) = conditional.operation.blocks
+    assert tuple(mapped.iter_input_vars()) == (flag,)
+    assert tuple(body.iter_captured_vars()) == (flag,)
+    assert conditional.operation.condition == flag
+
+    physical_operands = {
+        bit: mapped.find_bit(loop.qubits[body.find_bit(outer).index]).index
+        for bit, outer in zip(branch.qubits, conditional.qubits, strict=True)
+    }
+    actual = qiskit.QuantumCircuit(4, global_phase=branch.global_phase)
+    for instruction in branch.data:
+        positions = [physical_operands[bit] for bit in instruction.qubits]
+        if len(positions) == 2:
+            assert abs(positions[0] - positions[1]) == 1
+        actual.append(instruction.operation, positions)
+    expected = qiskit.QuantumCircuit(4)
+    expected.h(0)
+    expected.cx(0, target)
+    assert Operator(actual).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+def test_routing_restores_the_layout_before_leaving_a_loop_body(
+    optimization_level: int, exit_name: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, ForLoopOp, IfElseOp
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, 1)
+    # A non-basis gate outside the loop runs Qiskit 2.0's high-level synthesis
+    # before translation. It must see the loop directives in the target basis.
+    qc.h(1)
+    with qc.box(label="quport_loop_gate"):
+        qc.x(1)
+    with qc.for_loop(range(3)):
+        with qc.if_test((qc.clbits[0], 0)):
+            qc.h(0)
+            qc.cx(0, 3)
+            getattr(qc, exit_name)()
+    expected = QuantumCircuit(4)
+    expected.h(0)
+    expected.cx(0, 3)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=optimization_level,
+    )
+    distributed = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+    for mapped in (
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        reassemble_distributed_program(
+            distributed.physical_circuit,
+            distributed.local_routed,
+            distributed.routed_remote_ops,
+            MultiQPUArchitecture(cfg),
+        ),
+    ):
+        boxes = [
+            item.operation for item in mapped.data if isinstance(item.operation, BoxOp)
+        ]
+        assert [operation.label for operation in boxes] == ["quport_loop_gate"]
+        loop = next(
+            item for item in mapped.data if isinstance(item.operation, ForLoopOp)
+        )
+        body = loop.operation.blocks[0]
+        branch = next(
+            item for item in body.data if isinstance(item.operation, IfElseOp)
+        )
+        early_exit = branch.operation.blocks[0]
+        qubit_at = {
+            bit: mapped.find_bit(loop.qubits[body.find_bit(outer).index]).index
+            for bit, outer in zip(early_exit.qubits, branch.qubits, strict=True)
+        }
+        # Once the exit runs, no instruction after it can restore the layout.
+        # The physical operation before the exit must already be correct on
+        # every wire, including the intervening qubits used for routing.
+        assert early_exit.data[-1].operation.name == exit_name
+        prefix = QuantumCircuit(4, global_phase=early_exit.global_phase)
+        for item in early_exit.data[:-1]:
+            assert item.operation.name in cfg.basis_gates
+            prefix.append(item.operation, [qubit_at[bit] for bit in item.qubits])
+        assert Operator(prefix).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize("problem", ["under a file", "nul"])
+def test_an_out_csv_that_can_never_be_written_is_refused_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    """Every trial ran, and then creating the file failed."""
+    import quport.pipeline as pipeline
+
+    calls = []
+    real = pipeline.map_and_transpile
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline, "map_and_transpile", counting)
+    blocker = tmp_path / "results.txt"
+    blocker.write_text("", encoding="utf-8")
+    out_csv = (
+        str(blocker / "deeper" / "bench.csv")
+        if problem == "under a file"
+        else str(tmp_path / "a\x00b.csv")
+    )
+    message = "is not a directory" if problem == "under a file" else "NUL"
+
+    with pytest.raises(ValueError, match=message):
+        pipeline.benchmark_random_circuits(
+            MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2),
+            4,
+            3,
+            2,
+            out_csv=out_csv,
+            strategies=("balanced",),
+        )
+    assert calls == []
+
+
+def test_global_routing_keeps_two_final_measurements_into_one_bit_in_order() -> None:
+    """Qiskit's routing put the final measurements back in qubit order, so the
+    earlier of two measurements into c[0] decided it."""
+    from qiskit import QuantumCircuit, transpile
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(8, 1)
+    for a, b in ((0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)):
+        qc.cx(a, b)
+    qc.x(3)
+    qc.cx(0, 3)
+    qc.measure(3, 0)  # 1, overwritten by
+    qc.measure(1, 0)  # 0
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=0,
+    )
+    simulator = BasicSimulator()
+
+    for mapped in (
+        map_and_transpile(qc, cfg, seed=3, strategy="balanced").mapped_circuit,
+        transpile_baseline(qc, cfg, seed=3).mapped_circuit,
+    ):
+        assert not any(
+            getattr(instruction.operation, "label", None) == "quport_order"
+            for instruction in mapped.data
+        )
+        counts = (
+            simulator.run(transpile(mapped, simulator), shots=64, seed_simulator=1)
+            .result()
+            .get_counts()
+        )
+        assert counts == {"0": 64}
+
+
+def test_global_routing_keeps_a_user_barrier_with_the_default_order_label() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier
+
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(3, 1)
+    qc.x(2)
+    qc.barrier(1, label="quport_order")
+    qc.measure(2, 0)
+    qc.measure(0, 0)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        optimization_level=0,
+    )
+
+    mapped = transpile_baseline(qc, cfg, seed=3).mapped_circuit
+    order_labels = [
+        instruction.operation.label
+        for instruction in mapped.data
+        if isinstance(instruction.operation, Barrier)
+        and (instruction.operation.label or "").startswith("quport_order")
+    ]
+    assert order_labels == ["quport_order"]
+
+
+def test_basis_preparation_materializes_zero_operand_global_barriers() -> None:
+    from qiskit import QuantumCircuit, qasm3
+    from qiskit.circuit import Barrier
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(4, global_phase=0.125)
+    qc.h(0)
+    qc.append(Barrier(0, label="global"), [])
+    qc.x(3)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+
+    distributed = compile_distributed(qc, cfg, seed=0)
+    for mapped in (
+        map_and_transpile(qc, cfg, seed=0).mapped_circuit,
+        transpile_baseline(qc, cfg, seed=0).mapped_circuit,
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+    ):
+        (barrier,) = [
+            item for item in mapped.data if isinstance(item.operation, Barrier)
+        ]
+        assert set(barrier.qubits) == set(mapped.qubits)
+        assert barrier.operation.label == "global"
+        assert "barrier ;" not in qasm3.dumps(mapped)
+
+    assert len(qc.data) == 3
+    assert not qc.data[1].qubits
+    assert qc.global_phase == 0.125
+
+
+def test_basis_preparation_scopes_empty_barriers_to_their_containing_circuit() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier, Instruction
+
+    from quport.pipeline import _translate_to_basis
+
+    qc = QuantumCircuit(3)
+    with qc.box():
+        qc.x(0)
+        qc.append(Barrier(0), [])
+        qc.x(2)
+
+    wrapped = Instruction("wrapped", 2, 0, [])
+    wrapped.definition = QuantumCircuit(2)
+    wrapped.definition.append(Barrier(0), [])
+    qc.append(wrapped, [1, 2])
+
+    translated = _translate_to_basis(qc, ("rz", "sx", "x", "cx"), 0)
+    body = translated.data[0].operation.blocks[0]
+    assert set(body.data[1].qubits) == set(body.qubits)
+    assert len(body.qubits) == 2
+    assert translated.data[-1].qubits == tuple(translated.qubits[1:])
+
+
+@pytest.mark.parametrize("wrap", ["control", "power", "inverse"])
+def test_basis_translation_keeps_a_namesake_inside_an_annotated_operation(
+    wrap: str,
+) -> None:
+    """Synthesis builds an annotated operation's base by its name, so a custom
+    ``swap`` (one CX) controlled with ``annotated=True`` became a Fredkin."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    fake_swap = body.to_gate()
+    fake_swap.name = "swap"
+    definition_name = fake_swap.definition.name
+    operation = {
+        "control": lambda: fake_swap.control(1, annotated=True),
+        "power": lambda: fake_swap.power(3, annotated=True),
+        "inverse": lambda: fake_swap.inverse(annotated=True),
+    }[wrap]()
+    width = operation.num_qubits
+    qc = QuantumCircuit(width)
+    qc.h(range(width))
+    qc.append(operation, range(width))
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=width, comm_qubits_per_qpu=0)
+
+    mapped = map_and_transpile(qc, cfg, seed=0).mapped_circuit
+    basis = compile_distributed(qc, cfg, seed=0, strategy="balanced").basis_circuit
+
+    assert Operator.from_circuit(mapped).equiv(Operator(qc))
+    assert Operator(basis).equiv(Operator(qc))
+    assert fake_swap.definition.name == definition_name
+
+
+@pytest.mark.parametrize("path", ["results.csv/", "sub/results.csv/.", "x.csv/.."])
+def test_an_out_csv_shaped_like_a_directory_is_refused(path: str) -> None:
+    from quport.pipeline import _validate_out_csv
+
+    with pytest.raises(ValueError, match="names a directory"):
+        _validate_out_csv(path)
+
+
+def test_an_out_csv_the_filesystem_rejects_is_a_value_error() -> None:
+    from quport.pipeline import _validate_out_csv
+
+    with pytest.raises(ValueError, match="cannot be used"):
+        _validate_out_csv("a" * 300 + ".csv")
+
+
+def test_out_csv_reports_windows_invalid_path_even_when_errno_is_enoent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from errno import ENOENT
+    from os import stat_result
+
+    from quport.pipeline import _validate_out_csv
+
+    target = Path("results.csv")
+    original_lstat = Path.lstat
+
+    def lstat(path: Path) -> stat_result:
+        if path == target:
+            error = FileNotFoundError(ENOENT, "filename or extension is too long")
+            error.winerror = 206  # type: ignore[attr-defined]
+            raise error
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    with pytest.raises(ValueError, match="cannot be used"):
+        _validate_out_csv(target)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["dangling", "loop", "broken file", "directory spelling"],
+)
+def test_an_out_csv_through_a_broken_link_is_refused(tmp_path: Path, kind: str) -> None:
+    """mkdir could not create a directory where a broken link stood, and every
+    trial ran first."""
+    import os
+
+    from quport.pipeline import _validate_out_csv
+
+    if kind == "dangling":
+        os.symlink(tmp_path / "missing" / "dir", tmp_path / "link")
+        path = tmp_path / "link" / "x.csv"
+    elif kind == "loop":
+        os.symlink(tmp_path / "b", tmp_path / "a")
+        os.symlink(tmp_path / "a", tmp_path / "b")
+        path = tmp_path / "a" / "x.csv"
+    elif kind == "broken file":
+        os.symlink(tmp_path / "missing" / "x.csv", tmp_path / "out.csv")
+        path = tmp_path / "out.csv"
+    else:
+        os.symlink("missing/", tmp_path / "inner")
+        os.symlink("inner", tmp_path / "out.csv")
+        path = tmp_path / "out.csv"
+
+    with pytest.raises(ValueError, match="cannot be created"):
+        _validate_out_csv(str(path))
+
+    os.symlink(tmp_path / "target.csv", tmp_path / "fine.csv")
+    assert _validate_out_csv(str(tmp_path / "fine.csv"))
+
+
+def test_out_csv_link_with_missing_traversal_matches_file_open(tmp_path: Path) -> None:
+    import errno
+
+    from quport.pipeline import _validate_out_csv
+
+    link = tmp_path / "out.csv"
+    target = tmp_path / "target.csv"
+    link.symlink_to("missing/../target.csv")
+
+    # Platforms can normalize '..' before the filesystem checks the missing
+    # directory. Try the actual write to determine which behavior applies.
+    try:
+        link.write_bytes(b"probe")
+    except OSError as exc:
+        assert exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL)
+        with pytest.raises(ValueError, match="cannot be created"):
+            _validate_out_csv(str(link))
+    else:
+        assert target.read_bytes() == b"probe"
+        target.unlink()
+        assert _validate_out_csv(str(link)) == str(link)
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_a_unitary_gate_named_measure_is_compiled_as_the_gate_it_is(
+    level: int,
+) -> None:
+    """Qiskit drops diagonal gates before anything named ``measure``, so a
+    custom ``measure`` (here an H, undoing the H before it) lost the rz in
+    front of it at levels 2 and 3 and the circuit came out as a bare H."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Statevector
+
+    from quport.entanglement import is_standard_namesake
+    from quport.pipeline import map_and_transpile, transpile_baseline
+
+    body = QuantumCircuit(1, name="measure")
+    body.h(0)
+    fake = body.to_gate()
+    qc = QuantumCircuit(1)
+    qc.h(0)
+    qc.append(fake, [0])
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=level,
+    )
+
+    assert is_standard_namesake(fake)
+    for result in (
+        transpile_baseline(qc, cfg, seed=0),
+        map_and_transpile(qc, cfg, seed=0, strategy="balanced"),
+    ):
+        mapped = result.mapped_circuit
+        assert all(
+            instruction.operation.name != "measure" for instruction in mapped.data
+        )
+        qubit = mapped.layout.final_index_layout()[0]
+        assert Statevector(mapped).probabilities([qubit])[1] == pytest.approx(0.0)

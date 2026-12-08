@@ -7,19 +7,58 @@
 from __future__ import annotations
 
 import csv
+import os
+import random
+import stat
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import partial
+from math import isfinite, tau
 from pathlib import Path
-from typing import TextIO, TypeAlias, TypeVar
+from traceback import walk_tb
+from typing import Any, TypeAlias, TypeVar, cast, get_args
 
-from qiskit import QuantumCircuit, transpile
+import qiskit
+from qiskit import QuantumCircuit, QuantumRegister, transpile
+from qiskit.circuit import (
+    AnnotatedOperation,
+    Barrier,
+    BreakLoopOp,
+    ContinueLoopOp,
+    ControlFlowOp,
+    ControlledGate,
+    Gate,
+    Instruction,
+    ParameterExpression,
+    Store,
+)
+from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
+from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate, UnitaryGate
+from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
+from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
+from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
+from qiskit.transpiler.exceptions import TranspilerError
+from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
+from quport._artifacts import is_windows_null, open_text_output
+from quport._phase import split_numeric_phase
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
 from quport.cost import CostBreakdown, estimate_cost
+from quport.distributed import (
+    _fresh_register_name,
+    _hold_measurement_order,
+    _inline_definition,
+    _loop_control_target,
+    _release_order_barriers,
+    _route_keeping_order,
+    _transpile_preserving_residual_phases,
+)
+from quport.entanglement import is_standard_gate, is_standard_namesake
 from quport.hypergraph import build_distributable_packets
 from quport.interaction import (
     extract_temporal_twoq_weights,
@@ -38,7 +77,7 @@ from quport.partition import (
     tpccap_sa_partition,
 )
 
-BenchmarkRow: TypeAlias = dict[str, float | str]
+BenchmarkRow: TypeAlias = dict[str, int | float | str]
 SweepSummaryRow: TypeAlias = dict[str, float | str]
 _StringT = TypeVar("_StringT", bound=str)
 _BENCHMARK_METHOD_IDS = {
@@ -52,20 +91,102 @@ _BENCHMARK_METHOD_IDS = {
 _BENCHMARK_METHOD_LABELS = {
     method_id: strategy for strategy, method_id in _BENCHMARK_METHOD_IDS.items()
 }
+_MAPPING_STRATEGIES = tuple(
+    name for name in _BENCHMARK_METHOD_IDS if name != "baseline"
+)
+_TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
+_BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
+_FULL_TURN = Fraction(tau)
+_UNCONDITIONAL_DEFINITIONS = (Gate, Instruction)
 
 
-def _open_csv_for_write(out_csv: str) -> TextIO:
-    """Open ``out_csv`` for writing, creating the directory it names.
+def _names_a_directory(name: str) -> bool:
+    """Whether a path ends in a directory's name, such as ``new/`` or ``new/.``."""
+    return os.path.basename(name) in ("", ".", "..")
 
-    A sweep can run for minutes before it reaches this line. Leaving the
-    directory to the caller meant the whole run was lost to a FileNotFoundError
-    once it finished, so the parent is created here as the bundle writers and
-    the ``--out-dir`` commands already do.
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    """Read entry metadata, allowing only ordinary missing-file errors."""
+    try:
+        return path.lstat()
+    except FileNotFoundError as exc:
+        if getattr(exc, "winerror", None) not in (None, 2, 3):
+            raise
+        return None
+
+
+def _link_target_unwritable(link: Path) -> bool:
+    """Whether a file output cannot be created through a dangling symlink."""
+    # Check every directory in the stored target. A parent like 'missing/..'
+    # can pass is_dir() on Windows even though opening the link fails.
+    for _ in range(40):
+        name = os.readlink(link)
+        if _names_a_directory(name):
+            return True
+        link = link.parent / name
+        if any(not parent.is_dir() for parent in link.parents):
+            return True
+        target = _lstat_if_present(link)
+        if target is None:
+            return False
+        if not stat.S_ISLNK(target.st_mode):
+            return stat.S_ISDIR(target.st_mode)
+    return True
+
+
+def _validate_out_csv(out_csv: object, *, label: str = "out_csv") -> str:
+    """Check an output path before a run spends minutes on the results.
+
+    The file is only opened once every trial has run, so a path that can never
+    be written -- not a path at all, empty, holding a NUL, an existing
+    directory, or under a file where its directory should be -- would
+    otherwise throw the whole run away at the end.
     """
-    parent = Path(out_csv).parent
-    if parent != Path(""):
-        parent.mkdir(parents=True, exist_ok=True)
-    return open(out_csv, "w", newline="", encoding="utf-8")
+    if not isinstance(out_csv, str | os.PathLike):
+        raise ValueError(f"{label} must be a filesystem path")
+    path = os.fspath(out_csv)
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"{label} must be a non-empty path")
+    if "\x00" in path:
+        raise ValueError(f"{label} must not contain a NUL character")
+    if is_windows_null(path):
+        return path
+    # Path() drops a trailing separator and a final ".", so look at the text:
+    # either names a directory however the rest of the path turns out.
+    if _names_a_directory(path):
+        raise ValueError(f"{label} {path!r} names a directory, not a file")
+    target = Path(path)
+    try:
+        if target.is_dir():
+            raise ValueError(f"{label} {path!r} names a directory, not a file")
+        # The directory is created when the file is written, which works only
+        # if the nearest part of the path that already exists is a directory.
+        # A symbolic link counts as existing even when broken or looping: the
+        # directory cannot be created in its place.
+        for ancestor in target.parents:
+            if ancestor.is_symlink() or ancestor.exists():
+                if not ancestor.is_dir():
+                    raise ValueError(
+                        f"{label} {path!r} cannot be created: {str(ancestor)!r} "
+                        "is not a directory"
+                    )
+                break
+        if (
+            target.is_symlink()
+            and not target.exists()
+            and _link_target_unwritable(target)
+        ):
+            # Writing follows the link, so its own target must be creatable.
+            raise ValueError(
+                f"{label} {path!r} cannot be created: it is a broken " "symbolic link"
+            )
+        # Path predicates may hide filesystem errors, including an overlong
+        # filename. A new output can be missing, so probe the entry and allow
+        # only ordinary file-not-found or path-not-found errors.
+        _lstat_if_present(target)
+    except OSError as exc:  # a name too long for the filesystem, for one
+        raise ValueError(f"{label} {path!r} cannot be used: {exc}") from None
+    return path
 
 
 def benchmark_method_labels() -> dict[float, str]:
@@ -85,6 +206,7 @@ def _validate_string_sequence(
     values: Sequence[_StringT],
     *,
     label: str,
+    allowed: Sequence[str] | None = None,
 ) -> tuple[_StringT, ...]:
     """Validate an API sequence of strings without treating a bare string as a sequence."""
     if isinstance(values, str | bytes | bytearray):
@@ -95,6 +217,10 @@ def _validate_string_sequence(
     for idx, value in enumerate(out):
         if not isinstance(value, str):
             raise ValueError(f"{label}[{idx}] must be a string")
+        if allowed is not None and value not in allowed:
+            raise ValueError(
+                f"Unknown {label}[{idx}] {value!r}. Choose one of {', '.join(allowed)}."
+            )
     return out
 
 
@@ -157,6 +283,26 @@ class MapResult:
     cost: CostBreakdown
 
 
+def _transpiler_seed(seed: int | None) -> int | None:
+    """Provide a reproducible seed that also fits Qiskit's unsigned 64-bit RNG."""
+    if seed is None or seed < 2**64:
+        return seed
+    return random.Random(seed).getrandbits(64)
+
+
+def _require_circuit_capacity(logical_qubits: int, arch: MultiQPUArchitecture) -> None:
+    if logical_qubits > arch.n_phys:
+        raise ValueError(
+            f"Logical qubits={logical_qubits} exceed physical qubits={arch.n_phys} in config."
+        )
+
+
+def _require_mapping_strategy(strategy: object) -> None:
+    if not isinstance(strategy, str) or strategy not in _MAPPING_STRATEGIES:
+        choices = ", ".join(repr(name) for name in _MAPPING_STRATEGIES)
+        raise ValueError(f"Unknown strategy {strategy!r}. Choose one of {choices}.")
+
+
 def _translate_to_basis(
     qc: QuantumCircuit, basis_gates: Sequence[str], seed: int | None
 ) -> QuantumCircuit:
@@ -164,9 +310,552 @@ def _translate_to_basis(
 
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
     """
-    return transpile(
-        qc, basis_gates=list(basis_gates), optimization_level=0, seed_transpiler=seed
+    circuit = _normalize_basis_input(qc)
+    target = _loop_control_target(circuit, basis_gates)
+    return _transpile_preserving_residual_phases(
+        circuit,
+        partial(
+            transpile,
+            basis_gates=list(basis_gates) if target is None else None,
+            target=target,
+            optimization_level=0,
+            seed_transpiler=_transpiler_seed(seed),
+        ),
     )
+
+
+def _normalize_basis_input(
+    circuit: QuantumCircuit,
+    *,
+    in_control_flow: bool = False,
+    phase_terms: list[float] | None = None,
+) -> QuantumCircuit:
+    """Inline standard namesakes and give global barriers explicit operands.
+
+    Qiskit's basis translation finds a gate's decomposition by its name, so a
+    custom ``swap`` defined as a single CX is translated as a real SWAP, and a
+    parameterless custom ``rzz`` as Qiskit's ``rzz(theta)`` with ``theta``
+    left unbound -- neither computes the circuit. Inlining the definition
+    first keeps what the circuit says; an OpenQASM 2 program that defines its
+    own ``swap`` loads as exactly such a gate. A zero-operand barrier needs
+    explicit wires for Qiskit's dependency graph and physical-address QASM,
+    so it names every wire of its containing circuit. A scope containing no
+    quantum wires needs no barrier expansion. Inlining defined custom
+    instructions in control blocks also covers Qiskit releases that leave
+    those definitions intact and keeps their phases at the call site.
+    When an unconditional scope would lose definition phases during unrolling,
+    collect their numeric terms before native translation folds them.
+    """
+    owns_phase_terms = (
+        phase_terms is None and not in_control_flow and _loses_definition_phase(circuit)
+    )
+    if owns_phase_terms:
+        phase_terms = []
+    if phase_terms is None and not _needs_basis_normalization(
+        circuit, in_control_flow=in_control_flow
+    ):
+        return circuit
+    out = circuit.copy_empty_like()
+    if phase_terms is not None and isinstance(out.global_phase, (int, float)):
+        phase_terms.append(out.global_phase)
+        out.global_phase = 0.0
+    for instruction in circuit.data:
+        _append_expanded(
+            out,
+            instruction.operation,
+            list(instruction.qubits),
+            list(instruction.clbits),
+            in_control_flow=in_control_flow,
+            phase_terms=phase_terms,
+        )
+    if owns_phase_terms and phase_terms is not None:
+        # Native translation can add phases of its own. Keep the exact
+        # authored sum separate from that calculation.
+        phase, corrections = split_numeric_phase(
+            sum(map(Fraction, phase_terms), Fraction())
+        )
+        for term in (phase, *corrections):
+            if term:
+                out.append(GlobalPhaseGate(term), [])
+    return out
+
+
+def _scope_phase_terms(
+    circuit: QuantumCircuit, active: frozenset[int] = frozenset()
+) -> Iterator[float | ParameterExpression]:
+    """Read phases that native unrolling can add to this unconditional scope."""
+    phase = circuit.global_phase
+    if isinstance(phase, ParameterExpression) or phase:
+        yield phase
+    inside_definition = bool(active)
+    active = active | {id(circuit)}
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if type(operation) in _UNCONDITIONAL_DEFINITIONS:
+            definition = _user_definition(operation)
+            if definition is not None and id(definition) not in active:
+                yield from _scope_phase_terms(definition, active)
+        elif (
+            inside_definition
+            and type(operation) is GlobalPhaseGate
+            and isinstance(operation.params[0], ParameterExpression)
+        ):
+            # Transit factors numeric scalar gates, but a symbolic scalar in
+            # a gate definition is still folded by native basis translation.
+            yield operation.params[0]
+
+
+def _loses_definition_phase(circuit: QuantumCircuit) -> bool:
+    """Check whether native numeric folding loses a definition phase."""
+    accumulated: float | ParameterExpression = 0.0
+    numeric_phase = 0.0
+    exact = Fraction()
+    loses_phase = False
+    for term in _scope_phase_terms(circuit):
+        if isinstance(term, (int, float)):
+            if not isfinite(term):
+                return False
+            # Numeric terms can lose part of their sum even when an earlier
+            # symbolic phase prevents their sum from being inspected directly.
+            numeric_phase = (numeric_phase + term) % tau
+            exact += Fraction(term)
+        combined = accumulated + term
+        loses_phase = loses_phase or (
+            _loses_numeric_phase(term, accumulated)
+            or _loses_numeric_phase(accumulated, term)
+        )
+        accumulated = combined % tau if isinstance(combined, (int, float)) else combined
+    return loses_phase or numeric_phase != float(exact % _FULL_TURN)
+
+
+def _needs_basis_normalization(
+    circuit: QuantumCircuit,
+    *,
+    in_definition: bool = False,
+    in_control_flow: bool = False,
+) -> bool:
+    return any(
+        (
+            isinstance(instruction.operation, Barrier)
+            and not instruction.qubits
+            and circuit.num_qubits > 0
+        )
+        or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
+        or _needs_operation_expansion(
+            instruction.operation,
+            in_control_flow=in_control_flow,
+            global_phase=circuit.global_phase,
+        )
+        for instruction in circuit.data
+    )
+
+
+def _needs_operation_expansion(
+    operation: Any,
+    *,
+    in_control_flow: bool = False,
+    global_phase: float | ParameterExpression = 0.0,
+    collect_definition_phases: bool = False,
+) -> bool:
+    """Whether an operation is a namesake or has a definition requiring normalization.
+
+    Qiskit unrolls a custom gate before translating what it contains, so a
+    namesake used inside another custom gate reaches the name-keyed lookup
+    just as surely as one written at the top level.
+    """
+    if is_standard_namesake(operation):
+        return True
+    if isinstance(operation, ControlFlowOp):
+        return any(
+            _needs_basis_normalization(block, in_control_flow=True)
+            for block in operation.blocks
+        )
+    if isinstance(operation, AnnotatedOperation):
+        # Synthesis builds the controlled or powered base from its name too.
+        return _needs_operation_expansion(operation.base_op)
+    if isinstance(operation, PauliEvolutionGate):
+        synthesis = operation.synthesis
+        # A supplied synthesis can emit arbitrary gates, including namesakes.
+        # Normalize that result before Qiskit translates by gate name.
+        if (
+            type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
+            or getattr(synthesis, "atomic_evolution", None) is not None
+        ):
+            return True
+    # Qiskit's transpiler also reserves instruction and control-flow names
+    # outside its standard gate mapping.
+    if (
+        operation.name in CONTROL_FLOW_OP_NAMES
+        or (operation.name == "barrier" and not isinstance(operation, Barrier))
+        or (operation.name == "break_loop" and not isinstance(operation, BreakLoopOp))
+        or (
+            operation.name == "continue_loop"
+            and not isinstance(operation, ContinueLoopOp)
+        )
+        or (operation.name == "store" and not isinstance(operation, Store))
+        or (operation.name == "unitary" and not isinstance(operation, UnitaryGate))
+        or operation.name == "snapshot"
+    ):
+        return True
+    definition = _user_definition(operation)
+    if definition is None:
+        return False
+    if (
+        collect_definition_phases
+        and type(operation) in _UNCONDITIONAL_DEFINITIONS
+        and any(
+            isinstance(phase, (int, float)) and phase
+            for phase in _scope_phase_terms(definition)
+        )
+    ):
+        return True
+    if type(operation) in (Gate, Instruction, ControlledGate):
+        phase = definition.global_phase
+        if (
+            in_control_flow
+            or _loses_numeric_phase(phase, global_phase)
+            or (_loses_numeric_phase(global_phase, phase))
+        ):
+            return True
+    return _needs_basis_normalization(definition, in_definition=True)
+
+
+def _user_definition(operation: Any) -> QuantumCircuit | None:
+    """The definition of a user-defined operation, or ``None``.
+
+    Trust Qiskit's standard gates and library synthesis after handling
+    operations with a user-supplied synthesis in the caller. Their definitions
+    can be costly to build.
+    """
+    if is_standard_gate(operation) or isinstance(operation, ControlFlowOp):
+        return None
+    # Qiskit's singleton classes are made at runtime and carry no module.
+    module = type(operation).__module__ or ""
+    if module.startswith("qiskit.circuit.library"):
+        return None
+    definition = getattr(operation, "definition", None)
+    return definition if isinstance(definition, QuantumCircuit) else None
+
+
+def _append_expanded(
+    out: QuantumCircuit,
+    operation: Any,
+    qubits: list[Any],
+    clbits: list[Any],
+    *,
+    in_control_flow: bool,
+    phase_terms: list[float] | None,
+) -> None:
+    """Append an operation after normalizing its definition and global barriers."""
+    if isinstance(operation, Barrier) and not qubits and out.num_qubits:
+        out.barrier(*out.qubits, label=operation.label)
+        return
+    if isinstance(operation, ControlFlowOp):
+        original_blocks = operation.blocks
+        blocks = [
+            _normalize_basis_input(block, in_control_flow=True)
+            for block in original_blocks
+        ]
+        if any(
+            previous is not current
+            for previous, current in zip(original_blocks, blocks)
+        ):
+            label = operation.label
+            operation = operation.replace_blocks(blocks)
+            operation.label = label
+    elif isinstance(operation, AnnotatedOperation):
+        if _needs_operation_expansion(operation):
+            operation = _without_namesakes(operation)
+    elif _needs_operation_expansion(
+        operation,
+        in_control_flow=in_control_flow,
+        global_phase=out.global_phase,
+        collect_definition_phases=phase_terms is not None,
+    ):
+        definition = _normalize_basis_input(
+            _definition_to_expand(operation),
+            in_control_flow=in_control_flow,
+            phase_terms=(
+                phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None
+            ),
+        )
+        phase = definition.global_phase
+        current = out.global_phase
+        if (
+            in_control_flow and (isinstance(phase, ParameterExpression) or phase)
+        ) or _loses_numeric_phase(phase, current):
+            # A definition's phase must run at its call site in a block. In
+            # particular, a preceding break or continue can skip that call.
+            out.append(GlobalPhaseGate(phase), [])
+            definition = definition.copy()
+            definition.global_phase = 0.0
+        elif _loses_numeric_phase(current, phase):
+            out.append(GlobalPhaseGate(current), [])
+            out.global_phase = 0.0
+        _inline_definition(out, definition, qubits, clbits)
+        return
+    out.append(operation, qubits, clbits)
+
+
+def _loses_numeric_phase(
+    value: float | ParameterExpression, other: float | ParameterExpression
+) -> bool:
+    return isinstance(value, (int, float)) and bool(value) and other + value == other
+
+
+def _definition_to_expand(operation: Any) -> QuantumCircuit:
+    """The definition a namesake, or a gate holding one, is replaced by."""
+    if isinstance(operation, PauliEvolutionGate):
+        # Match Qiskit's high-level synthesis. The definition property can
+        # still hold a circuit built before the public time or synthesis changed.
+        evolution = operation.copy()
+        definition = evolution.synthesis.synthesize(evolution)
+    else:
+        definition = getattr(operation, "definition", None)
+    if definition is None:
+        raise ValueError(
+            f"operation {operation.name!r} uses a name reserved by Qiskit and has "
+            "no definition for basis translation. Supply a definition or rename it."
+        )
+    return definition
+
+
+def _without_namesakes(operation: Any) -> Any:
+    """An equivalent of ``operation`` that holds no namesake, kept whole.
+
+    The base of an annotated operation cannot be inlined -- the modifiers
+    apply to it as one gate -- so a base holding a namesake is replaced by a
+    gate built from its expanded definition, under a name no standard gate
+    has, which synthesis can only build from that definition.
+    """
+    if isinstance(operation, AnnotatedOperation):
+        return AnnotatedOperation(
+            _without_namesakes(operation.base_op), operation.modifiers
+        )
+    # A copy: the expansion hands back a definition with nothing to expand.
+    expanded = _normalize_basis_input(_definition_to_expand(operation)).copy(
+        name=f"{operation.name}_expanded"
+    )
+    if isinstance(operation, Gate):
+        return expanded.to_gate()
+    return expanded.to_instruction()
+
+
+def validate_transpiler_settings(
+    cfg: MultiQPUConfig, *, layout_method: str | None = None
+) -> None:
+    """Check the config's transpiler settings name things Qiskit has.
+
+    ``MultiQPUConfig`` checks only that they are non-empty strings; Qiskit
+    rejects an unknown layout or routing plugin, a basis gate it does not
+    define, or a basis gate on other than one or two qubits next to a coupling
+    map -- which every QuPort pipeline routes on -- but only once ``transpile``
+    runs, after partitioning. This applies the same rules up front, read from
+    Qiskit's own registries, so what passes here is what ``transpile`` accepts.
+    Pass ``layout_method`` when the pipeline fixes its own layout stage.
+    """
+    for stage, method in (
+        ("layout", cfg.layout_method if layout_method is None else layout_method),
+        ("routing", cfg.routing_method),
+    ):
+        available = list_stage_plugins(stage)
+        if method not in available:
+            raise ValueError(
+                f"{stage}_method {method!r} is not a Qiskit {stage} plugin; "
+                f"choose one of: {', '.join(available)}"
+            )
+    standard = get_standard_gate_name_mapping()
+    for gate in cfg.basis_gates:
+        if gate in CONTROL_FLOW_OP_NAMES:
+            continue
+        operation = standard.get(gate)
+        if operation is None:
+            raise ValueError(
+                f"basis_gates entry {gate!r} is not a standard Qiskit gate"
+            )
+        if operation.num_qubits not in (1, 2):
+            raise ValueError(
+                f"basis_gates entry {gate!r} acts on {operation.num_qubits} qubits; "
+                "Qiskit routes on a coupling map only with gates on one or two"
+            )
+
+
+def _route_globally(
+    qc: QuantumCircuit,
+    cfg: MultiQPUConfig,
+    arch: MultiQPUArchitecture,
+    coupling: CouplingMap,
+    initial_layout: Sequence[int],
+    seed: int | None,
+) -> QuantumCircuit:
+    """Route ``qc`` on the whole machine, explaining a disconnected one.
+
+    Global routing can only move state along coupling-map edges, so a gate
+    whose operands sit in parts of the machine no path joins -- with no comm
+    ports, or an interconnect that leaves QPUs unreachable -- cannot be routed,
+    and Qiskit usually raises an error. It can also return a circuit with an
+    unrouted gate inside a control-flow block. Check the emitted physical
+    operands after optimization, so a gate Qiskit removed or a block that
+    acts on each side independently is accepted. Disconnected gates raise
+    ``ValueError`` naming the QPUs. A known SABRE failure on Qiskit 2.0
+    releases before 2.0.3 also gets a version-specific diagnostic.
+    The distributed compiler handles the same machine: it schedules such
+    operations as unschedulable rather than routing them.
+    """
+    if not qc.num_qubits:
+        validate_transpiler_settings(cfg)
+        # Routing has no quantum state to place. On some Qiskit versions SABRE
+        # drops operations from zero-qubit circuits, or fails on a zero-wire target.
+        mapped = qc.copy()
+        if arch.n_phys:
+            registers = (*mapped.qregs, *mapped.cregs)
+            name = _fresh_register_name("q", (reg.name for reg in registers))
+            mapped.add_register(QuantumRegister(arch.n_phys, name))
+            idle_positions = dict(zip(mapped.qubits, range(arch.n_phys)))
+            mapped._layout = TranspileLayout(
+                initial_layout=Layout(idle_positions),
+                input_qubit_mapping=idle_positions,
+                final_layout=None,
+                _input_qubit_count=0,
+                _output_qubit_list=mapped.qubits,
+            )
+        return mapped
+
+    # Qiskit's routing stage can swap two final measurements into one bit.
+    held, order_label = _hold_measurement_order(qc)
+    cause: BaseException | None
+    try:
+        routed = _route_keeping_order(
+            held,
+            order_label=order_label,
+            coupling_map=coupling,
+            initial_layout=list(initial_layout),
+            basis_gates=list(cfg.basis_gates),
+            optimization_level=cfg.optimization_level,
+            layout_method=cfg.layout_method,
+            routing_method=cfg.routing_method,
+            seed_transpiler=_transpiler_seed(seed),
+        )
+    except BaseException as exc:
+        # Qiskit reports disconnected operands as a TranspilerError, except
+        # that its SABRE router panics instead on a control-flow block whose
+        # gates span the gap; either way the reason is looked for.
+        disconnected = isinstance(exc, TranspilerError) and "disconnected" in str(exc)
+        if not (disconnected or _is_rust_panic(exc)):
+            raise
+        if _is_legacy_sabre_scope_panic(qc, cfg.routing_method, exc):
+            raise ValueError(
+                f"Qiskit {qiskit.__version__} SABRE cannot route classical variables "
+                "inside control-flow blocks. Use Qiskit 2.0.3 or newer to route "
+                "this circuit."
+            ) from exc
+        qpus = _unreachable_interaction(qc, initial_layout, arch, coupling)
+        if qpus is None:
+            raise
+        cause = exc
+    else:
+        qpus = _unreachable_interaction(
+            routed, range(routed.num_qubits), arch, coupling
+        )
+        if qpus is None:
+            return _release_order_barriers(routed, order_label)
+        cause = None
+    raise ValueError(
+        f"global routing cannot connect QPUs {qpus}: no inter-QPU path "
+        "joins them (comm_qubits_per_qpu=0 or a disconnected "
+        "inter_topology); compile_distributed schedules such operations "
+        "as unschedulable instead"
+    ) from cause
+
+
+def _is_rust_panic(exc: BaseException) -> bool:
+    """True for the exception a panic in Qiskit's Rust core surfaces as."""
+    kind = type(exc)
+    return kind.__name__ == "PanicException" and kind.__module__ == "pyo3_runtime"
+
+
+def _is_legacy_sabre_scope_panic(
+    qc: QuantumCircuit, routing_method: str, exc: BaseException
+) -> bool:
+    """Recognize SABRE releases that lost variable wires rebuilding blocks."""
+    if (
+        routing_method not in {"default", "sabre"}
+        or qiskit.__version__.partition("+")[0] not in {"2.0.0", "2.0.1", "2.0.2"}
+        or not _is_rust_panic(exc)
+        or str(exc) != "called `Option::unwrap()` on a `None` value"
+        or not any(
+            frame.f_code.co_name == "_apply_sabre_result"
+            and frame.f_globals.get("__name__")
+            == "qiskit.transpiler.passes.routing.sabre_swap"
+            for frame, _ in walk_tb(exc.__traceback__)
+        )
+    ):
+        return False
+    pending = [qc]
+    while pending:
+        circuit = pending.pop()
+        for instruction in circuit.data:
+            if isinstance(instruction.operation, ControlFlowOp):
+                for block in instruction.operation.blocks:
+                    if block.num_vars or block.num_stretches:
+                        return True
+                    pending.append(block)
+    return False
+
+
+def _unreachable_interaction(
+    qc: QuantumCircuit,
+    layout: Sequence[int],
+    arch: MultiQPUArchitecture,
+    coupling: CouplingMap,
+) -> list[int] | None:
+    """The QPUs of a gate whose operands no coupling-map path joins, if any.
+
+    Gates inside control-flow blocks count too, on the qubits their block
+    is applied to; a block itself is not an interaction.
+    """
+    if coupling.is_connected():
+        return None
+
+    parent = list(range(arch.n_phys))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for u, v in coupling.get_edges():
+        parent[find(u)] = find(v)
+
+    def visit(
+        circuit: QuantumCircuit, physical_of: Mapping[Any, int]
+    ) -> list[int] | None:
+        for instruction in circuit.data:
+            operation = instruction.operation
+            if isinstance(operation, ControlFlowOp):
+                for block in operation.blocks:
+                    inner = {
+                        block_qubit: physical_of[qubit]
+                        for block_qubit, qubit in zip(block.qubits, instruction.qubits)
+                    }
+                    found = visit(block, inner)
+                    if found is not None:
+                        return found
+                continue
+            # A loop's break or continue spans the loop's qubits but couples none.
+            if (
+                len(instruction.qubits) < 2
+                or getattr(operation, "_directive", False)
+                or isinstance(operation, (BreakLoopOp, ContinueLoopOp))
+            ):
+                continue
+            physical = [physical_of[qubit] for qubit in instruction.qubits]
+            if len({find(p) for p in physical}) > 1:
+                return sorted({arch.qpu_of_phys(p) for p in physical})
+        return None
+
+    return visit(qc, dict(zip(qc.qubits, layout)))
 
 
 def map_and_transpile(
@@ -219,12 +908,19 @@ def map_and_transpile(
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
-
+    # Building the architecture validates the config's integer fields, which
+    # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
+    _require_circuit_capacity(qc.num_qubits, arch)
+    _require_mapping_strategy(strategy)
+
+    effective_decay = None
+    if strategy in _TOPOLOGY_AWARE_STRATEGIES and temporal_decay is not None:
+        effective_decay = validate_temporal_decay(
+            temporal_decay, label="temporal_decay"
+        )
+    elif strategy in ("tpccap_sa", "ebit"):
+        effective_decay = 0.98
     coupling = arch.build_coupling_map()
 
     # Step 0: translate into basis (removes CY, etc.)
@@ -232,29 +928,12 @@ def map_and_transpile(
 
     # Step 1: extract interaction weights for partitioning
     t0 = time.perf_counter()
-    weights = extract_twoq_weights(qc_basis)
+    weights: Mapping[tuple[int, int], float]
+    if effective_decay is not None and effective_decay < 1.0:
+        weights = extract_temporal_twoq_weights(qc_basis, decay=effective_decay)
+    else:
+        weights = extract_twoq_weights(qc_basis)
     capacity = cfg.capacity_per_qpu()
-
-    def topology_weights(
-        default_decay: float | None,
-    ) -> Mapping[tuple[int, int], float]:
-        """Interaction weights for a topology-aware strategy.
-
-        ``temporal_decay=None`` keeps each strategy's default -- uniform counts
-        for tpccap, a decay of 0.98 for tpccap_sa and ebit; an explicit value is
-        applied to all three so they can be compared on equal terms.
-
-        Validation happens here rather than up front so that, exactly as in
-        :func:`quport.compiler.compile_distributed`, a decay supplied alongside a
-        strategy that does not use it is ignored rather than rejected.
-        """
-        effective = default_decay
-        if temporal_decay is not None:
-            effective = validate_temporal_decay(temporal_decay, label="temporal_decay")
-        # decay == 1.0 yields exactly the uniform counts, so skip recomputing them.
-        if effective is None or effective >= 1.0:
-            return weights
-        return extract_temporal_twoq_weights(qc_basis, decay=effective)
 
     partition_diag: PartitionDiagnostics | None = None
     comm_mode = "topk"
@@ -275,7 +954,7 @@ def map_and_transpile(
         sp = arch.qpu_shortest_paths()
         pres, diag = tpccap_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(None),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -292,7 +971,7 @@ def map_and_transpile(
         # time-decayed weights often improve early remote behavior on random circuits
         pres, diag, _anneal = tpccap_sa_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(0.98),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -311,7 +990,7 @@ def map_and_transpile(
         # measure the strategy the rest of QuPort calls by that name.
         pres, diag, _anneal = ebit_partition(
             n=qc_basis.num_qubits,
-            weights=topology_weights(0.98),
+            weights=weights,
             n_qpus=cfg.n_qpus,
             capacity=capacity,
             comm_ports_per_qpu=max(0, cfg.comm_qubits_per_qpu),
@@ -324,7 +1003,7 @@ def map_and_transpile(
         partition_diag = diag
         comm_mode = "diverse"
 
-    elif strategy == "cluster":
+    else:  # cluster
         part = heavy_edge_clustering_partition(
             n=qc_basis.num_qubits,
             weights=weights,
@@ -337,27 +1016,12 @@ def map_and_transpile(
                 cut += w
         comm_mode = "topk"
 
-    else:
-        raise ValueError(
-            "Unknown strategy. Use 'balanced', 'cluster', 'ebit', 'tpccap', "
-            "or 'tpccap_sa'."
-        )
-
     hints = compute_layout_hints(qc_basis, arch, part, comm_mode=comm_mode)
     mapping_time = time.perf_counter() - t0
 
     # Step 2: transpile on the global coupling map using SABRE
     t1 = time.perf_counter()
-    mapped = transpile(
-        qc_basis,
-        coupling_map=coupling,
-        initial_layout=hints.initial_layout,
-        basis_gates=list(cfg.basis_gates),
-        optimization_level=cfg.optimization_level,
-        layout_method=cfg.layout_method,
-        routing_method=cfg.routing_method,
-        seed_transpiler=seed,
-    )
+    mapped = _route_globally(qc_basis, cfg, arch, coupling, hints.initial_layout, seed)
     transpile_time = time.perf_counter() - t1
 
     metrics = compute_metrics(mapped, arch)
@@ -383,17 +1047,22 @@ def transpile_baseline(
     latency: LatencyModel | None = None,
     seed: int | None = None,
 ) -> MapResult:
-    """Baseline: translate to basis then let transpiler pick layout/routing (no partition hints)."""
+    """Baseline: translate to basis, place logical qubit ``i`` on physical qubit
+    ``i``, and let the transpiler route (no partition hints).
+
+    The identity layout is deliberate -- it is deterministic and exposes the
+    inter-QPU penalty an unpartitioned placement pays -- so ``cfg.layout_method``
+    does not apply: Qiskit skips its layout stage when given an initial layout.
+    """
     latency = latency or LatencyModel()
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
-
+    # Building the architecture validates the config's integer fields, which
+    # the capacity check below would otherwise trip over as a TypeError.
     arch = MultiQPUArchitecture(cfg)
+    _require_circuit_capacity(qc.num_qubits, arch)
+
     coupling = arch.build_coupling_map()
     qc_basis = _translate_to_basis(qc, cfg.basis_gates, seed)
 
@@ -402,16 +1071,7 @@ def transpile_baseline(
     init_layout = naive_layout(qc_basis.num_qubits)
 
     t0 = time.perf_counter()
-    mapped = transpile(
-        qc_basis,
-        coupling_map=coupling,
-        initial_layout=init_layout,
-        basis_gates=list(cfg.basis_gates),
-        optimization_level=cfg.optimization_level,
-        layout_method=cfg.layout_method,
-        routing_method=cfg.routing_method,
-        seed_transpiler=seed,
-    )
+    mapped = _route_globally(qc_basis, cfg, arch, coupling, init_layout, seed)
     t1 = time.perf_counter()
 
     metrics = compute_metrics(mapped, arch)
@@ -440,6 +1100,11 @@ def random_benchmark_circuit(
     n_logical_value = validate_nonnegative_integral(n_logical, label="n_logical")
     depth_value = validate_nonnegative_integral(depth, label="depth")
     seed_value = validate_nonnegative_integral(seed, label="seed")
+    if n_logical_value == 0:
+        # Qiskit's generator rejects zero qubits with an unrelated error about
+        # its operand distribution; the empty circuit is what was asked for,
+        # and every pipeline handles it.
+        return QuantumCircuit(0)
     return random_circuit(
         num_qubits=n_logical_value,
         depth=depth_value,
@@ -480,6 +1145,8 @@ def benchmark_random_circuits(
     """
     latency = latency or LatencyModel()
     rows: list[BenchmarkRow] = []
+    if out_csv is not None:
+        out_csv = _validate_out_csv(out_csv)
 
     n_logical_value = validate_nonnegative_integral(n_logical, label="n_logical")
     depth_value = validate_nonnegative_integral(depth, label="depth")
@@ -489,6 +1156,8 @@ def benchmark_random_circuits(
     selected_strategies = _validate_strategy_sequence(
         strategies, label="benchmark strategies"
     )
+    if trials_value:
+        _require_circuit_capacity(n_logical_value, MultiQPUArchitecture(cfg))
 
     fieldnames = [
         "trial",
@@ -506,6 +1175,10 @@ def benchmark_random_circuits(
         "transpile_time_s",
     ]
 
+    # Preserve the historical CSV spelling when every seed in the run fits
+    # exactly in a float. Use integers throughout a larger run so that reading
+    # the seed column back does not round the seeds needed to reproduce it.
+    float_seeds = seed_value + trials_value - 1 <= 2**53
     for t in range(trials_value):
         s = seed_value + t
         qc = random_benchmark_circuit(n_logical_value, depth_value, s)
@@ -524,7 +1197,7 @@ def benchmark_random_circuits(
             rows.append(
                 {
                     "trial": float(t),
-                    "seed": float(s),
+                    "seed": float(s) if float_seeds else s,
                     "method": _BENCHMARK_METHOD_IDS[strat],
                     "strategy": strat,
                     "swaps": float(r.metrics.swaps),
@@ -539,8 +1212,8 @@ def benchmark_random_circuits(
                 }
             )
 
-    if out_csv:
-        with _open_csv_for_write(out_csv) as f:
+    if out_csv is not None:
+        with open_text_output(Path(out_csv), newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
@@ -563,6 +1236,7 @@ def sweep_topologies(
     strategies: Sequence[str] = ("baseline", "balanced", "tpccap"),
 ) -> None:
     """Sweep multiple topology settings; write summary CSV."""
+    out_csv = _validate_out_csv(out_csv)
     n_logical_value = validate_nonnegative_integral(n_logical, label="n_logical")
     depth_value = validate_nonnegative_integral(depth, label="depth")
     trials_value = validate_nonnegative_integral(trials, label="trials")
@@ -574,8 +1248,12 @@ def sweep_topologies(
     inter_degree_value = validate_nonnegative_integral(
         inter_degree, label="inter_degree"
     )
-    intra_values = _validate_string_sequence(intra_topologies, label="intra_topologies")
-    inter_values = _validate_string_sequence(inter_topologies, label="inter_topologies")
+    intra_values = _validate_string_sequence(
+        intra_topologies, label="intra_topologies", allowed=get_args(IntraTopology)
+    )
+    inter_values = _validate_string_sequence(
+        inter_topologies, label="inter_topologies", allowed=get_args(InterTopology)
+    )
     comm_port_values = _validate_nonnegative_int_sequence(
         comm_ports, label="comm_ports"
     )
@@ -600,16 +1278,25 @@ def sweep_topologies(
                 if n_logical_value > cfg.total_physical_qubits():
                     continue
 
-                rows = benchmark_random_circuits(
-                    cfg=cfg,
-                    n_logical=n_logical_value,
-                    depth=depth_value,
-                    trials=trials_value,
-                    seed=seed_value,
-                    latency=latency,
-                    out_csv=None,
-                    strategies=selected_strategies,
-                )
+                try:
+                    rows = benchmark_random_circuits(
+                        cfg=cfg,
+                        n_logical=n_logical_value,
+                        depth=depth_value,
+                        trials=trials_value,
+                        seed=seed_value,
+                        latency=latency,
+                        out_csv=None,
+                        strategies=selected_strategies,
+                    )
+                except ValueError as exc:
+                    # Most often a machine global routing cannot connect --
+                    # with no comm ports, say -- which only a circuit that
+                    # needs a path between its QPUs runs into.
+                    raise ValueError(
+                        f"sweep setting (intra={intra}, inter={inter}, "
+                        f"ports={ports}): {exc}"
+                    ) from exc
 
                 rows_snapshot = list(rows)
                 intra_id = intra
@@ -659,6 +1346,11 @@ def sweep_topologies(
                         "transpile_time_mean": mean("transpile_time_s"),
                     }
 
+                # With no trials there is nothing to summarise: a row of zeros
+                # would read as a measured zero cost. benchmark_random_circuits
+                # writes only its header in the same case.
+                if trials_value == 0:
+                    continue
                 for strategy_name in selected_strategies:
                     summary.append(agg(strategy_name))
 
@@ -674,7 +1366,7 @@ def sweep_topologies(
         "cost_median",
         "transpile_time_mean",
     ]
-    with _open_csv_for_write(out_csv) as f:
+    with open_text_output(Path(out_csv), newline="") as f:
         writer = csv.DictWriter(f, fieldnames=sweep_fieldnames)
         writer.writeheader()
         writer.writerows(summary)

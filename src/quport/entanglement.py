@@ -53,9 +53,22 @@ destroy it.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from functools import cache
 from typing import Any
 
-from qiskit.circuit import ControlledGate, Operation
+import numpy as np
+from qiskit.circuit import (
+    AnnotatedOperation,
+    ControlledGate,
+    ControlModifier,
+    Delay,
+    Gate,
+    InverseModifier,
+    Operation,
+    PowerModifier,
+    QuantumCircuit,
+)
+from qiskit.circuit.library import UnitaryGate
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -65,6 +78,8 @@ __all__ = [
     "diagonal_operands",
     "diagonal_positions",
     "is_directive",
+    "is_standard_gate",
+    "is_standard_namesake",
 ]
 
 #: Single-qubit operations that commute with ``Z`` (diagonal in the
@@ -110,6 +125,9 @@ DIAGONAL_QARG_POSITIONS: dict[str, tuple[int, ...]] = {
     "initialize": (),
 }
 
+#: Widest gate whose matrix is synthesized to inspect diagonal operands.
+_MAX_UNITARY_QUBITS = 6
+
 
 def is_directive(operation: Any) -> bool:
     """Return True for compiler directives (barriers) that do not act on state.
@@ -118,6 +136,78 @@ def is_directive(operation: Any) -> bool:
     which is why every QuPort estimator skips them with this same check.
     """
     return bool(getattr(operation, "_directive", False))
+
+
+@cache
+def _standard_gates_by_name() -> dict[str, Any]:
+    """Qiskit's standard gates, as the ``StandardGate`` mark each name carries."""
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    return {
+        name: gate._standard_gate
+        for name, gate in get_standard_gate_name_mapping().items()
+        if getattr(gate, "_standard_gate", None) is not None
+    }
+
+
+def is_standard_gate(operation: Any, name: str | None = None) -> bool:
+    """True when ``operation`` is Qiskit's own standard gate of its name.
+
+    Qiskit marks its standard gates, and the mark must agree with the name:
+    an ``X`` copied under the name ``t`` is still an ``X``. With ``name``, the
+    operation must also be that gate.
+    """
+    standard = getattr(operation, "_standard_gate", None)
+    own = getattr(operation, "name", None)
+    if standard is None or not isinstance(own, str):
+        return False
+    if name is not None and own != name:
+        return False
+    return bool(_standard_gates_by_name().get(own) == standard)
+
+
+@cache
+def _standard_non_gates_by_name() -> dict[str, type]:
+    """Qiskit's standard operations that carry no gate mark, by their class.
+
+    ``measure``, ``reset`` and ``delay`` are standard but not gates, so they
+    are recognised by class, as the simulator recognises them.
+    """
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    return {
+        name: operation.base_class
+        for name, operation in get_standard_gate_name_mapping().items()
+        if getattr(operation, "_standard_gate", None) is None
+    }
+
+
+def is_standard_namesake(operation: Any) -> bool:
+    """True for an operation named like a Qiskit standard one without being it.
+
+    Names are a lookup key, not an identity: a custom gate called ``t`` whose
+    definition is an ``X`` is no ``T`` gate, and neither is Qiskit's ``X``
+    copied under that name. Nor is a gate called ``measure`` a measurement,
+    though passes that match by name treat it as one.
+    """
+    name = getattr(operation, "name", None)
+    if not isinstance(name, str):
+        return False
+    kind = _standard_non_gates_by_name().get(name)
+    if kind is not None:
+        return not isinstance(operation, kind)
+    return name in _standard_gates_by_name() and not is_standard_gate(operation)
+
+
+def _is_named_operation(operation: Any) -> bool:
+    """True when ``operation`` is Qiskit's own operation of its name.
+
+    Only then can a table keyed by name speak for it. ``delay`` is not a gate,
+    so it is recognised by its class.
+    """
+    return is_standard_gate(operation) or (
+        isinstance(operation, Delay) and operation.name == "delay"
+    )
 
 
 def _num_qubits(operation: Any) -> int:
@@ -136,15 +226,27 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     label of operand ``i``. Those are exactly the operands that may serve as, or
     coexist with, a live cat copy.
 
-    The result is derived from three rules, in order:
+    The result is derived from five rules, in order:
 
-    1. An explicit entry in :data:`DIAGONAL_QARG_POSITIONS`.
-    2. :class:`~qiskit.circuit.ControlledGate` structure. A controlled gate is
-       block diagonal in its control basis, so all ``num_ctrl_qubits`` control
-       operands are diagonal regardless of ``ctrl_state``; and because
-       ``C(U) = P_0 (x) I + P_1 (x) U``, every operand that is diagonal for the
-       base gate stays diagonal once controlled.
-    3. :data:`DIAGONAL_1Q_GATES` for single-qubit operations.
+    1. An annotated operation's controls are diagonal. Inversion and powers
+       preserve the base operation's diagonal positions. The modifiers are
+       applied in order so each control shifts the preceding operand positions.
+    2. An explicit entry in :data:`DIAGONAL_QARG_POSITIONS`, for Qiskit's own
+       gate of that name -- a custom gate that merely shares the name gets
+       none of the tables' entries.
+    3. :class:`~qiskit.circuit.ControlledGate` structure, for Qiskit's own
+       controlled gates with intrinsic matrices or still-lazy definitions.
+       A controlled gate is block diagonal in its control basis. Each control
+       and each diagonal operand of the base gate stays diagonal after
+       adding the controls. Other controlled gates are judged by what they
+       execute, including library gates with definitions a caller may have
+       replaced. Their unitary proves diagonality when they have at most six
+       qubits and bound parameters. For wider or unbound gates, examining
+       the definition instruction by instruction can leave some diagonal
+       operands unproven.
+    4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
+    5. User-defined gates are checked by their matrix or recursively through
+       their definition. Explicit unitary matrices are inspected directly.
 
     Anything else is reported as non-diagonal on every operand.
     """
@@ -152,13 +254,33 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
         # A barrier applies no unitary, so it trivially commutes with every Z.
         return frozenset(range(_num_qubits(operation)))
 
+    if isinstance(operation, AnnotatedOperation):
+        annotated_positions = diagonal_positions(operation.base_op)
+        width = _num_qubits(operation.base_op)
+        for modifier in operation.modifiers:
+            if isinstance(modifier, ControlModifier):
+                controls = modifier.num_ctrl_qubits
+                annotated_positions = frozenset(range(controls)) | frozenset(
+                    controls + position for position in annotated_positions
+                )
+                width += controls
+            elif isinstance(modifier, PowerModifier) and modifier.power == 0:
+                annotated_positions = frozenset(range(width))
+            elif not isinstance(modifier, (InverseModifier, PowerModifier)):
+                return frozenset()
+        return annotated_positions
+
     name = getattr(operation, "name", None)
-    if isinstance(name, str):
+    named = _is_named_operation(operation)
+    if isinstance(name, str) and named:
         explicit = DIAGONAL_QARG_POSITIONS.get(name)
         if explicit is not None:
             return frozenset(explicit)
 
     if isinstance(operation, ControlledGate):
+        if not _is_qiskit_operation(operation) or _uses_cached_definition(operation):
+            # The executed definition can differ from the nominal base gate.
+            return _definition_diagonal_positions(operation)
         num_ctrl = operation.num_ctrl_qubits
         if type(num_ctrl) is bool or not isinstance(num_ctrl, int) or num_ctrl < 0:
             return frozenset()
@@ -170,11 +292,101 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
             )
         return frozenset(positions)
 
-    if _num_qubits(operation) == 1 and isinstance(name, str):
+    if _num_qubits(operation) == 1 and isinstance(name, str) and named:
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
 
+    if isinstance(operation, UnitaryGate):
+        return _unitary_diagonal_positions(operation) or frozenset()
+    if isinstance(operation, Gate) and not _is_qiskit_operation(operation):
+        return _definition_diagonal_positions(operation)
+
     return frozenset()
+
+
+def _is_qiskit_operation(operation: Any) -> bool:
+    """True for Qiskit's standard gates and the classes of its circuit library.
+
+    These classes supply native structural metadata. A cached definition
+    can still replace what a definition-driven gate executes. Qiskit's
+    singleton classes carry no module and are marked as standard gates.
+    """
+    module = type(operation).__module__ or ""
+    return is_standard_gate(operation) or module.startswith("qiskit.circuit.library")
+
+
+def _uses_cached_definition(operation: ControlledGate) -> bool:
+    """A definition-driven library gate whose definition may have been replaced."""
+    # Qiskit stores default synthesis and explicit replacements in the same
+    # field. Inspect an existing definition without synthesizing a lazy one.
+    return (
+        operation._definition is not None
+        and operation._standard_gate is None
+        and type(operation).to_matrix is Gate.to_matrix
+        and not hasattr(operation, "__array__")
+    )
+
+
+def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
+    """Check a stored or small unitary for basis-label changes."""
+    num_qubits = _num_qubits(operation)
+    explicit = isinstance(operation, UnitaryGate)
+    if not explicit and num_qubits > _MAX_UNITARY_QUBITS:
+        return None
+    from qiskit.quantum_info import Operator
+
+    try:
+        unitary = operation.to_matrix() if explicit else Operator(operation).data
+    except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
+        return None
+    width = 2**num_qubits
+    if unitary.shape != (width, width):
+        return None
+    # Each nonzero amplitude maps its input column to its output row. XOR
+    # identifies the operand labels it changes. Inspect one row at a time
+    # so even a wide stored matrix needs only one row of temporary memory.
+    disturbed = 0
+    for row_index, row in enumerate(unitary):
+        columns = np.flatnonzero(row)
+        disturbed |= int(np.bitwise_or.reduce(columns ^ row_index))
+        if disturbed == width - 1:
+            return frozenset()
+    return frozenset(
+        position for position in range(num_qubits) if not disturbed & (1 << position)
+    )
+
+
+def _definition_diagonal_positions(operation: Any) -> frozenset[int]:
+    """Diagonal operands of an operation, from what its definition does.
+
+    A narrow enough operation with bound parameters is judged by its unitary.
+    Otherwise an operand is diagonal when every gate of the definition acts on
+    it diagonally, since a product of operators that each commute with ``Z``
+    commutes with it too.
+    """
+    positions = _unitary_diagonal_positions(operation)
+    if positions is not None:
+        return positions
+
+    num_qubits = _num_qubits(operation)
+    try:
+        definition = operation.definition
+    except Exception:  # noqa: BLE001 - no definition to read: judged non-diagonal
+        return frozenset()
+    if not isinstance(definition, QuantumCircuit):
+        return frozenset()
+    if definition.num_qubits != num_qubits:
+        return frozenset()
+    index = {qubit: position for position, qubit in enumerate(definition.qubits)}
+    disturbed: set[int] = set()
+    for instruction in definition.data:
+        diagonal = diagonal_positions(instruction.operation)
+        disturbed.update(
+            index[qubit]
+            for position, qubit in enumerate(instruction.qubits)
+            if position not in diagonal
+        )
+    return frozenset(set(range(num_qubits)) - disturbed)
 
 
 def acts_diagonally(operation: Operation | Any, position: int) -> bool:

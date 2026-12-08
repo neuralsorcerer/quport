@@ -93,6 +93,14 @@ def test_degree_and_cut_weight_accept_integral_and_float_like_valid_values() -> 
     assert cut_weight(weights, [0, 0, 1, 1]) == 1.5
 
 
+def test_degree_preserves_small_weights_regardless_of_edge_order() -> None:
+    edges = [((0, 1), 1e16), ((0, 2), 1.0), ((0, 3), 1.0)]
+    expected = [1e16 + 2.0, 1e16, 1.0, 1.0]
+
+    assert degree(dict(edges), 4) == expected
+    assert degree(dict(reversed(edges)), 4) == expected
+
+
 @pytest.mark.parametrize(
     ("weights", "n", "match"),
     [
@@ -234,11 +242,23 @@ def test_temporal_weights_converge_to_the_documented_geometric_total() -> None:
     assert weight_after(2000) == pytest.approx(50.0, rel=1e-12)
 
 
+def test_temporal_extraction_does_not_round_a_decayed_edge_back_to_uniform() -> None:
+    from math import nextafter
+
+    circuit = QuantumCircuit(2)
+    for _ in range(3):
+        circuit.cx(0, 1)
+
+    weights = extract_temporal_twoq_weights(circuit, decay=nextafter(1.0, 0.0))
+
+    assert weights == {(0, 1): nextafter(3.0, 0.0)}
+    assert extract_temporal_twoq_weights(circuit, decay=1.0) == {(0, 1): 3.0}
+
+
 def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
     """README names the exact step where gamma**t stops being representable.
 
-    Past it an edge contributes exactly zero and drops out of the interaction
-    graph, which is a real modelling limit rather than a rounding detail.
+    A single later contribution may round to zero and drop out of the graph.
     """
     from qiskit import QuantumCircuit
 
@@ -259,8 +279,43 @@ def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
 
     weights = extract_temporal_twoq_weights(circuit, decay=tiny)
 
-    assert weights[(2, 3)] == 0.0
+    assert (2, 3) not in weights  # it was kept as a zero-weight edge
     assert weights[(0, 1)] > 0.0
+
+
+def test_temporal_weights_round_subnormal_terms_after_combining_by_edge() -> None:
+    from math import ulp
+
+    circuit = QuantumCircuit(6)
+    for _ in range(1074):
+        circuit.cx(0, 1)
+    circuit.cx(2, 3)  # One least subnormal.
+    circuit.cx(4, 5)  # Half a least subnormal.
+    circuit.cx(4, 5)  # A quarter, for a combined representable weight.
+    circuit.cx(2, 3)
+
+    assert extract_temporal_twoq_weights(circuit, decay=0.5) == {
+        (0, 1): 2.0,
+        (2, 3): ulp(0.0),
+        (4, 5): ulp(0.0),
+    }
+
+
+def test_temporal_weight_keeps_a_tiny_term_that_breaks_a_rounding_tie() -> None:
+    from math import inf, nextafter
+
+    circuit = QuantumCircuit(4)
+    for index in range(1201):
+        if index in (0, 53, 1200):
+            circuit.cx(0, 1)
+        else:
+            circuit.cx(2, 3)
+
+    # The first two terms make exactly 1 + 2**-53. The third term still
+    # controls the rounding direction even though the term rounds to zero.
+    assert extract_temporal_twoq_weights(circuit, decay=0.5)[(0, 1)] == nextafter(
+        1.0, inf
+    )
 
 
 def test_every_temporal_decay_default_is_the_documented_one() -> None:
@@ -325,3 +380,194 @@ def test_every_temporal_decay_default_is_the_documented_one() -> None:
     assert implicit.partition == explicit.partition
     # guard against the comparison being vacuous
     assert implicit.partition != nearby.partition
+
+
+def test_interactions_inside_control_flow_count_on_the_qubits_they_touch() -> None:
+    """A wide block holding CX gates contributed nothing, and a two-qubit block
+    holding none counted as an interaction, so the partitioners split pairs
+    that interact inside a box and reported a cut of zero."""
+    qc = QuantumCircuit(4, 1)
+    with qc.box():
+        qc.cx(0, 1)
+        qc.cx(1, 2)
+    with qc.if_test((qc.clbits[0], 1)) as orelse:
+        qc.cx(2, 3)
+    with orelse:
+        qc.cx(3, 0)
+    with qc.for_loop(range(3)):
+        qc.cz(1, 3)
+    with qc.if_test((qc.clbits[0], 0)):
+        qc.x(0)
+        qc.barrier(0, 2)
+
+    assert [[qc.find_bit(q).index for q in inst.qubits] for inst in qc.data] == [
+        [0, 1, 2],
+        [2, 3, 0],
+        [1, 3],
+        [0, 2],
+    ]
+    # The gates count, in program order; the blocks themselves do not.
+    assert extract_twoq_weights(qc) == {
+        (0, 1): 1,
+        (1, 2): 1,
+        (2, 3): 1,
+        (0, 3): 1,
+        (1, 3): 1,
+    }
+    temporal = extract_temporal_twoq_weights(qc, decay=0.5)
+    assert temporal == pytest.approx(
+        {(0, 1): 1.0, (1, 2): 0.5, (2, 3): 0.25, (0, 3): 0.125, (1, 3): 0.0625}
+    )
+    assert cut_weight(extract_twoq_weights(qc), [0, 1, 0, 1]) == 4.0
+    # Weighing whole blocks, each top-level block also links its first operand
+    # to each other one: (0,1) (0,2) | (2,3) (0,2) | (1,3) | (0,2).
+    assert extract_twoq_weights(qc, block_operands=True) == {
+        (0, 1): 2,
+        (0, 2): 3,
+        (1, 2): 1,
+        (2, 3): 2,
+        (0, 3): 1,
+        (1, 3): 2,
+    }
+
+
+def test_a_block_spanning_qpus_weighs_what_splitting_it_costs() -> None:
+    """A two-qubit condition holding only single-qubit gates weighed nothing,
+    yet distributed compilation gathers the whole block on one QPU, so the
+    partitioners split it six times over to save one gate elsewhere."""
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    qc = QuantumCircuit(4, 1)
+    qc.measure(0, 0)
+    for _ in range(6):
+        with qc.if_test((qc.clbits[0], 1)):
+            qc.x(0)
+            qc.x(1)
+    qc.cx(0, 2)
+    qc.cx(1, 3)
+
+    assert extract_twoq_weights(qc) == {(0, 2): 1, (1, 3): 1}
+    assert extract_twoq_weights(qc, block_operands=True) == {
+        (0, 1): 6,
+        (0, 2): 1,
+        (1, 3): 1,
+    }
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        basis_gates=("rz", "sx", "x", "cx", "if_else", "measure"),
+    )
+    for strategy in ("balanced", "tpccap"):
+        result = compile_distributed(qc, cfg, seed=0, strategy=strategy)
+        assert result.partition[0] == result.partition[1], strategy
+        assert len(result.program.remote_ops) == 1, strategy
+
+
+def test_weighing_whole_blocks_ties_every_operand_and_skips_empty_ones() -> None:
+    """Linking only operands no gate touched left two separate gate groups in
+    one block free to split, though the block still runs whole on one QPU; and
+    a block on no qubit crashed the anchor lookup."""
+    qc = QuantumCircuit(4, 1)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.cx(0, 1)
+        qc.cx(2, 3)
+    with qc.if_test((qc.clbits[0], 0)):
+        pass
+    with qc.box():
+        with qc.if_test((qc.clbits[0], 1)):
+            qc.cx(1, 2)
+
+    weights = extract_twoq_weights(qc, block_operands=True)
+    first = qc.find_bit(qc.data[0].qubits[0]).index
+    for other in range(4):
+        if other != first:
+            assert weights.get(tuple(sorted((first, other))), 0) >= 1
+    # The condition nested in the box adds no link of its own.
+    assert weights[(1, 2)] == 2
+
+
+def test_a_loops_break_is_no_interaction() -> None:
+    """``break`` spans the loop's qubits but couples none, as compute_metrics
+    has it."""
+    qc = QuantumCircuit(2, 1)
+    with qc.while_loop((qc.clbits[0], 1)):
+        qc.x(0)
+        qc.h(1)
+        qc.measure(0, 0)
+        with qc.if_test((qc.clbits[0], 0)):
+            qc.break_loop()
+
+    loop_qubits = [qc.find_bit(q).index for q in qc.data[0].qubits]
+    inner = qc.data[0].operation.blocks[0].data[-1]
+    assert len(loop_qubits) == 2 and len(inner.qubits) == 2
+    # No gate couples the pair; weighing whole blocks, the top-level loop
+    # links it once, and neither the condition nested in it nor the break does.
+    assert extract_twoq_weights(qc) == {}
+    assert extract_twoq_weights(qc, block_operands=True) == {(0, 1): 1}
+
+
+def test_a_box_of_gates_keeps_its_pairs_together_when_mapped() -> None:
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import map_and_transpile
+
+    qc = QuantumCircuit(4)
+    with qc.box():
+        for _ in range(3):
+            qc.cx(0, 1)
+            qc.cx(2, 3)
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    for strategy in ("balanced", "tpccap"):
+        result = map_and_transpile(qc, cfg, seed=0, strategy=strategy)
+        part = result.partition
+        assert part[0] == part[1] and part[2] == part[3], strategy
+        # The box itself spans both QPUs whatever the split; no gate in it does.
+        assert result.metrics.remote_2q == 0
+
+
+def test_compile_distributed_takes_an_empty_control_flow_block() -> None:
+    """Weighing whole blocks looked up an operand of a block that has none, so
+    compile_distributed raised IndexError on an empty condition or box."""
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    qc = QuantumCircuit(2, 1)
+    qc.h(0)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        pass
+    with qc.box():
+        pass
+    qc.cx(0, 1)
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        basis_gates=("rz", "sx", "x", "cx", "if_else", "box", "measure"),
+    )
+
+    for strategy in ("balanced", "tpccap"):
+        compile_distributed(qc, cfg, seed=0, strategy=strategy)
+
+
+def test_a_blocks_operand_links_weigh_alike_and_come_before_its_body() -> None:
+    """Each link took its own time step, after the block's body, so operands
+    of one block weighed less the later they were listed, and less than the
+    body, though each costs one teleport made before the body runs."""
+    from quport.interaction import extract_temporal_twoq_weights
+
+    qc = QuantumCircuit(4)
+    with qc.box():
+        qc.cz(0, 1)
+        qc.x(2)
+        qc.x(3)
+    qc.cx(2, 3)
+
+    assert extract_temporal_twoq_weights(qc, 0.5, block_operands=True) == {
+        (0, 1): 1.5,
+        (0, 2): 1.0,
+        (0, 3): 1.0,
+        (2, 3): 0.25,
+    }

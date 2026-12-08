@@ -18,6 +18,8 @@ from __future__ import annotations
 import itertools
 import math
 import random
+import sys
+from dataclasses import asdict
 
 import pytest
 from qiskit import QuantumCircuit
@@ -313,6 +315,89 @@ def test_gap_measures_a_bad_partition():
     assert gap.relative == 8.0
 
 
+def test_gap_preserves_an_exact_excess_between_equal_rounded_cuts() -> None:
+    large = 2.0**53
+    weights = {(0, 1): large, (0, 2): large, (1, 2): large + 2}
+
+    gap = partition_gap([0, 0, 1], 2, 2, weights=weights)
+
+    assert asdict(gap) == {
+        "heuristic": 2 * large,
+        "optimal": 2 * large,
+        "proved_optimal": True,
+    }
+    assert gap.absolute == 2.0
+    assert gap.relative == 2.0**-53
+
+
+def test_gap_accepts_an_infinite_ratio_against_a_positive_optimum() -> None:
+    tiny = math.ulp(0.0)
+    weights = {(0, 1): 1e308, (1, 2): tiny, (2, 3): 1e307}
+
+    gap = partition_gap([0, 1, 1, 0], 2, 2, weights=weights)
+
+    assert gap.proved_optimal
+    assert gap.optimal == tiny
+    assert math.isfinite(gap.absolute)
+    assert gap.relative == math.inf
+
+
+def test_gap_uses_a_cheaper_feasible_partition_when_search_is_exhausted() -> None:
+    weights = {(0, 1): 1.0, (1, 2): 20.0, (2, 3): 1.0, (0, 3): 20.0}
+    limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
+    gap = partition_gap([0, 1, 1, 0], 2, 2, weights=weights, max_nodes=1)
+
+    assert limited.objective == 40.0
+    assert gap == PartitionGap(heuristic=2.0, optimal=2.0, proved_optimal=False)
+    assert gap.absolute == gap.relative == 0.0
+
+
+def test_a_zero_cost_heuristic_proves_optimality_even_on_a_small_budget() -> None:
+    weights = {(0, 2): 2.0, (1, 3): 2.0}
+    limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
+    gap = partition_gap([0, 1, 0, 1], 2, 2, weights=weights, max_nodes=1)
+
+    assert limited.objective == 4.0
+    assert not limited.proved_optimal
+    assert gap == PartitionGap(heuristic=0.0, optimal=0.0, proved_optimal=True)
+
+
+@pytest.mark.parametrize("crossing_weight", [0.0, 1.0])
+def test_gap_seeds_search_when_first_fit_cut_exceeds_float_range(
+    crossing_weight: float,
+) -> None:
+    weights = {(0, 2): 1e308, (1, 3): 1e308, (0, 1): crossing_weight}
+    part = [0, 1, 0, 1]
+
+    gap = partition_gap(part, 2, 2, weights=weights, max_nodes=1)
+
+    assert gap == PartitionGap(
+        heuristic=crossing_weight,
+        optimal=crossing_weight,
+        proved_optimal=(crossing_weight == 0.0),
+    )
+
+
+@pytest.mark.parametrize(("objective", "expected"), [("cut", 3.0), ("ebits", 1.0)])
+def test_exact_costs_allow_sparse_qpu_labels(objective, expected):
+    n_qpus = 10**400
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    options = dict(
+        objective=objective,
+        weights={(0, 1): 3.0},
+        packets=build_distributable_packets(circuit),
+    )
+
+    exact = optimal_partition(2, n_qpus, 1, **options)
+    gap = partition_gap([n_qpus - 1, n_qpus - 2], n_qpus, 1, **options)
+
+    assert exact.proved_optimal and exact.objective == expected
+    assert gap == PartitionGap(
+        heuristic=expected, optimal=expected, proved_optimal=True
+    )
+
+
 def test_relative_gap_is_zero_when_the_optimum_is_zero():
     weights = {(0, 1): 2.0}
     gap = partition_gap([0, 0], 2, 2, objective="cut", weights=weights)
@@ -475,3 +560,113 @@ def test_relative_gap_is_infinite_when_the_optimum_is_zero_and_the_heuristic_is_
     assert gap.heuristic == 2.0
     assert gap.absolute == 2.0
     assert gap.relative == math.inf
+
+
+def test_the_reported_cut_optimum_is_cut_weight_of_its_partition() -> None:
+    """The search sums per qubit, cut_weight per edge; the report must not differ.
+
+    Floating addition does not associate, so with large fractional weights the
+    two orders gave different last bits, and partition_gap then raised "beats
+    the proved optimum" on the optimum's own partition.
+    """
+    weights = {
+        (0, 1): 70660612.1,
+        (0, 2): 7235443.2,
+        (0, 3): 91784877.9,
+        (1, 2): 22948685.7,
+        (1, 3): 80531160.4,
+        (2, 3): 15106945.0,
+    }
+    best = optimal_partition(4, 4, 1, objective="cut", weights=weights)
+
+    assert best.objective == cut_weight(weights, list(best.part))
+    gap = partition_gap(list(best.part), 4, 1, objective="cut", weights=weights)
+    assert gap.absolute == 0.0
+    assert gap.relative == 0.0
+
+
+def test_partition_gap_stays_zero_on_the_optimum_for_large_fractional_weights() -> None:
+    rng = random.Random(3)
+    for _ in range(300):
+        n = rng.randint(2, 6)
+        n_qpus = rng.randint(1, 3)
+        capacity = -(-n // n_qpus) + rng.randint(0, 1)
+        weights = {
+            (i, j): rng.uniform(1.0, 1e8)
+            for i in range(n)
+            for j in range(i + 1, n)
+            if rng.random() < 0.7
+        }
+        best = optimal_partition(n, n_qpus, capacity, objective="cut", weights=weights)
+        gap = partition_gap(
+            list(best.part), n_qpus, capacity, objective="cut", weights=weights
+        )
+        assert gap.absolute == 0.0
+
+
+def test_an_exhausted_search_reports_the_nodes_it_explored() -> None:
+    """``max_nodes`` is a ceiling on explored nodes, and ``nodes`` never passes it."""
+    rng = random.Random(11)
+    weights = {
+        (i, j): rng.randint(1, 4)
+        for i in range(12)
+        for j in range(i + 1, 12)
+        if rng.random() < 0.6
+    }
+    for budget in (1, 5, 100):
+        result = optimal_partition(
+            12, 4, 3, objective="cut", weights=weights, max_nodes=budget
+        )
+        assert result.nodes == budget
+        assert not result.proved_optimal
+
+    full = optimal_partition(12, 4, 3, objective="cut", weights=weights)
+    exact_budget = optimal_partition(
+        12, 4, 3, objective="cut", weights=weights, max_nodes=full.nodes
+    )
+    # A budget of exactly the nodes the proof needs still proves it.
+    assert exact_budget.proved_optimal
+    assert exact_budget.objective == full.objective
+
+
+def test_budgeted_cut_search_keeps_exact_degree_ordering() -> None:
+    large = 2.0**53
+    weights = {(0, 2): large, (1, 3): large, (2, 4): 1.0}
+
+    # The last edge gives qubit 2 the highest exact degree. First-fit then
+    # groups 2 with 0 and 1 with 3, keeping both heavy edges within a QPU.
+    for edges in (weights, dict(reversed(weights.items()))):
+        result = optimal_partition(5, 3, 2, weights=edges, max_nodes=1)
+        assert result.part == (0, 1, 0, 1, 2)
+        assert result.objective == 1.0
+        assert result.nodes == 1
+        assert not result.proved_optimal
+
+
+def test_cut_search_does_not_prune_on_a_rounded_partial_sum() -> None:
+    weights = {
+        (1, 3): 2.0,
+        (1, 2): 2.0,
+        (0, 2): 2e16,
+        (0, 3): 3.0,
+        (0, 1): 2e16,
+    }
+    result = optimal_partition(4, 2, 2, weights=weights)
+
+    assert result.proved_optimal
+    assert result.objective == math.fsum([2e16, 2.0, 3.0])
+    assert result.objective == brute_force(4, 2, 2, lambda p: cut_weight(weights, p))
+    assert result.objective == cut_weight(
+        dict(reversed(weights.items())), list(result.part)
+    )
+
+
+def test_deep_cut_search_respects_its_node_budget() -> None:
+    n = 2 * (sys.getrecursionlimit() // 2 + 10)
+    weights = {(qubit, qubit + 1): 1.0 for qubit in range(n - 1)}
+    result = optimal_partition(n, 2, n // 2, weights=weights, max_nodes=2 * n)
+
+    assert result.nodes == 2 * n
+    assert not result.proved_optimal
+    assert result.part.count(0) == result.part.count(1) == n // 2
+    assert result.objective == cut_weight(weights, list(result.part)) == 1.0

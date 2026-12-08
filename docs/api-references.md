@@ -56,14 +56,19 @@ LatencyModel(oneq=1.0, twoq=10.0, swap=30.0, epr_gen=200.0,
 ```
 
 Cost model used by mapping costs and schedule estimators. `estimate_latency(...)`
-returns a finite non-negative scalar latency proxy. Coefficients are arbitrary units;
-use consistent units within a study.
+returns a finite non-negative scalar latency proxy. It uses the same component
+calculation as `estimate_cost`, which also reports the local, remote, and depth
+costs separately. Each component and the total round independently after the
+calculation with integer operation counts. The depth penalty uses one tenth of
+the two-qubit latency per unit of depth. Use consistent units for coefficients
+within a study.
 
 `epr_success_prob` is the heralded entanglement success probability per attempt, in
 `(0, 1]`. `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the
-expected time to distribute one pair across `hops` links. Only
-`estimate_entanglement_schedule` reads it; the default of `1.0` models a
-deterministic link, so `estimate_cost` and the older estimators are unaffected.
+expected time to distribute one pair across `hops` links. It rounds the final
+duration to a float. The entanglement scheduler accumulates these distributions
+before rounding the reported times. The default of `1.0` models a deterministic
+link. The probability applies only to entanglement scheduling.
 
 ### `MultiQPUArchitecture`
 
@@ -204,6 +209,48 @@ The `temporal_decay` argument is used for topology-aware strategies. It must be 
 `(0, 1]` when applicable. Values closer to `1` behave more like uniform interaction
 weights; smaller values emphasize earlier two-qubit interactions more strongly.
 
+Global and per-QPU routing support `break_loop` and `continue_loop`. Any
+routing swaps within a loop body restore the wire order before an early exit can
+skip the rest of the body. OpenQASM import still depends on the syntax supported
+by the installed Qiskit parser.
+
+Classical registers retain their source names through layout and routing.
+When a classical register is named `q`, QuPort gives the physical quantum
+register a distinct name.
+
+With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
+Boolean predicates, and explicit unsigned casts involving loop indices declared
+as `uint[width]` on Qiskit releases that can represent typed loop variables. It
+also preserves the declared width of unused indices when their scope allows it.
+Distributed compilation keeps each index local to its owning loop and its
+nested scopes. Qiskit releases that cannot combine a typed inner index with a
+captured typed outer index produce a diagnostic when both bindings are needed.
+The QASM loader also keeps small additive offsets to symbolic global phases
+and tiny numeric phases that Qiskit can round away, including when the
+importer adds a dummy parameter reference. Consecutive numeric phase
+statements retain corrections when wrapping or adding their binary64 angles
+would otherwise erase part of the sum. When a scope has symbolic and numeric
+phase statements, QuPort can accumulate their numeric terms separately. Large
+finite scalar angles retain their unwrapped values through export and reload.
+OpenQASM export writes symbolic phase coefficients with enough digits to
+recover their binary64 values. Exports containing powers in scalar `gphase`
+arguments can be read with the QuPort loader. Bare inverse and power modifiers
+on scalar phases follow OpenQASM phase semantics.
+A fractional power of an unbound phase requires its value before import can
+determine the principal phase.
+When Qiskit would round away those offsets, QuPort keeps them as separate
+scalar instructions during compilation. This covers top-level phases, phases
+in unconditional plain gate definitions, and phases in branches and loop
+bodies. Phases after a possible `break` or `continue` stay on the side of the
+exit where they originally execute. Compilation sums explicit numeric offsets
+within each such segment and preserves phases introduced by gate decomposition.
+Compilation reports an error if routing changes the order of the exits or moves
+a protected gate across one.
+
+On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
+nested classical variables. QuPort reports that case as a routing diagnostic.
+Qiskit 2.0.3 fixes the scope-handling error.
+
 `DistributedCompileResult` fields:
 
 | Field | Meaning |
@@ -213,7 +260,7 @@ weights; smaller values emphasize earlier two-qubit interactions more strongly.
 | `cfg` | architecture config |
 | `strategy` | partitioning strategy |
 | `partition` | logical-qubit-to-QPU assignment |
-| `partition_cut` | cut of `partition` under the interaction weights the strategy partitioned with: gate counts for `balanced` and `cluster`, time-decayed weights (a decay of 0.98 by default) for `tpccap`, `tpccap_sa` and `ebit`, so it does not compare across strategies |
+| `partition_cut` | cut of `partition` under the interaction weights the strategy partitioned with: gate counts for `balanced` and `cluster`, time-decayed weights (a decay of 0.98 by default) for `tpccap`, `tpccap_sa` and `ebit`, each with the links that tie a top-level control-flow block's operands together (`block_operands=True`), so it does not compare across strategies |
 | `partition_diagnostics` | topology-aware partition diagnostics when available |
 | `anneal_diagnostics` | simulated annealing diagnostics for `tpccap_sa` and `ebit` |
 | `program` | `DistributedProgram` containing local circuits and remote ops |
@@ -259,9 +306,11 @@ operation metadata. Local one-qubit and intra-QPU two-qubit operations are appen
 to the owning QPU circuit. Cross-QPU operations become `RemoteOp` entries and
 barriers are inserted on involved local circuits to mark synchronization points.
 
-Zero-qubit operations are broadcast to all local circuits unless they are barriers,
-which are represented as barriers. Multi-qubit operations that span multiple QPUs
-are conservatively represented as remote composite operations.
+A zero-qubit barrier becomes a barrier on every local circuit. Any other operation
+that acts on no qubit goes to QPU 0's circuit only, so it still runs once, as
+does the circuit's global phase.
+Multi-qubit operations that span multiple QPUs are conservatively represented as
+remote composite operations.
 
 ### `DistributedProgram`
 
@@ -282,7 +331,8 @@ registers only.
 
 ```python
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
-         qpu0_marker=None, qpu1_marker=None)
+         qpu0_marker=None, qpu1_marker=None, operands=(), markers=(),
+         control=None, source_operands=(), index_without_phases=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -297,8 +347,59 @@ Field meanings:
 - `params`: operation parameters converted through JSON-safe encoding;
 - `clbits`: classical bit indices associated with the source instruction;
 - `index`: source instruction index in the physical circuit;
+- `index_without_phases` gives the source index with explicit scalar gates
+  skipped when the source has explicit scalar gates or a symbolic global
+  phase. Reassembly uses it when OpenQASM import changes how those phases are
+  represented.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
-  barrier among all barriers of each QPU's program (see `split_into_qpus` above).
+  barrier among all barriers of each QPU's program (see `split_into_qpus` above);
+- `operands`: every operand as a `(qpu, phys)` pair, in operand order;
+- `source_operands`: the physical qubit indices of a control block before
+  local routing, in the same operand order. This field is omitted for other
+  operations and older manifests.
+- `markers`: the marker position on every QPU the operation involves, as
+  `(qpu, marker)` pairs in the order those QPUs first appear among the operands.
+  An operation on three or more qubits can involve more QPUs than `qpu0` and
+  `qpu1`. It is ready once its marker leads on each of them.
+- `control` names the control operation and records conditions, switch
+  selectors, and loop iteration values, including inside nested blocks.
+  Typed indices record their width and lexical binding. Ordinary loop bindings
+  record an unused index as `null` and a used index as a `loop_parameter`
+  object with `used: true`, independent of the name Qiskit may regenerate.
+  A loop's `index_set` is either a list or a compact range with `start`, `last`,
+  and `step`.
+  Reassembly checks these records and gets the executable operation from the
+  mapped circuit. With `source_operands`, the `qubits` records pair each
+  physical source qubit used in the body with its original operand slot.
+  For a control block using classical bits, `source_clbits` pairs its
+  original formal bit indices with their OpenQASM declaration positions
+  when the registers are disjoint. `classical_accesses` records the declaration
+  positions the block reads or writes. Reassembly uses those positions to
+  verify actual accesses when OpenQASM drops unused formal operands or adds
+  an implicit selector bit to the block's formal operands. The `clbits`
+  records bind these declaration positions to the original slots and preserve
+  the order of nested writes.
+  Records without `source_clbits` use bit positions in the containing scope.
+  A typed remote loop requires its binding metadata.
+  `phase_segments` records numeric phases and the presence of symbolic
+  phases for each body, with separate terms after a possible loop exit.
+  With `phase_encoding` set to `2`, it also records exact numeric entry
+  phases, including the unwrapped sum for entries with large scalar angles.
+  It verifies portable affine, bounded polynomial, and bounded rational
+  expressions by coefficient and parameter binding. Rational records retain
+  denominator constraints present in the circuit expression after Qiskit
+  import. Other symbolic expressions are checked for presence and position.
+  During OpenQASM loading, QuPort can recover an earlier rounded phase entry
+  for comparison with an older manifest.
+
+`to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
+`{"qpu", "marker"}` objects. Both are empty for an operation built without them,
+and when present must agree with the endpoint fields. `split_into_qpus` fills
+them, and `remap_remote_ops_to_routed` re-expresses them for routed programs.
+Earlier manifests without an `operation` tag in their control record remain
+readable. They can verify recorded selectors and typed loop values. Ordinary
+top-level ranges are checked against `params`; ranges of nested ordinary loops
+were omitted from those records.
 
 ### Writers
 
@@ -309,13 +410,43 @@ write_distributed_program(program, path, *, include_empty_circuits=True) -> dict
 
 `write_remote_ops_json` writes a standards-compliant JSON manifest with
 `allow_nan=False`. `write_distributed_program` writes `qpu_<id>.qasm` files and a
-`remote_ops.json` manifest to a directory, validating all artifact inputs before writing.
+`remote_ops.json` manifest to a directory. Before publication, it checks that
+referenced QPUs have programs and recorded markers agree with those programs.
+A program an earlier bundle left there -- a `qpu_<id>.qasm` for a QPU this one does
+not write, or a routed `qpu_<id>_routed.qasm` -- is removed, and so are the
+`layout.json` and schedule summaries a CLI run left, which describe its manifest; the
+directory holds one bundle: a consumer finds the programs by name. A circuit whose
+classical registers share bits is refused with `ValueError` before anything is
+written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
+a form OpenQASM 3 parsers cannot read back.
+
+A local program without a routing layout must store loose qubits first, then
+registered qubits in register declaration order. Qiskit emits qubit declarations
+in that order. The writer checks that the declarations preserve the physical
+qubit indices used by the manifest. `split_into_qpus` produces that order.
+
+The writer preserves `for` loop iteration values, including descending ranges
+and empty index sets. It gives loop indices distinct names whenever their
+OpenQASM names would collide with another symbol in scope. Reassembly binds
+free OpenQASM inputs back to the original circuit parameters. Input names
+and declarations that Qiskit would render as invalid identifiers or built-in
+constants receive portable aliases.
+A nested operandless barrier is written over the qubits
+of its own block. A block with no qubits cannot represent that barrier in
+OpenQASM, so the writer refuses it before publication.
+Control blocks retain otherwise idle quantum operands through zero-duration
+delays in the exported body.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
 outputs without re-deriving file names.
 
 ## Scheduling API
+
+Zero-duration delays add no modeled work or DAG layers. This includes
+constant duration expressions with compatible units whose value is zero.
+QuPort can use these delays to preserve otherwise idle qubit references in
+OpenQASM.
 
 ### `estimate_parallel_makespan`
 
@@ -357,7 +488,8 @@ estimate_topology_schedule_plan(mapped, arch, model) -> TopologySchedulePlan
 Returns the topology-aware summary plus a detailed trace of layers and remote rounds.
 Each layer and each remote round carries absolute `start_time` and `end_time` offsets,
 so callers can render timelines or feed simulators without recomputing cumulative
-durations. This is the most useful API when diagnosing why a makespan increased.
+durations. The `duration` field rounds from the modeled interval independently of
+its published offsets.
 
 ### `estimate_entanglement_schedule`
 
@@ -373,6 +505,8 @@ distribution. Unlike the
 layer-based estimators it imposes no global barrier between layers and charges one
 transaction per block rather than per gate, so its makespan is not comparable with
 theirs.
+A zero-duration transfer or port reservation preserves the resource's previous
+next free time.
 
 `plan` defaults to `aggregate_remote_operations(mapped, arch, ports_per_qpu=...)`.
 A supplied plan has to fit the schedule's port budget, as one built with that same
@@ -388,24 +522,22 @@ See [Entanglement model](entanglement.md).
 audit_topology_schedule_plan(plan, arch, model, mapped=None) -> tuple[str, ...]
 ```
 
-Re-derives a `TopologySchedulePlan`'s numbers from the outside and returns one
-description per inconsistency; an empty tuple means every figure was reproduced.
-The estimator builds the summary and the trace in one pass, so nothing in it
-cross-checks the two or checks either against the budgets the plan claims to
-respect. This checks that:
+Re-derives a `TopologySchedulePlan`'s numbers and returns one description per
+inconsistency. An empty tuple means every figure was reproduced. The audit checks
+whether the summary, trace, and resource budgets agree.
 
-- layer and round intervals chain, and each `end_time` is `start_time + duration`;
-- a layer lasts `max(local_duration, sum of its round durations)`;
-- each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
-  `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`;
-- each round lasts as long as its slowest placed operation;
-- the six summary fields agree with the trace they summarise.
+- Adjacent layer and round intervals share a published boundary in newly
+  generated traces. The audit checks cumulative timing and also recognizes
+  earlier traces that rounded each round's `start_time + duration` separately.
+- A layer lasts `max(local_duration, sum of its round durations)`.
+- Each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
+  `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`.
+- Each round lasts as long as its slowest placed operation.
+- The six summary fields agree with the trace.
 
-Passing `mapped` adds the check that needs the circuit: that the plan accounts for
-exactly the operations spanning more than one QPU, counted as `split_into_qpus`
-counts them. The cost model itself — per-hop EPR time, classical-RTT overlap, the
-round-packing policy — is taken as given; those are modelling choices, and the
-audit checks the plan is a faithful, feasible account of them.
+Passing `mapped` also checks the local duration and required QPU pairs for each
+layer. The audit checks feasibility under the supplied architecture and latency
+model. Multiple round packings may satisfy those constraints.
 
 `quport compile-dist` runs this before writing `schedule_trace.json` and refuses to
 write a manifest that does not add up.
@@ -418,23 +550,46 @@ audit_entanglement_schedule(summary, mapped, arch, model, *,
 ```
 
 The counterpart for `estimate_entanglement_schedule`, which returns aggregates and
-no trace — so instead of replaying events, this checks everything the aggregates
-are related by *theorem*:
+no trace — so instead of replaying events, this checks what the aggregates must
+satisfy whatever the timing:
 
-- a QPU with `P` ports cannot hold more than `P` cat copies at once, nor accrue
-  more than `P * makespan` of port-busy time; a link with `C` channels likewise;
-- `entanglement_time` equals the sum of `link_busy_time`, by definition;
-- every gate on a qubit occupies that qubit's timeline, so the busiest qubit's own
-  work is a lower bound on the makespan;
+- A QPU with `P` ports can use at most `P` simultaneously. Its port-busy time
+  is bounded by peak usage times the makespan. A link with `C` channels can
+  accrue at most `C * makespan` of link-busy time. The audit accounts for
+  rounding in the reported times.
+- `entanglement_time` is the total occupation of all links before rounding
+  the link totals for `link_busy_time`. The audit verifies both against the
+  plan's link traffic.
+- every gate on a qubit occupies that qubit's timeline. Teleported operands
+  also occupy their original qubits for the full round trip. The busiest qubit's
+  own work gives a lower bound on the makespan. A second bound follows
+  dependencies through barriers, classical accesses, and planned cat copies,
+  treating remote gate time as zero.
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
-- with `plan`, the summary describes that plan's blocks and EPR pairs.
+- every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
+  any cannot finish sooner;
+- Times and counts are finite and non-negative. Every listed link appears once
+  and belongs to the interconnect. Peak port use counts positive intervals,
+  including intervals whose published busy time rounds to zero.
+- the summary describes the plan: its blocks and EPR pairs, the gates it leaves
+  unserved or routes through a block no link can serve, the traffic its blocks put
+  on every link, the gate time on each QPU, and at least the port time its blocks
+  hold. This includes the host's port throughout each block and the root QPU's
+  receiver port for a teleport return. Serial work and penalties on each qubit
+  also set a lower bound on the makespan.
 
-`ports_per_qpu` must be whatever the schedule was produced with. Monotonicity —
+`plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
+defaults rebuild the plan and read the architecture's port budget, as the
+estimator does. Monotonicity —
 that widening a resource never lengthens a schedule — is a property of the
 estimator rather than of one result, so it is obtained by scheduling one fixed
 `plan` twice and comparing; `tests/test_entanglement_schedule.py` does exactly
 that for ports, link channels, `epr_gen`, and `epr_success_prob`.
+
+Earlier summaries can contain small rounding differences. The audit allows
+for this drift. Regenerate a summary if its earlier clock rounded a positive
+port reservation all the way to zero.
 
 `quport compile-dist` and `quport ebits --out` both run this before writing
 `entanglement_plan.json`.
@@ -507,7 +662,9 @@ uniform.
   properties. `relative` is `0.0` when the heuristic is optimal and `math.inf` when
   the optimum is zero and the heuristic is not. `partition_gap` raises if `part` is
   infeasible, or if it scores below a proved optimum — which would mean one of the
-  two implementations is wrong.
+  two implementations is wrong. If the search exhausts its node budget, the
+  reported bound includes the cost of the supplied feasible partition. A cost of
+  zero proves optimality for either objective.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
 exists to calibrate the heuristics, not to compile.
@@ -537,9 +694,14 @@ Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
   boundary when its root does not move.
 - `TemporalResult(partition, cost, static_cost, stationary_cost, passes)` with
   `saved` / `reduction` against the seed, and `migration_saved` /
-  `migration_reduction` against the best placement the same search reaches with
-  migration forbidden. `cost.total <= stationary_cost <= static_cost` holds by
-  construction.
+  `migration_reduction` against the best migration-free placement the search
+  reached by the single-window search or by holding a visited window assignment
+  for the whole circuit. `cost.total <= stationary_cost <= static_cost` holds by
+  construction, and a plan that moves qubits is strictly cheaper than every
+  placement it contains.
+
+With refinement enabled, a circuit that fits on one QPU can reach zero cost
+with a stationary placement on that QPU.
 
 With one window, or the same assignment in every window, `temporal_ebit_cost`
 returns exactly `ebit_cost` for that assignment.
@@ -548,7 +710,8 @@ returns exactly `ebit_cost` for that assignment.
 
 ```python
 reassemble_distributed_program(mapped, local_routed, remote_ops, arch, *,
-                               restore_layout=True) -> QuantumCircuit
+                               restore_layout=True,
+                               routing_permutation=None) -> QuantumCircuit
 verify_distributed_program(mapped, local_routed, remote_ops, arch, *,
                            seed=0, atol=1e-9) -> bool
 ```
@@ -556,25 +719,66 @@ verify_distributed_program(mapped, local_routed, remote_ops, arch, *,
 `reassemble_distributed_program` is the inverse of `split_into_qpus`: it merges
 per-QPU programs and a remote-op manifest back into one circuit and, with
 `restore_layout=True`, undoes each QPU's routing permutation so the result is
-directly comparable with the mapped circuit. Classical bits and registers are
-carried across, so measurements and conditioned operations survive the round
-trip. `verify_distributed_program` does that comparison by state-vector
-simulation: terminating measurements are dropped, and a circuit with mid-circuit
-measurement, reset, or classical control is refused with `ValueError`.
+directly comparable with the mapped circuit, global phase included as far as
+Qiskit's local routing keeps it (at optimization levels 2 and 3 its two-qubit
+peephole pass can drop one). Classical bits
+and registers are carried across, so measurements and conditioned operations
+survive the round trip. Each remote operation runs as the mapped circuit has it,
+and a manifest entry naming another gate, other parameters, other classical bits,
+or a marker position other than where its marker sits is refused with
+`ValueError` (a branch body or a matrix in a manifest read back from JSON, written
+as unstable text, is checked by its type). `verify_distributed_program` records
+each measured basis value in an ancilla for its classical bit. It compares
+the probability of each outcome and the conditional state of the unmeasured
+data. This allows Qiskit's measurement-aware optimizations, such as dropping
+a diagonal gate before measurement or moving a measurement across a SWAP.
+
+Each measured bit and each active qubit count toward the 24-qubit simulation
+limit. Barriers and delays may follow a terminating measurement. The verifier
+raises `ValueError` for mid-circuit measurement, reset, and classical control
+in the mapped reference, including measurements and resets inside custom
+definitions. It identifies these operations by their Qiskit classes.
+The verifiers simulate wide annotations with controls, inverses, and small
+integer powers using synthesized circuits. Other powers can require a dense
+Qiskit operator within the same qubit limit.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
 qubit, so instructions on disjoint qubits may run in either order, and two QPUs
 can list the same remote operations in opposite orders. Merging follows qubit
 dataflow: an instruction runs once it leads on every qubit it touches, and a
-remote operation once its marker leads on both sides. Classical bits are shared
+remote operation once its marker leads on every QPU in `markers`. Classical bits are shared
 across the programs, and the order of their accesses across QPUs is taken from
-`mapped`: an instruction that touches a classical bit also waits for every
-earlier access to that bit, on any QPU. Reading each program strictly linearly
+`mapped`. An instruction that reads or writes a classical bit waits for every
+earlier access to that bit, including accesses through control-flow conditions
+and switch targets. Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
 
 Pass `routed_remote_ops` with `local_routed`, or `program.remote_ops` with
-`program.local_circuits`.
+`program.local_circuits`. A mapped circuit reloaded from OpenQASM may reorder
+a control block's formal qubit operands. Manifests with `source_operands`
+match the block by physical qubit and retain the original endpoint order.
+The `source_clbits` control field also allows OpenQASM to reorder explicit
+classical operands and place loose bits before registered bits. Manifests
+with `classical_accesses` preserve the dataflow when the importer changes
+which bits appear as formal operands.
+Reassembly requires the original mapped circuit for older manifests and
+checks that reloaded blocks retain all their operands. Older or external
+OpenQASM files can omit idle formal wires from a block.
+For per-QPU programs read back from OpenQASM, reassembly
+uses the manifest's marker positions when the barriers have no labels. It
+matches unregistered classical bits in declaration order. Register widths and
+declaration order identify registered bits when the exporter renames their
+registers. When exported names identify symbolic inputs unambiguously, reassembly
+restores their original Qiskit parameters, including parameter-vector elements.
+OpenQASM omits the routing permutation. After reloading the per-QPU programs,
+pass `routing_permutation=layout["routing_permutation"]`, where `layout` is
+the decoded `layout.json`. Entry `i` gives the final physical position of
+physical qubit `i`, including unused ancillas. Reassembly validates that the
+permutation stays within each QPU and agrees with any available live circuit
+layout. Older sidecars record only input qubit positions and can leave the
+ancilla permutation ambiguous. Pass `restore_layout=False` to retain routed
+positions.
 
 ### Protocol emission and verification
 
@@ -586,11 +790,11 @@ verify_telegate_equivalence(mapped, arch, plan=None, *, seed=0, atol=1e-9,
 ```
 
 `build_telegate_circuit` expands an aggregation plan into the circuit that
-performs it. `coherent=True` (default) emits the deferred-measurement form,
-which is unitary and therefore verifiable; `coherent=False` emits real
-mid-circuit measurement with `if` feedforward and `reset`, suitable for OpenQASM
-3 export. Ancillas are recycled between blocks, so the emitted width follows the
-number of concurrently live cat copies.
+performs it. `coherent=True` (default) emits unitary protocol gadgets using
+deferred measurement. `coherent=False` emits protocol measurements with `if`
+feedforward and `reset`, suitable for OpenQASM 3 export. Both forms preserve
+operations from the mapped circuit. Ancillas are recycled between blocks, so
+the emitted width follows the number of concurrently live blocks.
 
 `TelegateProgram(circuit, n_data, ancillas, blocks, epr_pairs,
 unschedulable_gates, measured)` — the first `n_data` qubits of `circuit` are the
@@ -598,9 +802,19 @@ mapped circuit's, in order; the rest are protocol ancillas that start and end in
 the ground state. `n_ancillas` is a convenience property.
 
 `verify_telegate_equivalence` simulates the unitary form on a pseudo-random
-product input, traces out the ancillas, and compares the data qubits' reduced
-state with the mapped circuit's. It raises for plans with unschedulable gates,
-and for circuits wider than `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
+product input. It compares the joint output with the mapped circuit's data
+state and every ancilla in `|0>`. It raises for plans with unschedulable gates
+and when active data qubits plus protocol ancillas exceed
+`quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
+A supplied plan must name instructions between each block's root and remote
+QPU, gather all operands of every served gate onto one QPU, and account for
+its blocks' EPR pairs. `build_telegate_circuit` also requires every operation
+on a live cat copy's root to be diagonal on that root.
+A cross-QPU gate with no serving blocks counts toward `unschedulable_gates`.
+
+Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
+tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
+The minimum of `1e-12` allows for floating-point rounding.
 
 ### Schedule dataclasses
 
@@ -620,13 +834,21 @@ serialization details. The serializers also revalidate manifest fields and rejec
 non-finite timings, negative counts, booleans in integer fields, malformed QPU/link
 pairs, and self-loop pairs before emitting payloads.
 
-`LayerScheduleTrace.start_time` is the absolute offset at which the DAG layer begins,
-and `LayerScheduleTrace.end_time` is `start_time + duration`. Remote rounds are
-serialized from the containing layer's `start_time`; each `RemoteRoundTrace.start_time`
-is the previous round's `end_time` (or the layer start for the first round), and
-`RemoteRoundTrace.end_time` is `start_time + duration`. If local work is longer than
-the cumulative remote rounds, the layer end can be later than the final remote-round
-end because local work occupies the full layer interval.
+The schedulers accumulate modeled durations exactly using the binary values of
+the latency inputs. The topology and entanglement schedulers compute effective
+classical RTT before rounding, and the entanglement scheduler does the same for
+the expected EPR distribution. Public timing fields round to the nearest Python
+float. The same fields and JSON number types carry these timings in saved
+schedules.
+
+`LayerScheduleTrace.start_time` and `end_time` are the absolute offsets of the
+DAG layer. Remote rounds are serialized from the layer start, with each round's
+published `start_time` equal to the previous round's `end_time` or the layer
+start for the first round. The layer ends when both local work and its remote
+rounds have finished. Each offset rounds from its cumulative time independently
+of the reported `duration`, so `end_time - start_time` can differ from `duration`
+and may be zero for a positive duration at a large offset. Use `duration` when
+measuring the work in an individual layer or round.
 
 ## Interaction and metrics helpers
 
@@ -664,8 +886,12 @@ CircuitMetrics(swaps, depth, size, n_1q, n_2q, remote_2q)
 ```
 
 Returned by `compute_metrics(qc, arch)` and embedded in mapping/distributed results.
+Physical operands of counted instructions must fit within the architecture.
 `remote_2q` is derived by comparing the QPU ownership of each two-qubit operation's
-physical operands.
+physical operands. Instructions inside control-flow bodies are counted on the
+qubits the block applies them to, once each and in every branch, instead of the
+block itself; `depth` and `size` are Qiskit's. `count_ops` likewise tallies
+the instructions inside control-flow bodies as well as the blocks.
 
 `swaps` counts instructions literally named `swap`, which makes it basis-dependent.
 The default `basis_gates` of `("rz", "sx", "x", "cx")` has no `swap`, so Qiskit

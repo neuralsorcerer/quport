@@ -33,10 +33,10 @@ The output is suitable for:
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from qiskit import QuantumCircuit, transpile
+from qiskit import QuantumCircuit
 
 from quport._validation import validate_nonnegative_integral
 from quport.aggregation import AggregationPlan, aggregate_remote_operations
@@ -45,6 +45,11 @@ from quport.config import LatencyModel, MultiQPUConfig
 from quport.distributed import (
     DistributedProgram,
     RemoteOp,
+    _hold_cross_qpu_order,
+    _loop_control_target,
+    _release_order_barriers,
+    _route_keeping_order,
+    _route_local_program,
     remap_remote_ops_to_routed,
     split_into_qpus,
 )
@@ -70,6 +75,14 @@ from quport.partition import (
     tpccap_partition,
     tpccap_sa_partition,
 )
+from quport.pipeline import (
+    _TOPOLOGY_AWARE_STRATEGIES,
+    _require_circuit_capacity,
+    _require_mapping_strategy,
+    _translate_to_basis,
+    _transpiler_seed,
+    validate_transpiler_settings,
+)
 from quport.schedule import (
     EntanglementScheduleSummary,
     TopologySchedulePlan,
@@ -77,20 +90,6 @@ from quport.schedule import (
     estimate_entanglement_schedule,
     estimate_topology_schedule_plan,
 )
-
-
-def _translate_to_basis(
-    qc: QuantumCircuit, basis_gates: Sequence[str], seed: int | None
-) -> QuantumCircuit:
-    """Translate the circuit into a safe basis before any mapping.
-
-    Why: Qiskit can only automatically flip directions for a subset of 2Q gates.
-    Translating early ensures we only see basis operations (e.g., CX, RZ, SX, X)
-    and avoids errors like "cy cannot be flipped".
-    """
-    return transpile(
-        qc, basis_gates=list(basis_gates), optimization_level=0, seed_transpiler=seed
-    )
 
 
 @dataclass(frozen=True)
@@ -184,23 +183,20 @@ def compile_distributed(
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
-    if qc.num_qubits > cfg.total_physical_qubits():
-        raise ValueError(
-            f"Logical qubits={qc.num_qubits} exceed physical qubits={cfg.total_physical_qubits()} in config."
-        )
+    # Building the architecture validates the config's integer fields, which
+    # the capacity check below would otherwise trip over as a TypeError.
+    arch = MultiQPUArchitecture(cfg)
+    _require_circuit_capacity(qc.num_qubits, arch)
+    _require_mapping_strategy(strategy)
 
-    supported_strategies = {"balanced", "cluster", "tpccap", "tpccap_sa", "ebit"}
-    if strategy not in supported_strategies:
-        raise ValueError("Unknown strategy.")
-
-    is_tpccap = strategy in ("tpccap", "tpccap_sa", "ebit")
+    is_tpccap = strategy in _TOPOLOGY_AWARE_STRATEGIES
     temporal_decay_value = (
         validate_temporal_decay(temporal_decay, label="temporal_decay")
         if is_tpccap
         else 1.0
     )
-
-    arch = MultiQPUArchitecture(cfg)
+    if not arch.n_phys:
+        validate_transpiler_settings(cfg, layout_method="trivial")
 
     # 0) Translate into safe basis (prevents direction-fixing errors)
     qc_basis = _translate_to_basis(qc, cfg.basis_gates, seed)
@@ -208,13 +204,17 @@ def compile_distributed(
     # 1) Extract interaction graph
     t0 = time.perf_counter()
 
+    # The whole of a control-flow operation runs on one QPU here, so an idle
+    # operand of one is weighed with it too.
     partition_weights: Mapping[tuple[int, int], float]
     if is_tpccap and temporal_decay_value < 1.0:
         partition_weights = extract_temporal_twoq_weights(
-            qc_basis, decay=temporal_decay_value
+            qc_basis, decay=temporal_decay_value, block_operands=True
         )  # float weights
     else:
-        partition_weights = extract_twoq_weights(qc_basis)  # int weights
+        partition_weights = extract_twoq_weights(
+            qc_basis, block_operands=True
+        )  # int weights
 
     # Packets are partition independent, so they are built once and reused by
     # the e-bit objective, the diagnostics, and the aggregation cross-check.
@@ -281,7 +281,7 @@ def compile_distributed(
         part_diag = diag
         anneal_diag = ad
 
-    elif strategy == "ebit":
+    else:  # ebit
         sp = arch.qpu_shortest_paths()
         pres, diag, ad = ebit_partition(
             n=qc_basis.num_qubits,
@@ -298,21 +298,21 @@ def compile_distributed(
         part_diag = diag
         anneal_diag = ad
 
-    else:
-        raise ValueError("Unknown strategy.")
-
     # 2) Compute layout hints (comm qubit selection is diversity-aware for tpccap*)
     comm_mode = "diverse" if is_tpccap else "topk"
     hints = compute_layout_hints(qc_basis, arch, part, comm_mode=comm_mode)
     mapping_time = time.perf_counter() - t0
 
     # 3) Apply the layout WITHOUT global routing (keeps inter-QPU ops as remote events).
-    physical = transpile(
+    transpiler_seed = _transpiler_seed(seed)
+    target = _loop_control_target(qc_basis, cfg.basis_gates)
+    physical = _route_keeping_order(
         qc_basis,
         initial_layout=hints.initial_layout,
-        basis_gates=list(cfg.basis_gates),
+        basis_gates=list(cfg.basis_gates) if target is None else None,
+        target=target,
         optimization_level=0,
-        seed_transpiler=seed,
+        seed_transpiler=transpiler_seed,
     )
 
     # 4) Split into per-QPU local circuits + remote ops list
@@ -323,19 +323,27 @@ def compile_distributed(
     local_routed: dict[int, QuantumCircuit] = {}
     local_counts: dict[int, dict[str, int]] = {}
 
-    identity_layout = list(range(arch.n_phys))
-    for qpu_id, local_qc in program.local_circuits.items():
-        cm_intra = arch.build_intra_coupling_map(qpu_id)
-        routed = transpile(
-            local_qc,
-            coupling_map=cm_intra,
-            initial_layout=identity_layout,
-            basis_gates=list(cfg.basis_gates),
-            optimization_level=cfg.optimization_level,
-            layout_method="trivial",
-            routing_method=cfg.routing_method,
-            seed_transpiler=seed,
-        )
+    # Routing must not reorder the points where a program meets the others,
+    # which the mapped circuit orders; see `_hold_cross_qpu_order`.
+    held = _hold_cross_qpu_order(program, physical, arch)
+    for qpu_id, (local_qc, order_label) in held.items():
+        if local_qc.num_qubits:
+            block = arch.block_of_qpu(qpu_id)
+            cm_intra = arch.build_intra_coupling_map(qpu_id)
+            routed = _route_local_program(
+                local_qc,
+                cm_intra,
+                block.compute + block.comm,
+                order_label=order_label,
+                basis_gates=list(cfg.basis_gates),
+                optimization_level=cfg.optimization_level,
+                layout_method="trivial",
+                routing_method=cfg.routing_method,
+                seed_transpiler=transpiler_seed,
+            )
+        else:
+            routed = local_qc
+        routed = _release_order_barriers(routed, order_label)
         local_routed[qpu_id] = routed
         local_counts[qpu_id] = dict(count_ops(routed))
 

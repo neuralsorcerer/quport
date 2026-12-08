@@ -7,8 +7,10 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
-from typing import get_args
+from sys import float_info
+from typing import Literal, get_args
 
+import numpy as np
 import pytest
 
 from quport.config import InterTopology, MultiQPUConfig
@@ -21,7 +23,9 @@ from quport.network import (
     compute_traffic_matrix,
     congestion_metrics,
     path_edges,
+    prepare_routing_tables,
     route_link_loads,
+    route_prepared_link_loads,
     topology_metrics,
 )
 
@@ -233,6 +237,16 @@ def test_partition_validation_rejects_non_positive_qpu_count() -> None:
         compute_traffic_matrix(weights, part, n_qpus=0)
 
 
+@pytest.mark.parametrize("invalid_count", [True, 1.0, "1"])
+def test_network_matrix_sizes_require_integer_counts(invalid_count: object) -> None:
+    with pytest.raises(ValueError, match="n_qpus must be an integer"):
+        compute_traffic_matrix({}, [], n_qpus=invalid_count)
+    with pytest.raises(ValueError, match="n_qpus must be an integer"):
+        compute_boundary_counts({}, [], n_qpus=invalid_count)
+    with pytest.raises(ValueError, match="routing table size must be an integer"):
+        prepare_routing_tables(all_pairs_shortest_paths([[]]), invalid_count)
+
+
 def test_partition_validation_rejects_negative_logical_index() -> None:
     weights = {(-1, 0): 1.0}
     part = [0]
@@ -359,6 +373,185 @@ def test_compute_traffic_matrix_preserves_tiny_positive_weight() -> None:
     traffic = compute_traffic_matrix({(0, 1): tiny}, [0, 1], n_qpus=2)
     assert traffic[0][1] == pytest.approx(tiny)
     assert traffic[1][0] == pytest.approx(tiny)
+
+
+def test_compute_traffic_matrix_rejects_aggregate_overflow() -> None:
+    weights = {(0, 1): 1e308, (1, 0): 1e308}
+    with pytest.raises(ValueError, match="traffic between QPU .* must be finite"):
+        compute_traffic_matrix(weights, [0, 1], n_qpus=2)
+
+
+def test_traffic_accumulates_small_weights_before_rounding() -> None:
+    large = 2.0**53
+    traffic = compute_traffic_matrix(
+        {(0, 3): large, (3, 1): 1.0, (2, 3): 1.0},
+        [0, 0, 0, 1],
+        n_qpus=2,
+    )
+    assert traffic == [[0.0, large + 2.0], [large + 2.0, 0.0]]
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_preserves_tiny_positive_load(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    tiny = 5e-13
+    traffic = compute_traffic_matrix({(0, 1): tiny}, [0, 2], n_qpus=3)
+    expected = {(0, 1): tiny, (1, 2): tiny}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_accumulates_small_loads_before_rounding(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1], [1]])
+    large = 2.0**53
+    traffic = compute_traffic_matrix(
+        {(0, 1): large, (0, 2): 1.0, (0, 3): 1.0}, [0, 1, 2, 3], n_qpus=4
+    )
+    expected = {(0, 1): large + 2.0, (1, 2): 1.0, (1, 3): 1.0}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 4, mode)) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_rejects_aggregate_link_overflow(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    traffic = [[0.0, 1e308, 1e308], [1e308, 0.0, 0.0], [1e308, 0.0, 0.0]]
+    with pytest.raises(
+        ValueError, match=r"routed load for link \(0, 1\) must be finite"
+    ):
+        route_link_loads(traffic, sp, mode)
+    with pytest.raises(
+        ValueError, match=r"routed load for link \(0, 1\) must be finite"
+    ):
+        route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode))
+
+
+def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match="symmetric"):
+        route_link_loads([[0.0, 1e-13], [0.0, 0.0]], sp)
+
+
+def test_routing_rejects_asymmetric_positive_traffic_at_small_scales() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    for forward, backward in ((1e-13, 1e-100), (1e-100, 1e-13)):
+        with pytest.raises(ValueError, match="symmetric"):
+            route_link_loads([[0.0, forward], [backward, 0.0]], sp)
+
+
+@pytest.mark.parametrize("weight", [1.0, 1e308])
+def test_routing_uses_the_same_load_for_nearly_symmetric_entries(weight: float) -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    neighbor = math.nextafter(weight, math.inf)
+    forward = route_link_loads([[0.0, weight], [neighbor, 0.0]], sp)
+    backward = route_link_loads([[0.0, neighbor], [weight, 0.0]], sp)
+
+    assert forward == backward
+    assert weight <= forward[(0, 1)] <= neighbor
+
+
+def test_routing_rounds_a_subnormal_midpoint_to_the_even_neighbor() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    smallest_float = math.ulp(0.0)
+    lower = smallest_float * (2**45 + 1)
+    upper = lower + smallest_float
+    assert route_link_loads([[0.0, lower], [upper, 0.0]], sp) == {(0, 1): upper}
+
+
+def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:
+    # Every shortest path uses 0-1 before splitting evenly through 2 or 3.
+    sp = all_pairs_shortest_paths([[1], [0, 2, 3], [1, 4], [1, 4], [2, 3]])
+    smallest_float = math.ulp(0.0)
+    traffic = compute_traffic_matrix({(0, 1): smallest_float}, [0, 4], n_qpus=5)
+    tables = prepare_routing_tables(sp, 5, "ecmp")
+
+    # Each branch's share is too small for a float. On 0-1 the full weight
+    # is representable and must survive, even when both branch shares round away.
+    expected = {(0, 1): smallest_float}
+    assert route_link_loads(traffic, sp, "ecmp") == expected
+    assert route_prepared_link_loads(traffic, tables) == expected
+
+
+@pytest.mark.parametrize(
+    "weight", [math.ulp(0.0), math.nextafter(2.0 * float_info.min, 0.0)]
+)
+def test_ecmp_accumulates_subnormal_path_shares_before_rounding(weight: float) -> None:
+    # Each edge of the square carries half of each opposite pair's weight.
+    sp = all_pairs_shortest_paths([[1, 2], [0, 3], [0, 3], [1, 2]])
+    traffic = compute_traffic_matrix(
+        {(0, 3): weight, (1, 2): weight},
+        [0, 1, 2, 3],
+        n_qpus=4,
+    )
+    expected = dict.fromkeys(((0, 1), (0, 2), (1, 3), (2, 3)), weight)
+    assert route_link_loads(traffic, sp, "ecmp") == expected
+    assert route_prepared_link_loads(
+        traffic, prepare_routing_tables(sp, 4, "ecmp")
+    ) == (expected)
+
+
+def test_ecmp_scales_by_exact_path_counts() -> None:
+    sp = all_pairs_shortest_paths([[1, 2, 3], [0, 4], [0, 4], [0, 4], [1, 2, 3]])
+    traffic = compute_traffic_matrix({(0, 1): 5.0}, [0, 4], n_qpus=5)
+    loads = route_link_loads(traffic, sp, "ecmp")
+    assert len(loads) == 6
+    assert all(load == 5.0 / 3.0 for load in loads.values())
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_prepared_routing_accepts_numeric_matrix_entries(
+    mode: Literal["single_path", "ecmp"],
+) -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    traffic = [
+        [0, np.float32(2.5), np.int64(3)],
+        [np.float32(2.5), 0, 1],
+        [np.int64(3), 1, 0],
+    ]
+    expected = {(0, 1): 5.5, (1, 2): 4.0}
+    assert route_link_loads(traffic, sp, mode) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 3, mode)) == (
+        expected
+    )
+
+
+def test_prepared_next_hops_are_independent_of_the_original_table() -> None:
+    sp = all_pairs_shortest_paths([[1], [0]])
+    tables = prepare_routing_tables(sp, 2)
+    sp.next_hop[0][1] = -1
+
+    traffic = [[0.0, 1.0], [1.0, 0.0]]
+    assert route_prepared_link_loads(traffic, tables) == {(0, 1): 1.0}
+
+
+def test_routing_path_rejects_a_negative_index_below_the_unreachable_marker() -> None:
+    sp = QpuShortestPaths(dist=[[0, 1], [1, 0]], next_hop=[[0, -2], [0, 1]])
+    with pytest.raises(ValueError, match="invalid indices"):
+        sp.path(0, 1)
+
+
+def test_congestion_squares_the_total_for_a_bidirectional_link() -> None:
+    metrics = congestion_metrics({(0, 1): 1e200, (1, 0): 1e200})
+    assert metrics.max_load == 2e200
+    assert metrics.l2_load == math.inf
+
+
+def test_congestion_accumulates_subnormal_squares_before_rounding() -> None:
+    load = 2.0**-538
+    metrics = congestion_metrics(dict.fromkeys(((0, 1), (0, 2), (1, 2)), load))
+    assert metrics.max_load == load
+    assert metrics.l2_load == math.ulp(0.0)
 
 
 def test_partition_validation_rejects_bool_partition_assignment() -> None:
@@ -681,6 +874,26 @@ def test_qpu_shortest_paths_path_rejects_next_hop_cycle() -> None:
     sp = QpuShortestPaths(dist=[[0, 1], [1, 0]], next_hop=[[0, 0], [1, 1]])
     with pytest.raises(ValueError, match="contains a cycle"):
         sp.path(0, 1)
+
+
+def test_qpu_shortest_paths_reject_off_graph_hops() -> None:
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    assert path_edges(sp, 0, 2) == [(0, 1), (1, 2)]
+
+    sp.next_hop[0][2] = 2
+    with pytest.raises(ValueError, match=r"link \(0, 2\).*missing from the graph"):
+        path_edges(sp, 0, 2)
+
+
+def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
+    sp = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    sp.next_hop[0][2] = 1
+    with pytest.raises(ValueError, match="does not match the recorded distance"):
+        sp.path(0, 2)
+
+    sp.next_hop[0][2] = -1
+    with pytest.raises(ValueError, match="before reaching a connected QPU"):
+        sp.path(0, 2)
 
 
 def test_qpu_shortest_paths_path_rejects_non_integer_src_dst_indices() -> None:
@@ -1260,9 +1473,10 @@ def test_ecmp_rejects_a_distance_matrix_no_path_can_satisfy() -> None:
     """A hand-built distance table can claim a distance the graph cannot realize.
 
     Here every pair claims distance 2, so no pair is adjacent and no midpoint
-    exists. The entry check passes -- 2 is a finite distance -- and only the
-    path-count check downstream can catch it. Routing anyway would silently
-    account the load onto no links at all.
+    exists. The entry check passes -- 2 is a finite distance -- but the table
+    is not the graph's own shortest-path distances, which is checked before
+    anything is routed. Routing anyway would silently account the load onto no
+    links at all.
     """
     distances = [[0, 2, 2], [2, 0, 2], [2, 2, 0]]
     paths = QpuShortestPaths(
@@ -1273,7 +1487,7 @@ def test_ecmp_rejects_a_distance_matrix_no_path_can_satisfy() -> None:
     traffic = [[0.0] * 3 for _ in range(3)]
     traffic[0][2] = traffic[2][0] = 5.0
 
-    with pytest.raises(ValueError, match="no path between QPU 0 and 2"):
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
         route_link_loads(traffic, paths, mode="ecmp")
 
 
@@ -1428,3 +1642,66 @@ def test_cached_shortest_path_dags_route_bit_for_bit_like_fresh_ones() -> None:
         assert from_reused == validating
 
     assert reused.ecmp_dags, "the fixture must actually populate the cache"
+
+
+def test_ecmp_refuses_a_table_that_overstates_a_realizable_distance() -> None:
+    """A longer walk exists, so the old checks passed and routed along it."""
+    from quport.network import QpuShortestPaths, all_pairs_shortest_paths
+
+    adjacency = [[1, 4], [0, 2], [1, 3], [2, 4], [3, 0]]  # a 5-cycle
+    good = all_pairs_shortest_paths(adjacency)
+    distances = [row[:] for row in good.dist]
+    distances[0][2] = distances[2][0] = 3  # the graph's distance is 2
+    bad = QpuShortestPaths(dist=distances, next_hop=good.next_hop, adj=adjacency)
+
+    traffic = [[0.0] * 5 for _ in range(5)]
+    traffic[0][2] = traffic[2][0] = 1.0
+    assert route_link_loads(traffic, good, mode="ecmp") == {(0, 1): 1.0, (1, 2): 1.0}
+    with pytest.raises(ValueError, match=r"distance 3 between QPU 0 and 2"):
+        route_link_loads(traffic, bad, mode="ecmp")
+
+
+def test_a_non_sequence_adjacency_is_a_value_error() -> None:
+    from quport.network import QpuShortestPaths, all_pairs_shortest_paths
+
+    paths = all_pairs_shortest_paths([[1], [0]])
+    broken = QpuShortestPaths(dist=paths.dist, next_hop=paths.next_hop, adj=5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="adjacency must be a sequence of rows"):
+        route_link_loads([[0.0, 1.0], [1.0, 0.0]], broken, mode="ecmp")
+
+
+def test_single_path_routing_refuses_next_hops_off_the_graph() -> None:
+    """ECMP checked its distances against the graph; single-path did not."""
+    traffic = [[0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])  # path graph, no 0-2 link
+    assert route_link_loads(traffic, sp, "single_path") == {(0, 1): 5.0, (1, 2): 5.0}
+
+    hops = [list(row) for row in sp.next_hop]
+    hops[0][2] = 2
+    hops[2][0] = 0
+    across = QpuShortestPaths(dist=sp.dist, next_hop=hops, adj=sp.adj)
+    with pytest.raises(ValueError, match="not a neighbour one step closer"):
+        route_link_loads(traffic, across, "single_path")
+
+
+def test_single_path_routing_refuses_the_long_way_round() -> None:
+    from quport.network import prepare_routing_tables
+
+    cycle = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
+    hops = [list(row) for row in cycle.next_hop]
+    hops[0][1] = 3
+    hops[3][1] = 2
+    detour = QpuShortestPaths(dist=cycle.dist, next_hop=hops, adj=cycle.adj)
+    with pytest.raises(ValueError, match="not a neighbour one step closer"):
+        prepare_routing_tables(detour, 4, "single_path")
+
+
+def test_single_path_routing_refuses_a_route_between_disconnected_qpus() -> None:
+    from quport.network import prepare_routing_tables
+
+    sp = all_pairs_shortest_paths([[1], [0], []])
+    hops = [list(row) for row in sp.next_hop]
+    hops[0][2] = 1
+    bridged = QpuShortestPaths(dist=sp.dist, next_hop=hops, adj=sp.adj)
+    with pytest.raises(ValueError, match="does not connect"):
+        prepare_routing_tables(bridged, 3, "single_path")

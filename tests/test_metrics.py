@@ -67,6 +67,24 @@ def test_compute_metrics_counts_gates_but_not_barriers_in_mixed_circuit() -> Non
     assert metrics.remote_2q == 0
 
 
+@pytest.mark.parametrize("boxed", [False, True])
+def test_compute_metrics_rejects_operations_on_nonphysical_qubits(boxed: bool) -> None:
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys + 1)
+    circuit.x(0)
+    assert compute_metrics(circuit, arch).n_1q == 1
+
+    missing_qubit = arch.n_phys
+    if boxed:
+        with circuit.box():
+            circuit.x(missing_qubit)
+    else:
+        circuit.x(missing_qubit)
+
+    with pytest.raises(ValueError, match="physical qubit index out of range"):
+        compute_metrics(circuit, arch)
+
+
 def test_count_ops_tallies_each_instruction_once() -> None:
     from qiskit import QuantumCircuit
 
@@ -170,3 +188,66 @@ def test_a_swap_instruction_counts_toward_both_swaps_and_two_qubit_gates() -> No
     assert metrics.swaps == 1
     assert metrics.n_2q == 1
     assert metrics.n_1q == 0
+
+
+def test_metrics_count_the_gates_inside_control_flow() -> None:
+    """Wrapping gates in a ``box`` took remote_2q from 3 to 0, and SWAPs that
+    routing placed inside a branch were not counted."""
+    from qiskit import QuantumCircuit
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.metrics import compute_metrics, count_ops
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    plain = QuantumCircuit(arch.n_phys, 1)
+    boxed = QuantumCircuit(arch.n_phys, 1)
+    for _ in range(3):
+        plain.cx(2, 5)
+        plain.swap(1, 2)
+    with boxed.box():
+        for _ in range(3):
+            boxed.cx(2, 5)
+    boxed.measure(0, 0)
+    with boxed.if_test((boxed.clbits[0], 1)) as orelse:
+        boxed.swap(1, 2)
+        boxed.swap(1, 2)
+    with orelse:
+        boxed.swap(1, 2)
+
+    expected = compute_metrics(plain, arch)
+    got = compute_metrics(boxed, arch)
+
+    assert (got.remote_2q, got.n_2q, got.swaps) == (3, 6, 3)
+    assert (expected.remote_2q, expected.n_2q, expected.swaps) == (3, 6, 3)
+    assert got.n_1q == 1
+    assert count_ops(boxed)["swap"] == 3
+    assert count_ops(boxed)["if_else"] == 1
+
+
+def test_a_loop_break_is_not_counted_as_a_gate() -> None:
+    """``break_loop`` spans the loop's qubits; it was counted as a remote 2q gate."""
+    from qiskit import QuantumCircuit
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.metrics import compute_metrics
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    counts = []
+    for jump in (None, "break", "continue"):
+        qc = QuantumCircuit(arch.n_phys, 1)
+        with qc.for_loop(range(3)):
+            qc.x(0)
+            qc.x(3)
+            qc.measure(0, 0)
+            if jump is not None:
+                with qc.if_test((qc.clbits[0], 1)):
+                    qc.break_loop() if jump == "break" else qc.continue_loop()
+        metrics = compute_metrics(qc, arch)
+        counts.append((metrics.n_1q, metrics.n_2q, metrics.remote_2q))
+    assert counts == [(3, 0, 0)] * 3

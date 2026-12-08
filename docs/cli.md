@@ -8,14 +8,52 @@ custom workflows, use the Python API documented in [API reference](api-reference
 
 - Command names use hyphens, for example `gen-config` and `compile-dist`.
 - Strategy values use the Python strategy names, for example `tpccap_sa`.
-- Config paths may be JSON or YAML; YAML requires the `yaml` extra.
+- Config paths may be JSON or YAML. YAML requires the `yaml` extra.
+  Config fields must be unique within each mapping, including the source of a
+  YAML merge. Explicit fields can override merged defaults.
 - Output directories are created when possible by artifact-writing commands.
+- A bad option value is a usage error, exit code 2, naming the option. That
+  includes an output path that is checked before any work and found unusable:
+  an empty `--out-dir`, or an empty `--out` on a command that always writes
+  one; a directory, or a name ending in one such as `out/`, where a file is to
+  be written; an `--out-dir` that is not a directory; a path under something
+  other than a directory, a broken link included; an output file that is a
+  broken link nothing can be written through -- one that loops, names a
+  directory, points into a missing one, or chains more links than the system
+  follows; and two outputs of one command naming the same regular file, or one
+  reached through the other as a directory. A broken link to a new file in an
+  existing directory is written, and `ebits` may write both of its outputs to
+  the null device (`/dev/null` on Unix or `NUL` on Windows). A circuit or config
+  that the library rejects and a failed write each report a message and exit
+  code 1. If a second output resolves to the first file after it exists, the
+  command reports the collision and keeps the first output.
+- A file output cannot overwrite its input circuit, config, or a file included
+  by an OpenQASM 2 input, including through a symbolic link or a hard link.
+  `split` and `compile-dist` also protect inputs
+  from replacement or cleanup when the input names or aliases a bundle artifact.
+  Both commands prepare all artifacts before replacing any file in the bundle.
+  `compile-dist` audits both schedules before replacement. Existing links at
+  artifact names are replaced as directory entries, leaving their targets intact.
+  Before compiling, both commands check for pending recovery and artifact paths
+  that would block publication.
+  Only one command can publish to a directory at a time. It restores the
+  previous artifacts if a replacement fails. If restoration also fails, the
+  error identifies the staging directory containing the saved originals.
+  Read the bundle after the command finishes publishing it.
 - Commands that operate on one circuit (`map`, `schedule`, `split`, `ebits`,
   `optimal`, `migrate`, and `compile-dist`) can either generate a random
   benchmark with `--n-logical` or
   load a user OpenQASM 2/3 circuit with `--input-qasm path/to/circuit.qasm`.
-  OpenQASM 2 loads with Qiskit's built-in parser; OpenQASM 3 requires Qiskit's
-  optional `qiskit_qasm3_import` package.
+  OpenQASM 2 loads with Qiskit's built-in parser. OpenQASM 3 requires Qiskit's
+  optional `qiskit_qasm3_import` package and follows its supported syntax.
+  That importer rejects compound conditions such as `a && !b`.
+  As with `QuantumCircuit.from_qasm_file`,
+  gates Qiskit's exporter writes but `qelib1.inc` lacks (`sx`, `swap`, `cp`, ...)
+  read as Qiskit's, while a program's own `gate` definition of any name is kept.
+  A Qiskit standard gate declared `opaque` with that gate's signature -- the usual
+  way to declare a native gate such as `ecr` -- reads as Qiskit's gate. Some
+  Qiskit versions reserve `store` internally. If the CLI reports that error,
+  rename the custom `store` gate in its declaration and calls.
 
 ## `quport gen-config`
 
@@ -92,10 +130,15 @@ Important columns include:
 quport sweep --n-logical 8 --depth 20 --trials 5 --out sweep.csv --plot sweep.png
 ```
 
-Sweeps built-in topology and port settings. `--plot` requires `quport[viz]`. The
-CSV contains one aggregate row per setting and strategy -- means, plus a median of
-the cost -- rather than one row per random circuit. Use `bench` when you need raw
-per-trial rows.
+Sweeps built-in topology and port settings. The circuit must fit at least one
+setting. The largest built-in configuration has 100 physical qubits. `--plot`
+requires `quport[viz]`. The plot's extension picks its format, and a name without
+one gets `.png` in place of any trailing dots, as matplotlib adds it. The command
+reports the file it wrote.
+The plot reads `--out` as a local UTF-8 CSV file. With `--plot`, that path must
+name a regular file. The CSV contains one aggregate row per setting and strategy -- means, plus a
+median of the cost -- rather than one row per random circuit. Use `bench` when
+you need raw per-trial rows.
 
 ## `quport schedule`
 
@@ -114,7 +157,15 @@ quport split --n-logical 6 --depth 5 --seed 1 --strategy tpccap --out-dir distri
 ```
 
 Maps a random or `--input-qasm` circuit globally, splits the mapped circuit into
-per-QPU local QASM files, and writes `remote_ops.json`.
+per-QPU local QASM files, and writes `remote_ops.json` and `layout.json` -- the
+physical qubit each input qubit starts on and the one holding it when the programs
+end, which the OpenQASM files cannot record. The `routing_permutation` field is
+the identity because splitting adds no local routing. The directory then holds
+this one bundle: a `qpu_<id>.qasm` an earlier run left there for a QPU this run does
+not write is removed, and so are the routed programs and the `schedule.json`,
+`schedule_trace.json` and `entanglement_plan.json` a `compile-dist` run left, whose
+manifest this one has replaced. `compile-dist` likewise removes stale programs.
+Generated filenames use ASCII decimal QPU IDs without leading zeros.
 
 This command is useful for inspecting how a globally routed circuit is decomposed,
 but it is not the preferred distributed-compilation workflow. Prefer `compile-dist`
@@ -134,7 +185,8 @@ and topology-aware makespans. `--out` writes the full plan, including each block
 root qubit, host QPU, protocol, and served gate indices — after
 `audit_entanglement_schedule` has checked it against the port and link budgets it
 claims to respect, the circuit's own cross-QPU operation count, and the plan it
-came from. An inconsistent schedule is reported and not written.
+came from: its blocks, the gates it leaves unserved, and the link traffic and gate
+time it fixes. An inconsistent schedule is reported and not written.
 
 `--emit-qasm PATH` additionally writes the executable protocol circuit as
 OpenQASM 3, with explicit EPR pairs, mid-circuit measurement, and `if`
@@ -187,11 +239,12 @@ instruction stream into `--windows` windows, gives each its own placement, and
 charges `--migration-cost` EPR pairs (one by default) for every qubit whose QPU
 changes between neighbouring windows.
 
-Three costs are printed, because two different effects contribute: the seed
-placement's cost, the best placement the search reaches with migration forbidden,
-and the best with migration allowed. "saved by migration" compares the last two,
-holding the placement search constant, and is the number that answers whether
-teleport-based migration is worth having. Each migration is listed as
+The command prints the seed placement's cost, the best migration-free cost, and
+the best cost with migration allowed. The migration-free cost includes the
+single-window search and each visited window assignment held for the whole
+circuit. "Saved by migration" compares the last two costs, so
+re-placement the search found is never credited to migration, and is the number
+that answers whether teleport-based migration is worth having. Each migration is listed as
 `qubit q: QPU a -> b after window w`.
 
 `--out` writes the plan: windows, per-window assignments, migrations, and the
@@ -212,9 +265,10 @@ benchmark. Output artifacts:
 
 - `qpu_<id>_routed.qasm`: locally routed per-QPU programs;
 - `remote_ops.json`: ordered remote operation manifest, in the routed programs' physical-qubit labelling (local routing permutes qubits inside a QPU unless the intra-QPU topology is a clique, so the pre-routing indices would point elsewhere);
+- `layout.json` records the initial and final physical positions of each input qubit. Its `routing_permutation` field maps every physical qubit to its final position after local routing, including ancillas.
 - `schedule.json`: topology-aware schedule summary emitted from `TopologyScheduleSummary.to_dict()`;
 - `schedule_trace.json`: detailed per-layer/per-round communication plan emitted from `TopologySchedulePlan.to_dict()`, with absolute `start_time` / `end_time` offsets for layers and remote rounds;
-- `entanglement_plan.json`: aggregated EPR blocks, the e-bit report for the chosen partition, and the entanglement-aware schedule summary (audited before writing, like the schedule trace).
+- `entanglement_plan.json`: aggregated EPR blocks, the e-bit report for the chosen partition, and the entanglement-aware schedule summary (audited before writing, like the schedule trace). Blocks are planned on the physical circuit, before local routing: `root_phys` is a position in that labelling, and `gate_indices` match the manifest's `index` field, whose entry gives the root's routed position at each gate.
 
 The `Local SWAPs:` figure it prints counts instructions named `swap` in the routed
 programs, so under the default `basis_gates`, which contain no `swap`, it reads `0`
@@ -227,8 +281,8 @@ validate timings, counts, QPU pairs, and link-utilization pairs before export.
 Before `schedule_trace.json` is written, `audit_topology_schedule_plan` re-derives
 every figure in it independently — layer and round intervals, per-round port and
 link usage against the configured budgets, round durations, and all six summary
-aggregates — plus a check that the plan accounts for exactly the cross-QPU
-operations the circuit contains. A manifest that does not add up is reported and
+aggregates. For each circuit layer it also checks local duration and the QPU
+pairs that need communication. A manifest that does not add up is reported and
 not written, and the command exits non-zero.
 
 Recommended checks after running:

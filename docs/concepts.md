@@ -68,9 +68,13 @@ partition quality and makespan estimates.
 
 QuPort scans two-qubit circuit instructions and builds an undirected weighted
 logical interaction graph. An edge `(i, j)` means logical qubits `i` and `j`
-interact. The weight is normally the count of two-qubit interactions. Some
-partitioners can use temporal decay so earlier two-qubit gates receive higher
-weight.
+interact. The weight is normally the count of two-qubit interactions, those inside
+control-flow bodies included, once each and in every branch. Some partitioners can
+use temporal decay so earlier two-qubit gates receive higher weight.
+`compile_distributed`, which gathers a control-flow operation whole on its first
+operand's QPU, also links the first operand of each top-level block to each of its
+other operands, since splitting any of them off makes the block a remote
+operation.
 
 This interaction graph is a heuristic summary. It does not encode the full circuit
 DAG, gate commutation, or all timing dependencies. It is used to choose partitions
@@ -141,7 +145,7 @@ programs with explicit network operations.
 
 ## Distributed compilation
 
-`compile_distributed` keeps cross-QPU two-qubit operations explicit:
+`compile_distributed` keeps operations that span QPUs explicit:
 
 1. translate the input circuit into the configured basis gates;
 2. partition logical qubits across QPUs;
@@ -162,16 +166,27 @@ constraint is per qubit, so instructions touching disjoint qubits may run in
 either order, and two QPUs can list the same remote operations in opposite
 orders when those operations sit on disjoint qubits. Advance each program by
 qubit dataflow rather than reading it top to bottom, and pair manifest entries
-with barriers using the `qpu0_marker` / `qpu1_marker` fields rather than by
-position. `reassemble_distributed_program` implements that rule, and
+with barriers using the `markers` field (for a two-qubit operation, the same as
+`qpu0_marker` / `qpu1_marker`) rather than by position: a remote operation is
+ready once its marker leads on every QPU listed there, and `operands` names all
+of its operands, which for an operation on three or more qubits the two
+endpoints do not. `reassemble_distributed_program` implements that rule, and
 `verify_distributed_program` uses it to check that the artifacts still compute
-the circuit they came from.
+the circuit they came from, up to the permutation local routing leaves each
+QPU's qubits in; the files cannot record it, so the CLI writes it to
+`layout.json`.
 
 Classical bits are not split: every program refers to the source circuit's
 bits, so a conditional on one QPU can read a bit measured on another. Each
 program keeps its own accesses to a bit in order, but the order across QPUs is
 recorded only in the mapped circuit, which is where
-`reassemble_distributed_program` takes it from.
+`reassemble_distributed_program` takes it from. `compile_distributed` routes
+each program with its remote markers and its accesses to bits other programs
+use held in that order, so the routed programs never contradict it. An
+instruction that acts on no qubit goes into QPU 0's program alone, so it runs
+once. The program's global phase also goes to QPU 0. OpenQASM 3 output uses
+`gphase` for this phase and for phases in control-flow bodies and exported
+custom gate definitions.
 
 ## Scheduling
 
@@ -184,11 +199,13 @@ QuPort exposes four schedule estimators:
 - `estimate_entanglement_schedule`: event-driven model over aggregated EPR blocks, with
   per-port hold times, per-link channels, and probabilistic entanglement distribution.
 
-The first three slice the circuit into DAG layers, which imposes a global barrier
-between layers and charges one entanglement transaction per cross-QPU gate. The
-fourth does neither, so its makespan is usually well below the others on the same
-circuit; the two families answer different questions and should not be mixed inside
-one comparison. See [Entanglement model](entanglement.md).
+The first three charge one entanglement transaction per cross-QPU operation.
+The layered and topology-aware estimators also impose a global barrier between
+DAG layers. The entanglement-aware estimator can share EPR pairs across gates
+and schedules work as its dependencies permit. It holds communication ports
+during a block and link channels during EPR distribution. Port contention can
+make it slower than an estimator that charges per operation. Use the same
+estimator across the cases in a comparison. [Entanglement model](entanglement.md)
 
 Use `estimate_topology_schedule_plan` when you need the detailed layer and round trace.
 Its trace includes absolute `start_time` / `end_time` offsets for both layers and
@@ -213,7 +230,7 @@ counts, and non-self QPU/link pairs before returning the manifest.
 | Makespan | schedule-estimator time proxy | model-dependent, not hardware-calibrated by default |
 | Peak link utilization | maximum simultaneous per-link pressure in a round | topology-scheduler metric |
 | EPR pairs | entanglement consumed after communication aggregation | depends on the comm-port budget; compare against `baseline_epr_pairs` |
-| e-bits | EPR pairs a partition needs with unlimited ports | a lower bound on the compiled plan when every remote gate's root is forced, as in the default `cx` basis; with symmetric gates (`cz`, `cp`) either figure can be the lower |
+| e-bits | EPR pairs a partition needs with unlimited ports | a lower bound on the compiled plan when every remote gate's root is forced, as in the default `cx` basis, and the plan can serve every gate (one it marks unschedulable spends no EPR pair); with symmetric gates (`cz`, `cp`) either figure can be the lower |
 
 For fair comparisons, keep random seeds, config, transpiler settings, strategies,
 and latency model fixed except for the variable being studied.

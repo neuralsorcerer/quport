@@ -6,20 +6,29 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 import math
+import os
 import re
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar, cast
 
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
 from qiskit.exceptions import MissingOptionalLibraryError
+from qiskit.qasm3.exceptions import QASM3ExporterError, QASM3ImporterError
+from qiskit.transpiler.exceptions import TranspilerError
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
+from quport._artifacts import is_windows_null, open_text_output, stage_output
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
 from quport.config import (
@@ -29,20 +38,34 @@ from quport.config import (
     load_config,
     optional_module_available,
 )
-from quport.distributed import write_remote_ops_json
+from quport.distributed import (
+    _local_routing_permutation,
+    _preflight_bundle_output,
+    _render_remote_ops_json,
+    _write_bundle_files,
+    is_bundle_file,
+    qasm3_text,
+)
+from quport.entanglement import is_standard_gate
 from quport.exact import DEFAULT_MAX_NODES, Objective, partition_gap
-from quport.interaction import extract_twoq_weights
+from quport.interaction import extract_twoq_weights, validate_temporal_decay
 from quport.network import build_qpu_graph, topology_metrics
 from quport.pipeline import (
+    _link_target_unwritable,
+    _lstat_if_present,
+    _names_a_directory,
+    _validate_strategy_sequence,
     benchmark_method_labels,
     benchmark_random_circuits,
     map_and_transpile,
     random_benchmark_circuit,
     sweep_topologies,
+    validate_transpiler_settings,
 )
 from quport.schedule import (
     audit_entanglement_schedule,
     audit_topology_schedule_plan,
+    validate_network_limits,
 )
 from quport.temporal import optimize_temporal_partition, split_windows
 
@@ -51,20 +74,16 @@ app = typer.Typer(
 )
 console = Console()
 
-_QASM_VERSION_RE = re.compile(r"\AOPENQASM\s+([23])(?:\.0)?\s*;", re.ASCII)
+_QASM_VERSION_RE = re.compile(
+    r"\AOPENQASM(?:\s|//[^\r\n]*(?:\r\n?|\n))+"
+    r"([23])(?:\.\d+)?(?:\s|//[^\r\n]*(?:\r\n?|\n))*;",
+    re.ASCII,
+)
 
 
-def _output_path(out: str) -> Path:
-    """Return ``out`` as a path, creating the directory it names.
-
-    A command has already done its work by the time it writes; leaving the
-    directory to the caller threw the results away with a FileNotFoundError.
-    The ``--out-dir`` commands and the bundle writers already create theirs.
-    """
-    path = Path(out)
-    if path.parent != Path(""):
-        path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+def _write_output_text(out: str, text: str) -> None:
+    with open_text_output(Path(out)) as stream:
+        stream.write(text)
 
 
 def _print_path(message: str) -> None:
@@ -104,12 +123,123 @@ def _qasm_version(source: str) -> int | None:
     return int(match.group(1))
 
 
-def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
+_QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
+_QASM2_DECLARATION_RE = re.compile(
+    r'\binclude\s+"(?P<include>[^"]+)"\s*;|"[^"]*"|'
+    r"\b(?P<kind>gate|qreg|creg)\s+(?P<defined>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"\bopaque\s+(?P<opaque>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?:\((?P<params>[^)]*)\))?\s*(?P<qubits>[^;]*);"
+)
+
+
+def _qasm2_declarations(
+    source: str, include_path: tuple[str, ...], includes: dict[str, Path]
+) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
+    """Return defined OpenQASM 2 name kinds and opaque gate signatures.
+
+    The opaque declarations come with their signatures, as ``(parameters,
+    qubits)``. Declarations in the files the program includes count too, found
+    on ``include_path`` as the parser finds them; ``qelib1.inc`` is the parser's
+    own and is skipped. Record the files found so an output cannot overwrite
+    one of them. A file that cannot be read is left for the parser to report.
+    """
+
+    def scan(text: str) -> Iterator[re.Match[str]]:
+        code = _QASM2_COMMENT_OR_STRING_RE.sub(
+            lambda match: match[0] if match[0].startswith('"') else " ", text
+        )
+        return _QASM2_DECLARATION_RE.finditer(code)
+
+    names: dict[str, str] = {}
+    opaque: dict[str, tuple[int, int]] = {}
+    pending = [scan(source)]
+    while pending:
+        declaration = next(pending[-1], None)
+        if declaration is None:
+            pending.pop()
+            continue
+        if name := declaration["defined"]:
+            names[name] = declaration["kind"]
+        if name := declaration["opaque"]:
+            opaque[name] = (
+                _count_qasm2_names(declaration["params"] or ""),
+                _count_qasm2_names(declaration["qubits"]),
+            )
+        included = declaration["include"]
+        if included is None:
+            continue
+        if included == "qelib1.inc" or included in includes:
+            continue
+        for directory in include_path:
+            candidate = Path(directory) / included
+            if candidate.is_file():
+                includes[included] = candidate
+                try:
+                    text = candidate.read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeDecodeError):
+                    break
+                pending.append(scan(text))
+                break
+    return names, opaque
+
+
+def _count_qasm2_names(text: str) -> int:
+    """How many comma-separated names an OpenQASM 2 declaration lists."""
+    return sum(1 for name in text.split(",") if name.strip())
+
+
+def _qasm2_custom_instructions(
+    defined: Mapping[str, str], opaque: Mapping[str, tuple[int, int]]
+) -> list[qasm2.CustomInstruction]:
+    """The custom instructions an OpenQASM 2 program is read with.
+
+    Qiskit's own exporter writes gates such as ``sx``, ``swap`` and ``cp`` that
+    the paper-era ``qelib1.inc`` lacks; ``QuantumCircuit.from_qasm_file`` reads
+    them through the legacy definitions, and so does this. A program can use
+    one of those names for its own gate or register. Leave the name available
+    so the parser can read the declaration as written.
+
+    An ``opaque`` declaration supplies no definition to keep -- it is how a
+    program declares a native gate -- so a standard gate's name declared opaque
+    reads as Qiskit's gate, provided the signature is that gate's. Read as a
+    bodiless custom gate instead, it could be neither translated nor trusted.
+    """
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    instructions = []
+    for instruction in qasm2.LEGACY_CUSTOM_INSTRUCTIONS:
+        signature = (instruction.num_params, instruction.num_qubits)
+        if (
+            instruction.name not in defined
+            and opaque.get(instruction.name, signature) == signature
+        ):
+            instructions.append(instruction)
+    legacy = {instruction.name for instruction in instructions}
+    standard = get_standard_gate_name_mapping()
+    for name, (num_params, num_qubits) in opaque.items():
+        gate = standard.get(name)
+        if (
+            name in defined
+            or name in legacy
+            or gate is None
+            or not is_standard_gate(gate)
+            or (len(gate.params), gate.num_qubits) != (num_params, num_qubits)
+        ):
+            continue
+        instructions.append(
+            qasm2.CustomInstruction(name, num_params, num_qubits, gate.base_class)
+        )
+    return instructions
+
+
+def _load_qasm_circuit(
+    input_qasm: str, *, include_files: list[Path] | None = None
+) -> QuantumCircuit:
     """Load an OpenQASM 2/3 circuit with clear errors for optional dependencies."""
     input_path = Path(input_qasm)
     try:
         source = input_path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise typer.BadParameter(
             f"Unable to read --input-qasm file {input_qasm!r}: {exc}"
         ) from exc
@@ -121,10 +251,62 @@ def _load_qasm_circuit(input_qasm: str) -> QuantumCircuit:
     def parse_qasm2() -> QuantumCircuit:
         # `qasm2.load` appends the input file's own directory to the include
         # path; keep that, so a program including a sibling file still resolves.
-        return qasm2.loads(source, include_path=(".", str(input_path.parent)))
+        include_path = (".", str(input_path.parent))
+        includes: dict[str, Path] = {}
+        defined, opaque = _qasm2_declarations(source, include_path, includes)
+        read = functools.partial(
+            qasm2.loads,
+            source,
+            include_path=include_path,
+            custom_instructions=_qasm2_custom_instructions(defined, opaque),
+        )
+        try:
+            try:
+                circuit = read()
+            except qasm2.QASM2ParseError as without_legacy_math:
+                # Legacy functions reserve additional names. Retry only when
+                # needed so ordinary programs can still define those names.
+                try:
+                    circuit = read(custom_classical=qasm2.LEGACY_CUSTOM_CLASSICAL)
+                except qasm2.QASM2ParseError:
+                    raise without_legacy_math from None
+        except IndexError as exc:
+            if defined.get("store") == "gate" or "store" in opaque:
+                raise ValueError(
+                    "Qiskit could not load a custom gate named 'store'; rename the "
+                    "gate and its uses in the OpenQASM 2 input"
+                ) from exc
+            raise
+        if include_files is not None:
+            include_files.extend(includes.values())
+        return circuit
 
     def parse_qasm3() -> QuantumCircuit:
-        return qasm3.loads(source)
+        def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
+            if "uint" not in source and "gphase" not in source:
+                return None
+            try:
+                from quport._qasm_import import load_compatible_qasm3
+            except ImportError:
+                return None
+            return load_compatible_qasm3(
+                source, required_comparisons=required_comparisons
+            )
+
+        try:
+            circuit = qasm3.loads(source)
+        except (QASM3ImporterError, TypeError, ValueError) as exc:
+            # Qiskit's matrix implementation can fail on a zero-qubit power
+            # before it wraps the error as an OpenQASM importer diagnostic.
+            if not isinstance(exc, QASM3ImporterError) and (
+                "gphase" not in source or "@" not in source
+            ):
+                raise
+            if (compatible := parse_compatible(required_comparisons=True)) is not None:
+                return compatible
+            raise
+        compatible = parse_compatible(required_comparisons=False)
+        return circuit if compatible is None else compatible
 
     version = _qasm_version(source)
     if version == 2:
@@ -174,10 +356,29 @@ def _load_or_random_circuit(
     n_logical: int | None,
     depth: int,
     seed: int,
+    cfg: MultiQPUConfig | None = None,
+    output_files: tuple[tuple[str, str | None], ...] = (),
+    out_dir: str | None = None,
 ) -> QuantumCircuit:
-    """Load an OpenQASM 2/3 circuit or generate the configured random benchmark."""
+    """Load an OpenQASM 2/3 circuit or generate the configured random benchmark.
+
+    With ``cfg``, either is refused, as a usage error, when it is wider than the
+    configured machine. With destinations, an OpenQASM include is protected
+    from replacement or bundle cleanup alongside the main input.
+    """
     if input_qasm:
-        return _load_qasm_circuit(input_qasm)
+        include_files: list[Path] = []
+        circuit = _load_qasm_circuit(input_qasm, include_files=include_files)
+        for include in include_files:
+            if out_dir is not None:
+                _refuse_input_in_bundle("--input-qasm include", str(include), out_dir)
+            for output_option, output_file in output_files:
+                _refuse_input_output_alias(
+                    output_option, output_file, included_qasm=str(include)
+                )
+        if cfg is not None:
+            _require_room(circuit.num_qubits, cfg)
+        return circuit
     if n_logical is None:
         # Typer/Rich may syntax-highlight option-looking text inside validation
         # errors (for example under FORCE_COLOR), which can split the literal
@@ -189,7 +390,398 @@ def _load_or_random_circuit(
         raise typer.BadParameter(
             "--n-logical is required when --input-qasm is not provided"
         )
+    if cfg is not None:
+        _require_room(n_logical, cfg)
     return random_benchmark_circuit(n_logical, depth, seed)
+
+
+def _layout_text(
+    initial: list[int], final: list[int], *, routing_permutation: list[int]
+) -> str:
+    """Render where each input qubit starts and ends on the physical machine.
+
+    The OpenQASM 3 programs record no layout, so without this a reader of the
+    files alone cannot tell which physical qubit holds which input qubit, nor
+    where routing left it. The physical permutation includes ancilla positions.
+    """
+    return (
+        json.dumps(
+            {
+                "initial_layout": initial,
+                "final_layout": final,
+                "routing_permutation": routing_permutation,
+            },
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+
+
+def _mapped_layouts(mapped: QuantumCircuit) -> tuple[list[int], list[int]]:
+    """Input qubits' physical positions before and after a mapped circuit runs."""
+    layout = mapped.layout
+    if layout is None:
+        identity = list(range(mapped.num_qubits))
+        return identity, identity
+    return (
+        layout.initial_index_layout(filter_ancillas=True),
+        layout.final_index_layout(filter_ancillas=True),
+    )
+
+
+def _qasm3_or_exit(circuit: QuantumCircuit) -> str:
+    """Render ``circuit`` as OpenQASM 3, or say why it cannot be and exit."""
+    try:
+        text = qasm3_text(circuit)
+        text.encode("utf-8")
+        return text
+    except (ValueError, QASM3ExporterError) as exc:
+        console.print(
+            f"[bold red]Cannot write OpenQASM 3:[/bold red] {escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from exc
+
+
+def _checked_temporal_decay(value: float) -> float:
+    """Refuse a ``--temporal-decay`` outside ``(0, 1]`` as a usage error."""
+    try:
+        return validate_temporal_decay(value, label="--temporal-decay")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _names_bundle_file(path: Path) -> bool:
+    """Whether a path names a bundle entry on this filesystem."""
+    if is_bundle_file(path.name):
+        return True
+    name = path.name.lower()
+    if is_bundle_file(name):
+        try:
+            return path.samefile(path.with_name(name))
+        except OSError:
+            pass
+    return False
+
+
+def _input_uses_bundle_entry(source: Path, directory: Path) -> bool:
+    """Check the input spelling and the intermediate links it traverses."""
+    pending = [source]
+    checked: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        for part in (path, *path.parents):
+            # Resolve the parent only. An exact name in the bundle is replaced
+            # even when it currently links to a file or directory elsewhere.
+            entry = Path(os.path.realpath(part.parent)) / part.name
+            if entry in checked:
+                continue
+            checked.add(entry)
+            if _names_bundle_file(entry):
+                if entry.parent == directory:
+                    return True
+                try:
+                    # Windows can return a device-prefixed target from readlink.
+                    if entry.parent.samefile(directory):
+                        return True
+                except OSError:
+                    pass
+            if entry.is_symlink():
+                pending.append(entry.parent / os.readlink(entry))
+    return False
+
+
+def _refuse_input_in_bundle(
+    input_option: str, input_path: str | None, out_dir: str
+) -> None:
+    """Refuse an input that the bundle about to be written would replace.
+
+    A file in the output directory named like one of the bundle's -- a
+    program, the manifest, the layout or a schedule summary -- would be
+    overwritten, removed as stale, or read as part of the new bundle.
+    """
+    if not input_path:
+        return
+    source = Path(input_path)
+    target = Path(os.path.realpath(out_dir))
+    # A bundle file already there that is the input, through a symlink or a
+    # hard link, also counts as an alias of the input.
+    if _input_uses_bundle_entry(source, target) or (
+        source.exists()
+        and target.is_dir()
+        and any(
+            _one_file(str(entry), input_path)
+            for entry in target.iterdir()
+            if _names_bundle_file(entry)
+        )
+    ):
+        raise typer.BadParameter(
+            f"{input_option} {input_path} is, or is named like, a file of the bundle "
+            f"written to {out_dir}; move it or choose another --out-dir"
+        )
+
+
+_Command = TypeVar("_Command", bound=Callable[..., Any])
+
+
+def _reports_errors(command: _Command) -> _Command:
+    """Report what the library refuses as a one-line error, not a traceback.
+
+    A config that cannot map the circuit, a circuit Qiskit cannot route, or an
+    output path that cannot be written ends the command with its message and
+    exit code 1. A bad option value is still a usage error, exit code 2.
+    """
+
+    @functools.wraps(command)
+    def reported(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return command(*args, **kwargs)
+        except (ValueError, TranspilerError, OSError) as exc:
+            console.print(
+                f"[bold red]Error:[/bold red] {escape(str(exc))}", highlight=False
+            )
+            raise typer.Exit(code=1) from exc
+
+    return cast(_Command, reported)
+
+
+def _blocking_ancestor(path: Path) -> Path | None:
+    """The nearest existing ancestor of ``path`` if it is not a directory.
+
+    A broken symlink counts as existing: no directory can be made in its place.
+    """
+    for ancestor in path.parents:
+        if ancestor.exists() or ancestor.is_symlink():
+            return None if ancestor.is_dir() else ancestor
+    return None
+
+
+def _check_output_path(path: Path) -> None:
+    """Report filesystem errors encountered by option callbacks as usage errors."""
+    try:
+        _lstat_if_present(path)
+    except NotADirectoryError:
+        # Callers report the parent entry that obstructs this path.
+        pass
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"{path} cannot be used: {exc}") from exc
+
+
+def _is_existing_non_file(path: str) -> bool:
+    """Whether a path is a device, pipe, directory or other non-file entry."""
+    return is_windows_null(path) or (os.path.exists(path) and not os.path.isfile(path))
+
+
+def _checked_output_file(value: str | None) -> str | None:
+    """Refuse a file option that cannot be written, before any work is done.
+
+    An empty value means the option was not given, as the commands read it.
+    """
+    if not value or is_windows_null(value):
+        return value
+    path = Path(value)
+    _check_output_path(path)
+    try:
+        _refuse_a_directory(value)
+        blocker = _blocking_ancestor(path)
+        if blocker is not None:
+            raise typer.BadParameter(
+                f"{blocker} is not a directory, so {value} cannot be written"
+            )
+        if path.is_symlink() and not path.exists() and _link_target_unwritable(path):
+            raise typer.BadParameter(f"{value} is a broken link that cannot be written")
+    except OSError as exc:
+        raise typer.BadParameter(f"{value} cannot be used: {exc}") from exc
+    return value
+
+
+def _refuse_a_directory(value: str) -> None:
+    """Refuse a file option naming a directory, or ending in a directory's
+    name: ``Path`` drops what makes it one, so ``out/`` would write ``out``."""
+    if Path(value).is_dir():
+        raise typer.BadParameter(f"{value} is a directory; name a file to write")
+    if _names_a_directory(value):
+        raise typer.BadParameter(f"{value} names a directory; name a file to write")
+
+
+def _checked_plot_file(value: str | None) -> str | None:
+    """As :func:`_checked_output_file`, for the file the plot is written to.
+
+    Given a name without an extension, matplotlib strips its trailing dots
+    and adds ``.png``; the option names that file, so it is the one checked,
+    written -- in :func:`_plot_format`, so matplotlib renames nothing -- and
+    reported. A directory's name, say ``results``, gets ``results.png``.
+    """
+    if not value:
+        return value
+    if _names_a_directory(value):
+        raise typer.BadParameter(f"{value} names a directory; name a file to write")
+    name = os.fspath(Path(value))
+    if not os.path.splitext(name)[1][1:]:
+        name = name.rstrip(".") + ".png"
+    return _checked_output_file(name)
+
+
+def _plot_format(name: str) -> str:
+    """The format of a plot written to ``name``, as checked by
+    :func:`_checked_plot_file`: its extension, or PNG where that added one
+    ``os.path.splitext`` does not see, as in ``.png`` from ``...``."""
+    return os.path.splitext(name)[1][1:].lower() or "png"
+
+
+def _refuse_one_file_for_two(
+    first_option: str, first: str | None, second_option: str, second: str | None
+) -> None:
+    """Refuse two outputs of one command naming the same file, where the
+    second write would replace the first and the command report both, or
+    one reached through the other as a directory, which cannot both be
+    written."""
+    if not first or not second:
+        return
+    if _one_file(first, second):
+        raise typer.BadParameter(
+            f"{second} is the {first_option} file; name another",
+            param_hint=second_option,
+        )
+    if _passes_through(second, first) or _passes_through(first, second):
+        raise typer.BadParameter(
+            f"{second} and the {first_option} file {first} cannot both be "
+            "written: one is reached through the other; name another",
+            param_hint=second_option,
+        )
+
+
+def _passes_through(path: str, other: str) -> bool:
+    """Whether reaching ``path`` goes through ``other`` as a directory.
+
+    Each leading part of ``path`` is resolved on its own, so ``x/../y`` goes
+    through ``x``, which :func:`os.path.realpath` drops while ``x`` does not
+    exist yet.
+    """
+    target = os.path.realpath(other)
+    parts = Path(path).parts
+    return any(
+        os.path.realpath(os.path.join(*parts[:depth])) == target
+        for depth in range(1, len(parts))
+    )
+
+
+def _one_file(first: str, second: str) -> bool:
+    """Whether two output names reach one regular file, now or once written.
+
+    A device or a pipe, such as ``/dev/null``, takes both writes without
+    one replacing the other.
+    """
+    same = os.path.realpath(first) == os.path.realpath(second)
+    if not same:
+        try:
+            same = os.path.samefile(first, second)
+        except OSError:
+            same = False
+    # By the name itself: the system follows /dev/stdout to its pipe, which
+    # os.path.realpath cannot name.
+    return same and not _is_existing_non_file(first)
+
+
+def _refuse_replacing(first_option: str, first: str | None, second: str) -> None:
+    """Refuse, just before writing ``second``, to replace the file ``first``
+    has just been written to, under a name only that file's existence
+    reveals as the same, such as another case of it, or a bind mount."""
+    if first and _one_file(first, second):
+        raise ValueError(
+            f"{second} is the {first_option} file just written; not replacing it"
+        )
+
+
+def _refuse_input_output_alias(
+    output_option: str,
+    output: str | None,
+    *,
+    config: str | None = None,
+    input_qasm: str | None = None,
+    included_qasm: str | None = None,
+) -> None:
+    """Refuse a file output that would replace a command input."""
+    if not output:
+        return
+    for option, source in (
+        ("--config", config),
+        ("--input-qasm", input_qasm),
+        ("--input-qasm include", included_qasm),
+    ):
+        if source and _one_file(source, output):
+            raise typer.BadParameter(
+                f"{output} would replace {option} file {source}; name another",
+                param_hint=output_option,
+            )
+
+
+def _checked_required_output_file(value: str) -> str:
+    """As :func:`_checked_output_file`, for an option that always writes."""
+    if not value:
+        raise typer.BadParameter("name a file to write")
+    checked = _checked_output_file(value)
+    assert checked is not None
+    return checked
+
+
+def _checked_output_dir(value: str) -> str:
+    """Refuse an ``--out-dir`` that is, or lies under, something other than a
+    directory, or that is empty: a bundle replaces the files it finds, so an
+    unset variable must not write it into the working directory."""
+    if not value:
+        raise typer.BadParameter("name a directory to write")
+    path = Path(value)
+    _check_output_path(path)
+    try:
+        if is_windows_null(value) or (
+            (path.exists() or path.is_symlink()) and not path.is_dir()
+        ):
+            raise typer.BadParameter(f"{value} is not a directory")
+        blocker = _blocking_ancestor(path)
+        if blocker is not None:
+            raise typer.BadParameter(
+                f"{blocker} is not a directory, so {value} cannot be created"
+            )
+    except OSError as exc:
+        raise typer.BadParameter(f"{value} cannot be used: {exc}") from exc
+    return value
+
+
+#: Partition strategies the mapping and compiling commands take.
+_STRATEGIES = ("balanced", "cluster", "ebit", "tpccap", "tpccap_sa")
+
+
+def _checked_strategy(value: str) -> str:
+    """Refuse an unknown ``--strategy`` as a usage error naming the option."""
+    if value not in _STRATEGIES:
+        raise typer.BadParameter(f"must be one of: {', '.join(_STRATEGIES)}")
+    return value
+
+
+def _checked_strategies(value: str) -> str:
+    """Refuse an unknown or repeated name in ``--strategies`` as a usage error."""
+    try:
+        _validate_strategy_sequence(
+            [name.strip() for name in value.split(",") if name.strip()],
+            label="--strategies",
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    return value
+
+
+def _require_room(
+    n_qubits: int, cfg: MultiQPUConfig, *, param_hint: str | None = None
+) -> None:
+    """Refuse a circuit wider than the configured machine before compiling it."""
+    available = cfg.total_physical_qubits()
+    if n_qubits > available:
+        raise typer.BadParameter(
+            f"the circuit has {n_qubits} qubits, more than the {available} "
+            "physical qubits the configuration provides",
+            param_hint=param_hint,
+        )
 
 
 def _config_parse_errors() -> tuple[type[BaseException], ...]:
@@ -213,6 +805,13 @@ def _load_config_or_default(config: str | None) -> MultiQPUConfig:
     document that parses but does not describe a buildable architecture --
     ``topology-info`` reads the inter-QPU graph without constructing one, so it
     used to report a table for a config every other command rejects.
+
+    That includes the fields read lazily. The grid dimensions and
+    ``inter_degree`` are read only when a coupling map is built, and the link
+    and switch limits only when a schedule is estimated -- for
+    ``compile-dist``, after partitioning and routing have already run -- so all
+    of them are checked here, by the same code that reads them later. So are
+    the transpiler settings, against Qiskit's own plugin and gate registries.
     ``load_config`` also raises
     ``RuntimeError`` when a YAML path is requested without the optional PyYAML
     dependency, whose message is the install hint, matching how the plotting
@@ -223,6 +822,8 @@ def _load_config_or_default(config: str | None) -> MultiQPUConfig:
     try:
         cfg = load_config(config)
         validate_architecture_config(cfg)
+        validate_network_limits(cfg)
+        validate_transpiler_settings(cfg)
         return cfg
     except RuntimeError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -260,15 +861,17 @@ def _pretty_config(cfg: MultiQPUConfig) -> None:
     t.add_column("field")
     t.add_column("value")
     for k, v in cfg.__dict__.items():
-        t.add_row(k, str(v))
+        t.add_row(k, Text(str(v)))
     console.print(t)
 
 
 @app.command()
+@_reports_errors
 def gen_config(
     out: str = typer.Option(
         "quport_config.json",
-        help="Output path. Use a .yaml/.yml suffix for YAML (needs quport[yaml]).",
+        callback=_checked_required_output_file,
+        help="Output path. Use a .yaml/.yml suffix for YAML (needs quport\\[yaml]).",
     ),
 ) -> None:
     """Generate an example config file."""
@@ -279,6 +882,7 @@ def gen_config(
 
 
 @app.command("topology-info")
+@_reports_errors
 def topology_info(
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
 ) -> None:
@@ -298,14 +902,16 @@ def topology_info(
 
 
 @app.command()
+@_reports_errors
 def map(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed for random circuit + transpiler"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed for random circuit + transpiler"),
     strategy: str = typer.Option(
         "tpccap",
+        callback=_checked_strategy,
         help="Partition strategy: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
@@ -314,13 +920,21 @@ def map(
         "--input-qasm",
         help="Load an OpenQASM 2/3 circuit instead of generating one",
     ),
-    out: str | None = typer.Option(None, help="Write mapped circuit as OpenQASM 3.0"),
+    out: str | None = typer.Option(
+        None, callback=_checked_output_file, help="Write mapped circuit as OpenQASM 3.0"
+    ),
 ) -> None:
     """Map+transpile a single random circuit and print key metrics."""
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
@@ -337,26 +951,33 @@ def map(
     )
 
     if out:
-        _output_path(out).write_text(qasm3.dumps(res.mapped_circuit), encoding="utf-8")
+        text = _qasm3_or_exit(res.mapped_circuit)
+        _write_output_text(out, text)
         _print_path(f"Wrote mapped circuit to {out}")
 
 
 @app.command()
+@_reports_errors
 def bench(
-    n_logical: int = typer.Option(..., help="Number of logical qubits"),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    trials: int = typer.Option(10, help="Number of random circuits"),
-    seed: int = typer.Option(0, help="Base seed"),
+    n_logical: int = typer.Option(..., min=0, help="Number of logical qubits"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    trials: int = typer.Option(10, min=0, help="Number of random circuits"),
+    seed: int = typer.Option(0, min=0, help="Base seed"),
     strategies: str = typer.Option(
         "baseline,balanced,tpccap",
+        callback=_checked_strategies,
         help="Comma-separated strategies: baseline,balanced,cluster,ebit,tpccap,tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
-    out: str = typer.Option("results.csv", help="Output CSV path"),
+    out: str = typer.Option(
+        "results.csv", callback=_checked_required_output_file, help="Output CSV path"
+    ),
 ) -> None:
     """Benchmark baseline vs QuPort on multiple random circuits."""
+    _refuse_input_output_alias("--out", out, config=config)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
+    _require_room(n_logical, cfg)
 
     strats = [s.strip() for s in strategies.split(",") if s.strip()]
     rows = benchmark_random_circuits(
@@ -374,60 +995,106 @@ def bench(
 
 
 @app.command()
+@_reports_errors
 def sweep(
-    n_logical: int = typer.Option(..., help="Number of logical qubits"),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    trials: int = typer.Option(5, help="Trials per setting"),
-    seed: int = typer.Option(0, help="Base seed"),
-    out: str = typer.Option("sweep.csv", help="Output CSV summary"),
+    n_logical: int = typer.Option(..., min=0, help="Number of logical qubits"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    trials: int = typer.Option(5, min=0, help="Trials per setting"),
+    seed: int = typer.Option(0, min=0, help="Base seed"),
+    out: str = typer.Option(
+        "sweep.csv",
+        callback=_checked_required_output_file,
+        help="Output CSV summary",
+    ),
     strategies: str = typer.Option(
         "baseline,balanced,tpccap",
+        callback=_checked_strategies,
         help="Comma-separated strategies: baseline,balanced,cluster,ebit,tpccap,tpccap_sa",
     ),
     plot: str | None = typer.Option(
-        None, help="Optional PNG plot (requires quport[viz])"
+        None,
+        callback=_checked_plot_file,
+        help="Optional plot (requires quport\\[viz]), in the format its extension "
+        "names; a name without one gets .png in place of any trailing dots",
     ),
 ) -> None:
     """Sweep multiple topologies and comm-port counts; save summary CSV."""
-    sweep_topologies(
-        n_logical=n_logical,
-        depth=depth,
-        trials=trials,
-        seed=seed,
-        out_csv=out,
-        strategies=[s.strip() for s in strategies.split(",") if s.strip()],
-    )
-    _print_path(f"Wrote sweep summary to {out}")
+    _refuse_one_file_for_two("--out", out, "--plot", plot)
+    comm_ports = (1, 2)
+    largest = MultiQPUConfig(comm_qubits_per_qpu=max(comm_ports))
+    _require_room(n_logical, largest, param_hint="--n-logical")
+    if plot and _is_existing_non_file(out):
+        raise typer.BadParameter(
+            f"the plot is drawn from the --out CSV read back, and {out} is not a "
+            "file to read it from",
+            param_hint="--plot",
+        )
+    with ExitStack() as resources:
+        if plot:
+            plt, pd = _load_plot_modules()
+            fig = plt.figure()
+            resources.callback(plt.close, fig)
+            plot_format = _plot_format(plot)
+            formats = fig.canvas.get_supported_filetypes()
+            if plot_format not in formats:
+                raise typer.BadParameter(
+                    f"unsupported plot format {plot_format!r}; choose one of "
+                    f"{', '.join(sorted(formats))}",
+                    param_hint="--plot",
+                )
 
-    if plot:
-        plt, pd = _load_plot_modules()
+        sweep_topologies(
+            n_logical=n_logical,
+            depth=depth,
+            trials=trials,
+            seed=seed,
+            out_csv=out,
+            comm_ports=comm_ports,
+            compute_per_qpu=largest.compute_qubits_per_qpu,
+            n_qpus=largest.n_qpus,
+            strategies=[s.strip() for s in strategies.split(",") if s.strip()],
+        )
+        _print_path(f"Wrote sweep summary to {out}")
 
-        df = pd.read_csv(out)
-        fig = plt.figure()
-        method_labels = benchmark_method_labels()
-        for method in sorted(df["method"].unique()):
-            sub = df[df["method"] == method]
-            plt.scatter(
-                sub["ports"],
-                sub["cost_mean"],
-                label=method_labels.get(float(method), str(method)),
-            )
-        plt.xlabel("comm ports per QPU")
-        plt.ylabel("mean estimated cost")
-        plt.legend()
-        fig.savefig(_output_path(plot), dpi=180, bbox_inches="tight")
-        _print_path(f"Wrote plot to {plot}")
+        if plot:
+            _refuse_replacing("--out", out, plot)
+            # The sweep writes plain UTF-8 to a local path regardless of its
+            # spelling. Read it as a stream so pandas cannot infer a codec or URL.
+            with Path(out).open(encoding="utf-8", newline="") as csv_file:
+                df = pd.read_csv(csv_file)
+            method_labels = benchmark_method_labels()
+            for method, rows in df.groupby("method"):
+                plt.scatter(
+                    rows["ports"],
+                    rows["cost_mean"],
+                    label=method_labels.get(float(method), str(method)),
+                )
+            plt.xlabel("comm ports per QPU")
+            plt.ylabel("mean estimated cost")
+            if not df.empty:
+                plt.legend()
+            _refuse_a_directory(plot)
+            with stage_output(Path(plot), stage_linked_files=True) as staged:
+                try:
+                    fig.savefig(
+                        staged, format=plot_format, dpi=180, bbox_inches="tight"
+                    )
+                except RuntimeError as exc:
+                    raise ValueError(f"Cannot save plot {plot!r}: {exc}") from exc
+            _print_path(f"Wrote plot to {plot}")
 
 
 @app.command()
+@_reports_errors
 def schedule(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed"),
     strategy: str = typer.Option(
         "tpccap",
+        callback=_checked_strategy,
         help="Partition strategy: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
@@ -443,7 +1110,11 @@ def schedule(
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
     )
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
     arch = MultiQPUArchitecture(cfg)
@@ -454,14 +1125,16 @@ def schedule(
 
 
 @app.command()
+@_reports_errors
 def split(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed"),
     strategy: str = typer.Option(
         "tpccap",
+        callback=_checked_strategy,
         help="Partition strategy: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
@@ -471,30 +1144,45 @@ def split(
         help="Load an OpenQASM 2/3 circuit instead of generating one",
     ),
     out_dir: str = typer.Option(
-        "distributed_out", help="Output directory for per-QPU QASM files"
+        "distributed_out",
+        callback=_checked_output_dir,
+        help="Output directory for per-QPU QASM files",
     ),
 ) -> None:
-    """Split a mapped circuit into per-QPU local circuits + remote-op list (JSON)."""
+    """Split a mapped circuit into per-QPU local circuits + remote-op list (JSON).
+
+    Writes qpu_<id>.qasm per QPU, remote_ops.json, and layout.json with each
+    input qubit's initial and final positions and an identity local permutation.
+    """
     from .distributed import split_into_qpus
 
+    _refuse_input_in_bundle("--input-qasm", input_qasm, out_dir)
+    _refuse_input_in_bundle("--config", config, out_dir)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        out_dir=out_dir,
     )
+    _preflight_bundle_output(out_dir)
     res = map_and_transpile(qc, cfg, latency=latency, seed=seed, strategy=strategy)
     arch = MultiQPUArchitecture(cfg)
     prog = split_into_qpus(res.mapped_circuit, arch)
 
-    outp = Path(out_dir)
-    outp.mkdir(parents=True, exist_ok=True)
-
-    # write per-QPU QASM3
-    for qpu, c in prog.local_circuits.items():
-        (outp / f"qpu_{qpu}.qasm").write_text(qasm3.dumps(c), encoding="utf-8")
-
-    # write remote ops
-    write_remote_ops_json(prog.remote_ops, outp / "remote_ops.json")
+    files = {
+        f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit)
+        for qpu, circuit in prog.local_circuits.items()
+    }
+    files["remote_ops.json"] = _render_remote_ops_json(prog.remote_ops)
+    files["layout.json"] = _layout_text(
+        *_mapped_layouts(res.mapped_circuit),
+        routing_permutation=list(range(arch.n_phys)),
+    )
+    _write_bundle_files(out_dir, files)
 
     _print_path(
         f"Wrote {len(prog.local_circuits)} local circuits and {len(prog.remote_ops)} remote ops to {out_dir}"
@@ -502,14 +1190,16 @@ def split(
 
 
 @app.command()
+@_reports_errors
 def ebits(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed for random circuit + transpiler"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed for random circuit + transpiler"),
     strategy: str = typer.Option(
         "ebit",
+        callback=_checked_strategy,
         help="Partition strategy: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
@@ -519,11 +1209,14 @@ def ebits(
         help="Load an OpenQASM 2/3 circuit instead of generating one",
     ),
     out: str | None = typer.Option(
-        None, help="Optional JSON path for the full entanglement plan"
+        None,
+        callback=_checked_output_file,
+        help="Optional JSON path for the full entanglement plan",
     ),
     emit_qasm: str | None = typer.Option(
         None,
         "--emit-qasm",
+        callback=_checked_output_file,
         help=(
             "Optional OpenQASM 3 path for the executable telegate circuit "
             "(explicit EPR pairs, mid-circuit measurement, and feedforward)"
@@ -544,10 +1237,20 @@ def ebits(
     the aggregated plan, then schedules that plan against the configured
     comm-port and link budgets.
     """
+    _refuse_one_file_for_two("--out", out, "--emit-qasm", emit_qasm)
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
+    _refuse_input_output_alias(
+        "--emit-qasm", emit_qasm, config=config, input_qasm=input_qasm
+    )
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        output_files=(("--out", out), ("--emit-qasm", emit_qasm)),
     )
 
     res = compile_distributed(qc, cfg, latency=latency, seed=seed, strategy=strategy)
@@ -566,54 +1269,41 @@ def ebits(
     table.add_row("port evictions", str(plan.evictions))
     table.add_row("peak cat copies per QPU", str(list(plan.peak_cat_copies)))
     table.add_row("e-bits (port-unconstrained)", str(report.ebits))
-    table.add_row("distributable packets", str(report.active_packets))
+    table.add_row("packets reaching another QPU", str(report.active_packets))
     table.add_row("makespan (entanglement-aware)", f"{sched.makespan:.2f}")
     table.add_row("makespan (topology-aware)", f"{res.schedule.makespan:.2f}")
     table.add_row("unschedulable gates", str(sched.unschedulable_gates))
     console.print(table)
 
+    arch = MultiQPUArchitecture(cfg)
     if out:
-        # The same rule as `compile-dist`: a manifest written for someone else to
-        # act on is checked before it ships, not after they trust it.
         problems = audit_entanglement_schedule(
-            sched, res.physical_circuit, MultiQPUArchitecture(cfg), latency, plan=plan
+            sched, res.physical_circuit, arch, latency, plan=plan
         )
         if problems:
             console.print("[bold red]Entanglement schedule is inconsistent:[/bold red]")
             for problem in problems[:10]:
-                console.print(f"  {problem}")
+                console.print(f"  {escape(problem)}")
             raise typer.Exit(code=1)
 
-        _output_path(out).write_text(
-            json.dumps(
-                {
-                    "aggregation": plan.to_dict(),
-                    "ebits": report.to_dict(),
-                    "schedule": sched.to_dict(),
-                },
-                indent=2,
-                allow_nan=False,
-            ),
-            encoding="utf-8",
+        plan_text = json.dumps(
+            {
+                "aggregation": plan.to_dict(),
+                "ebits": report.to_dict(),
+                "schedule": sched.to_dict(),
+            },
+            indent=2,
+            allow_nan=False,
         )
-        _print_path(f"Wrote entanglement plan to {out}")
 
     if emit_qasm or verify:
         from .protocol import build_telegate_circuit, verify_telegate_equivalence
-
-        arch = MultiQPUArchitecture(cfg)
 
     if emit_qasm:
         program = build_telegate_circuit(
             res.physical_circuit, arch, plan, coherent=False
         )
-        _output_path(emit_qasm).write_text(
-            qasm3.dumps(program.circuit), encoding="utf-8"
-        )
-        _print_path(
-            f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
-            f"to {emit_qasm}"
-        )
+        text = _qasm3_or_exit(program.circuit)
 
     if verify:
         try:
@@ -626,16 +1316,29 @@ def ebits(
             console.print("[bold red]Verification failed[/bold red]")
             raise typer.Exit(code=1)
 
+    if out:
+        _write_output_text(out, plan_text)
+        _print_path(f"Wrote entanglement plan to {out}")
+    if emit_qasm:
+        _refuse_replacing("--out", out, emit_qasm)
+        _write_output_text(emit_qasm, text)
+        _print_path(
+            f"Wrote telegate circuit ({program.n_ancillas} protocol ancillas) "
+            f"to {emit_qasm}"
+        )
+
 
 @app.command()
+@_reports_errors
 def optimal(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(12, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed for random circuit + transpiler"),
+    depth: int = typer.Option(12, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed for random circuit + transpiler"),
     strategy: str = typer.Option(
         "ebit",
+        callback=_checked_strategy,
         help="Partition strategy to score: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
@@ -647,9 +1350,14 @@ def optimal(
     max_nodes: int = typer.Option(
         DEFAULT_MAX_NODES,
         "--max-nodes",
+        min=1,
         help="Branch-and-bound node budget; exhausting it reports a bound, not a proof",
     ),
-    out: str | None = typer.Option(None, help="Optional JSON path for the gap report"),
+    out: str | None = typer.Option(
+        None,
+        callback=_checked_output_file,
+        help="Optional JSON path for the gap report",
+    ),
 ) -> None:
     """Score a strategy's partition against the exact optimum.
 
@@ -658,13 +1366,23 @@ def optimal(
     and the e-bit objective. The tree is over set partitions, so this is for
     calibration on small instances -- roughly a dozen qubits -- not compiling.
     """
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = compile_distributed(qc, cfg, seed=seed, strategy=strategy)
-    weights = extract_twoq_weights(res.basis_circuit)
+    # Gate counts with each block's operands tied, as compile_distributed ties
+    # them: what balanced and cluster partition on. tpccap, tpccap_sa and ebit
+    # partition on time-decayed weights, so for them the cut gap is measured on
+    # plain counts, not on the weights they optimised.
+    weights = extract_twoq_weights(res.basis_circuit, block_operands=True)
     capacity = cfg.capacity_per_qpu()
 
     table = Table(title=f"Optimality gap ({strategy}, {res.basis_circuit.num_qubits}q)")
@@ -692,7 +1410,7 @@ def optimal(
         except ValueError as exc:
             # A heuristic below a proved optimum is a bug in one of the two, not
             # a bad command line, so say which comparison failed and stop.
-            console.print(f"[bold red]{objective}:[/bold red] {exc}")
+            console.print(f"[bold red]{objective}:[/bold red] {escape(str(exc))}")
             raise typer.Exit(code=1) from exc
         # Without a proof, `optimal` is only an upper bound on the true optimum,
         # so the computed gap is a lower bound on the real one -- and can even
@@ -728,28 +1446,31 @@ def optimal(
         )
 
     if out:
-        _output_path(out).write_text(
-            json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8"
-        )
+        _write_output_text(out, json.dumps(payload, indent=2, allow_nan=False))
         _print_path(f"Wrote gap report to {out}")
 
 
 @app.command()
+@_reports_errors
 def migrate(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed for random circuit + transpiler"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed for random circuit + transpiler"),
     strategy: str = typer.Option(
         "ebit",
+        callback=_checked_strategy,
         help="Partition strategy for the static placement to improve on",
     ),
     windows: int = typer.Option(
-        3, help="Number of time windows to cut the instruction stream into"
+        3, min=1, help="Number of time windows to cut the instruction stream into"
     ),
     migration_cost: int = typer.Option(
-        1, "--migration-cost", help="EPR pairs to teleport one qubit between QPUs"
+        1,
+        "--migration-cost",
+        min=0,
+        help="EPR pairs to teleport one qubit between QPUs",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
     input_qasm: str | None = typer.Option(
@@ -758,7 +1479,9 @@ def migrate(
         help="Load an OpenQASM 2/3 circuit instead of generating one",
     ),
     out: str | None = typer.Option(
-        None, help="Optional JSON path for the placement plan"
+        None,
+        callback=_checked_output_file,
+        help="Optional JSON path for the placement plan",
     ),
 ) -> None:
     """Report what letting qubits move between QPUs mid-circuit would save.
@@ -768,9 +1491,15 @@ def migrate(
     windows. The search starts from the static placement, so the reported plan
     never costs more than holding one assignment for the whole circuit.
     """
+    _refuse_input_output_alias("--out", out, config=config, input_qasm=input_qasm)
     cfg = _load_config_or_default(config)
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        output_files=(("--out", out),),
     )
 
     res = compile_distributed(qc, cfg, seed=seed, strategy=strategy)
@@ -808,7 +1537,8 @@ def migrate(
         )
 
     if out:
-        _output_path(out).write_text(
+        _write_output_text(
+            out,
             json.dumps(
                 {
                     "strategy": strategy,
@@ -829,24 +1559,27 @@ def migrate(
                 indent=2,
                 allow_nan=False,
             ),
-            encoding="utf-8",
         )
         _print_path(f"Wrote placement plan to {out}")
 
 
 @app.command()
+@_reports_errors
 def compile_dist(
     n_logical: int | None = typer.Option(
-        None, help="Number of logical qubits for generated random circuits"
+        None, min=0, help="Number of logical qubits for generated random circuits"
     ),
-    depth: int = typer.Option(20, help="Random circuit depth"),
-    seed: int = typer.Option(0, help="Seed for random circuit + transpiler"),
+    depth: int = typer.Option(20, min=0, help="Random circuit depth"),
+    seed: int = typer.Option(0, min=0, help="Seed for random circuit + transpiler"),
     strategy: str = typer.Option(
         "tpccap_sa",
+        callback=_checked_strategy,
         help="Partition strategy: balanced, cluster, ebit, tpccap, tpccap_sa",
     ),
     temporal_decay: float = typer.Option(
-        0.98, help="Time-decay factor for 2Q weights (<=1). Use 1 for uniform."
+        0.98,
+        callback=_checked_temporal_decay,
+        help="Time-decay factor for 2Q weights (<=1). Use 1 for uniform.",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),
     input_qasm: str | None = typer.Option(
@@ -855,7 +1588,9 @@ def compile_dist(
         help="Load an OpenQASM 2/3 circuit instead of generating one",
     ),
     out_dir: str = typer.Option(
-        "compile_out", help="Output directory (per-QPU QASM3 + remote/schedule JSON)"
+        "compile_out",
+        callback=_checked_output_dir,
+        help="Output directory (per-QPU QASM3 + remote/schedule JSON)",
     ),
 ) -> None:
     """Distributed compile (no cross-QPU SWAPs).
@@ -864,16 +1599,26 @@ def compile_dist(
       - qpu_<id>_routed.qasm : routed per-QPU local programs
       - remote_ops.json     : ordered remote-op trace, in the routed programs'
         physical-qubit labelling
+      - layout.json         : each input qubit's initial and final positions,
+        and the full local-routing permutation of physical qubits
       - schedule.json       : topology-aware schedule summary
       - schedule_trace.json : detailed per-layer/per-round communication plan with absolute timing
       - entanglement_plan.json : aggregated EPR blocks, e-bit report, and the
         entanglement-aware schedule summary
     """
+    _refuse_input_in_bundle("--input-qasm", input_qasm, out_dir)
+    _refuse_input_in_bundle("--config", config, out_dir)
     cfg = _load_config_or_default(config)
     latency = LatencyModel()
     qc = _load_or_random_circuit(
-        input_qasm=input_qasm, n_logical=n_logical, depth=depth, seed=seed
+        input_qasm=input_qasm,
+        n_logical=n_logical,
+        depth=depth,
+        seed=seed,
+        cfg=cfg,
+        out_dir=out_dir,
     )
+    _preflight_bundle_output(out_dir)
 
     res = compile_distributed(
         qc,
@@ -884,64 +1629,65 @@ def compile_dist(
         temporal_decay=temporal_decay,
     )
 
-    outp = Path(out_dir)
-    outp.mkdir(parents=True, exist_ok=True)
-
-    for qpu, c in res.local_routed.items():
-        (outp / f"qpu_{qpu}_routed.qasm").write_text(qasm3.dumps(c), encoding="utf-8")
-
-    # The bundle ships routed programs, so it ships the manifest that matches
-    # them: local routing permutes qubits inside a QPU unless the intra-QPU
-    # topology is a clique, and the pre-routing indices would point elsewhere.
-    write_remote_ops_json(res.routed_remote_ops, outp / "remote_ops.json")
-    (outp / "schedule.json").write_text(
-        json.dumps(res.schedule.to_dict(), indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
+    arch = MultiQPUArchitecture(cfg)
     # The trace is written for downstream consumers to schedule against, and a
     # consumer cannot tell a sound manifest from a self-consistent-looking wrong
     # one. Re-derive its numbers before shipping it, and refuse to ship a
     # manifest that does not add up.
     inconsistencies = audit_topology_schedule_plan(
-        res.schedule_plan, MultiQPUArchitecture(cfg), latency, res.physical_circuit
+        res.schedule_plan, arch, latency, res.physical_circuit
     )
     if inconsistencies:
         console.print("[bold red]Schedule plan is inconsistent:[/bold red]")
         for problem in inconsistencies[:10]:
-            console.print(f"  {problem}")
+            console.print(f"  {escape(problem)}")
         if len(inconsistencies) > 10:
             console.print(f"  ... and {len(inconsistencies) - 10} more")
         raise typer.Exit(code=1)
 
-    (outp / "schedule_trace.json").write_text(
-        json.dumps(res.schedule_plan.to_dict(), indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
     entanglement_problems = audit_entanglement_schedule(
         res.entanglement_schedule,
         res.physical_circuit,
-        MultiQPUArchitecture(cfg),
+        arch,
         latency,
         plan=res.aggregation,
     )
     if entanglement_problems:
         console.print("[bold red]Entanglement schedule is inconsistent:[/bold red]")
         for problem in entanglement_problems[:10]:
-            console.print(f"  {problem}")
+            console.print(f"  {escape(problem)}")
         raise typer.Exit(code=1)
 
-    (outp / "entanglement_plan.json").write_text(
-        json.dumps(
-            {
-                "aggregation": res.aggregation.to_dict(),
-                "ebits": res.ebits.to_dict(),
-                "schedule": res.entanglement_schedule.to_dict(),
-            },
-            indent=2,
-            allow_nan=False,
-        ),
-        encoding="utf-8",
+    files = {
+        f"qpu_{qpu}_routed.qasm": _qasm3_or_exit(circuit)
+        for qpu, circuit in res.local_routed.items()
+    }
+    # The manifest uses the physical positions in the routed programs. Local
+    # routing can permute qubits within a QPU.
+    files["remote_ops.json"] = _render_remote_ops_json(res.routed_remote_ops)
+    initial, _ = _mapped_layouts(res.physical_circuit)
+    routing_permutation = _local_routing_permutation(res.local_routed, arch)
+    files["layout.json"] = _layout_text(
+        initial,
+        [routing_permutation[phys] for phys in initial],
+        routing_permutation=routing_permutation,
     )
+    files["schedule.json"] = json.dumps(
+        res.schedule.to_dict(), indent=2, allow_nan=False
+    )
+    files["schedule_trace.json"] = json.dumps(
+        res.schedule_plan.to_dict(), indent=2, allow_nan=False
+    )
+    files["entanglement_plan.json"] = json.dumps(
+        {
+            "aggregation": res.aggregation.to_dict(),
+            "ebits": res.ebits.to_dict(),
+            "schedule": res.entanglement_schedule.to_dict(),
+        },
+        indent=2,
+        allow_nan=False,
+    )
+    _write_bundle_files(out_dir, files)
 
     swaps_total = sum(m.get("swap", 0) for m in res.local_metrics.values())
     console.print(

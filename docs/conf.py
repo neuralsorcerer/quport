@@ -9,33 +9,27 @@
 from __future__ import annotations
 
 import sys
-import tomllib
-from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError, metadata, version
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 sys.path.insert(0, str(SRC))
 
 project = "QuPort"
-copyright = f"{datetime.now(UTC):%Y}, Soumyadip Sarkar"
+copyright = f"{datetime.now(timezone.utc):%Y}, Soumyadip Sarkar"
 author = "Soumyadip Sarkar"
 
-try:
-    release = version("quport")
-except PackageNotFoundError:
-    # Building from a checkout without installing: read the version the package
-    # declares, rather than a copy of it that drifts with every release.
-    with open(ROOT / "pyproject.toml", "rb") as handle:
-        release = tomllib.load(handle)["project"]["version"]
+with (ROOT / "pyproject.toml").open("rb") as handle:
+    package = tomllib.load(handle)["project"]
+release = package["version"]
 version = ".".join(release.split(".")[:2])
-
-try:
-    package_metadata = metadata("quport")
-    description = package_metadata.get("Summary", "")
-except PackageNotFoundError:
-    description = "Research-grade multi-QPU mapping, routing, and benchmarking toolkit for Qiskit."
+description = package["description"]
 
 extensions = [
     "myst_parser",

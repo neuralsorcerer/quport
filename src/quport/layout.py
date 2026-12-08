@@ -10,10 +10,12 @@ import math
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
 
+from quport._validation import is_boolean
 from quport.architecture import MultiQPUArchitecture
 from quport.interaction import extract_twoq_weights
 
@@ -37,7 +39,7 @@ def _validate_positive_int(value: object, *, label: str) -> int:
 
 def _validate_nonnegative_float(value: object, *, label: str) -> float:
     """Return a finite non-negative float, rejecting booleans."""
-    if type(value) is bool:
+    if is_boolean(value):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
         out = float(cast(SupportsFloat | SupportsIndex | str, value))
@@ -101,7 +103,7 @@ def _iter_validated_layout_weights(
             raise ValueError("weights keys must contain integer logical indices")
         if i < 0 or j < 0 or i >= n_logical or j >= n_logical:
             raise ValueError("weights contain out-of-range logical indices")
-        if type(weight_raw) is bool:
+        if is_boolean(weight_raw):
             raise ValueError("weights must be numeric values, not booleans")
         try:
             weight = float(cast(SupportsFloat | SupportsIndex | str, weight_raw))
@@ -114,6 +116,14 @@ def _iter_validated_layout_weights(
         if i == j or weight == 0.0:
             continue
         yield i, j, weight
+
+
+def _require_finite_external_weight(total: Fraction) -> None:
+    """Keep the finite traffic range of the layout APIs."""
+    try:
+        float(total)
+    except OverflowError:
+        raise ValueError("external traffic weight must be finite") from None
 
 
 @dataclass(frozen=True)
@@ -135,9 +145,7 @@ def choose_comm_logicals(
     Heuristic: for each logical qubit, compute the total interaction weight to qubits
     assigned to *other* QPUs ("external score"). In each QPU, select top-K logicals.
     """
-    n_logical_value, n_qpus_value = _validate_layout_inputs(
-        n_logical, qpu_of_logical, n_qpus
-    )
+    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
 
     if slots == 0:
@@ -145,19 +153,21 @@ def choose_comm_logicals(
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    external = [0.0] * n_logical_value
+    external = [Fraction()] * n_logical_value
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         if qpu_of_logical[i] != qpu_of_logical[j]:
-            external[i] += weight
-            external[j] += weight
+            exact = Fraction(weight)
+            external[i] += exact
+            external[j] += exact
+    for total in external:
+        _require_finite_external_weight(total)
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
         per_qpu[q].append(i)
 
     comm: set[int] = set()
-    for q in range(n_qpus_value):
-        nodes = per_qpu.get(q, [])
+    for nodes in per_qpu.values():
         nodes.sort(key=lambda i: (external[i], -i), reverse=True)
         for i in nodes[:slots]:
             comm.add(i)
@@ -196,41 +206,37 @@ def choose_comm_logicals_diverse(
     mapped globally with two or three ports per QPU it does not consistently
     beat :func:`choose_comm_logicals`.
     """
-    n_logical_value, n_qpus_value = _validate_layout_inputs(
-        n_logical, qpu_of_logical, n_qpus
-    )
+    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
-    penalty = _validate_nonnegative_float(diversity_penalty, label="diversity_penalty")
+    penalty = Fraction(
+        _validate_nonnegative_float(diversity_penalty, label="diversity_penalty")
+    )
 
     if slots == 0:
         # Still validate weights so invalid public inputs are rejected consistently.
         list(_iter_validated_layout_weights(weights, n_logical_value))
         return set()
 
-    # ext_by_qpu[i][remote_qpu] = weight
-    ext_by_qpu: list[dict[int, float]] = [
-        defaultdict(float) for _ in range(n_logical_value)
+    ext_by_qpu: list[dict[int, Fraction]] = [
+        defaultdict(Fraction) for _ in range(n_logical_value)
     ]
-    total_ext = [0.0] * n_logical_value
-
     for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
         qi, qj = qpu_of_logical[i], qpu_of_logical[j]
         if qi != qj:
-            ext_by_qpu[i][qj] += weight
-            ext_by_qpu[j][qi] += weight
-            total_ext[i] += weight
-            total_ext[j] += weight
+            exact = Fraction(weight)
+            ext_by_qpu[i][qj] += exact
+            ext_by_qpu[j][qi] += exact
+
+    total_ext = [sum(remote.values(), Fraction()) for remote in ext_by_qpu]
+    for total in total_ext:
+        _require_finite_external_weight(total)
 
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
         per_qpu[q].append(i)
 
     comm: set[int] = set()
-    for q in range(n_qpus_value):
-        nodes = per_qpu.get(q, [])
-        if not nodes:
-            continue
-
+    for nodes in per_qpu.values():
         selected: list[int] = []
         covered_remote: set[int] = set()
 
@@ -243,13 +249,16 @@ def choose_comm_logicals_diverse(
                 if total_ext[i] <= 0.0:
                     continue
 
-                overlap = 0.0
-                if covered_remote:
-                    overlap = max(
-                        (ext_by_qpu[i].get(r, 0.0) for r in covered_remote),
-                        default=0.0,
-                    )
-
+                overlap = max(
+                    (
+                        value
+                        for remote, value in ext_by_qpu[i].items()
+                        if remote in covered_remote
+                    ),
+                    default=0,
+                )
+                # Cancel the overlapping traffic exactly. An ordinary float
+                # subtraction can erase small traffic to an uncovered QPU.
                 score = total_ext[i] - penalty * overlap
                 # `nodes` is built in ascending logical order, so a tie is always
                 # reached with i > best. Requiring a strict improvement therefore
@@ -293,6 +302,10 @@ def build_initial_layout(
     comm_logicals: set[int],
 ) -> list[int]:
     """Map logical qubits to physical qubits given partition + comm selections."""
+    # The shared validator reads ``None`` as "no comm selection"; here one is
+    # required.
+    if not isinstance(comm_logicals, set):
+        raise ValueError("comm_logicals must be a set of logical indices")
     n_logical_value, _n_qpus = _validate_layout_inputs(
         n_logical, qpu_of_logical, arch.cfg.n_qpus, comm_logicals=comm_logicals
     )
@@ -353,6 +366,8 @@ def compute_layout_hints(
 ) -> LayoutHints:
     """Compute partition-aware layout hints.
 
+    The returned hints keep their own copy of the QPU assignments.
+
     Parameters
     ----------
     comm_mode:
@@ -382,5 +397,7 @@ def compute_layout_hints(
 
     init_layout = build_initial_layout(arch, qc.num_qubits, qpu_of_logical, comm)
     return LayoutHints(
-        qpu_of_logical=qpu_of_logical, comm_logicals=comm, initial_layout=init_layout
+        qpu_of_logical=qpu_of_logical.copy(),
+        comm_logicals=comm,
+        initial_layout=init_layout,
     )

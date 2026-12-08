@@ -130,6 +130,57 @@ def test_max_block_gates_caps_how_long_a_port_stays_pinned() -> None:
     assert capped.epr_pairs == 2
 
 
+@pytest.mark.parametrize(
+    ("cap", "windows", "peak"),
+    [(1, [(0,), (1,), (2,), (3,), (4,)], 1), (2, [(0, 4), (1, 2), (3,)], 2)],
+)
+def test_capped_copy_releases_its_port_for_a_different_root(
+    cap: int, windows: list[tuple[int, ...]], peak: int
+) -> None:
+    from quport.protocol import verify_telegate_equivalence
+
+    arch = _arch(comm=2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 5)
+    mapped.cx(1, 6)
+    mapped.cx(1, 6)
+    mapped.cx(2, 7)
+    mapped.cx(0, 5)
+
+    plan = aggregate_remote_operations(mapped, arch, max_block_gates=cap)
+
+    assert [block.gate_indices for block in plan.blocks] == windows
+    assert plan.epr_pairs == len(windows)
+    assert plan.evictions == 0
+    assert plan.peak_cat_copies == (0, peak)
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+
+def test_a_capped_copy_releases_its_port_before_symmetric_root_selection() -> None:
+    from quport.protocol import verify_telegate_equivalence
+
+    arch = _arch(n_qpus=3, compute=2, comm=2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(8, 0)
+    mapped.cx(4, 1)
+    mapped.cx(4, 1)
+    mapped.cz(1, 4)
+    mapped.cx(8, 0)
+
+    plan = aggregate_remote_operations(mapped, arch, max_block_gates=2)
+
+    # With the capped block released, both orientations of the CZ have room.
+    # The smaller root wins the tie.
+    assert [(block.root_phys, block.gate_indices) for block in plan.blocks] == [
+        (8, (0, 4)),
+        (4, (1, 2)),
+        (1, (3,)),
+    ]
+    assert plan.epr_pairs == 3
+    assert plan.evictions == 0
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+
 def test_non_diagonal_cross_qpu_gate_uses_a_teleport_round_trip() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)

@@ -27,10 +27,13 @@ hypergraph partitioning, which is what this module computes:
 
 Each *distributable packet* ``P`` is a maximal run of gates over which one root
 qubit stays diagonal in the computational basis, and it contributes one e-bit
-per distinct remote QPU its partners occupy. This is exactly the number of
-cat-entanglements a compiler must perform, which is why
+per distinct remote QPU its partners occupy: one cat-entanglement each.
 :func:`quport.aggregation.aggregate_remote_operations` reproduces this count
-exactly when comm ports are unconstrained.
+exactly when comm ports are unconstrained and every cross-QPU gate's root is
+forced -- one operand diagonal and the other not, as for every ``cx``. A
+symmetric gate (``cz``, ``cp``, ``rzz``) leaves the root free, and the
+aggregator, which knows the placement, may choose it differently and land on
+either side of this count.
 
 Why packets are partition independent
 -------------------------------------
@@ -58,6 +61,7 @@ from typing import Literal
 
 from qiskit import QuantumCircuit
 
+from quport._validation import float_count
 from quport.entanglement import diagonal_positions, is_directive
 
 __all__ = [
@@ -233,9 +237,9 @@ def build_distributable_packets(
         - ``"min_index"``: always the lower qubit index.
         - ``"first_operand"``: always operand 0, as written in the circuit.
 
-        All three are deterministic. Because each gate is charged to exactly one
-        root, the resulting e-bit count is exact for the chosen assignment and an
-        upper bound over all assignments.
+        Each policy deterministically assigns one root per gate. The resulting
+        count is exact for those roots and is an upper bound on the cost of
+        choosing roots optimally with the same placement and unlimited ports.
 
     Notes
     -----
@@ -245,7 +249,10 @@ def build_distributable_packets(
     """
     if not isinstance(qc, QuantumCircuit):
         raise ValueError("qc must be a QuantumCircuit")
-    if symmetric_root not in _SYMMETRIC_ROOT_POLICIES:
+    if (
+        not isinstance(symmetric_root, str)
+        or symmetric_root not in _SYMMETRIC_ROOT_POLICIES
+    ):
         allowed = ", ".join(sorted(_SYMMETRIC_ROOT_POLICIES))
         raise ValueError(f"symmetric_root must be one of: {allowed}")
 
@@ -286,10 +293,13 @@ def build_distributable_packets(
             continue
 
         if arity > 2:
-            # A bipartite cat copy cannot merge three or more QPUs, so treat the
-            # whole operation as teleport-served and release every root it touches.
-            for qubit in qubits:
-                close(qubit)
+            # A bipartite cat copy cannot merge three or more QPUs, so the whole
+            # operation is teleport-served. That disturbs only the roots it acts
+            # on non-diagonally: a teleport round trip carries a root's cat
+            # copies along, so a Toffoli control keeps its packet open.
+            for position, qubit in enumerate(qubits):
+                if position not in diagonal:
+                    close(qubit)
             unpackable.append(
                 UnpackableGate(index=index, qubits=tuple(dict.fromkeys(qubits)))
             )
@@ -353,9 +363,11 @@ def ebit_cost(
     """Return the lambda-1 e-bit cost of ``part``.
 
     One e-bit per (packet, distinct remote QPU) pair, plus ``2`` for every
-    operand of an unpackable gate that sits off that gate's host QPU. This is
-    the exact number of EPR pairs a cat-entanglement compiler consumes when comm
-    ports are unconstrained.
+    operand of an unpackable gate that sits off that gate's host QPU: the EPR
+    pairs a cat-entanglement compiler consumes for these packets when comm
+    ports are unconstrained. :func:`quport.aggregation.aggregate_remote_operations`
+    spends exactly this many whenever each cross-QPU gate's root is forced; on
+    symmetric gates it may root packets differently.
     """
     n_qpus_value = _validate_n_qpus(n_qpus)
     assignments = _validate_part(
@@ -390,19 +402,24 @@ def ebit_objective(
     ----------
     dist:
         All-pairs QPU distances, typically ``arch.qpu_shortest_paths().dist``.
-        When omitted every pair is charged one hop.
+        When omitted every pair is charged one hop. A teleport round trip
+        charges the distance in each direction. Integer distances are kept
+        exact until the selected hops have been summed for the report.
     """
     n_qpus_value = _validate_n_qpus(n_qpus)
     assignments = _validate_part(
         part, n_qubits=decomposition.n_qubits, n_qpus=n_qpus_value
     )
     distances = _validate_distances(dist, n_qpus_value)
-    return _ebit_objective_fast(decomposition, assignments, n_qpus_value, distances)
+    ebits, weighted = _ebit_objective_fast(
+        decomposition, assignments, n_qpus_value, distances
+    )
+    return ebits, float_count(weighted, label="hop-weighted e-bit cost")
 
 
 def _validate_distances(
     dist: Sequence[Sequence[int]] | None, n_qpus: int
-) -> list[list[float]] | None:
+) -> list[list[int]] | None:
     """Validate an all-pairs distance table used for hop weighting."""
     if dist is None:
         return None
@@ -410,20 +427,20 @@ def _validate_distances(
         raise ValueError("dist must be a sequence of rows")
     if len(dist) != n_qpus:
         raise ValueError("dist dimensions do not match n_qpus")
-    out: list[list[float]] = []
+    out: list[list[int]] = []
     for row in dist:
         if isinstance(row, str | bytes | bytearray) or not isinstance(row, Sequence):
             raise ValueError("dist rows must be sequences")
         if len(row) != n_qpus:
             raise ValueError("dist dimensions do not match n_qpus")
-        values: list[float] = []
+        values: list[int] = []
         for entry in row:
             if type(entry) is bool or not isinstance(entry, Integral):
                 raise ValueError("dist must contain integer distances")
             value = int(entry)
             if value < 0:
                 raise ValueError("dist must contain non-negative distances")
-            values.append(float(value))
+            values.append(value)
         out.append(values)
     return out
 
@@ -432,9 +449,9 @@ def _ebit_objective_fast(
     decomposition: PacketDecomposition,
     part: Sequence[int],
     n_qpus: int,
-    dist: Sequence[Sequence[float]] | None,
+    dist: Sequence[Sequence[int]] | None,
     traffic: list[list[float]] | None = None,
-) -> tuple[int, float]:
+) -> tuple[int, int]:
     """Unvalidated e-bit count and hop-weighted cost for hot loops.
 
     When ``traffic`` is given -- a pre-zeroed ``n_qpus`` square matrix -- the
@@ -446,7 +463,7 @@ def _ebit_objective_fast(
     seen_stamp = [-1] * n_qpus
     stamp = 0
     count = 0
-    weighted = 0.0
+    weighted = 0
 
     for packet in decomposition.packets:
         stamp += 1
@@ -457,21 +474,20 @@ def _ebit_objective_fast(
             if qpu != root_qpu and seen_stamp[qpu] != stamp:
                 seen_stamp[qpu] = stamp
                 count += 1
-                weighted += 1.0 if row is None else row[qpu]
+                weighted += 1 if row is None else row[qpu]
                 if traffic is not None:
                     traffic[root_qpu][qpu] += 1.0
                     traffic[qpu][root_qpu] += 1.0
 
     for gate in decomposition.unpackable_gates:
         host = part[gate.qubits[0]]
-        row = None if dist is None else dist[host]
         # One round trip per operand off the host, even when several share a
         # QPU: each EPR pair teleports exactly one qubit.
         for qubit in gate.qubits[1:]:
             qpu = part[qubit]
             if qpu != host:
                 count += 2
-                weighted += 2.0 * (1.0 if row is None else row[qpu])
+                weighted += 2 if dist is None else dist[qpu][host] + dist[host][qpu]
                 if traffic is not None:
                     traffic[host][qpu] += 2.0
                     traffic[qpu][host] += 2.0

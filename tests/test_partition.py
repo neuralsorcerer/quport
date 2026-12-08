@@ -7,6 +7,9 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 from collections import OrderedDict
+from fractions import Fraction
+from math import ulp
+from sys import float_info
 from typing import Any
 
 import pytest
@@ -387,6 +390,84 @@ def test_partitioners_merge_mirrored_edge_weights() -> None:
     assert tp_a.cut == pytest.approx(tp_b.cut)
 
 
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_mirrored_weights_can_exceed_float_range_when_the_edge_stays_local(
+    reverse_order: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.exact import optimal_partition
+    from quport.hypergraph import build_distributable_packets
+    from quport.interaction import cut_weight
+    from quport.partition import ebit_partition
+
+    weights = {(0, 1): 1e308, (1, 0): 1e308, (0, 2): 1.6e308}
+    if reverse_order:
+        weights = dict(reversed(weights.items()))
+    paths = all_pairs_shortest_paths([[1], [0]])
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    packets = build_distributable_packets(circuit)
+
+    exact = optimal_partition(3, 2, 2, weights=weights)
+    clustered = heavy_edge_clustering_partition(3, weights, 2, 2)
+    assert exact.proved_optimal and exact.objective == 1.6e308
+    assert cut_weight(weights, clustered) == exact.objective
+
+    for result in (
+        balanced_greedy_partition(3, weights, 2, 2, seed=0),
+        tpccap_partition(3, weights, 2, 2, 1, paths, seed=0)[0],
+        tpccap_sa_partition(3, weights, 2, 2, 1, paths, seed=0, steps=20)[0],
+        ebit_partition(3, weights, 2, 2, 1, paths, packets, seed=0)[0],
+    ):
+        assert result.part[0] == result.part[1]
+        assert result.cut == exact.objective
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_one_hop_weighted_distance_keeps_small_cut_contributions(
+    mirrored: bool,
+) -> None:
+    large = 2.0**53
+    third_edge = (1, 0) if mirrored else (1, 2)
+    weights = {(0, 1): large, (0, 2): 1.0, third_edge: 1.0}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+
+    result, diagnostics = tpccap_partition(3, weights, 3, 1, 1, paths, max_passes=0)
+
+    assert result.cut == diagnostics.weighted_cut_distance == large + 2.0
+
+
+def test_weighted_distance_avoids_false_overflow_at_a_multihop_boundary() -> None:
+    from quport.partition import _objective_tpccap
+
+    n_qpus = 22
+    paths = all_pairs_shortest_paths(
+        [[(qpu - 1) % n_qpus, (qpu + 1) % n_qpus] for qpu in range(n_qpus)]
+    )
+    largest = float_info.max
+    hop_weight, other_weight = largest / 11, ulp(largest) / 2
+    exact_distance = 11 * Fraction(hop_weight) + Fraction(other_weight)
+    coefficient = 0.6
+
+    objective, diagnostics = _objective_tpccap(
+        {(0, 11): hop_weight, (0, 1): other_weight},
+        list(range(n_qpus)),
+        n_qpus,
+        1,
+        paths,
+        coefficient,
+        0.0,
+        0.0,
+        "ecmp",
+    )
+
+    assert float(exact_distance) == largest
+    assert diagnostics.weighted_cut_distance == largest
+    assert objective == float(Fraction(coefficient) * exact_distance)
+
+
 def test_partitioners_reject_non_mapping_weights_when_zero_qubits() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
 
@@ -469,6 +550,50 @@ def test_tpccap_sa_partition_zero_qubits() -> None:
     assert anneal.accepted == 0
     assert anneal.improved == 0
     assert anneal.best_objective == pytest.approx(0.0)
+
+
+def test_topology_aware_strategies_find_zero_cost_when_one_qpu_fits() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.partition import ebit_partition
+
+    # Neither cluster can cross the weak bridge through improving individual
+    # moves, even though the two clusters fit together on one QPU.
+    weights = {(0, 1): 8.0, (1, 2): 3.0, (3, 4): 8.0, (4, 5): 3.0, (2, 5): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    circuit = QuantumCircuit(6)
+    for pair, weight in weights.items():
+        for _ in range(int(weight)):
+            circuit.swap(*pair)
+    packets = build_distributable_packets(circuit)
+
+    seed, _ = tpccap_partition(6, weights, 2, 6, 1, paths, seed=0, max_passes=0)
+    assert seed.cut == 1.0
+
+    for result, diagnostics, *_ in (
+        tpccap_partition(6, weights, 2, 6, 1, paths, seed=0),
+        tpccap_sa_partition(6, weights, 2, 6, 1, paths, seed=0, steps=0),
+        ebit_partition(6, weights, 2, 6, 1, paths, packets, seed=0),
+    ):
+        assert sorted(result.loads) == [0, 6]
+        assert result.cut == diagnostics.weighted_cut_distance == 0.0
+        assert diagnostics.congestion_l2 == diagnostics.ebits == 0
+
+
+def test_annealing_can_activate_congestion_after_an_unweighted_seed() -> None:
+    weights = {(0, 1): 8.0, (1, 2): 3.0, (3, 4): 8.0, (4, 5): 3.0, (2, 5): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    parameters = dict(seed=0, w_dist=0.0, w_port=0.0, w_cong=0.0, anneal_w_cong=0.2)
+
+    seed, _, _ = tpccap_sa_partition(6, weights, 2, 6, 1, paths, steps=0, **parameters)
+    result, diagnostics, anneal = tpccap_sa_partition(
+        6, weights, 2, 6, 1, paths, steps=1, **parameters
+    )
+
+    assert seed.cut == 1.0
+    assert sorted(result.loads) == [0, 6]
+    assert diagnostics.congestion_l2 == anneal.best_objective == 0.0
 
 
 def test_tpccap_sa_partition_preserves_capacity_invariants() -> None:
@@ -946,6 +1071,42 @@ def test_tpccap_partition_rejects_invalid_next_hop_values() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("distance", "message"),
+    [
+        (UNREACHABLE_DISTANCE, "next_hop must agree with distances"),
+        (2, "next_hop must agree with distances"),
+        ("1", "distances must contain integers"),
+    ],
+)
+def test_single_path_partitioner_checks_routes_against_distances(
+    distance: int | str,
+    message: str,
+) -> None:
+    paths = QpuShortestPaths(
+        dist=[[0, distance], [distance, 0]],  # type: ignore[list-item]
+        next_hop=[[0, 1], [0, 1]],
+    )
+
+    with pytest.raises(ValueError, match=message):
+        tpccap_partition(
+            2, {(0, 1): 1.0}, 2, 1, 1, paths, congestion_routing="single_path"
+        )
+
+
+def test_single_path_partitioner_rejects_false_disconnections() -> None:
+    missing = UNREACHABLE_DISTANCE
+    paths = QpuShortestPaths(
+        dist=[[0, 1, missing], [1, 0, 1], [missing, 1, 0]],
+        next_hop=[[0, 1, -1], [0, 1, 2], [-1, 1, 2]],
+    )
+
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
+        tpccap_partition(
+            3, {(0, 2): 1.0}, 3, 1, 1, paths, congestion_routing="single_path"
+        )
+
+
 def test_tpccap_sa_partition_rejects_negative_distances() -> None:
     sp = QpuShortestPaths(
         dist=[[0, -1], [-1, 0]],
@@ -1146,6 +1307,77 @@ def test_tpccap_partition_sums_unroutable_l2_per_qpu_pair() -> None:
     )
 
 
+@pytest.mark.parametrize("w_cong", [0.0, 1.0])
+def test_tpccap_keeps_combined_subnormal_virtual_link_squares(w_cong: float) -> None:
+    weight = 2.0**-538 / UNREACHABLE_DISTANCE
+    _, diagnostics = tpccap_partition(
+        4,
+        {(0, 1): weight, (0, 2): weight, (0, 3): weight},
+        4,
+        1,
+        1,
+        all_pairs_shortest_paths([[], [], [], []]),
+        w_dist=0.0,
+        w_port=0.0,
+        w_cong=w_cong,
+        max_passes=0,
+    )
+
+    assert diagnostics.congestion_l2 == ulp(0.0)
+
+
+def test_tpccap_distance_search_compares_small_edges_alongside_large_ones() -> None:
+    large_weight = 2**54
+    weights = {(0, 1): 1.0, (0, 2): float(large_weight), (0, 3): float(large_weight)}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    result, _ = tpccap_partition(
+        4, weights, 3, 2, 1, paths, seed=0, w_dist=1.0, w_port=0.0, w_cong=0.0
+    )
+
+    # The feasible move shortens the unit-weight edge by one hop without
+    # changing the total distance of the two large edges. For either
+    # placement the weighted distance rounds to large_weight as a float.
+    score = sum(
+        int(weight) * paths.dist[result.part[first]][result.part[second]]
+        for (first, second), weight in weights.items()
+    )
+    assert score == large_weight + 1
+
+
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+@pytest.mark.parametrize(
+    ("w_dist", "w_cong", "traffic_scale"),
+    [(ulp(0.0), 0.0, 1.0), (0.0, ulp(0.0), 1.0), (0.0, 1.0, 2.0**-540)],
+)
+def test_tpccap_search_preserves_underflowing_objective_terms(
+    variant: str, w_dist: float, w_cong: float, traffic_scale: float
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    weights = {
+        (0, 1): 0.125 * traffic_scale,
+        (2, 3): 0.125 * traffic_scale,
+        (1, 2): 0.0625 * traffic_scale,
+    }
+    options = dict(seed=0, w_dist=w_dist, w_port=0.0, w_cong=w_cong)
+    seed, _ = tpccap_partition(4, weights, 2, 4, 1, paths, max_passes=0, **options)
+    assert seed.cut > 0.0
+
+    if variant == "tpccap":
+        result, diagnostics = tpccap_partition(4, weights, 2, 4, 1, paths, **options)
+    else:
+        # Activate congestion only after the initial placement.
+        options["w_cong"] = 0.0
+        result, diagnostics, annealing = tpccap_sa_partition(
+            4, weights, 2, 4, 1, paths, anneal_w_cong=w_cong, steps=4, **options
+        )
+        assert annealing.best_objective == 0.0
+
+    # The sole active term rounds to zero for the seed's positive cut.
+    # A fully colocated placement has a genuinely zero objective.
+    assert len(set(result.part)) == 1
+    assert result.cut == diagnostics.weighted_cut_distance == 0.0
+
+
 def test_heavy_edge_clustering_splits_a_cluster_that_cannot_be_placed_whole() -> None:
     """First-fit leaves fragments; the last cluster must then be placed per vertex.
 
@@ -1221,6 +1453,156 @@ def test_refinement_rejects_moves_that_do_not_reduce_the_cut() -> None:
         assert loads == [2, 0]
 
 
+def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    weights = {
+        (0, 1): 1e16,
+        (0, 2): 1.0,
+        (0, 3): 1.0,
+        (0, 4): 1.0,
+        (0, 5): 1e16,
+        (0, 6): 1.0,
+    }
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in range(7)]
+    for (left, right), weight in weights.items():
+        neighbors[left].append((right, weight))
+        neighbors[right].append((left, weight))
+    part = [0, 0, 0, 0, 0, 1, 1]
+    original_cut = cut_weight(weights, part)
+
+    refined, loads = refine_local_moves(
+        part, [5, 2], neighbors, capacity=5, max_passes=1, seed=14
+    )
+
+    assert cut_weight(weights, refined) == original_cut
+    assert loads == [5, 2]
+
+
+def test_refinement_compares_close_gains_before_filling_a_destination() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    large = 2.0**53
+    weights = {
+        (0, 2): large,
+        (0, 4): large,
+        (0, 5): 1.0,
+        (1, 3): 16.0,
+        (1, 5): 1.0,
+        (2, 3): 2 * large,
+        (4, 5): 2 * large,
+    }
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in range(6)]
+    for (left, right), weight in weights.items():
+        neighbors[left].append((right, weight))
+        neighbors[right].append((left, weight))
+
+    # Qubit 0 moves first. Its extra unit of affinity toward QPU 2 keeps the
+    # last slot in QPU 1 open for qubit 1's much stronger connection there.
+    part, loads = refine_local_moves(
+        [0, 0, 1, 1, 2, 2], [2, 2, 2], neighbors, capacity=3, seed=1
+    )
+
+    assert part == [2, 1, 1, 1, 2, 2]
+    assert loads == [0, 3, 3]
+    assert cut_weight(weights, part) == large
+
+
+def test_tpccap_candidate_budget_counts_only_feasible_destinations() -> None:
+    weights = {
+        (0, 3): 5.0,
+        (0, 4): 2.0,
+        (1, 2): 5.0,
+        (1, 4): 6.0,
+        (2, 4): 6.0,
+        (3, 4): 1.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    params = dict(seed=0, max_candidate_qpus=1, w_port=0.0, w_cong=0.0)
+    _, seed = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=0, **params)
+    result, refined = tpccap_partition(
+        5, weights, 3, 2, 1, paths, max_passes=1, **params
+    )
+
+    assert seed.weighted_cut_distance == 17.0
+    assert refined.weighted_cut_distance == 14.0
+    assert result.loads == [1, 2, 2]
+
+
+def test_tpccap_shortlist_preserves_small_affinity_contributions() -> None:
+    weights = {
+        (0, 1): 2.0,
+        (0, 4): 1e16,
+        (0, 7): 1.0,
+        (1, 2): 3.0,
+        (3, 7): 1.0,
+        (4, 5): 1e16,
+        (4, 6): 2.0,
+        (5, 6): 1.0,
+        (5, 7): 1e16,
+    }
+    paths = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
+
+    result, diagnostics = tpccap_partition(
+        8,
+        weights,
+        4,
+        3,
+        1,
+        paths,
+        seed=0,
+        max_candidate_qpus=1,
+        max_passes=2,
+        w_dist=0.0,
+        w_port=1.0,
+        w_cong=0.0,
+    )
+
+    assert result.part[4] == result.part[5] == result.part[6]
+    assert diagnostics.port_overflow_l2 == 1.0
+
+
+def test_tpccap_shortlist_compares_close_sums_of_same_scale_weights() -> None:
+    large = 2.0**52
+    weights = {
+        (0, 3): large + 2,
+        (0, 6): large + 1,
+        (1, 3): large + 2,
+        (1, 5): large,
+        (1, 6): large,
+        (2, 6): large,
+        (3, 4): large,
+        (3, 5): large + 2,
+        (3, 6): large + 1,
+        (3, 7): large + 1,
+        (3, 8): large,
+        (4, 7): large,
+        (4, 8): large,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1, 3], [2]])
+    result, diagnostics = tpccap_partition(
+        9,
+        weights,
+        4,
+        3,
+        1,
+        paths,
+        seed=4,
+        max_candidate_qpus=1,
+        max_passes=1,
+        w_dist=0.0,
+        w_port=1.0,
+        w_cong=0.0,
+    )
+
+    # Qubit 3 has affinity 2*large+3 to QPU 2 and 2*large+4 to QPU 3.
+    # Both sums round to the same float, but only QPU 3 improves port pressure.
+    assert result.part[3] == 3
+    assert diagnostics.port_overflow_l2 == 3.0
+
+
 def test_heavy_edge_clustering_keeps_the_heaviest_edge_local() -> None:
     """Clusters must be merged in descending weight order.
 
@@ -1243,24 +1625,20 @@ def test_tpccap_honors_the_candidate_qpu_budget() -> None:
     Narrowing the budget to a single candidate changes which moves TPCCAP can
     consider, so the resulting assignment differs from the wider search.
     """
-    import random
-
-    n = 12
-    rng = random.Random(3)
-    weights = {
-        (i, j): float(rng.randint(1, 6))
-        for i in range(n)
-        for j in range(i + 1, n)
-        if rng.random() < 0.4
-    }
+    weights = {(0, 3): 1.0, (1, 3): 3.0, (1, 4): 2.0, (3, 4): 5.0}
     sp = all_pairs_shortest_paths([[1, 3], [0, 2], [1, 3], [0, 2]])
 
-    narrow, _ = tpccap_partition(n, weights, 4, 4, 1, sp, seed=3, max_candidate_qpus=1)
-    wide, _ = tpccap_partition(n, weights, 4, 4, 1, sp, seed=3, max_candidate_qpus=4)
+    narrow, narrow_diag = tpccap_partition(
+        5, weights, 4, 2, 1, sp, seed=3, max_candidate_qpus=1
+    )
+    wide, wide_diag = tpccap_partition(
+        5, weights, 4, 2, 1, sp, seed=3, max_candidate_qpus=4
+    )
 
-    assert narrow.part != wide.part
+    assert narrow_diag.weighted_cut_distance == 7.0
+    assert wide_diag.weighted_cut_distance == 6.0
     for result in (narrow, wide):
-        assert max(result.loads) <= 4
+        assert max(result.loads) <= 2
         assert result.loads == [result.part.count(qpu) for qpu in range(4)]
 
 
@@ -1307,6 +1685,28 @@ def test_annealing_temperature_schedule_cools_rather_than_heats() -> None:
     heating = sum(accepted(s, cold, hot) for s in seeds)
 
     assert cooling > heating * 1.05
+
+
+def test_balanced_greedy_accepts_capacity_beyond_float_range() -> None:
+    result = balanced_greedy_partition(2, {(0, 1): 1.0}, 2, 10**400, seed=0)
+
+    assert result.loads == [2, 0]
+    assert result.cut == 0.0
+
+
+def test_reported_cut_preserves_small_mirrored_edge_weights() -> None:
+    from quport.interaction import cut_weight
+
+    weights = {(0, 1): 1e16, (1, 0): 1.0, (0, 2): 1.0}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    results = (
+        balanced_greedy_partition(3, weights, 3, 1, seed=0),
+        tpccap_partition(3, weights, 3, 1, 1, paths, seed=0)[0],
+        tpccap_sa_partition(3, weights, 3, 1, 1, paths, seed=0, steps=1)[0],
+    )
+
+    for result in results:
+        assert result.cut == cut_weight(weights, result.part) == 1e16 + 2.0
 
 
 def test_greedy_tie_break_prefers_the_emptier_qpu() -> None:
@@ -1384,6 +1784,428 @@ def test_tpccap_sa_single_step_anneals_at_the_end_temperature() -> None:
     assert hot_start == cold_start
     # The end temperature is cold enough to reject the single worsening proposal.
     assert hot_start[1] == 0
+
+
+def test_annealing_interpolates_extreme_finite_temperatures() -> None:
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    weights = {
+        (0, 2): 5.0,
+        (0, 3): 3.0,
+        (1, 3): 7.0,
+        (1, 4): 2.0,
+        (1, 5): 1.0,
+        (3, 4): 8.0,
+    }
+    _, _, anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        3,
+        1,
+        paths,
+        seed=0,
+        steps=3,
+        p_swap=1.0,
+        temp0=1e-300,
+        temp_end=1e300,
+    )
+
+    # The middle temperature is 1, so its worsening proposal is rejected.
+    # Forming the endpoint ratio overflows and would accept it unconditionally.
+    assert anneal.accepted == 1
+
+
+def test_disabled_congestion_term_does_not_poison_annealing_objective() -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): 1e180},
+        2,
+        1,
+        1,
+        paths,
+        seed=0,
+        steps=1,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert diagnostics.congestion_l2 == float("inf")
+    assert anneal.best_objective == 1e180
+
+
+def test_weighted_distance_can_remain_finite_when_diagnostic_overflows() -> None:
+    weight = 1e308
+    coefficient = 1e-308
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): weight},
+        2,
+        1,
+        1,
+        _disconnected_two_qpu_paths(),
+        seed=0,
+        steps=0,
+        w_dist=coefficient,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert diagnostics.weighted_cut_distance == float("inf")
+    assert anneal.best_objective == float(
+        Fraction(weight) * Fraction(coefficient) * UNREACHABLE_DISTANCE
+    )
+
+
+@pytest.mark.parametrize("routing", ["single_path", "ecmp"])
+def test_tpccap_can_score_a_trial_whose_aggregated_traffic_overflows(
+    routing: str,
+) -> None:
+    weight = 1e308
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    result, diagnostics = tpccap_partition(
+        3,
+        weights,
+        2,
+        2,
+        1,
+        paths,
+        seed=0,
+        congestion_routing=routing,
+        w_dist=1e-308,
+        w_cong=5e-324,
+    )
+
+    assert result.cut == diagnostics.congestion_max == weight
+    assert diagnostics.congestion_l2 == float("inf")
+    assert sorted(result.loads) == [1, 2]
+
+
+def test_annealing_can_weight_traffic_when_trial_link_load_overflows() -> None:
+    weight = 1e308
+    coefficient = 5e-324
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        3,
+        weights,
+        2,
+        2,
+        1,
+        paths,
+        seed=0,
+        steps=12,
+        w_dist=0.0,
+        w_cong=coefficient,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == diagnostics.congestion_max == weight
+    assert anneal.best_objective == float(Fraction(coefficient) * Fraction(weight) ** 2)
+
+
+@pytest.mark.parametrize(
+    ("weight_exponent", "coefficient_exponent"),
+    [(540, -1020), (-1020, 1023), (0, 1023)],
+)
+def test_annealing_compares_rescaled_congestion_without_rounding_ecmp_loads(
+    weight_exponent: int, coefficient_exponent: int
+) -> None:
+    paths = all_pairs_shortest_paths([[2, 3, 4], [2, 3, 4], [0, 1], [0, 1], [0, 1]])
+    base = 2.0**weight_exponent
+    heavy = base + 4 * ulp(base)
+    light = base + 3 * ulp(base)
+    coefficient = 2.0**coefficient_exponent
+    weights = {(1, 4): heavy, (3, 4): light}
+    options = dict(seed=65, w_dist=0.0, w_port=0.0, w_cong=0.0)
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        5,
+        1,
+        1,
+        paths,
+        steps=1,
+        p_swap=1.0,
+        anneal_w_cong=coefficient,
+        **options,
+    )
+
+    # The seed routes the heavier edge across three paths and the lighter
+    # edge directly. Swapping those routes increases true congestion by
+    # (heavy**2 - light**2) / 3 despite the rounded loads suggesting a gain.
+    a, b = Fraction(heavy), Fraction(light)
+    expected_congestion = 2 * a * a / 3 + 2 * a * b / 3 + b * b
+    assert result.part == [3, 1, 4, 2, 0]
+    assert anneal.improved == 0
+    for actual, expected in (
+        (diagnostics.congestion_l2, expected_congestion),
+        (anneal.best_objective, Fraction(coefficient) * expected_congestion),
+    ):
+        assert actual == (
+            float("inf") if expected > float_info.max else float(expected)
+        )
+
+
+def test_congestion_weights_finite_pair_traffic_on_an_overflowing_shared_link() -> None:
+    from quport.partition import _objective_tpccap
+
+    weight = 1e308
+    coefficient = 5e-324
+    weights = {(0, 1): weight, (0, 2): weight}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    objective, diagnostics = _objective_tpccap(
+        weights, [0, 1, 2], 3, 1, paths, 0.0, 0.0, coefficient, "ecmp"
+    )
+
+    assert diagnostics.congestion_max == diagnostics.congestion_l2 == float("inf")
+    assert objective == float(5 * Fraction(coefficient) * Fraction(weight) ** 2)
+
+
+def test_topology_search_orders_candidates_when_their_objectives_overflow() -> None:
+    weights = {(0, 1): 5.0, (0, 2): 7.0, (0, 3): 2.0, (2, 3): 4.0}
+    factor = 2.0**600
+    scaled_weights = {edge: value * factor for edge, value in weights.items()}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    params = dict(seed=0, w_dist=0.0, w_port=0.0, w_cong=1.0)
+
+    normal, _ = tpccap_partition(4, weights, 3, 2, 1, paths, **params)
+    scaled, scaled_diag = tpccap_partition(4, scaled_weights, 3, 2, 1, paths, **params)
+    assert scaled.part == normal.part
+    assert scaled_diag.congestion_l2 == float("inf")
+
+    params.update(steps=30, p_swap=0.5, temp0=5e-324, temp_end=5e-324)
+    normal, _, normal_anneal = tpccap_sa_partition(
+        4, weights, 3, 2, 1, paths, anneal_w_cong=None, **params
+    )
+    scaled, _, scaled_anneal = tpccap_sa_partition(
+        4, scaled_weights, 3, 2, 1, paths, anneal_w_cong=None, **params
+    )
+    assert scaled.part == normal.part
+    assert scaled_anneal.improved == normal_anneal.improved == 1
+    assert scaled_anneal.best_objective == float("inf")
+
+
+@pytest.mark.parametrize(
+    ("weight_scale", "distance_weight"), [(1.0, 1e307), (2.0**900, 1.0)]
+)
+def test_tpccap_retains_small_port_improvements_next_to_large_distance_terms(
+    weight_scale: float,
+    distance_weight: float,
+) -> None:
+    counts = {(0, 1): 4, (0, 3): 2, (1, 3): 5, (2, 3): 5}
+    weights = {edge: count * weight_scale for edge, count in counts.items()}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    params = dict(seed=0, w_dist=distance_weight, w_port=1.0, w_cong=0.0)
+
+    _, seed = tpccap_partition(4, weights, 3, 2, 1, paths, max_passes=0, **params)
+    _, refined = tpccap_partition(4, weights, 3, 2, 1, paths, max_passes=1, **params)
+
+    assert (
+        seed.weighted_cut_distance
+        == refined.weighted_cut_distance
+        == 11.0 * weight_scale
+    )
+    assert seed.port_overflow_l2 == 1.0
+    assert refined.port_overflow_l2 == 0.0
+
+
+def test_tpccap_improves_ports_with_an_unchanged_unreachable_link_penalty() -> None:
+    weights = {(0, 4): 3.0, (1, 3): 1.0, (1, 4): 3.0, (2, 3): 2.0}
+    paths = all_pairs_shortest_paths([[1], [0], []])
+    params = dict(seed=0, w_dist=0.0, w_port=1.0, w_cong=1.0)
+
+    _, seed = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=0, **params)
+    _, refined = tpccap_partition(5, weights, 3, 2, 1, paths, max_passes=1, **params)
+
+    assert seed.congestion_l2 == refined.congestion_l2 == 1e18
+    assert seed.port_overflow_l2 == 1.0
+    assert refined.port_overflow_l2 == 0.0
+
+
+def test_tpccap_preserves_a_cut_that_can_be_reported() -> None:
+    weights = {
+        (0, 1): 1e308,
+        (0, 2): 1e307,
+        (1, 2): 8e307,
+        (1, 3): 6e307,
+        (2, 3): 8e307,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    result, _ = tpccap_partition(
+        4, weights, 3, 2, 1, paths, seed=0, w_dist=1e-308, w_port=0.0, w_cong=0.0
+    )
+
+    assert result.cut == 1.5e308
+
+
+def test_annealing_preserves_a_cut_that_can_be_reported() -> None:
+    weights = {
+        (0, 1): 6e307,
+        (0, 2): 2e307,
+        (0, 4): 4e307,
+        (1, 3): 8e307,
+        (2, 3): 8e307,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    result, _, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        seed=0,
+        steps=30,
+        w_dist=1e-308,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == 1.4e308
+    assert anneal.best_objective == pytest.approx(1.8)
+
+
+def test_tpccap_keeps_improvements_when_the_objective_is_scaled_down() -> None:
+    weights = {
+        (0, 1): 4.0,
+        (0, 2): 3.0,
+        (1, 3): 4.0,
+        (1, 5): 7.0,
+        (2, 5): 8.0,
+        (3, 4): 4.0,
+        (3, 5): 6.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    common = dict(seed=0, w_port=0.0, w_cong=0.0)
+    original, original_diag = tpccap_partition(6, weights, 3, 3, 1, paths, **common)
+    scaled, scaled_diag = tpccap_partition(
+        6, weights, 3, 3, 1, paths, w_dist=2.0**-70, **common
+    )
+
+    assert scaled.part == original.part
+    assert scaled_diag.weighted_cut_distance == original_diag.weighted_cut_distance
+
+
+def test_annealing_records_small_objective_improvements() -> None:
+    weights = {
+        (0, 3): 4.0,
+        (0, 5): 6.0,
+        (1, 2): 6.0,
+        (1, 3): 8.0,
+        (1, 5): 2.0,
+        (2, 3): 10.0,
+        (3, 4): 2.0,
+        (4, 5): 4.0,
+    }
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    scale = 2.0**-70
+    common = dict(
+        seed=0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+        steps=20,
+        p_swap=1.0,
+    )
+    original, _, original_anneal = tpccap_sa_partition(
+        6, weights, 3, 2, 1, paths, **common
+    )
+    scaled, _, scaled_anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        w_dist=scale,
+        temp0=scale,
+        temp_end=0.02 * scale,
+        **common,
+    )
+
+    assert original_anneal.improved > 0
+    assert scaled.part == original.part
+    assert scaled_anneal.best_objective == original_anneal.best_objective * scale
+
+
+@pytest.mark.parametrize(
+    ("weight", "coefficient", "disconnected", "unweighted"),
+    [
+        (1e200, 1e-200, False, float("inf")),
+        (1e-200, 1e300, False, 0.0),
+        (1e300, 5e-324, True, float("inf")),
+    ],
+)
+def test_congestion_term_applies_weight_before_rounding_extreme_loads(
+    weight: float, coefficient: float, disconnected: bool, unweighted: float
+) -> None:
+    paths = (
+        _disconnected_two_qpu_paths()
+        if disconnected
+        else all_pairs_shortest_paths([[1], [0]])
+    )
+    _, diagnostics, anneal = tpccap_sa_partition(
+        2,
+        {(0, 1): weight},
+        2,
+        1,
+        1,
+        paths,
+        seed=0,
+        steps=0,
+        w_dist=0.0,
+        w_cong=coefficient,
+        anneal_w_cong=None,
+    )
+
+    distance_penalty = UNREACHABLE_DISTANCE if disconnected else 1
+    expected = Fraction(coefficient) * (Fraction(weight) * distance_penalty) ** 2
+    assert diagnostics.congestion_l2 == unweighted
+    assert anneal.best_objective == float(expected)
+
+
+@pytest.mark.parametrize("routing", ["single_path", "ecmp"])
+def test_large_congestion_loads_retain_small_demands(routing: str) -> None:
+    from collections import defaultdict
+
+    from quport.network import path_edges
+
+    sp = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    big = 2**53
+    weights = {(0, 1): float(big), (0, 2): float(big), (0, 3): 1.0}
+    options = dict(
+        seed=0,
+        w_dist=0.0,
+        w_port=0.0,
+        w_cong=1.0,
+        congestion_routing=routing,
+    )
+
+    def squared_load(part: list[int]) -> Fraction:
+        loads = defaultdict(Fraction)
+        for (a, b), weight in weights.items():
+            for link in path_edges(sp, part[a], part[b]):
+                loads[link] += Fraction(weight)
+        return sum((load**2 for load in loads.values()), Fraction())
+
+    seed, seed_diagnostics = tpccap_partition(
+        4, weights, 3, 2, 1, sp, max_passes=0, **options
+    )
+    result, diagnostics = tpccap_partition(4, weights, 3, 2, 1, sp, **options)
+
+    assert squared_load(seed.part) == (big + 1) ** 2 + 1
+    assert seed_diagnostics.congestion_l2 == float(squared_load(seed.part))
+    assert squared_load(result.part) < squared_load(seed.part)
+    assert diagnostics.congestion_l2 == float(squared_load(result.part))
 
 
 def test_dsu_union_merges_by_size_and_reports_new_joins() -> None:
@@ -1712,3 +2534,123 @@ def test_ebit_congestion_diagnostics_come_from_epr_demand() -> None:
         route_link_loads(ebit_traffic_matrix(packets, _res.part, 2), sp, mode="ecmp")
     )
     assert diag.congestion_l2 == pytest.approx(expected.l2_load)
+
+
+@pytest.mark.parametrize(
+    ("coefficient", "precision"), [(ulp(0.0), "exact"), (2.0**1023, "auto")]
+)
+def test_exact_ebit_congestion_keeps_ecmp_placements_tied(
+    coefficient: float, precision: str
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.partition import _objective_tpccap
+
+    paths = all_pairs_shortest_paths([[2, 3, 4], [2, 3, 4], [0, 1], [0, 1], [0, 1]])
+    circuit = QuantumCircuit(5)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.cx(1, 3)
+    packets = build_distributable_packets(circuit)
+    # Both placements have exact congestion 4. The second routes one pair
+    # over three shortest paths, so squaring rounded link loads breaks the tie.
+    for part in ([0, 2, 3, 4, 1], [0, 1, 4, 3, 2]):
+        score, diagnostics = _objective_tpccap(
+            {},
+            part,
+            n_qpus=5,
+            comm_ports_per_qpu=1,
+            sp=paths,
+            w_dist=0.0,
+            w_port=0.0,
+            w_cong=coefficient,
+            congestion_routing="ecmp",
+            congestion_source="ebits",
+            packets=packets,
+            precision=precision,
+        )
+        assert score == 4 * Fraction(coefficient)
+        assert diagnostics.congestion_l2 == 4.0
+
+
+@pytest.mark.parametrize("control", ["max_passes", "max_candidate_qpus"])
+def test_tpccap_refuses_none_search_controls_before_searching(control: str) -> None:
+    """None means "not supplied" to the shared validator, so it slipped past it."""
+    from quport.network import all_pairs_shortest_paths
+    from quport.partition import tpccap_partition
+
+    sp = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match=f"{control} must be an integer"):
+        tpccap_partition(2, {(0, 1): 1}, 2, 1, 1, sp, **{control: None})
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "tpccap", "tpccap_sa", "ebit"])
+def test_partitioners_take_a_numpy_seed_and_refuse_a_boolean(strategy: str) -> None:
+    """random.Random refused a NumPy integer with TypeError and took True as 1."""
+    import numpy as np
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.network import all_pairs_shortest_paths
+    from quport.partition import (
+        balanced_greedy_partition,
+        ebit_partition,
+        tpccap_partition,
+        tpccap_sa_partition,
+    )
+
+    weights = {(0, 1): 1.0, (1, 2): 2.0, (2, 3): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    circuit = QuantumCircuit(4)
+    circuit.cx(0, 1)
+    circuit.cx(1, 2)
+    circuit.cx(2, 3)
+    packets = build_distributable_packets(circuit)
+    run = {
+        "balanced": lambda s: balanced_greedy_partition(4, weights, 2, 2, seed=s).part,
+        "tpccap": lambda s: tpccap_partition(4, weights, 2, 2, 1, paths, seed=s)[
+            0
+        ].part,
+        "tpccap_sa": lambda s: tpccap_sa_partition(
+            4, weights, 2, 2, 1, paths, seed=s, steps=10
+        )[0].part,
+        "ebit": lambda s: ebit_partition(4, weights, 2, 2, 1, paths, packets, seed=s)[
+            0
+        ].part,
+    }[strategy]
+
+    assert run(np.int64(3)) == run(3)
+    for bad in (True, 1.5, "3"):
+        with pytest.raises(ValueError, match="seed must be an integer"):
+            run(bad)
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "tpccap", "tpccap_sa", "ebit"])
+def test_partitioners_refuse_a_bad_seed_with_no_qubits_too(strategy: str) -> None:
+    """balanced and tpccap returned early on an empty instance, before the seed
+    was ever looked at, so they accepted what the other two refused."""
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+    from quport.network import all_pairs_shortest_paths
+    from quport.partition import (
+        balanced_greedy_partition,
+        ebit_partition,
+        tpccap_partition,
+        tpccap_sa_partition,
+    )
+
+    paths = all_pairs_shortest_paths([[1], [0]])
+    packets = build_distributable_packets(QuantumCircuit(0))
+    run = {
+        "balanced": lambda s: balanced_greedy_partition(0, {}, 2, 2, seed=s),
+        "tpccap": lambda s: tpccap_partition(0, {}, 2, 2, 1, paths, seed=s),
+        "tpccap_sa": lambda s: tpccap_sa_partition(0, {}, 2, 2, 1, paths, seed=s),
+        "ebit": lambda s: ebit_partition(0, {}, 2, 2, 1, paths, packets, seed=s),
+    }[strategy]
+
+    run(0)
+    for bad in (True, 1.5, "seven"):
+        with pytest.raises(ValueError, match="seed must be an integer"):
+            run(bad)

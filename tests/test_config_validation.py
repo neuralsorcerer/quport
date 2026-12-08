@@ -94,6 +94,61 @@ def test_load_config_rejects_a_non_mapping_document(tmp_path: Path) -> None:
         load_config(str(config))
 
 
+@pytest.mark.parametrize(
+    ("suffix", "contents"),
+    [
+        (".json", r'{"n_qpus": 2, "n_\u0071pus": 3}'),
+        (".yaml", 'n_qpus: 2\n"n_qpus": 3\n'),
+    ],
+)
+def test_load_config_rejects_explicit_duplicate_fields(
+    tmp_path: Path, suffix: str, contents: str
+) -> None:
+    from quport.config import load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    path = tmp_path / f"config{suffix}"
+    path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="config.* repeats field 'n_qpus'"):
+        load_config(path)
+
+
+def test_load_yaml_allows_an_explicit_override_of_merged_defaults(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "<<: {n_qpus: 2, inter_topology: ring}\nn_qpus: 3\n", encoding="utf-8"
+    )
+
+    assert load_config(path) == MultiQPUConfig(n_qpus=3, inter_topology="ring")
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "<<: {n_qpus: 2, n_qpus: 3}\n",
+        "<<: [{n_qpus: 1}, {n_qpus: 2, n_qpus: 3}]\nn_qpus: 4\n",
+    ],
+)
+def test_load_yaml_rejects_duplicate_fields_inside_merge_defaults(
+    tmp_path: Path, contents: str
+) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="repeats field 'n_qpus'"):
+        load_config(path)
+
+
 def test_yaml_config_round_trips_through_dump_and_load(tmp_path: Path) -> None:
     """The YAML branches of `dump_config`/`load_config` had no round-trip test.
 
@@ -184,3 +239,239 @@ def test_config_round_trips_whatever_the_suffix_case(
     dump_config(cfg, str(path))
 
     assert load_config(str(path)) == cfg
+
+
+def test_dump_config_writes_numpy_and_int_subclass_values(tmp_path: Path) -> None:
+    """A config the validators accept must save and load back in both formats."""
+    import numpy as np
+
+    from quport.config import dump_config, load_config
+
+    class FancyInt(int):
+        pass
+
+    cfg = MultiQPUConfig(
+        n_qpus=FancyInt(3),
+        compute_qubits_per_qpu=2,
+        optimization_level=np.arange(4)[2],
+        async_overlap=np.float64(0.25),
+    )
+    expected = MultiQPUConfig(
+        n_qpus=3, compute_qubits_per_qpu=2, optimization_level=2, async_overlap=0.25
+    )
+    suffixes = [".json"]
+    try:
+        import yaml  # noqa: F401
+
+        suffixes.append(".yaml")
+    except ImportError:  # pragma: no cover - yaml is a test extra
+        pass
+    for suffix in suffixes:
+        path = tmp_path / f"cfg{suffix}"
+        dump_config(cfg, str(path))
+        assert load_config(str(path)) == expected
+
+
+def test_a_failed_dump_leaves_the_existing_config_untouched(tmp_path: Path) -> None:
+    from quport.config import dump_config, load_config
+
+    path = tmp_path / "cfg.json"
+    dump_config(MultiQPUConfig(), str(path))
+    before = path.read_text(encoding="utf-8")
+
+    unserializable = MultiQPUConfig(grid_rows=object())  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        dump_config(unserializable, str(path))
+
+    assert path.read_text(encoding="utf-8") == before
+    assert load_config(str(path)) == MultiQPUConfig()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_preserves_string_enum_values(tmp_path: Path, suffix: str) -> None:
+    from enum import Enum
+
+    from quport.config import dump_config, load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+
+    class Topology(str, Enum):
+        RING = "ring"
+
+    cfg = MultiQPUConfig(inter_topology=Topology.RING)  # type: ignore[arg-type]
+    path = tmp_path / f"cfg{suffix}"
+    dump_config(cfg, str(path))
+
+    assert load_config(str(path)).inter_topology == "ring"
+
+
+@pytest.mark.parametrize("suffix", [".json", ".YAML"])
+def test_config_round_trips_path_objects_and_coercible_overlap(
+    tmp_path: Path, suffix: str
+) -> None:
+    from quport.config import dump_config, load_config
+
+    if suffix == ".YAML":
+        pytest.importorskip("yaml")
+
+    config = MultiQPUConfig(async_overlap=b"0.25")  # type: ignore[arg-type]
+    path = tmp_path / f"config{suffix}"
+    dump_config(config, path)
+    assert load_config(path).async_overlap == config.async_overlap == 0.25
+
+
+def test_config_keeps_previous_file_if_publication_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.config import dump_config, load_config
+
+    path = tmp_path / "config.json"
+    dump_config(MultiQPUConfig(n_qpus=2), path)
+
+    def fail_replace(source: Path, target: Path) -> Path:
+        assert source.parent.parent == tmp_path
+        assert target == path
+        raise PermissionError("config is busy")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+
+    with pytest.raises(PermissionError, match="config is busy"):
+        dump_config(MultiQPUConfig(n_qpus=3), path)
+
+    assert load_config(path).n_qpus == 2
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_dump_config_updates_an_explicit_link_target(
+    tmp_path: Path, link_kind: str
+) -> None:
+    import os
+
+    from quport.config import dump_config, load_config
+
+    config = tmp_path / "config.json"
+    alias = tmp_path / "alias.json"
+    dump_config(MultiQPUConfig(n_qpus=2), config)
+    try:
+        if link_kind == "symlink":
+            alias.symlink_to(config)
+        else:
+            os.link(config, alias)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    dump_config(MultiQPUConfig(n_qpus=3), alias)
+
+    assert alias.samefile(config)
+    assert load_config(config).n_qpus == 3
+
+
+def test_dump_config_accepts_the_windows_null_device_path() -> None:
+    import os
+
+    from quport.config import dump_config
+
+    if os.name != "nt":
+        pytest.skip("requires Windows device paths")
+
+    dump_config(MultiQPUConfig(), Path(r"\\.\NUL"))
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda np: MultiQPUConfig(async_overlap=np.True_),
+        lambda np: __import__(
+            "quport.config", fromlist=["validate_epr_success_prob"]
+        ).validate_epr_success_prob(np.True_),
+        lambda np: __import__(
+            "quport.network", fromlist=["compute_traffic_matrix"]
+        ).compute_traffic_matrix({(0, 1): np.True_}, [0, 1], 2),
+        lambda np: __import__(
+            "quport.network", fromlist=["congestion_metrics"]
+        ).congestion_metrics({(0, 1): np.True_}),
+        lambda np: __import__(
+            "quport.partition", fromlist=["balanced_greedy_partition"]
+        ).balanced_greedy_partition(2, {(0, 1): np.True_}, 2, 1),
+    ],
+    ids=["async_overlap", "epr_success_prob", "traffic", "link-loads", "weights"],
+)
+def test_numpy_booleans_are_rejected_like_python_booleans(call: Any) -> None:
+    """``type(x) is bool`` misses ``numpy.bool_``, which ``float()`` accepts."""
+    import numpy as np
+
+    with pytest.raises(ValueError, match="boolean"):
+        call(np)
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_writes_decimal_values_as_numbers(tmp_path, suffix: str) -> None:
+    """Validators read a Decimal through float(); the encoders refused it."""
+    from decimal import Decimal
+
+    from quport.config import dump_config, load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    cfg = MultiQPUConfig(
+        async_overlap=Decimal("0.5"),  # type: ignore[arg-type]
+        switch_reconfig_delay=Decimal("2.5"),  # type: ignore[arg-type]
+    )
+    path = tmp_path / f"cfg{suffix}"
+    dump_config(cfg, str(path))
+
+    loaded = load_config(str(path))
+    assert loaded.async_overlap == 0.5
+    assert loaded.switch_reconfig_delay == 2.5
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("delay", [b"2.5", memoryview(b"2.5")])
+def test_dump_config_round_trips_a_coercible_switch_delay(
+    tmp_path: Path, suffix: str, delay: bytes | memoryview
+) -> None:
+    from quport.config import dump_config, load_config
+    from quport.schedule import validate_network_limits
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+
+    config = MultiQPUConfig(switch_reconfig_delay=delay)  # type: ignore[arg-type]
+    path = tmp_path / f"config{suffix}"
+    validate_network_limits(config)
+    dump_config(config, path)
+    reloaded = load_config(path)
+
+    validate_network_limits(reloaded)
+    assert reloaded.switch_reconfig_delay == 2.5
+
+
+def test_transpiler_method_names_are_stored_stripped() -> None:
+    """Basis gate names were stripped but plugin names were not, so Qiskit later
+    refused 'sabre ' -- after partitioning."""
+    cfg = MultiQPUConfig(layout_method=" dense", routing_method="sabre ")
+
+    assert (cfg.layout_method, cfg.routing_method) == ("dense", "sabre")
+
+
+def test_dump_config_refuses_a_value_json_cannot_hold(tmp_path: Path) -> None:
+    """A ring ignores switch_reconfig_delay, so an infinite one passes
+    validation, and the dump wrote it as Infinity, which strict JSON parsers
+    refuse. YAML has an infinity and writes it."""
+    import math
+
+    from quport.config import MultiQPUConfig, dump_config, load_config
+
+    cfg = MultiQPUConfig(inter_topology="ring", switch_reconfig_delay=math.inf)
+    target = tmp_path / "cfg.json"
+    target.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="switch_reconfig_delay is inf"):
+        dump_config(cfg, str(target))
+    assert target.read_text(encoding="utf-8") == "{}"
+
+    pytest.importorskip("yaml")
+    dump_config(cfg, str(tmp_path / "cfg.yaml"))
+    assert math.isinf(load_config(str(tmp_path / "cfg.yaml")).switch_reconfig_delay)

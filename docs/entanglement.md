@@ -43,19 +43,24 @@ Ten gates from one control into one QPU therefore cost ten units of cut weight a
 ## Diagonality analysis
 
 `quport.entanglement.diagonal_positions(operation)` returns the operand positions on
-which an operation commutes with `Z`, from three rules applied in order:
+which an operation commutes with `Z`. It uses the following rules.
 
-1. an explicit table for operations whose structure is not otherwise derivable
-   (`rzz` on both operands, `rzx` on operand 0, `swap`/`ecr`/`rxx` on neither);
-2. `ControlledGate` structure — every control operand is diagonal regardless of
-   `ctrl_state`, and because `C(U) = P_0 (x) I + P_1 (x) U`, every operand that is
-   diagonal for the base gate stays diagonal once controlled;
-3. a table of diagonal single-qubit gates (`z`, `s`, `t`, `rz`, `p`, …).
+1. An annotated operation's control modifiers add diagonal operands. Inverse and
+   power modifiers preserve established diagonal operands.
+2. Tables for Qiskit's standard gates identify diagonal operands for operations
+   such as `rzz`, `rzx`, `z`, and `p`.
+3. For Qiskit's own controlled gates, every control operand is diagonal regardless
+   of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
+   diagonal operands of the base gate.
+4. For custom gates, including custom controlled gates, QuPort inspects the unitary
+   when it can build a matrix of at most six qubits. Otherwise it analyzes their
+   definitions recursively. An operand is diagonal if each gate acting on it in
+   the definition is diagonal there. When a gate stores its unitary explicitly,
+   QuPort checks that matrix directly at any width.
 
-Anything else is reported as non-diagonal on every operand. That direction of error
-is the safe one: it can only over-count EPR pairs, never claim a copy that would not
-survive. `tests/test_entanglement.py` checks every claim against the actual unitary
-of every constructible gate in Qiskit's standard library.
+An operand whose diagonality remains unproven closes a cat copy on that operand.
+`tests/test_entanglement.py` checks the standard gate classifications against their
+unitaries.
 
 ## Distributable packets and the λ−1 metric
 
@@ -132,8 +137,8 @@ follows:
 | | Before | After |
 |---|---|---|
 | EPR pairs actually spent | 54.8 | **52.6** |
-| Port evictions | 5.82 | 5.74 |
-| Entanglement-aware makespan | 9878 | **9279** |
+| Port evictions | 5.76 | 5.74 |
+| Entanglement-aware makespan | 9878 | **9281** |
 | Peak link busy time | 3783 | **3464** |
 
 Fewer EPR pairs, a shorter schedule and less peak link load, with evictions holding
@@ -194,7 +199,8 @@ root whose cat copy already reaches the partner's QPU. Both are deterministic up
 bounds on the same optimum, and either can come out lower on a given circuit.
 
 `max_block_gates` caps how many gates one block may serve, which trades EPR savings
-against how long a port stays pinned.
+against how long a port stays pinned. The block releases its port after serving
+its last allowed gate.
 
 ## Entanglement-aware scheduling
 
@@ -206,7 +212,9 @@ explicit resources:
 - one timeline per physical qubit, so QPUs sharing no qubits drift apart freely;
 - one timeline per classical bit, so feedforward waits for the measurement it
   reads even when that measurement ran on another QPU;
-- a pool of `comm_qubits_per_qpu` ports per QPU, each held for a **whole block**;
+- a pool of `comm_qubits_per_qpu` ports per QPU. The host holds its port
+  throughout the block. The root QPU also uses a port to receive each
+  operand teleported back to it;
 - `link_capacity` channels on each link along the routed path;
 - hop-scaled, probabilistic distribution: heralded entanglement needs `1 / p`
   attempts in expectation, so time scales as `hops * epr_gen / epr_success_prob`.
@@ -249,16 +257,14 @@ unverifiable by the route below. The two e-bits it costs are still accounted for
 
 ## Verifying it
 
-`verify_telegate_equivalence` runs the unitary form on a pseudo-random product
-input, traces out the ancillas, and compares the reduced state of the data qubits
-with the mapped circuit's. Unit fidelity certifies both halves at once: the data
-are right, and the ancillas came back unentangled — leftover entanglement would
-leave the reduced state mixed and the fidelity below one.
+`verify_telegate_equivalence` runs the unitary form and the mapped circuit on
+the same pseudo-random product input. Its expected joint output combines the
+mapped circuit's data state with every protocol ancilla in `|0>`. Unit fidelity
+checks that the data match and the ancillas end in their required ground state
+for that input.
 
-This is what makes the diagonality rule a tested property rather than a stated
-assumption. A hand-built plan that keeps a cat copy live across an `X` on its
-root — exactly what `aggregate_remote_operations` refuses to emit — drives the
-fidelity to zero, not merely down.
+A hand-built plan that keeps a cat copy live across an `X` on its root leaves
+the copy in `|1>`, giving zero joint fidelity.
 
 The command-line examples on this page use a small architecture -- four QPUs of
 three qubits each -- saved as `small.json`:
@@ -275,14 +281,10 @@ three qubits each -- saved as `small.json`:
 quport ebits --n-logical 4 --depth 4 --config small.json --verify --emit-qasm telegate.qasm
 ```
 
-Verification is a state-vector simulation and is refused above 24 qubits.
-
-Because it compares state vectors it speaks about the state a circuit prepares.
-Terminating measurements are dropped -- they read that state out without changing
-it -- while a measurement or reset that later operations depend on changes what
-the circuit computes, and is refused rather than quietly ignored. So is classical
-control (an `if` block or other control-flow operation), which has no state-vector
-evolution to compare.
+The state-vector simulation can include up to 24 active data qubits and
+protocol ancillas in total. It compares the state before terminating
+measurements. Mid-circuit measurement, reset, and classical control are outside
+the verifier's state-vector model.
 
 ## Letting qubits move
 
@@ -343,11 +345,13 @@ result, and the report keeps them apart:
 | Field | Meaning |
 |---|---|
 | `static_cost` | the seed placement's cost |
-| `stationary_cost` | best placement the same search reaches with migration forbidden |
+| `stationary_cost` | lowest cost of the single-window result and every visited window assignment held for the whole circuit |
 | `cost.total` | best placement with migration allowed |
 
-The temporal phase starts from the stationary optimum, so
-`cost.total <= stationary_cost <= static_cost` holds by construction — a plan
+The temporal phase starts from the stationary optimum, and a plan whose moves
+do not beat each of its windows' assignments held for the whole circuit -- also
+migration-free placements the search reached -- is replaced by the best of them,
+so `cost.total <= stationary_cost <= static_cost` holds by construction — a plan
 that moved qubits can never lose to one that did not. `migration_reduction` is
 the honest headline: it holds the placement search constant and varies only
 whether qubits may move.
@@ -440,7 +444,7 @@ quport optimal --n-logical 9 --depth 10 --config small.json --strategy ebit
 
 | Field | Where | Meaning |
 |---|---|---|
-| `ebits` | `EbitReport` | EPR pairs with unlimited ports — a lower bound on the plan when every remote gate's root is forced (the default `cx` basis); symmetric gates can put either figure lower |
+| `ebits` | `EbitReport` | EPR pairs with unlimited ports — a lower bound on the plan when every remote gate's root is forced (the default `cx` basis) and none is unschedulable, since an unschedulable gate spends no EPR pair; symmetric gates can put either figure lower |
 | `epr_pairs` | `AggregationPlan` | EPR pairs under the real port budget |
 | `baseline_epr_pairs` | `AggregationPlan` | what a per-gate telegate compiler would spend |
 | `reduction` | both | fraction saved against that baseline |
@@ -482,8 +486,19 @@ print(result.aggregation.baseline_epr_pairs)   # without aggregation
 print(result.entanglement_schedule.makespan)
 ```
 
-The same report is available from the CLI:
+The same report is available from the CLI, given the same architecture --
+too wide for `small.json` -- saved as `example.json`:
+
+```json
+{
+  "n_qpus": 4,
+  "compute_qubits_per_qpu": 4,
+  "comm_qubits_per_qpu": 2,
+  "inter_topology": "switch",
+  "optimization_level": 0
+}
+```
 
 ```bash
-quport ebits --n-logical 16 --depth 20 --seed 0 --out entanglement_plan.json
+quport ebits --n-logical 16 --depth 20 --seed 0 --config example.json --out entanglement_plan.json
 ```

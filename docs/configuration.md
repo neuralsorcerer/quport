@@ -29,19 +29,37 @@ files beside benchmark outputs.
 | `grid_cols` | `None` | optional columns for `grid2d` | inferred if omitted; explicit rows/cols must cover local qubits |
 | `basis_gates` | `("rz", "sx", "x", "cx")` | Qiskit basis gates used by translation/transpilation | non-empty sequence of non-empty strings |
 | `optimization_level` | `3` | Qiskit optimization level | integer `0`, `1`, `2`, or `3` |
-| `layout_method` | `"sabre"` | Qiskit layout method for global transpilation | non-empty string |
+| `layout_method` | `"sabre"` | Qiskit layout method for global transpilation; every pipeline supplies an initial layout, which makes Qiskit skip its layout stage, so it does not change results | non-empty string |
 | `routing_method` | `"sabre"` | Qiskit routing method | non-empty string |
 
 ### Loading a config file
 
 `load_config` reads JSON or YAML, picking the parser from the suffix without
 regard to case, and drops a leading byte-order mark so a file saved by an editor
-that writes one still loads. `dump_config` creates the directory its path names.
+that writes one still loads. Both functions accept strings and path objects.
+`dump_config` creates the directory its path names.
 
 The CLI checks a `--config` file as it loads it: a path it cannot read, text
 neither parser accepts, an unknown field, and a document that parses but cannot
 describe an architecture are all reported as errors naming the file, rather than
-surfacing later as a traceback from wherever the value was first used.
+surfacing later as a traceback from wherever the value was first used. That
+includes the fields only some topologies read (`grid_rows`/`grid_cols` for
+`grid2d`, `inter_degree` for `degree_d`, the switch limits on switch-like
+fabrics), `link_capacity`, and the transpiler settings: `layout_method` and
+`routing_method` must name installed Qiskit plugins, and every `basis_gates`
+entry must be a standard Qiskit gate on one or two qubits (so not
+`global_phase`, which Qiskit refuses next to a coupling map) or a control-flow
+operation such as `if_else`.
+
+`MultiQPUConfig` stores any integral value of an integer field -- a NumPy
+integer, an `int` subclass -- as a plain `int`, so such a config works
+everywhere a file-loaded one does. `dump_config` writes real values (a NumPy
+float, a `Fraction`, a `Decimal`) as plain numbers, and it serializes before
+opening the file, so a value the encoder rejects leaves an existing config
+untouched. JSON has no infinity or NaN, so a field holding one -- possible in a
+field the topology ignores, which is not checked -- is refused with a message
+naming it; YAML writes it. A completed config replaces an ordinary file after
+the write succeeds. Symbolic links, hard links, and devices are opened directly.
 
 ### Derived quantities
 
@@ -55,6 +73,11 @@ surfacing later as a traceback from wherever the value was first used.
   dimensions are inferred. If one dimension is provided, the other is inferred.
 - `degree_d` uses `inter_degree` to create a bounded-degree QPU graph.
 - `clos` and `fat_tree` are abstractions, not detailed switch-level hardware descriptions.
+  In particular, the schedulers treat a QPU's comm qubits as interchangeable ports,
+  each able to hold an EPR half in the same round, whichever physical link the
+  architecture wires to it. `fat_tree` wires every inter-QPU link to the first port,
+  and `clos` reaches other pods only through the second, so on those fabrics read the
+  per-round port concurrency as an upper bound.
 - `switch_parallel_links`, `link_capacity`, `async_classical`, and `async_overlap`
   matter most in topology-aware scheduling.
 

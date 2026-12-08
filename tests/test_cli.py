@@ -5,7 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import os
 import re
+from math import pi
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,44 @@ from qiskit import QuantumCircuit, qasm2
 from qiskit.exceptions import MissingOptionalLibraryError
 from typer.testing import CliRunner
 
-from quport.cli import _load_or_random_circuit, _qasm_version, app
+from quport.cli import _load_or_random_circuit, _load_qasm_circuit, _qasm_version, app
+
+
+@pytest.mark.parametrize(
+    ("angle", "expected"),
+    [("1 / 2 ** 3", 0.0), ("2.0 ** -3", 0.125), ("1 / (2 ** -3)", 8.0)],
+)
+def test_loads_numeric_scalar_phase_powers(
+    tmp_path: Path, angle: str, expected: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "scalar.qasm"
+    path.write_text(f"OPENQASM 3.0;\ngphase({angle});\n", encoding="utf-8")
+    assert Operator(_load_qasm_circuit(str(path))).data[0, 0] == pytest.approx(
+        exp(1j * expected), abs=1e-15
+    )
+
+
+@pytest.mark.parametrize(
+    "gate", ["rx(theta ** 2) q[0];", "ctrl @ gphase(theta ** 2) q[0];"]
+)
+def test_scalar_phase_power_loading_leaves_other_gate_arguments_to_qiskit(
+    tmp_path: Path, gate: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "gate.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "input float[64] theta;\nqubit[1] q;\ngphase(theta ** 2);\n"
+        f"{gate}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="unsupported binary operation"):
+        _load_qasm_circuit(str(path))
 
 
 def _write_small_config(path: Path) -> None:
@@ -53,6 +92,9 @@ def _write_qasm(path: Path, *, leading_text: str = "") -> None:
         ("qreg q[1];\n", None),
         ("// trailing line comment with no newline", None),
         ("// one\n// two\nOPENQASM 3;\n", 3),
+        ("OPENQASM 3.1;\n", 3),
+        ("OPENQASM// version follows\n2.0 // comment\n;\n", 2),
+        ("OPENQASM 3 // ;", None),
         ("OPENQASM 4.0;\n", None),
     ],
 )
@@ -76,11 +118,12 @@ def test_input_qasm_loader_accepts_qasm2_with_leading_comments(tmp_path: Path) -
     assert circuit.num_qubits == 3
 
 
+@pytest.mark.parametrize("version", ["3.0", "3.1"])
 def test_input_qasm_loader_reports_missing_qasm3_importer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
     input_path = tmp_path / "input.qasm"
-    input_path.write_text("OPENQASM 3.0;\nqubit[1] q;\n", encoding="utf-8")
+    input_path.write_text(f"OPENQASM {version};\nqubit[1] q;\n", encoding="utf-8")
 
     def _missing_importer(source: str) -> QuantumCircuit:
         raise MissingOptionalLibraryError(
@@ -98,6 +141,946 @@ def test_input_qasm_loader_reports_missing_qasm3_importer(
             depth=0,
             seed=0,
         )
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("gphase(theta + 1e-15);", 1e-15),
+        ("gphase(theta / 2 - 1e-15);", -1e-15),
+        ("gphase(theta); gphase(1e-15);", 1e-15),
+        ("gphase(1e-15); gphase(theta);", 1e-15),
+        ("inv @ gphase(theta + 1e-15);", -1e-15),
+        ("pow(3) @ gphase(theta + 1e-15);", 3e-15),
+        ("gphase(theta + ((1.0e16 + 1e-15) - 1.0e16));", 0.0),
+    ],
+)
+def test_input_qasm_loader_keeps_small_symbolic_phase_offsets(
+    tmp_path: Path, phase: str, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + phase,
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    bound = circuit.assign_parameters({"theta": 0})
+    assert Operator(bound).data[0, 0] == pytest.approx(
+        1 + expected * 1j, rel=0, abs=2e-16
+    )
+
+
+@pytest.mark.parametrize("phase", ["gphase(-1e-17);", "inv @ gphase(1e-17);"])
+def test_input_qasm_loader_keeps_negative_numeric_phase_below_modulo_precision(
+    tmp_path: Path, phase: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "tiny_phase.qasm"
+    path.write_text("OPENQASM 3.0; qubit q; " + phase, encoding="utf-8")
+    circuit = _load_qasm_circuit(str(path))
+    assert Operator(circuit).data[0, 0] == pytest.approx(1 - 1e-17j, rel=0, abs=1e-20)
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((1.0, 1e-17, -1.0), 1e-17),
+        ((1e-17, 1.0, -1.0), 1e-17),
+        ((-1.0, 1e-17, 1.0), 1e-17),
+        ((1.0, -1e-17, -1.0), -1e-17),
+        ((1.0, -0.9999999999999999), 2**-53),
+        ((1.0, 5e-324, -1.0), 5e-324),
+    ],
+)
+def test_input_qasm_loader_preserves_numeric_phase_cancellation(
+    tmp_path: Path, values: tuple[float, ...], expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "cancelling_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; qubit q; " + " ".join(f"gphase({value});" for value in values),
+        encoding="utf-8",
+    )
+    assert Operator(_load_qasm_circuit(str(path))).data[0, 0].imag == expected
+
+
+@pytest.mark.parametrize(
+    ("statements", "offset"),
+    [
+        ("gphase(theta); gphase(1); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(1); gphase(theta); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(theta + 1); gphase(-0.9999999999999999);", 2**-53),
+        ("gphase(theta); gphase(0.1); gphase(0.2); gphase(-0.3);", 2**-55),
+    ],
+)
+def test_input_qasm_loader_keeps_cancelling_offsets_beside_symbolic_phases(
+    tmp_path: Path, statements: str, offset: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "mixed_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + statements,
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": 0})
+    assert Operator(circuit).data[0, 0].imag == offset
+
+
+@pytest.mark.parametrize(
+    ("phase", "theta", "expected"),
+    [
+        ("pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
+        ("pow(theta) @ gphase(3*pi/2);", 0.5, -pi / 4),
+        ("pow(0.5) @ inv @ gphase(pi);", 0.0, pi / 2),
+        ("inv @ pow(0.5) @ gphase(pi);", 0.0, -pi / 2),
+        ("pow(1000000000000000) @ gphase(theta + 1e-15);", 0.0, 1.0),
+    ],
+)
+def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
+    tmp_path: Path, phase: str, theta: float, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from cmath import exp
+
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "modified_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + phase, encoding="utf-8"
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": theta})
+    assert Operator(circuit).data[0, 0] == pytest.approx(
+        exp(expected * 1j), rel=0, abs=5e-16
+    )
+
+
+def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("theta")
+    body = QuantumCircuit(1, name="phaseful_x", global_phase=angle)
+    body.append(GlobalPhaseGate(1e-15), [])
+    body.x(0)
+    source = QuantumCircuit(1)
+    source.append(body.to_gate(), [0])
+    path = tmp_path / "gate.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+
+    circuit = _load_qasm_circuit(str(path))
+    actual = Operator(circuit.assign_parameters({"theta": 0})).data[0, 1]
+    expected = Operator(source.assign_parameters({"theta": 0})).data[0, 1]
+    assert actual == pytest.approx(expected, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("form", ["top-level", "custom", "loop", "empty-branch"])
+def test_qasm_bundle_preserves_small_symbolic_phase_offsets(
+    tmp_path: Path, command: str, optimization_level: int, form: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    statements = {
+        "top-level": "qubit q; gphase(theta + 1e-15); x q;",
+        "custom": (
+            "gate phaseful(p) a {gphase(p + 1e-15); x a;} "
+            "gate outer(p) a { phaseful(p) a; } qubit q; outer(theta) q;"
+        ),
+        "loop": (
+            "qubit[3] q; bit flag; for int i in [0:1] {"
+            "gphase(theta + 1e-15); if (flag) { break; } cx q[0], q[2];}"
+        ),
+        "empty-branch": "qubit q; bit flag; if (flag) {gphase(theta + 1e-15);} x q;",
+    }
+    source = tmp_path / "phase.qasm"
+    source.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        + statements[form],
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 1,
+                "compute_qubits_per_qpu": 3 if form == "loop" else 1,
+                "comm_qubits_per_qpu": 0,
+                "intra_topology": "line",
+                "optimization_level": optimization_level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "bundle"
+    result = CliRunner().invoke(
+        app,
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--out-dir",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program)).assign_parameters({"theta": 0})
+    if form in {"top-level", "custom"}:
+        assert Operator(circuit).data[0, 1] == pytest.approx(
+            1 + 1e-15j, rel=0, abs=1e-18
+        )
+        return
+
+    block_type = ForLoopOp if form == "loop" else IfElseOp
+    control = next(
+        item.operation
+        for item in circuit.data
+        if isinstance(item.operation, block_type)
+    )
+    block = control.blocks[0]
+    assert circuit.global_phase == 0.0
+    assert not any(isinstance(item.operation, GlobalPhaseGate) for item in circuit.data)
+    boundary = next(
+        (
+            i
+            for i, item in enumerate(block.data)
+            if isinstance(item.operation, IfElseOp)
+        ),
+        len(block.data),
+    )
+    offsets = [
+        (i, item.operation.params[0])
+        for i, item in enumerate(block.data)
+        if isinstance(item.operation, GlobalPhaseGate)
+    ]
+    assert all(i < boundary for i, _ in offsets)
+    assert float(block.global_phase) + sum(
+        float(value) for _, value in offsets
+    ) == pytest.approx(1e-15, rel=0, abs=1e-18)
+    if form == "empty-branch":
+        assert block.num_qubits == 0
+
+
+def test_input_qasm_loader_keeps_an_ordinary_numeric_phase_in_its_branch(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "numeric_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit flag; '
+        "if (flag) {gphase(0.125); x q;}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    block = circuit.data[0].operation.blocks[0]
+    assert circuit.global_phase == 0.0
+    assert block.global_phase == 0.125
+    assert [item.operation.name for item in block.data] == ["x"]
+
+
+@pytest.mark.parametrize("exit_statement", ["break", "continue"])
+@pytest.mark.parametrize(
+    ("angle", "theta", "expected"),
+    [("-0.25", 0.0, -0.25), ("theta", 0.5, 0.5), ("theta + 1e-15", 0.0, 1e-15)],
+)
+def test_input_qasm_loader_keeps_phases_on_each_side_of_a_possible_loop_exit(
+    tmp_path: Path, exit_statement: str, angle: str, theta: float, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    path = tmp_path / "late_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit q; bit flag; '
+        + f"for int i in [0:1] {{gphase(0.125); rx(i) q; if (flag) {{{exit_statement};}} "
+        + f"gphase({angle});}}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path)).assign_parameters({"theta": theta})
+    block = circuit.data[0].operation.blocks[0]
+    assert float(circuit.global_phase) == 0.0
+    assert float(block.global_phase) == 0.125
+    assert [item.operation.name for item in block.data[:2]] == ["rx", "if_else"]
+    branch = block.data[1].operation.blocks[0]
+    assert branch.data[0].operation.name == f"{exit_statement}_loop"
+    late = block.data[2:]
+    assert late and all(type(item.operation) is GlobalPhaseGate for item in late)
+    assert sum(float(item.operation.params[0]) for item in late) == pytest.approx(
+        expected, rel=0, abs=1e-18
+    )
+
+
+@pytest.mark.parametrize("branch", ["x q;", "for int j in [0:1] {break;}"])
+def test_input_qasm_loader_keeps_phase_at_entry_when_prior_control_does_not_exit(
+    tmp_path: Path, branch: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    path = tmp_path / "unconditional_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit q; bit flag; '
+        + f"for int i in [0:1] {{rx(i) q; if (flag) {{{branch}}} gphase(theta + 1e-15);}}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    control = circuit.data[0].operation
+    theta = next(
+        parameter for parameter in circuit.parameters if parameter.name == "theta"
+    )
+    assert theta in control.blocks[0].global_phase.parameters
+    assert all(
+        not item.operation.params[0].parameters
+        for item in control.blocks[0].data
+        if isinstance(item.operation, GlobalPhaseGate)
+        and hasattr(item.operation.params[0], "parameters")
+    )
+    block = circuit.assign_parameters({theta: 0}).data[0].operation.blocks[0]
+    assert float(block.global_phase) + sum(
+        float(item.operation.params[0])
+        for item in block.data
+        if isinstance(item.operation, GlobalPhaseGate)
+    ) == pytest.approx(1e-15, rel=0, abs=1e-18)
+
+
+def _late_phase_bundle(
+    tmp_path: Path,
+    command: str,
+    source_text: str,
+    *,
+    n_qpus: int,
+    optimization_level: int,
+) -> tuple[Path, Path, Path]:
+    source = tmp_path / "late_phase.qasm"
+    source.write_text(source_text, encoding="utf-8")
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": n_qpus,
+                "compute_qubits_per_qpu": 3 if n_qpus == 1 else 1,
+                "comm_qubits_per_qpu": n_qpus - 1,
+                "intra_topology": "line",
+                "optimization_level": optimization_level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "bundle"
+    _run(
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--strategy",
+            "balanced",
+            "--out-dir",
+            str(output),
+        ]
+    )
+    return source, config, output
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_qasm_bundle_keeps_cancelling_mixed_phase_before_loop_exit(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "qubit[3] q; bit flag; for int i in [0:1] { "
+        "gphase(theta + 1); gphase(-0.9999999999999999); cx q[0], q[2]; "
+        "if (flag) { break; } gphase(0.25); }",
+        n_qpus=1,
+        optimization_level=0,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program)).assign_parameters({"theta": 0})
+    block = next(
+        instruction.operation.blocks[0]
+        for instruction in circuit.data
+        if isinstance(instruction.operation, ForLoopOp)
+    )
+    exit_index = next(
+        index
+        for index, instruction in enumerate(block.data)
+        if isinstance(instruction.operation, IfElseOp)
+    )
+
+    def phases(instructions: list) -> float:
+        return sum(
+            float(instruction.operation.params[0])
+            for instruction in instructions
+            if isinstance(instruction.operation, GlobalPhaseGate)
+        )
+
+    assert float(block.global_phase) + phases(block.data[:exit_index]) == 2**-53
+    assert phases(block.data[exit_index + 1 :]) == 0.25
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("scope", ["program", "definition", "loop"])
+def test_qasm_bundles_keep_cancelling_numeric_phase(
+    tmp_path: Path, command: str, scope: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from fractions import Fraction
+
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    phases = "gphase(1.0); gphase(1e-17); inv @ gphase(1.0);"
+    statements = {
+        "program": f"qubit q; {phases} x q;",
+        "definition": f"gate phased a {{ {phases} x a; }} qubit q; phased q;",
+        "loop": (
+            f"qubit q; bit flag; for int i in [0:1] {{ {phases} "
+            "if (flag) { break; } gphase(-0.25); x q; }"
+        ),
+    }
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; ' + statements[scope],
+        n_qpus=1,
+        optimization_level=3,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program))
+    if scope != "loop":
+        (amplitude,) = [
+            value for value in Operator(circuit).data[:, 0] if abs(value) > 0.5
+        ]
+        assert amplitude == pytest.approx(1 + 1e-17j, rel=0, abs=1e-20)
+        return
+
+    loop = next(
+        item.operation for item in circuit.data if isinstance(item.operation, ForLoopOp)
+    )
+    block = loop.blocks[0]
+    if loop.params[1] in block.parameters:
+        block = block.assign_parameters({loop.params[1]: 0})
+    boundary = next(
+        i for i, item in enumerate(block.data) if isinstance(item.operation, IfElseOp)
+    )
+    entry = Fraction(float(block.global_phase))
+    late = 0.0
+    for index, item in enumerate(block.data):
+        if isinstance(item.operation, GlobalPhaseGate):
+            angle = float(item.operation.params[0])
+            if index < boundary:
+                entry += Fraction(angle)
+            else:
+                late += angle
+    assert entry == Fraction(1e-17)
+    assert late == -0.25
+
+
+def _assert_late_loop_phase(
+    circuit: QuantumCircuit, theta: float, expected: float
+) -> None:
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    binding = {
+        parameter: theta
+        for parameter in circuit.parameters
+        if parameter.name == "theta"
+    }
+    bound = circuit.assign_parameters(binding)
+    control = next(
+        item.operation for item in bound.data if isinstance(item.operation, ForLoopOp)
+    )
+    block = control.blocks[0]
+    exit_index = next(
+        i for i, item in enumerate(block.data) if isinstance(item.operation, IfElseOp)
+    )
+    phases = [
+        (i, float(item.operation.params[0]))
+        for i, item in enumerate(block.data)
+        if type(item.operation) is GlobalPhaseGate
+    ]
+    assert phases and all(index > exit_index for index, _ in phases)
+    assert sum(value for _, value in phases) == pytest.approx(
+        expected, rel=5e-15, abs=1e-18
+    )
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize(
+    ("binder", "condition", "phase", "theta", "expected"),
+    [
+        ("int", "break", "gphase(-0.25);", 0.0, -0.25),
+        ("uint[8]", "continue", "gphase(theta);", 0.5, 0.5),
+        ("int", "break", "gphase(theta + 1e-15);", 0.0, 1e-15),
+        ("int", "continue", "inv @ gphase(theta + 1e-15);", 0.0, -1e-15),
+        ("int", "break", "pow(2) @ gphase(theta + 1e-15);", 0.0, 2e-15),
+        ("int", "break", "pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
+        ("int", "continue", "pow(theta) @ gphase(3*pi/2);", 0.5, -pi / 4),
+    ],
+)
+def test_qasm_bundle_keeps_a_late_phase_after_the_loop_exit(
+    tmp_path: Path,
+    command: str,
+    optimization_level: int,
+    binder: str,
+    condition: str,
+    phase: str,
+    theta: float,
+    expected: float,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit[3] q; bit flag; '
+        + f"for {binder} i in [0:1] {{rx(i) q[1]; if (flag) {{{condition};}} "
+        + f"{phase} cx q[0], q[2];}}",
+        n_qpus=1,
+        optimization_level=optimization_level,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    _assert_late_loop_phase(_load_qasm_circuit(str(program)), theta, expected)
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_qasm_bundle_reassembles_a_late_phase_in_a_remote_loop(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import load_config
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+    from quport.pipeline import map_and_transpile
+
+    source, config, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; qubit[3] q; bit flag; '
+        "x q[0]; for int i in [0:1] {gphase(0.125); rx(i) q[1]; if (flag) {break;} "
+        "gphase(theta + 1e-15); cx q[0], q[2];} x q[2];",
+        n_qpus=2,
+        optimization_level=3,
+    )
+    cfg = load_config(str(config))
+    circuit = _load_qasm_circuit(str(source))
+    if command == "split":
+        mapped = map_and_transpile(
+            circuit, cfg, seed=0, strategy="balanced"
+        ).mapped_circuit
+    else:
+        mapped = compile_distributed(
+            circuit, cfg, seed=0, strategy="balanced"
+        ).physical_circuit
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(mapped), encoding="utf-8")
+
+    (entry,) = json.loads((output / "remote_ops.json").read_text(encoding="utf-8"))
+    assert entry["name"] == "for_loop"
+    assert len(entry["source_operands"]) == 3
+    remote = RemoteOp(
+        **{
+            **entry,
+            "operands": [(item["qpu"], item["phys"]) for item in entry["operands"]],
+            "markers": [(item["qpu"], item["marker"]) for item in entry["markers"]],
+        }
+    )
+    routing = json.loads((output / "layout.json").read_text(encoding="utf-8"))
+    programs = {
+        qpu: _load_qasm_circuit(str(next(output.glob(f"qpu_{qpu}*.qasm"))))
+        for qpu in range(cfg.n_qpus)
+    }
+    reassembled = reassemble_distributed_program(
+        _load_qasm_circuit(str(mapped_path)),
+        programs,
+        [remote],
+        MultiQPUArchitecture(cfg),
+        routing_permutation=routing["routing_permutation"],
+    )
+    _assert_late_loop_phase(reassembled, 0.0, 1e-15)
+
+
+@pytest.mark.parametrize("alteration", ["missing", "moved", "duplicated"])
+def test_transpilation_validates_that_a_scoped_phase_marker_survived(
+    alteration: str,
+) -> None:
+    from qiskit.circuit import Barrier
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.if_test((circuit.clbits[0], True)):
+        circuit.append(GlobalPhaseGate(0.125), [])
+        circuit.x(0)
+
+    def invalid_transpilation(prepared: QuantumCircuit) -> QuantumCircuit:
+        branch = prepared.data[0]
+        marker = branch.operation.blocks[0].data[0]
+        assert isinstance(marker.operation, Barrier)
+        invalid = prepared.copy_empty_like()
+        if alteration == "moved":
+            invalid.append(marker)
+        elif alteration == "duplicated":
+            invalid.append(branch)
+            invalid.append(branch)
+        return invalid
+
+    with pytest.raises(ValueError, match="transpilation .*phase offset's scope"):
+        _transpile_preserving_residual_phases(circuit, invalid_transpilation)
+
+
+def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import (
+        _supports_uint_loop_captures,
+        _supports_uint_loop_variables,
+    )
+
+    path = tmp_path / "loops.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+bit[1] c;
+for uint[8] i in [0:2] {
+  if (1 <= i) { h q[0]; }
+  for uint[5] i in [2:-1:0] {
+    if (i != 1) { x q[0]; }
+    if (c[0]) { continue; }
+  }
+  for int j in {1, 3} {
+    rx(j) q[1];
+    while (i != 1) { x q[1]; break; }
+  }
+  for uint[7] j in {1, 3} {
+    if (i == 1) { h q[1]; }
+  }
+}
+for uint[7] i in {1, 3} { rx(i) q[1]; }
+""",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter, match="cannot represent unsigned loop variables"
+        ):
+            _load_qasm_circuit(str(path))
+        return
+
+    circuit = _load_qasm_circuit(str(path))
+    indices, outer, outer_body = circuit.data[0].operation.params
+    assert indices == range(3)
+    assert isinstance(outer, expr.Var)
+    assert outer.type == types.Uint(8)
+    assert outer_body.data[0].operation.condition == expr.less_equal(1, outer)
+
+    indices, inner, inner_body = outer_body.data[1].operation.params
+    assert indices == range(2, -1, -1)
+    assert isinstance(inner, expr.Var) and inner != outer
+    assert inner.type == types.Uint(5)
+    assert inner_body.data[0].operation.condition == expr.not_equal(inner, 1)
+    assert (
+        inner_body.data[1].operation.blocks[0].data[0].operation.name == "continue_loop"
+    )
+
+    indices, legacy, legacy_body = outer_body.data[2].operation.params
+    assert indices == (1, 3)
+    assert isinstance(legacy, Parameter)
+    assert legacy_body.data[0].operation.params == [legacy]
+    while_loop = legacy_body.data[1].operation
+    assert while_loop.condition == expr.not_equal(outer, 1)
+    assert while_loop.blocks[0].data[1].operation.name == "break_loop"
+
+    _, unused, unused_body = outer_body.data[3].operation.params
+    assert isinstance(unused, expr.Var if _supports_uint_loop_captures() else Parameter)
+    assert unused_body.data[0].operation.condition == expr.equal(outer, 1)
+    assert isinstance(circuit.data[1].operation.params[1], Parameter)
+
+
+def test_input_qasm_loader_reports_nested_unsigned_loop_capture(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport._qasm_import import (
+        _supports_uint_loop_captures,
+        _supports_uint_loop_variables,
+    )
+
+    path = tmp_path / "nested-unsigned.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit q;
+for uint[8] outer in [0:2] {
+  for int intermediate in [0:1] {
+    for uint[5] inner in [0:2] {
+      if (outer < inner) { x q; }
+    }
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(typer.BadParameter, match="cannot represent unsigned loop"):
+            _load_qasm_circuit(str(path))
+    elif not _supports_uint_loop_captures():
+        with pytest.raises(
+            typer.BadParameter, match="'inner'.*a captured outer loop index"
+        ):
+            _load_qasm_circuit(str(path))
+    else:
+        circuit = _load_qasm_circuit(str(path))
+        _, outer, outer_body = circuit.data[0].operation.params
+        intermediate = outer_body.data[0].operation.blocks[0]
+        _, inner, inner_body = intermediate.data[0].operation.params
+        assert inner_body.data[0].operation.condition == expr.less(outer, inner)
+
+
+def test_input_qasm_loader_keeps_angle_only_loop_indices_legacy(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "angle-only.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit q;
+for uint[8] i in [0:2] {
+  for uint[5] i in [0:2] { rx(i) q; }
+}
+""",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    _, outer, outer_body = circuit.data[0].operation.params
+    if _supports_uint_loop_variables():
+        assert isinstance(outer, expr.Var) and outer.type == types.Uint(8)
+        assert tuple(outer_body.iter_input_vars()) == (outer,)
+    else:
+        assert isinstance(outer, Parameter)
+    _, inner, inner_body = outer_body.data[0].operation.params
+    assert isinstance(inner, Parameter)
+    assert inner_body.data[0].operation.params == [inner]
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+def test_input_qasm_loader_round_trips_an_emitted_unsigned_loop(
+    tmp_path: Path, comparison: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    circuit = QuantumCircuit(1)
+    variable = expr.Var.new("q", types.Uint(8))
+    with circuit.for_loop((2, 7, 4), variable):
+        if comparison:
+            with circuit.if_test(expr.equal(variable, 7)):
+                circuit.x(0)
+        else:
+            circuit.x(0)
+    path = tmp_path / "emitted.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loop = _load_qasm_circuit(str(path)).data[0].operation
+    indices, reloaded, block = loop.params
+    assert indices == (2, 7, 4)
+    assert isinstance(reloaded, expr.Var) and reloaded.type == variable.type
+    assert tuple(block.iter_input_vars()) == (reloaded,)
+    if comparison:
+        assert block.data[0].operation.condition == expr.equal(reloaded, 7)
+    else:
+        assert block.data[0].operation.name == "x"
+
+
+def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    def if_condition(index: expr.Var, bit: object) -> expr.Expr:
+        return expr.logic_and(
+            expr.greater_equal(index, 1),
+            expr.logic_or(expr.logic_not(expr.equal(index, 4)), expr.equal(bit, True)),
+        )
+
+    def while_condition(index: expr.Var, bit: object) -> expr.Expr:
+        return expr.logic_not(expr.logic_or(expr.greater(index, 2), bit))
+
+    original = QuantumCircuit(1, 1)
+    index = expr.Var.new("i", types.Uint(8))
+    with original.for_loop(range(5), index):
+        with original.if_test(if_condition(index, original.clbits[0])):
+            original.x(0)
+        with original.while_loop(while_condition(index, original.clbits[0])):
+            original.h(0)
+            original.break_loop()
+    path = tmp_path / "compound-unsigned.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    values, bound, body = loaded.data[0].operation.params
+    assert values == range(5)
+    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
+    assert body.data[0].operation.condition == if_condition(bound, loaded.clbits[0])
+    assert body.data[1].operation.condition == while_condition(bound, loaded.clbits[0])
+    assert body.data[1].operation.blocks[0].data[1].operation.name == "break_loop"
+
+
+@pytest.mark.parametrize("form", ["widen", "narrow", "truth", "negation"])
+def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
+    tmp_path: Path, form: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
+
+    if not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+
+    def condition(index: expr.Var) -> expr.Expr:
+        if form == "widen":
+            return expr.less(expr.cast(index, types.Uint(9)), 256)
+        if form == "narrow":
+            return expr.greater(6, expr.cast(index, types.Uint(3)))
+        if form == "truth":
+            return expr.Cast(index, types.Bool(), implicit=True)
+        return expr.logic_not(index)
+
+    original = QuantumCircuit(1)
+    index = expr.Var.new("i", types.Uint(8))
+    with original.for_loop(range(13), index):
+        with original.if_test(condition(index)):
+            original.x(0)
+    path = tmp_path / "unsigned-cast.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    values, bound, body = loaded.data[0].operation.params
+    assert values == range(13)
+    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
+    assert body.data[0].operation.condition == condition(bound)
+
+
+def test_input_qasm_loader_keeps_legacy_condition_for_shadowed_loop_index(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "shadowed-index.qasm"
+    path.write_text(
+        """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[1] q;
+bit[2] c;
+for uint[8] i in [0:2] {
+  if (i <= 1 && c[0]) { h q[0]; }
+  if (c[0]) {
+    let i = c[0:1];
+    if (i == 1) { x q[0]; }
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(typer.BadParameter, match="cannot represent unsigned loop"):
+            _load_qasm_circuit(str(path))
+        return
+
+    circuit = _load_qasm_circuit(str(path))
+    _, index, body = circuit.data[0].operation.params
+    assert body.data[0].operation.condition == expr.logic_and(
+        expr.less_equal(index, 1), circuit.clbits[0]
+    )
+    alias_test = body.data[1].operation.blocks[0].data[0].operation
+    register, value = alias_test.condition
+    assert list(register) == circuit.clbits
+    assert value == 1
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value", "diagnostic"),
+    [
+        ("uint[8] unrelated;", 1, "declarations of type 'uint' are not supported"),
+        ("", 256, "conditions must be"),
+    ],
+)
+def test_unsigned_loop_fallback_preserves_other_import_errors(
+    tmp_path: Path, prefix: str, value: int, diagnostic: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    if not prefix and not _supports_uint_loop_variables():
+        pytest.skip("this Qiskit release cannot construct a typed loop")
+    path = tmp_path / "unsupported.qasm"
+    path.write_text(
+        f"""OPENQASM 3.0;
+include "stdgates.inc";
+qubit[1] q;
+{prefix}
+for uint[8] i in [0:1] {{ if (i == {value}) {{ x q[0]; }} }}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match=diagnostic):
+        _load_qasm_circuit(str(path))
 
 
 def test_input_qasm_loader_reports_unreadable_file() -> None:
@@ -222,6 +1205,106 @@ def test_gen_config_writes_a_loadable_config(tmp_path: Path) -> None:
     assert load_config(str(out)) == MultiQPUConfig()
 
 
+def test_gen_config_updates_a_writable_file_without_adjacent_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    from quport.config import MultiQPUConfig, load_config
+
+    out = tmp_path / "config.json"
+    _write_small_config(out)
+    before = out.stat()
+    make_temp = tempfile.TemporaryDirectory
+
+    def deny_adjacent_staging(*args: object, **kwargs: object) -> object:
+        if kwargs.get("dir") == tmp_path:
+            raise PermissionError("cannot create entries in the output directory")
+        return make_temp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "quport._artifacts.tempfile.TemporaryDirectory", deny_adjacent_staging
+    )
+
+    _run(["gen-config", "--out", str(out)])
+
+    assert os.path.samestat(before, out.stat())
+    assert load_config(out) == MultiQPUConfig()
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX sticky directories")
+@pytest.mark.parametrize("replaced", [False, True], ids=["same-file", "changed-file"])
+def test_gen_config_falls_back_when_sticky_directory_blocks_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    from quport.config import MultiQPUConfig, load_config
+
+    directory = tmp_path / "sticky"
+    directory.mkdir()
+    directory.chmod(0o1777)
+    out = directory / "config.json"
+    _write_small_config(out)
+    original = out.read_bytes()
+    before = out.stat()
+    previous = directory / "previous.json"
+    user = max(directory.stat().st_uid, before.st_uid) + 1
+
+    def deny_replace(source: Path, target: Path) -> Path:
+        assert target == out
+        if replaced:
+            target.rename(previous)
+            target.write_bytes(b"second writer's output")
+        raise PermissionError("sticky directory blocks replacement")
+
+    monkeypatch.setattr(os, "geteuid", lambda: user)
+    monkeypatch.setattr(Path, "replace", deny_replace)
+    result = CliRunner().invoke(app, ["gen-config", "--out", str(out)])
+
+    if replaced:
+        assert result.exit_code == 1, result.output
+        assert "output file changed" in result.output
+        assert previous.read_bytes() == original
+        assert out.read_bytes() == b"second writer's output"
+    else:
+        assert result.exit_code == 0, result.output
+        assert os.path.samestat(before, out.stat())
+        assert load_config(out) == MultiQPUConfig()
+        assert list(directory.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("change", ["created", "replaced", "linked"])
+def test_staged_output_preserves_a_destination_changed_during_rendering(
+    tmp_path: Path, change: str
+) -> None:
+    from quport._artifacts import stage_output
+
+    path = tmp_path / "result.txt"
+    if change != "created":
+        path.write_text("previous", encoding="utf-8")
+    alias = tmp_path / "alias.txt"
+
+    with pytest.raises(OSError, match="output file changed"):
+        with stage_output(path) as staged:
+            staged.write_text("prepared output", encoding="utf-8")
+            if change == "linked":
+                alias.hardlink_to(path)
+            else:
+                if change == "replaced":
+                    path.rename(alias)
+                path.write_text("other writer", encoding="utf-8")
+
+    expected = "previous" if change == "linked" else "other writer"
+    assert path.read_text(encoding="utf-8") == expected
+    assert not list(tmp_path.glob(".quport-file-*"))
+
+    with stage_output(path) as staged:
+        staged.write_text("retried output", encoding="utf-8")
+    assert path.read_text(encoding="utf-8") == "retried output"
+    if change == "linked":
+        assert path.samefile(alias)
+
+
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
     """Rich wraps at 80 columns when stdout is not a terminal, which used to
     split long output paths across lines and break copy/paste.
@@ -308,6 +1391,7 @@ def test_split_writes_one_qasm_per_qpu_plus_remote_ops(tmp_path: Path) -> None:
         "qpu_0.qasm",
         "qpu_1.qasm",
         "remote_ops.json",
+        "layout.json",
     }
     assert isinstance(json.loads((out_dir / "remote_ops.json").read_text()), list)
 
@@ -337,6 +1421,7 @@ def test_compile_dist_writes_routed_programs_and_schedule_manifests(
         "qpu_0_routed.qasm",
         "qpu_1_routed.qasm",
         "remote_ops.json",
+        "layout.json",
         "schedule.json",
         "schedule_trace.json",
         "entanglement_plan.json",
@@ -611,7 +1696,153 @@ def test_sweep_reports_missing_viz_extra_as_a_cli_error(
     assert result.exit_code != 0
     assert "[viz]" in result.output
     assert not isinstance(result.exception, ImportError)
+    assert not (tmp_path / "sweep.csv").exists()
     assert not (tmp_path / "sweep.png").exists()
+
+
+def test_sweep_preserves_csv_when_plot_format_is_unsupported(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    csv = tmp_path / "sweep.csv"
+    csv.write_text("previous summary", encoding="utf-8")
+    figures = plt.get_fignums()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--out",
+            str(csv),
+            "--plot",
+            str(tmp_path / "sweep.unsupported"),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert csv.read_text(encoding="utf-8") == "previous summary"
+    assert plt.get_fignums() == figures
+
+
+def test_sweep_rejects_a_circuit_too_wide_for_every_setting(tmp_path: Path) -> None:
+    csv = tmp_path / "sweep.csv"
+    csv.write_text("previous sweep", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["sweep", "--n-logical", "101", "--trials", "1", "--out", str(csv)],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "100 physical qubits" in result.output
+    assert csv.read_text(encoding="utf-8") == "previous sweep"
+
+
+@pytest.mark.parametrize(
+    "csv_name",
+    [
+        "summary.csv.gz",
+        pytest.param(
+            "https://summary.csv",
+            marks=pytest.mark.skipif(os.name != "posix", reason="requires POSIX paths"),
+        ),
+    ],
+)
+def test_sweep_plots_from_its_plain_local_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, csv_name: str
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_network_access(*args: object, **kwargs: object) -> None:
+        pytest.fail("a local sweep file should not be interpreted as a URL")
+
+    monkeypatch.setattr("pandas.io.common.urlopen", unexpected_network_access)
+    _run(
+        [
+            "sweep",
+            "--n-logical",
+            "1",
+            "--trials",
+            "0",
+            "--out",
+            csv_name,
+            "--plot",
+            "sweep.png",
+        ]
+    )
+
+    assert Path(csv_name).read_text(encoding="utf-8").startswith("intra,inter,ports")
+    assert Path("sweep.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize("link_kind", [None, "symlink", "hardlink"])
+def test_sweep_preserves_previous_plot_if_saving_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str | None
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.figure import Figure
+
+    plot = tmp_path / "previous.png"
+    target = tmp_path / "target.png" if link_kind else plot
+    original = b"previous plot"
+    target.write_bytes(original)
+    if link_kind == "symlink":
+        plot.symlink_to(target)
+    elif link_kind == "hardlink":
+        plot.hardlink_to(target)
+    save = Figure.savefig
+
+    def interrupted_save(figure: Figure, path: Path, **options: object) -> None:
+        assert path.name == plot.name
+        save(figure, path, **options)
+        assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        failure = RuntimeError if link_kind is None else OSError
+        raise failure("plot save interrupted")
+
+    monkeypatch.setattr(Figure, "savefig", interrupted_save)
+
+    csv = tmp_path / "sweep.csv"
+    args = [
+        "sweep",
+        "--n-logical",
+        "2",
+        "--trials",
+        "0",
+        "--out",
+        str(csv),
+        "--plot",
+        str(plot),
+    ]
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit)
+    assert "plot save interrupted" in " ".join(result.output.split())
+    assert plot.read_bytes() == target.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {csv, plot, target}
+    if link_kind:
+        monkeypatch.setattr(Figure, "savefig", save)
+        _run(args)
+        assert plot.samefile(target)
+        assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_module_entry_point_runs_the_cli() -> None:
@@ -1237,6 +2468,20 @@ def test_a_bare_output_filename_still_writes_to_the_working_directory(
         ('{"n_qpus": 0}', "n_qpus must be positive"),
         ('{"n_qpus": -1}', "n_qpus must be positive"),
         ('{"n_qpus": 2, "inter_topology": "banana"}', "Unknown inter_topology"),
+        # Read lazily: only when a coupling map is built ...
+        (
+            '{"inter_topology": "degree_d", "inter_degree": "two"}',
+            "inter_degree must be an integer",
+        ),
+        ('{"intra_topology": "grid2d", "grid_rows": 0}', "grid_rows must be positive"),
+        (
+            '{"intra_topology": "grid2d", "grid_rows": 2, "grid_cols": 2}',
+            "grid_rows * grid_cols must cover",
+        ),
+        # ... or only when a schedule is estimated, after the compile has run.
+        ('{"link_capacity": -1}', "link_capacity must be non-negative"),
+        ('{"switch_parallel_links": 1.5}', "switch_parallel_links must be an integer"),
+        ('{"switch_reconfig_delay": "x"}', "switch_reconfig_delay must be numeric"),
     ],
 )
 def test_a_bad_config_file_is_reported_as_a_cli_error(
@@ -1258,6 +2503,29 @@ def test_a_bad_config_file_is_reported_as_a_cli_error(
 
     with pytest.raises(typer.BadParameter, match=re.escape(expected)):
         _load_config_or_default(str(config))
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        # Fields a topology never reads are not held against it ...
+        '{"intra_topology": "line", "grid_rows": 0}',
+        '{"inter_topology": "ring", "switch_reconfig_delay": "x"}',
+        '{"inter_topology": "switch", "inter_degree": "two"}',
+        # ... and a negative degree is clamped to zero by design.
+        '{"inter_topology": "degree_d", "inter_degree": -3}',
+    ],
+)
+def test_config_fields_are_checked_only_where_they_are_read(
+    tmp_path: Path, contents: str
+) -> None:
+    """Loading must not reject a config any command would accept."""
+    from quport.cli import _load_config_or_default
+
+    config = tmp_path / "cfg.json"
+    config.write_text(contents, encoding="utf-8")
+
+    _load_config_or_default(str(config))
 
 
 def test_an_unreadable_config_path_is_reported_as_a_cli_error(tmp_path: Path) -> None:
@@ -1295,3 +2563,1693 @@ def test_a_bad_config_exits_without_a_traceback(tmp_path: Path) -> None:
 
     assert result.exit_code == 2
     assert isinstance(result.exception, SystemExit)
+
+
+def test_input_qasm_loader_reads_what_qiskits_own_exporter_writes(
+    tmp_path: Path,
+) -> None:
+    """``qasm2.dumps`` writes ``sx``, ``swap`` and ``cp``, which qelib1.inc lacks."""
+    circuit = QuantumCircuit(3, 3)
+    circuit.sx(0)
+    circuit.swap(0, 1)
+    circuit.cp(0.25, 1, 2)
+    circuit.rzz(0.5, 0, 2)
+    circuit.measure(range(3), range(3))
+    path = tmp_path / "exported.qasm"
+    path.write_text(qasm2.dumps(circuit), encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+
+    assert dict(loaded.count_ops()) == dict(circuit.count_ops())
+
+
+def test_input_qasm_loader_reports_a_file_that_is_not_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "latin1.qasm"
+    path.write_bytes(b"OPENQASM 2.0;\n// caf\xe9\nqreg q[1];\n")
+
+    with pytest.raises(typer.BadParameter, match="Unable to read --input-qasm"):
+        _load_or_random_circuit(input_qasm=str(path), n_logical=None, depth=1, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        ('{"routing_method": "stochastic"}', "routing_method 'stochastic'"),
+        ('{"layout_method": "noise_adaptive"}', "layout_method 'noise_adaptive'"),
+        (
+            '{"basis_gates": ["cx", "rz", "sx", "x", "foo"]}',
+            "'foo' is not a standard Qiskit gate",
+        ),
+        (
+            '{"basis_gates": ["ccx", "cx", "rz", "sx", "x"]}',
+            "'ccx' acts on 3 qubits",
+        ),
+        (
+            '{"basis_gates": ["cx", "rz", "sx", "x", "global_phase"]}',
+            "'global_phase' acts on 0 qubits",
+        ),
+        ('{"basis_gates": ["cx", "rz", "sx", "x", "barrier"]}', "'barrier'"),
+    ],
+)
+def test_transpiler_settings_qiskit_would_refuse_are_reported_at_load(
+    tmp_path: Path, contents: str, expected: str
+) -> None:
+    """Qiskit refuses these too, but only once ``transpile`` runs, after partitioning."""
+    from quport.cli import _load_config_or_default
+
+    config = tmp_path / "cfg.json"
+    config.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(typer.BadParameter, match=re.escape(expected)):
+        _load_config_or_default(str(config))
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        '{"routing_method": "basic", "layout_method": "dense"}',
+        '{"routing_method": "lookahead", "layout_method": "trivial"}',
+        '{"basis_gates": ["cz", "rz", "sx", "x", "measure", "reset", "delay"]}',
+        '{"basis_gates": ["cx", "rz", "sx", "x", "if_else", "for_loop"]}',
+    ],
+)
+def test_transpiler_settings_qiskit_accepts_load(tmp_path: Path, contents: str) -> None:
+    from qiskit import transpile
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.cli import _load_config_or_default
+
+    config = tmp_path / "cfg.json"
+    config.write_text(contents, encoding="utf-8")
+    cfg = _load_config_or_default(str(config))
+
+    # The check must agree with Qiskit's own, on the coupling map it routes on.
+    circuit = QuantumCircuit(3)
+    circuit.h(0)
+    circuit.cx(0, 2)
+    transpile(
+        circuit,
+        coupling_map=MultiQPUArchitecture(cfg).build_coupling_map(),
+        basis_gates=list(cfg.basis_gates),
+        layout_method=cfg.layout_method,
+        routing_method=cfg.routing_method,
+        optimization_level=0,
+        seed_transpiler=0,
+    )
+
+
+@pytest.mark.parametrize("in_include", [False, True])
+def test_input_qasm_loader_keeps_a_programs_own_gate_definitions(
+    tmp_path: Path, in_include: bool
+) -> None:
+    """Qiskit's legacy gates fill in names the program leaves undefined only.
+
+    Loading them for every name replaced a program's own ``swap`` with a real
+    SWAP, and rejected an ``rzz`` defined without a parameter.
+    """
+    from qiskit.quantum_info import Operator
+
+    definitions = "gate swap a, b { cx a, b; }\ngate rzz a, b { cz a, b; }\n"
+    body = "qreg q[3];\nx q[0];\nswap q[0], q[1];\nrzz q[1], q[2];\nsx q[2];\n"
+    header = 'OPENQASM 2.0;\ninclude "qelib1.inc";\n'
+    if in_include:
+        (tmp_path / "mine.inc").write_text(definitions, encoding="utf-8")
+        source = header + 'include "mine.inc";\n' + body
+    else:
+        source = header + definitions + body
+    path = tmp_path / "own.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+
+    expected = QuantumCircuit(3)
+    expected.x(0)
+    expected.cx(0, 1)
+    expected.cz(1, 2)
+    expected.sx(2)  # still Qiskit's: the program does not define it
+    assert Operator(loaded).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize(
+    ("command", "extra"), [("gen-config", "[yaml]"), ("sweep", "[viz]")]
+)
+def test_help_keeps_the_bracketed_extras_names(command: str, extra: str) -> None:
+    """Rich read ``quport[yaml]`` as markup and printed ``quport``."""
+    result = CliRunner().invoke(app, [command, "--help"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0
+    assert extra in result.output
+
+
+def test_a_qasm_programs_own_gates_survive_compilation(tmp_path: Path) -> None:
+    """Loading kept them, but basis translation swapped in Qiskit's by name."""
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "own.qasm"
+    path.write_text(
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\n'
+        "gate swap a, b { cx a, b; }\ngate rzz a, b { cz a, b; }\n"
+        "qreg q[3];\nx q[0];\nswap q[0], q[1];\nrzz q[1], q[2];\n",
+        encoding="utf-8",
+    )
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+    result = compile_distributed(
+        loaded,
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1),
+        seed=0,
+    )
+
+    expected = QuantumCircuit(3)
+    expected.x(0)
+    expected.cx(0, 1)
+    expected.cz(1, 2)
+    assert not result.basis_circuit.parameters
+    assert Operator(result.basis_circuit).equiv(Operator(expected))
+
+
+def test_an_opaque_standard_gate_reads_as_qiskits_gate(tmp_path: Path) -> None:
+    """``opaque sx a;`` declares a native gate and supplies no definition, so
+    there is nothing of the program's own to keep; it loaded as a bodiless
+    custom ``sx`` that every pipeline then refused."""
+    from qiskit.circuit.library import SXGate
+
+    path = tmp_path / "native.qasm"
+    path.write_text(
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nopaque sx a;\n'
+        "qreg q[2];\nsx q[0];\ncx q[0], q[1];\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {"n_qpus": 1, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 0}
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+
+    assert isinstance(loaded.data[0].operation, SXGate)
+    _run(["map", "--input-qasm", str(path), "--config", str(config)])
+
+
+@pytest.mark.parametrize(
+    ("declaration", "statement", "expected"),
+    [
+        ("opaque ecr a, b;", "ecr q[0], q[1];", "ecr"),
+        ("opaque rzx(theta) a, b;", "rzx(0.3) q[0], q[1];", "rzx"),
+    ],
+)
+def test_an_opaque_standard_gate_outside_the_legacy_table_reads_as_qiskits(
+    tmp_path: Path, declaration: str, statement: str, expected: str
+) -> None:
+    """Qiskit's legacy table lacks ``ecr``, so ``opaque ecr`` loaded as a
+    bodiless custom gate that every pipeline refused."""
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    path = tmp_path / "native.qasm"
+    path.write_text(
+        f'OPENQASM 2.0;\ninclude "qelib1.inc";\n{declaration}\nqreg q[2];\n'
+        f"{statement}\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {"n_qpus": 1, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 0}
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+
+    operation = loaded.data[0].operation
+    assert isinstance(operation, type(get_standard_gate_name_mapping()[expected]))
+    _run(["map", "--input-qasm", str(path), "--config", str(config)])
+
+
+def test_an_opaque_gate_with_another_signature_stays_custom(tmp_path: Path) -> None:
+    path = tmp_path / "odd.qasm"
+    path.write_text(
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nopaque ecr a;\nqreg q[1];\necr q[0];\n',
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(path), n_logical=None, depth=1, seed=0
+    )
+
+    assert loaded.data[0].operation.definition is None
+
+
+def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
+    tmp_path: Path,
+) -> None:
+    from qiskit.circuit.library import SXGate
+    from qiskit.quantum_info import Operator
+
+    (tmp_path / "gates").mkdir()
+    (tmp_path / "gates" / "report gate sx.inc").write_text(
+        "gate swap a, b { CX a, b; }\n", encoding="utf-8"
+    )
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        'OPENQASM 2.0;\ninclude "gates//report gate sx.inc";\n'
+        "qreg q[2];\nsx q[0];\nswap q[0], q[1];\n",
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+    expected = QuantumCircuit(2)
+    expected.sx(0)
+    expected.cx(0, 1)
+    assert isinstance(loaded.data[0].operation, SXGate)
+    assert Operator(loaded).equiv(Operator(expected))
+
+
+def test_qasm2_scans_deep_include_chains(tmp_path: Path) -> None:
+    from quport.cli import _qasm2_declarations
+
+    for index in range(1049):
+        (tmp_path / f"{index}.inc").write_text(
+            f'include "{index + 1}.inc";\n', encoding="utf-8"
+        )
+    (tmp_path / "1049.inc").write_text(
+        "gate sx a { U(0,0,0) a; }\nopaque ecr a,b;\n", encoding="utf-8"
+    )
+    includes: dict[str, Path] = {}
+
+    defined, opaque = _qasm2_declarations(
+        'OPENQASM 2.0; include "0.inc";', (str(tmp_path),), includes
+    )
+
+    assert defined == {"sx": "gate"}
+    assert opaque == {"ecr": (0, 2)}
+    assert len(includes) == 1050
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "OPENQASM 2.0; qreg sx[1]; U(0,0,0) sx[0];",
+        "OPENQASM 2.0; qreg q[1]; creg swap[1]; measure q[0] -> swap[0];",
+    ],
+    ids=["quantum-register", "classical-register"],
+)
+def test_qasm2_keeps_register_names_used_by_legacy_gates(
+    tmp_path: Path, program: str
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(program, encoding="utf-8")
+    config = tmp_path / "config.json"
+    _write_small_config(config)
+    out = tmp_path / "mapped.qasm"
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+    assert loaded == qasm2.loads(program)
+    _run(
+        ["map", "--input-qasm", str(source), "--config", str(config), "--out", str(out)]
+    )
+    assert out.read_text(encoding="utf-8").startswith("OPENQASM 3.0;")
+
+
+def test_qasm2_reader_preserves_legacy_math_functions(tmp_path: Path) -> None:
+    source = tmp_path / "functions.qasm"
+    program = (
+        'OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; '
+        "rx(asin(0.4) + acos(0.2) + atan(0.1)) q[0];"
+    )
+    source.write_text(program, encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    assert loaded == QuantumCircuit.from_qasm_str(program)
+
+
+def test_qasm2_reader_does_not_reserve_legacy_function_names(tmp_path: Path) -> None:
+    source = tmp_path / "source.qasm"
+    program = "OPENQASM 2.0; gate asin a { U(0,0,0) a; } qreg q[1]; asin q[0];"
+    source.write_text(program, encoding="utf-8")
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    assert loaded == qasm2.loads(program)
+
+
+def test_an_opaque_legacy_gate_with_another_signature_stays_custom(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        "OPENQASM 2.0; opaque sx(a) q; qreg q[1]; sx(0.3) q[0];",
+        encoding="utf-8",
+    )
+
+    loaded = _load_or_random_circuit(
+        input_qasm=str(source), n_logical=None, depth=0, seed=0
+    )
+
+    operation = loaded.data[0].operation
+    assert operation.name == "sx"
+    assert operation.params == [0.3]
+    assert operation.definition is None
+
+
+def test_qasm2_explains_a_qiskit_custom_store_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        "OPENQASM 2.0; gate store a { U(0, 0, 0) a; } qreg q[1]; store q[0];",
+        encoding="utf-8",
+    )
+
+    def reject_custom_store(*args: object, **kwargs: object) -> QuantumCircuit:
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(qasm2, "loads", reject_custom_store)
+    result = CliRunner().invoke(app, ["map", "--input-qasm", str(source)])
+
+    assert result.exit_code == 2, result.output
+    assert "custom gate named 'store'" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
+    tmp_path: Path, command: str
+) -> None:
+    """A program written by an earlier run for a QPU the new run lacks was left
+    beside the new bundle, where a consumer globbing the names would read it."""
+    suffix = "_routed" if command == "compile-dist" else ""
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    unrelated = {
+        "notes.txt": b"mine",
+        "qpu_00.qasm": b"external numbered program",
+        "qpu_\u0662.qasm": b"external program with a Unicode digit",
+    }
+    for name, content in unrelated.items():
+        (out_dir / name).write_bytes(content)
+    for n_qpus in (3, 2):
+        config = tmp_path / f"cfg{n_qpus}.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "n_qpus": n_qpus,
+                    "compute_qubits_per_qpu": 2,
+                    "comm_qubits_per_qpu": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        _run(
+            [
+                command,
+                "--n-logical",
+                "4",
+                "--depth",
+                "3",
+                "--seed",
+                "0",
+                "--config",
+                str(config),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+    assert {path.name for path in out_dir.glob("qpu_*.qasm")} == {
+        f"qpu_0{suffix}.qasm",
+        f"qpu_1{suffix}.qasm",
+        "qpu_00.qasm",
+        "qpu_\u0662.qasm",
+    }
+    assert {name: (out_dir / name).read_bytes() for name in unrelated} == unrelated
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["map", "--n-logical", "4", "--strategy", "bogus"],
+        ["migrate", "--n-logical", "6", "--depth", "4", "--windows", "0"],
+        ["migrate", "--n-logical", "6", "--depth", "4", "--migration-cost", "-1"],
+        ["bench", "--n-logical", "4", "--trials", "-1", "--out", "r.csv"],
+        ["bench", "--n-logical", "4", "--strategies", "baseline,nope"],
+        ["map", "--n-logical", "20"],
+        ["optimal", "--n-logical", "6", "--depth", "4", "--max-nodes", "0"],
+        ["map", "--n-logical", "4", "--depth", "-1"],
+        ["map", "--n-logical", "4", "--seed", "-1"],
+        ["compile-dist", "--n-logical", "4", "--temporal-decay", "0"],
+        ["compile-dist", "--n-logical", "4", "--temporal-decay", "nan"],
+        ["map", "--n-logical", "4", "--depth", "2", "--out", "."],
+    ],
+    ids=[
+        "strategy",
+        "windows",
+        "migration-cost",
+        "trials",
+        "strategies",
+        "too-wide",
+        "max-nodes",
+        "depth",
+        "seed",
+        "temporal-decay",
+        "temporal-decay-nan",
+        "out-directory",
+    ],
+)
+def test_a_bad_option_is_a_usage_error_not_a_traceback(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """These reached the library and came back as tracebacks, some only after
+    a whole compile; optimal blamed its cut objective for a bad --max-nodes."""
+    config = tmp_path / "small.json"
+    config.write_text(
+        '{"n_qpus": 4, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 1}',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, [*args, "--config", str(config)])
+
+    assert result.exit_code == 2, result.output
+    assert isinstance(result.exception, SystemExit)
+
+
+def test_option_checks_name_what_is_wrong() -> None:
+    from quport.cli import _checked_strategies, _checked_strategy, _require_room
+    from quport.config import MultiQPUConfig
+
+    with pytest.raises(typer.BadParameter, match="must be one of: balanced"):
+        _checked_strategy("bogus")
+    assert _checked_strategy("tpccap_sa") == "tpccap_sa"
+    with pytest.raises(typer.BadParameter, match="nope"):
+        _checked_strategies("baseline,nope")
+    with pytest.raises(typer.BadParameter, match="duplicate"):
+        _checked_strategies("baseline,baseline")
+    cfg = MultiQPUConfig(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    with pytest.raises(typer.BadParameter, match="20 qubits, more than the 12"):
+        _require_room(20, cfg)
+    _require_room(12, cfg)
+
+
+def _small_config(tmp_path: Path) -> Path:
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        '{"n_qpus": 3, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 1}',
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    "order", [("compile-dist", "split"), ("split", "compile-dist")]
+)
+def test_split_and_compile_dist_into_one_directory_leave_one_bundle(
+    tmp_path: Path, order: tuple[str, str]
+) -> None:
+    """Each command removed only its own kind of program, so the other's stayed
+    beside a manifest that no longer described them, and split left
+    compile-dist's schedule summaries contradicting its own manifest."""
+    config = _small_config(tmp_path)
+    out_dir = tmp_path / "bundle"
+    for command in order:
+        _run(
+            [
+                command,
+                "--n-logical",
+                "5",
+                "--depth",
+                "4",
+                "--config",
+                str(config),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+
+    names = sorted(path.name for path in out_dir.iterdir())
+    if order[-1] == "split":
+        assert names == [
+            "layout.json",
+            "qpu_0.qasm",
+            "qpu_1.qasm",
+            "qpu_2.qasm",
+            "remote_ops.json",
+        ]
+    else:
+        assert not any(re.fullmatch(r"qpu_\d+\.qasm", name) for name in names)
+        assert {"schedule.json", "schedule_trace.json"} <= set(names)
+
+
+@pytest.mark.parametrize(
+    ("command", "name"),
+    [
+        ("split", "qpu_0.qasm"),
+        ("split", "qpu_9.qasm"),
+        ("compile-dist", "qpu_9_routed.qasm"),
+        ("split", "schedule.json"),
+    ],
+)
+def test_an_input_named_like_a_bundle_file_is_refused(
+    tmp_path: Path, command: str, name: str
+) -> None:
+    """The input sat in the output directory under a bundle file's name: it
+    was deleted as a stale program, overwritten by the program it was named
+    like, or kept beside the bundle and read as a program of a QPU it lacks."""
+    circuit = QuantumCircuit(4, 4)
+    circuit.h(0)
+    circuit.cx(0, 3)
+    circuit.measure(range(4), range(4))
+    source = tmp_path / name
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(_small_config(tmp_path)),
+            "--out-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert source.read_text(encoding="utf-8") == qasm2.dumps(circuit)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["cfg.json", name]
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_the_bundle_records_where_each_input_qubit_ends(
+    tmp_path: Path, command: str
+) -> None:
+    """No file recorded the layout, so a reader of the files alone could not
+    tell which physical qubit ends up holding which input qubit: on a line,
+    routing permutes them, and the state read off the programs was wrong."""
+    from qiskit.quantum_info import Statevector
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import LatencyModel, MultiQPUConfig, load_config
+    from quport.distributed import reassemble_distributed_program, split_into_qpus
+    from quport.pipeline import map_and_transpile
+
+    circuit = QuantumCircuit(5)
+    circuit.h(0)
+    for target in range(1, 5):
+        circuit.cx(target - 1, target)
+        circuit.ry(0.3 * target, target)
+    # Triangles, which no line embeds, so local routing has to move qubits.
+    for a, b, c in ((0, 1, 2), (2, 3, 4)):
+        circuit.cx(a, b)
+        circuit.cx(b, c)
+        circuit.cx(c, a)
+    source = tmp_path / "input.qasm"
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 3,
+                "comm_qubits_per_qpu": 1,
+                "intra_topology": "line",
+                "optimization_level": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    _run(
+        [
+            command,
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--seed",
+            "0",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    layout = json.loads((out_dir / "layout.json").read_text(encoding="utf-8"))
+
+    cfg = load_config(str(config))
+    arch = MultiQPUArchitecture(cfg)
+    loaded = qasm2.loads(source.read_text(encoding="utf-8"))
+    if command == "split":
+        mapped = map_and_transpile(
+            loaded, cfg, latency=LatencyModel(), seed=0, strategy="tpccap"
+        ).mapped_circuit
+        program = split_into_qpus(mapped, arch)
+        merged = reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+    else:
+        result = compile_distributed(
+            loaded, cfg, latency=LatencyModel(), seed=0, strategy="tpccap_sa"
+        )
+        merged = reassemble_distributed_program(
+            result.physical_circuit,
+            result.local_routed,
+            result.routed_remote_ops,
+            arch,
+            restore_layout=False,
+        )
+
+    assert len(layout["initial_layout"]) == len(layout["final_layout"]) == 5
+    assert layout["initial_layout"] != layout["final_layout"]
+    if command == "split":
+        assert layout["routing_permutation"] == list(range(arch.n_phys))
+    else:
+        assert layout["final_layout"] == [
+            layout["routing_permutation"][physical]
+            for physical in layout["initial_layout"]
+        ]
+    expected = QuantumCircuit(merged.num_qubits)
+    expected.compose(circuit, qubits=layout["final_layout"], inplace=True)
+    assert Statevector(merged).equiv(Statevector(expected))
+
+
+def test_routed_bundle_restores_physical_layout_from_files(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import load_config
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+
+    circuit = QuantumCircuit(6)
+    circuit.h(0)
+    for root in (0, 3):
+        for _ in range(3):
+            circuit.cx(root, root + 1)
+            circuit.cx(root + 1, root + 2)
+            circuit.cx(root + 2, root)
+        for qubit in range(root, root + 3):
+            circuit.ry(0.3 + qubit / 10, qubit)
+    circuit.cx(2, 3)
+    source = tmp_path / "input.qasm"
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 3,
+                "comm_qubits_per_qpu": 1,
+                "intra_topology": "line",
+                "optimization_level": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    _run(
+        [
+            "compile-dist",
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(config),
+            "--seed",
+            "0",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    cfg = load_config(str(config))
+    arch = MultiQPUArchitecture(cfg)
+    original = qasm2.loads(source.read_text(encoding="utf-8"))
+    mapped = compile_distributed(original, cfg, seed=0).physical_circuit
+    reloaded_mapped = qasm3.loads(qasm3_text(mapped))
+    reloaded = {
+        qpu: qasm3.loads(
+            (out_dir / f"qpu_{qpu}_routed.qasm").read_text(encoding="utf-8")
+        )
+        for qpu in range(cfg.n_qpus)
+    }
+    manifest = json.loads((out_dir / "remote_ops.json").read_text(encoding="utf-8"))
+    assert len(manifest) == 1
+    remote_ops = [
+        RemoteOp(
+            **{
+                **entry,
+                "operands": [(item["qpu"], item["phys"]) for item in entry["operands"]],
+                "markers": [(item["qpu"], item["marker"]) for item in entry["markers"]],
+            }
+        )
+        for entry in manifest
+    ]
+    layout = json.loads((out_dir / "layout.json").read_text(encoding="utf-8"))
+    permutation = layout["routing_permutation"]
+    ancillas = set(range(arch.n_phys)) - set(layout["initial_layout"])
+    assert any(permutation[phys] != phys for phys in ancillas)
+    uncorrected = reassemble_distributed_program(
+        reloaded_mapped, reloaded, remote_ops, arch
+    )
+    restored = reassemble_distributed_program(
+        reloaded_mapped, reloaded, remote_ops, arch, routing_permutation=permutation
+    )
+
+    assert not Operator(uncorrected).equiv(Operator(mapped))
+    assert Operator(restored).equiv(Operator(mapped))
+
+
+def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:
+    """Writing a circuit whose registers share bits raised Qiskit's exporter
+    error as a traceback."""
+    from qiskit import QuantumRegister
+    from qiskit.circuit import ClassicalRegister, Clbit
+
+    from quport.cli import _qasm3_or_exit
+
+    bits = [Clbit() for _ in range(2)]
+    circuit = QuantumCircuit(
+        QuantumRegister(1, "q"),
+        ClassicalRegister(bits=bits, name="c"),
+        ClassicalRegister(bits=bits[:1], name="first"),
+    )
+    circuit.measure(0, bits[0])
+
+    with pytest.raises(typer.Exit) as raised:
+        _qasm3_or_exit(circuit)
+    assert raised.value.exit_code == 1
+
+
+def test_a_circuit_with_a_qiskit_export_error_exits_with_a_message(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from qiskit.circuit import Instruction
+
+    from quport.cli import _qasm3_or_exit
+
+    circuit = QuantumCircuit(1)
+    circuit.append(Instruction("custom_instruction", 1, 0, []), [0])
+
+    with pytest.raises(typer.Exit) as raised:
+        _qasm3_or_exit(circuit)
+
+    assert raised.value.exit_code == 1
+    assert "Cannot write OpenQASM 3" in capsys.readouterr().out
+
+
+def test_disconnected_route_ends_with_a_message_not_a_traceback(tmp_path: Path) -> None:
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {"n_qpus": 2, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 0}
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    args = [
+        "split",
+        "--config",
+        str(config),
+        "--out-dir",
+        str(out_dir),
+        "--n-logical",
+        "4",
+        "--depth",
+        "4",
+    ]
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit)
+    assert "Error:" in result.output
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_bundle_commands_keep_a_classical_register_named_q(
+    tmp_path: Path, command: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    source = tmp_path / "input.qasm"
+    source.write_text(
+        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg r[2];\ncreg q[2];\n'
+        "h r[0];\nmeasure r[0] -> q[0];\nif(q == 1) x r[1];\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "bundle"
+    _run(
+        [
+            command,
+            "--config",
+            str(_small_config(tmp_path)),
+            "--input-qasm",
+            str(source),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    files = sorted(out_dir.glob("qpu_*.qasm"))
+    assert files
+    imported = [qasm3.loads(path.read_text(encoding="utf-8")) for path in files]
+    assert all(
+        (circuit.cregs[0].name, len(circuit.cregs[0])) == ("q", 2)
+        for circuit in imported
+    )
+    conditions = [
+        item.operation.condition
+        for circuit in imported
+        for item in circuit.data
+        if item.operation.name == "if_else"
+    ]
+    assert [(register.name, value) for register, value in conditions] == [("q", 1)]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["gen-config", "--out"],
+        ["bench", "--n-logical", "2", "--trials", "1", "--out"],
+        ["sweep", "--n-logical", "2", "--trials", "1", "--out"],
+        ["map", "--n-logical", "2", "--out"],
+        ["optimal", "--n-logical", "3", "--out"],
+        ["migrate", "--n-logical", "3", "--out"],
+        ["ebits", "--n-logical", "3", "--out"],
+        ["ebits", "--n-logical", "3", "--emit-qasm"],
+    ],
+    ids=lambda args: "-".join(args[:1] + args[-1:]),
+)
+def test_a_file_option_naming_a_directory_is_refused_up_front(
+    tmp_path: Path, args: list[str]
+) -> None:
+    """Some commands refused it as a usage error only after all their work,
+    and others failed writing, with exit code 1."""
+    result = CliRunner().invoke(app, [*args, str(tmp_path)])
+
+    assert result.exit_code == 2, result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("link", ["input-in-out-dir", "out-dir-name-is-a-link"])
+def test_a_symlinked_input_named_like_a_bundle_file_is_refused(
+    tmp_path: Path, link: str
+) -> None:
+    """The check compared the input's resolved directory with its given name,
+    so a link inside the output directory, or one pointing into it, passed and
+    the input was overwritten."""
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    out_dir = tmp_path / "out"
+    data = tmp_path / "data"
+    out_dir.mkdir()
+    data.mkdir()
+    if link == "input-in-out-dir":
+        real = data / "c.qasm"
+        real.write_text(qasm2.dumps(circuit), encoding="utf-8")
+        given = out_dir / "qpu_0.qasm"
+        given.symlink_to(real)
+    else:
+        real = out_dir / "qpu_0.qasm"
+        real.write_text(qasm2.dumps(circuit), encoding="utf-8")
+        given = data / "c.qasm"
+        given.symlink_to(real)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "split",
+            "--input-qasm",
+            str(given),
+            "--config",
+            str(_small_config(tmp_path)),
+            "--out-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert real.read_text(encoding="utf-8") == qasm2.dumps(circuit)
+
+
+@pytest.mark.parametrize("link", ["symlink", "hard-link"])
+def test_a_bundle_file_linked_to_the_input_is_refused(
+    tmp_path: Path, link: str
+) -> None:
+    """Only the input's own name and resolved path were checked, so a bundle
+    file already in the output directory that links to the input passed, and
+    writing the bundle wrote over the input through it."""
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    out_dir = tmp_path / "out"
+    data = tmp_path / "data"
+    out_dir.mkdir()
+    data.mkdir()
+    source = data / "c.qasm"
+    source.write_text(qasm2.dumps(circuit), encoding="utf-8")
+    entry = out_dir / "qpu_0.qasm"
+    if link == "symlink":
+        entry.symlink_to(source)
+    else:
+        entry.hardlink_to(source)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "split",
+            "--input-qasm",
+            str(source),
+            "--config",
+            str(_small_config(tmp_path)),
+            "--out-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert source.read_text(encoding="utf-8") == qasm2.dumps(circuit)
+
+
+@pytest.mark.parametrize(
+    ("command", "output_option", "include_name"),
+    [
+        ("map", "--out", "library.inc"),
+        ("ebits", "--emit-qasm", "library.inc"),
+        ("split", "--out-dir", "qpu_0.qasm"),
+        ("compile-dist", "--out-dir", "qpu_0_routed.qasm"),
+    ],
+)
+def test_cli_writers_protect_nested_qasm2_includes(
+    tmp_path: Path, command: str, output_option: str, include_name: str
+) -> None:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    gate = bundle / include_name
+    original = "gate mine a { U(0,0,0) a; }\n"
+    gate.write_text(original, encoding="utf-8")
+    (tmp_path / "gateway.inc").write_text(
+        f'include "bundle/{include_name}";\n', encoding="utf-8"
+    )
+    source = tmp_path / "main.qasm"
+    source.write_text(
+        'OPENQASM 2.0; include "gateway.inc"; qreg q[1]; mine q[0];\n',
+        encoding="utf-8",
+    )
+    if output_option == "--out-dir":
+        output = bundle
+    else:
+        output = tmp_path / "alias"
+        output.hardlink_to(gate)
+
+    result = CliRunner().invoke(
+        app, [command, "--input-qasm", str(source), output_option, str(output)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert gate.read_text(encoding="utf-8") == original
+    assert list(bundle.iterdir()) == [gate]
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["direct", "through-alias"])
+def test_a_bundle_protects_an_input_reached_through_an_artifact_link(
+    tmp_path: Path, use_alias: bool
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    source = data / "input.qasm"
+    _write_qasm(source)
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    link = out_dir / "qpu_0.qasm"
+    link.symlink_to(data, target_is_directory=True)
+    path = link / source.name
+    if use_alias:
+        alias = tmp_path / "alias"
+        alias.symlink_to(link, target_is_directory=True)
+        path = alias / source.name
+
+    result = CliRunner().invoke(
+        app,
+        ["split", "--input-qasm", str(path), "--out-dir", str(out_dir)],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert link.is_symlink()
+    assert path.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("command", "compiler"),
+    [("split", "map_and_transpile"), ("compile-dist", "compile_distributed")],
+)
+@pytest.mark.parametrize(
+    ("blocked_name", "message"),
+    [
+        (".quport-write", "pending recovery"),
+        ("layout.json", "bundle artifact path is not a regular file"),
+    ],
+)
+def test_cli_rejects_blocked_bundle_destinations_before_compiling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    compiler: str,
+    blocked_name: str,
+    message: str,
+) -> None:
+    out = tmp_path / "bundle"
+    blocker = out / blocked_name
+    blocker.mkdir(parents=True)
+    saved = blocker / "saved.txt"
+    saved.write_bytes(b"keep this data")
+
+    def unexpected_compile(*args: object, **kwargs: object) -> None:
+        pytest.fail("the command should discover the output blocker before compiling")
+
+    monkeypatch.setattr(f"quport.cli.{compiler}", unexpected_compile)
+    result = CliRunner().invoke(
+        app, [command, "--n-logical", "1", "--out-dir", str(out)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert message in " ".join(result.output.split())
+    assert list(out.iterdir()) == [blocker]
+    assert saved.read_bytes() == b"keep this data"
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_a_config_named_like_a_bundle_file_is_refused(
+    tmp_path: Path, command: str
+) -> None:
+    config = tmp_path / "schedule.json"
+    _write_small_config(config)
+    original = config.read_bytes()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            command,
+            "--n-logical",
+            "2",
+            "--config",
+            str(config),
+            "--out-dir",
+            str(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert config.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize(
+    ("command", "output_option", "input_option"),
+    [
+        ("map", "--out", "--input-qasm"),
+        ("optimal", "--out", "--input-qasm"),
+        ("migrate", "--out", "--input-qasm"),
+        ("ebits", "--out", "--input-qasm"),
+        ("ebits", "--emit-qasm", "--input-qasm"),
+        ("bench", "--out", "--config"),
+    ],
+)
+def test_a_single_file_output_cannot_replace_an_input(
+    tmp_path: Path, command: str, output_option: str, input_option: str
+) -> None:
+    if input_option == "--config":
+        source = tmp_path / "config.json"
+        _write_small_config(source)
+        options = ["--n-logical", "2"]
+    else:
+        source = tmp_path / "input.qasm"
+        _write_qasm(source)
+        options = []
+    original = source.read_bytes()
+    output = tmp_path / "output"
+    output.hardlink_to(source)
+
+    result = CliRunner().invoke(
+        app, [command, *options, input_option, str(source), output_option, str(output)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert source.read_bytes() == output.read_bytes() == original
+
+
+def test_compile_dist_preserves_the_bundle_when_a_schedule_audit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundle"
+    args = [
+        "compile-dist",
+        "--n-logical",
+        "2",
+        "--depth",
+        "1",
+        "--config",
+        str(_small_config(tmp_path)),
+        "--out-dir",
+        str(out),
+    ]
+    _run(args)
+    original = {path.name: path.read_bytes() for path in out.iterdir()}
+    monkeypatch.setattr(
+        "quport.cli.audit_entanglement_schedule", lambda *args, **kwargs: ["broken"]
+    )
+
+    result = CliRunner().invoke(app, [*args, "--depth", "2"])
+
+    assert result.exit_code == 1, result.output
+    assert "Entanglement schedule is inconsistent" in result.output
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == original
+
+
+def test_ebits_preserves_outputs_when_verification_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_text("previous plan", encoding="utf-8")
+    program.write_text("previous program", encoding="utf-8")
+    monkeypatch.setattr(
+        "quport.protocol.verify_telegate_equivalence", lambda *args: False
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--verify",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Verification failed" in result.output
+    assert plan.read_text(encoding="utf-8") == "previous plan"
+    assert program.read_text(encoding="utf-8") == "previous program"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["map", "--n-logical", "2", "--out"],
+        ["optimal", "--n-logical", "3", "--out"],
+        ["migrate", "--n-logical", "3", "--out"],
+        ["ebits", "--n-logical", "3", "--out"],
+        ["ebits", "--n-logical", "3", "--emit-qasm"],
+        ["sweep", "--n-logical", "2", "--trials", "1", "--out", "s.csv", "--plot"],
+    ],
+    ids=lambda args: "-".join(args[:1] + args[-1:]),
+)
+def test_an_empty_optional_file_option_is_not_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """An empty value is how the commands read "not given", and the up-front
+    check refused it as naming a directory, since ``Path("")`` is ``.``."""
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, [*args, ""])
+
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["gen-config", "--out"],
+        ["bench", "--n-logical", "2", "--trials", "1", "--out"],
+        ["sweep", "--n-logical", "2", "--trials", "1", "--out"],
+    ],
+    ids=lambda args: args[0],
+)
+def test_an_empty_required_file_option_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, [*args, ""])
+
+    assert result.exit_code == 2, result.output
+    assert "is a directory" not in result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["gen-config", "--out"],
+        ["map", "--n-logical", "2", "--out"],
+        ["optimal", "--n-logical", "3", "--out"],
+        ["ebits", "--n-logical", "3", "--emit-qasm"],
+        ["split", "--n-logical", "2", "--depth", "2", "--out-dir"],
+        ["compile-dist", "--n-logical", "2", "--depth", "2", "--out-dir"],
+    ],
+    ids=lambda args: "-".join(args[:1] + args[-1:]),
+)
+def test_an_output_path_under_a_file_is_refused_up_front(
+    tmp_path: Path, args: list[str]
+) -> None:
+    """A path whose parent is a file cannot be written, and the commands found
+    out only after all their work, failing with exit code 1."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("mine", encoding="utf-8")
+
+    result = CliRunner().invoke(app, [*args, str(blocker / "x")])
+
+    assert result.exit_code == 2, result.output
+    assert blocker.read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_an_output_directory_that_is_a_file_is_refused_up_front(
+    tmp_path: Path, command: str
+) -> None:
+    """The commands compiled the whole circuit before failing to create it."""
+    out_dir = tmp_path / "bundle"
+    out_dir.write_text("mine", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, [command, "--n-logical", "2", "--depth", "2", "--out-dir", str(out_dir)]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert out_dir.read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["map", "--n-logical", "2", "--out", "{link}/x.qasm"],
+        ["split", "--n-logical", "2", "--depth", "2", "--out-dir", "{link}/x"],
+        ["split", "--n-logical", "2", "--depth", "2", "--out-dir", "{link}"],
+        ["compile-dist", "--n-logical", "2", "--depth", "2", "--out-dir", "{link}"],
+    ],
+    ids=["map-under", "split-under", "split-at", "compile-dist-at"],
+)
+def test_an_output_path_through_a_broken_link_is_refused_up_front(
+    tmp_path: Path, args: list[str]
+) -> None:
+    """A broken symlink reads as missing, so the checks let it through, and
+    no directory can be made in its place: the commands failed after all
+    their work."""
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "missing")
+
+    result = CliRunner().invoke(app, [arg.format(link=link) for arg in args])
+
+    assert result.exit_code == 2, result.output
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "missing/x.qasm",
+        "out.qasm",
+        "new/",
+        "new/.",
+        "chain",
+        "long-chain",
+        pytest.param(
+            "missing/../new.qasm",
+            marks=pytest.mark.skipif(os.name == "nt", reason="POSIX symlink traversal"),
+        ),
+    ],
+)
+def test_an_output_file_that_is_a_broken_link_is_refused_up_front(
+    tmp_path: Path, target: str
+) -> None:
+    """Writing follows the link, and the file it names cannot be made -- its
+    directory is missing, the link loops, or it names a directory, which
+    ``os.path.realpath`` hides -- so the command failed after all its work."""
+    out = tmp_path / "out.qasm"
+    if target == "chain":
+        (tmp_path / "hop").symlink_to("new/")
+        target = "hop"
+    elif target == "long-chain":
+        # More hops than the system follows to resolve one name.
+        for hop in range(45):
+            (tmp_path / f"hop{hop}").symlink_to(f"hop{hop + 1}")
+        target = "hop0"
+    out.symlink_to(target)
+
+    result = CliRunner().invoke(app, ["map", "--n-logical", "2", "--out", str(out)])
+
+    assert result.exit_code == 2, result.output
+    assert not [path for path in tmp_path.iterdir() if not path.is_symlink()]
+
+
+def test_an_output_file_that_is_a_link_to_a_new_file_is_written(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "out.qasm"
+    out.symlink_to(tmp_path / "new.qasm")
+
+    result = CliRunner().invoke(app, ["map", "--n-logical", "2", "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "new.qasm").read_text(encoding="utf-8").startswith("OPENQASM")
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+def test_an_empty_output_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """An empty --out-dir, as an unset variable gives, wrote the bundle into
+    the working directory and removed the program files it found there."""
+    monkeypatch.chdir(tmp_path)
+    mine = tmp_path / "qpu_7.qasm"
+    mine.write_text("mine", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, [command, "--n-logical", "2", "--depth", "2", "--out-dir", ""]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["qpu_7.qasm"]
+
+
+def test_a_plot_name_without_a_suffix_is_checked_as_the_file_written(
+    tmp_path: Path,
+) -> None:
+    """matplotlib adds ``.png`` to such a name, so the up-front check looked
+    at one path, the plot went to another, and the message named the first."""
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    (tmp_path / "plot").symlink_to(tmp_path / "missing" / "x.png")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--trials",
+            "1",
+            "--strategies",
+            "baseline",
+            "--out",
+            str(tmp_path / "s.csv"),
+            "--plot",
+            str(tmp_path / "plot"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "plot.png").is_file()
+    assert "plot.png" in result.output.replace("\n", "")
+
+
+def test_a_plot_output_that_names_a_directory_is_rejected(tmp_path: Path) -> None:
+    plot_directory = tmp_path / "plot.png"
+    plot_directory.mkdir()
+    csv = tmp_path / "sweep.csv"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--out",
+            str(csv),
+            "--plot",
+            str(tmp_path / "plot"),
+        ],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "name a file to write" in result.output
+    assert plot_directory.is_dir()
+    assert not csv.exists()
+
+
+@pytest.mark.parametrize(
+    ("given", "written"),
+    [
+        ("plot.", "plot.png"),
+        ("..png", "..png.png"),
+        ("sub/.v", "sub/.v.png"),
+        ("...", ".png"),
+        ("results", "results.png"),
+    ],
+)
+def test_a_plot_name_is_the_file_matplotlib_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str, written: str
+) -> None:
+    """``Path.suffix`` and matplotlib disagree on dotted names, so the check
+    and the report named one file and matplotlib wrote another; ``...`` gave
+    ``.png``, which matplotlib renamed again; and the name of an existing
+    directory was refused, though the plot goes beside it."""
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "results").mkdir()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--trials",
+            "1",
+            "--strategies",
+            "baseline",
+            "--out",
+            "s.csv",
+            "--plot",
+            given,
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / written).is_file()
+    assert not list(tmp_path.rglob("*.png.png")) or written.endswith(".png.png")
+    assert f"Wrote plot to {Path(written)}" in result.output.replace("\n", "")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["map", "--n-logical", "2", "--out", "new/"],
+        ["map", "--n-logical", "2", "--out", "new/."],
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "1",
+            "--out",
+            "s.csv",
+            "--plot",
+            "new/",
+        ],
+    ],
+    ids=["out-slash", "out-dot", "plot-slash"],
+)
+def test_a_file_name_ending_in_a_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """``Path`` drops a trailing ``/`` or ``/.``, so such a name wrote a file
+    where a directory was meant, or a hidden ``.png`` inside it."""
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2, result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["sweep", "--n-logical", "2", "--trials", "1", "--out", "p.png", "--plot", "p"],
+        ["ebits", "--n-logical", "3", "--out", "same", "--emit-qasm", "./same"],
+    ],
+    ids=["sweep", "ebits"],
+)
+def test_two_outputs_naming_one_file_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """The second write replaced the first -- the plot the CSV, the circuit
+    the plan -- and the command reported writing both."""
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2, result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_two_outputs_may_share_a_device() -> None:
+    """Neither write replaces the other on the null device, which runs the plan's
+    audit and keeps nothing; the check refused it as one file."""
+    result = CliRunner().invoke(
+        app,
+        ["ebits", "--n-logical", "3", "--out", os.devnull, "--emit-qasm", os.devnull],
+    )
+
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "1",
+            "--out",
+            "r",
+            "--plot",
+            "r/p.png",
+        ],
+        ["ebits", "--n-logical", "3", "--out", "d/plan.json", "--emit-qasm", "d"],
+        ["ebits", "--n-logical", "3", "--out", "x", "--emit-qasm", "x/../y.qasm"],
+        ["sweep", "--n-logical", "2", "--out", os.devnull, "--plot", "p"],
+    ],
+    ids=["sweep", "ebits", "through-the-first", "plot-from-a-device"],
+)
+def test_two_outputs_one_under_the_other_are_refused_up_front(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    """The first output made the second unwritable -- reached through it as
+    a directory, even by ``x/..``, which ``os.path.realpath`` drops while
+    ``x`` does not exist -- or, for a plot, unreadable, and the command found
+    out only after all its work."""
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2, result.output
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_second_output_found_to_be_the_first_is_not_written(tmp_path: Path) -> None:
+    """Some names for one file -- another case of it, a bind mount -- show
+    as the same only once the first output exists."""
+    from quport.cli import _refuse_replacing
+
+    first = tmp_path / "plan.json"
+    first.write_text("plan", encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    alias.hardlink_to(first)
+
+    with pytest.raises(ValueError, match="just written"):
+        _refuse_replacing("--out", str(first), str(alias))
+    _refuse_replacing("--out", str(first), str(tmp_path / "other.json"))
+
+
+def test_an_error_mentioning_brackets_is_printed_verbatim(tmp_path: Path) -> None:
+    """The message went through rich markup: a path with [old] in it lost
+    those characters, and one with [/b] in it crashed the error handler."""
+    out_dir = tmp_path / "runs[old]"
+    # A directory where the bundle writes a file: the write itself fails.
+    (out_dir / "qpu_0.qasm").mkdir(parents=True)
+
+    result = CliRunner().invoke(
+        app,
+        ["split", "--n-logical", "2", "--depth", "2", "--out-dir", str(out_dir)],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit)
+    assert "runs[old]" in result.output.replace("\n", "")
+
+
+@pytest.mark.parametrize(
+    ("command", "option"), [("map", "--out"), ("split", "--out-dir")]
+)
+def test_output_option_filesystem_errors_are_usage_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, option: str
+) -> None:
+    output = tmp_path / "unusable"
+    original_lstat = Path.lstat
+
+    def failed_lstat(path: Path) -> object:
+        if path == output:
+            raise OSError("Filename too long")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failed_lstat)
+    result = CliRunner().invoke(
+        app,
+        [command, "--n-logical", "2", option, str(output)],
+        env={"COLUMNS": "240", "NO_COLOR": "1"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "Filename too long" in " ".join(result.output.split())
+
+
+def test_bench_prints_config_values_as_text(tmp_path: Path) -> None:
+    config = tmp_path / "config.json"
+    config.write_text('{"grid_rows": "[/b]"}', encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "bench",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--config",
+            str(config),
+            "--out",
+            str(tmp_path / "bench.csv"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "[/b]" in result.output

@@ -9,20 +9,25 @@ from __future__ import annotations
 import heapq
 import math
 import random
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, SupportsFloat, SupportsIndex, cast
+from fractions import Fraction
+from numbers import Integral
+from sys import float_info
+from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 
 # The unvalidated e-bit evaluator is used deliberately: the public
 # `ebit_objective` re-validates the partition and distance table on every call,
 # which the annealing loop invokes thousands of times per run. Inputs are
 # validated once at the public partitioner boundary instead.
+from quport._validation import is_boolean
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
 from quport.interaction import cut_weight, degree
 from quport.network import (
     UNREACHABLE_DISTANCE,
     QpuShortestPaths,
     RoutingTables,
+    _route_exact_link_pairs,
     accumulate_boundary_counts,
     accumulate_traffic,
     compute_boundary_counts,
@@ -37,6 +42,7 @@ from quport.network import (
 #: per cut two-qubit gate; ``"ebits"`` counts one per EPR pair actually
 #: consumed after aggregation, which needs a packet decomposition.
 CongestionSource = Literal["gates", "ebits"]
+_Weight = TypeVar("_Weight", int, float)
 
 
 def _validate_and_normalize_partition_inputs(
@@ -50,8 +56,8 @@ def _validate_and_normalize_partition_inputs(
     Returns
     -------
     dict[(i, j), w]
-        Deduplicated, canonicalized edge map with keys ordered as (min, max),
-        excluding zero-weight and self-loop edges.
+        Canonicalized edge map excluding zero weights and self-loops. Opposite
+        orientations stay separate if their sum would lose precision.
     """
     if type(n) is not int:
         raise ValueError("n must be an integer")
@@ -84,7 +90,7 @@ def _validate_and_normalize_partition_inputs(
             raise ValueError("weights keys must contain integer logical indices")
         if u < 0 or v < 0 or u >= n or v >= n:
             raise ValueError("weights contain out-of-range logical indices")
-        if type(w_raw) is bool:
+        if is_boolean(w_raw):
             raise ValueError("weights must be numeric values, not booleans")
         try:
             w = float(w_raw)
@@ -97,18 +103,28 @@ def _validate_and_normalize_partition_inputs(
         if u == v or w == 0.0:
             continue
         a, b = (u, v) if u < v else (v, u)
-        normalized[(a, b)] = normalized.get((a, b), 0.0) + w
+        previous = normalized.get((a, b))
+        if previous is None:
+            normalized[(a, b)] = w
+            continue
+        merged = previous + w
+        if merged - max(previous, w) != min(previous, w):
+            # With a finite sum, subtracting its larger addend is exact.
+            # Keep both contributions when their sum was rounded.
+            normalized[(b, a)] = w
+        else:
+            normalized[(a, b)] = merged
 
     return normalized
 
 
 def _build_weighted_adjacency(
     n: int,
-    normalized_weights: Mapping[tuple[int, int], float],
-) -> list[list[tuple[int, float]]]:
-    """Build symmetric weighted adjacency lists from canonical edge weights."""
-    nbrs: list[list[tuple[int, float]]] = [[] for _ in range(n)]
-    for (i, j), w in normalized_weights.items():
+    edges: Iterable[tuple[int, int, _Weight]],
+) -> list[list[tuple[int, _Weight]]]:
+    """Build symmetric adjacency lists of valid edge contributions."""
+    nbrs: list[list[tuple[int, _Weight]]] = [[] for _ in range(n)]
+    for i, j, w in edges:
         nbrs[i].append((j, w))
         nbrs[j].append((i, w))
     return nbrs
@@ -116,7 +132,7 @@ def _build_weighted_adjacency(
 
 def _coerce_finite_float(value: object, *, label: str) -> float:
     """Return a finite float for numeric runtime parameters."""
-    if type(value) is bool:
+    if is_boolean(value):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
         out = float(cast(SupportsFloat | SupportsIndex | str, value))
@@ -125,6 +141,23 @@ def _coerce_finite_float(value: object, *, label: str) -> float:
     if not math.isfinite(out):
         raise ValueError(f"{label} must be finite")
     return out
+
+
+def _validate_seed(seed: object) -> int | None:
+    """Return ``seed`` as an integer, NumPy's included, or None.
+
+    ``random.Random`` takes ``True`` as seed 1 and refuses a NumPy integer;
+    neither is what a caller means, so both are settled here, as
+    :func:`quport.temporal.optimize_temporal_partition` settles them.
+    """
+    if seed is not None and (is_boolean(seed) or not isinstance(seed, Integral)):
+        raise ValueError("seed must be an integer or None")
+    return None if seed is None else int(seed)
+
+
+def _seeded_rng(seed: object) -> random.Random:
+    """A generator for ``seed``, validated by :func:`_validate_seed`."""
+    return random.Random(_validate_seed(seed))
 
 
 def _validate_positive_float(value: object, *, label: str) -> float:
@@ -172,29 +205,36 @@ def _validate_sa_parameters(
     )
 
 
-def _validate_tpccap_parameters(
-    *,
-    comm_ports_per_qpu: int,
-    max_passes: int | None = None,
-    max_candidate_qpus: int | None = None,
-) -> None:
-    """Validate TPCCAP control parameters."""
+def _validate_comm_ports_per_qpu(comm_ports_per_qpu: int) -> None:
+    """Validate the comm-port count both TPCCAP searches share."""
     if type(comm_ports_per_qpu) is not int:
         raise ValueError("comm_ports_per_qpu must be an integer")
     if comm_ports_per_qpu < 0:
         raise ValueError("comm_ports_per_qpu must be non-negative")
 
-    if max_passes is not None:
-        if type(max_passes) is not int:
-            raise ValueError("max_passes must be an integer")
-        if max_passes < 0:
-            raise ValueError("max_passes must be non-negative")
 
-    if max_candidate_qpus is not None:
-        if type(max_candidate_qpus) is not int:
-            raise ValueError("max_candidate_qpus must be an integer")
-        if max_candidate_qpus <= 0:
-            raise ValueError("max_candidate_qpus must be positive")
+def _validate_tpccap_parameters(
+    *,
+    comm_ports_per_qpu: int,
+    max_passes: int,
+    max_candidate_qpus: int,
+) -> None:
+    """Validate TPCCAP control parameters.
+
+    ``None`` is not a pass count or a candidate count; it fails here like any
+    other non-integer rather than inside the search.
+    """
+    _validate_comm_ports_per_qpu(comm_ports_per_qpu)
+
+    if type(max_passes) is not int:
+        raise ValueError("max_passes must be an integer")
+    if max_passes < 0:
+        raise ValueError("max_passes must be non-negative")
+
+    if type(max_candidate_qpus) is not int:
+        raise ValueError("max_candidate_qpus must be an integer")
+    if max_candidate_qpus <= 0:
+        raise ValueError("max_candidate_qpus must be positive")
 
 
 def _validate_tpccap_objective_parameters(
@@ -315,12 +355,19 @@ def heavy_edge_clustering_partition(
     find = dsu.find
     size = dsu.size
     union_roots = dsu.union_roots
-    get_weight = normalized_weights.__getitem__
+
+    def priority(edge: tuple[int, int]) -> tuple[float | Fraction, int, int]:
+        u, v = edge
+        weight = normalized_weights[edge]
+        reverse = normalized_weights.get((v, u))
+        total = weight if reverse is None else Fraction(weight) + Fraction(reverse)
+        return -total, u, v
+
     # Deterministic tie-breaks by edge endpoints avoid dependence on mapping
     # insertion order when multiple edges have equal weights.
     for u, v in sorted(
-        normalized_weights,
-        key=lambda e: (-get_weight(e), e[0], e[1]),
+        (edge for edge in normalized_weights if edge[0] < edge[1]),
+        key=priority,
     ):
         ru, rv = find(u), find(v)
         if ru == rv:
@@ -371,19 +418,21 @@ def _balanced_greedy_partition_from_normalized(
     capacity: int,
     seed: int | None,
     alpha_balance: float,
-) -> PartitionResult:
+) -> tuple[list[int], list[int]]:
     """Balanced greedy partitioning core with pre-normalized weights."""
     if n == 0:
-        return PartitionResult(part=[], cut=0.0, loads=[0] * n_qpus)
+        return [], [0] * n_qpus
 
-    nbrs = _build_weighted_adjacency(n, normalized_weights)
+    nbrs = _build_weighted_adjacency(
+        n, ((i, j, weight) for (i, j), weight in normalized_weights.items())
+    )
     deg = degree(normalized_weights, n)
     order = list(range(n))
     order.sort(key=lambda i: deg[i], reverse=True)
 
     part = [-1] * n
     loads = [0] * n_qpus
-    inv_capacity = 1.0 / max(1, capacity)
+    inv_capacity = 1 / capacity
 
     for v in order:
         best_q = None
@@ -414,17 +463,13 @@ def _balanced_greedy_partition_from_normalized(
         part[v] = best_q
         loads[best_q] += 1
 
-    part, loads = refine_local_moves(
+    return refine_local_moves(
         part=part,
         loads=loads,
         nbrs=nbrs,
         capacity=capacity,
         max_passes=8,
         seed=seed,
-    )
-
-    return PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
     )
 
 
@@ -458,14 +503,15 @@ def balanced_greedy_partition(
         capacity=capacity,
     )
     alpha = _validate_alpha_balance(alpha_balance)
-    return _balanced_greedy_partition_from_normalized(
+    part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
         capacity=capacity,
-        seed=seed,
+        seed=_validate_seed(seed),
         alpha_balance=alpha,
     )
+    return PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
 
 
 def refine_local_moves(
@@ -477,24 +523,15 @@ def refine_local_moves(
     seed: int | None = None,
 ) -> tuple[list[int], list[int]]:
     """Greedy refinement: try moving a vertex to another QPU if it reduces cut."""
-    rng = random.Random(seed)
+    rng = _seeded_rng(seed)
     n = len(part)
     n_qpus = len(loads)
-
-    def delta_move(v: int, new_q: int) -> float:
-        """Cut change if v moved to new_q. Negative is good."""
-        old_q = part[v]
-        if old_q == new_q:
-            return 0.0
-        delta = 0.0
-        for u, w in nbrs[v]:
-            if part[u] == old_q:
-                # edge (v,u) was internal, becomes cut
-                delta += w
-            elif part[u] == new_q:
-                # edge was cut, becomes internal
-                delta -= w
-        return delta
+    exact_nbrs = []
+    for neighbors in nbrs:
+        _, units = _binary_weight_units(float(weight) for _, weight in neighbors)
+        exact_nbrs.append(
+            tuple((u, unit) for (u, _), unit in zip(neighbors, units, strict=True))
+        )
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -504,16 +541,15 @@ def refine_local_moves(
         for v in order:
             old_q = part[v]
             best_q = old_q
-            best_delta = 0.0
+            # The cut improves by the increase in internal weight for v.
+            # Compare in common integer units so a small edge can distinguish
+            # two large gains before a move fills the stronger destination.
+            affinity = [0] * n_qpus
+            for u, unit in exact_nbrs[v]:
+                affinity[part[u]] += unit
 
-            for q in range(n_qpus):
-                if q == old_q:
-                    continue
-                if loads[q] >= capacity:
-                    continue
-                d = delta_move(v, q)
-                if d < best_delta:
-                    best_delta = d
+            for q, load in enumerate(loads):
+                if load < capacity and affinity[q] > affinity[best_q]:
                     best_q = q
 
             if best_q != old_q:
@@ -564,26 +600,18 @@ class PartitionDiagnostics:
 
 def _remove_unroutable_traffic(
     traffic: list[list[float]], sp: QpuShortestPaths
-) -> tuple[float, float]:
-    """Remove disconnected-pair traffic and return virtual congestion penalties.
+) -> list[float]:
+    """Remove disconnected-pair traffic and return the load of each pair.
 
     ``route_link_loads`` is intentionally strict and raises when asked to route
     positive traffic between disconnected QPUs.  TPCCAP evaluates many tentative
     partitions, so an unroutable cut should be represented as a very expensive
     objective value rather than as an exception.
 
-    Returns
-    -------
-    (max_penalty_load, l2_penalty_load)
-        Penalties in the same load units as routed congestion metrics.  Each
-        unreachable QPU pair contributes a virtual load of
-        ``traffic[src][dst] * UNREACHABLE_DISTANCE``.  The L2 penalty is summed
-        per unreachable pair, matching the way routed congestion sums squared
-        link loads without adding artificial cross terms between independent
-        QPU pairs.
+    Each unreachable QPU pair becomes its own virtual link with load
+    ``traffic[src][dst] * UNREACHABLE_DISTANCE``.
     """
-    max_penalty_load = 0.0
-    l2_penalty_load = 0.0
+    unroutable = []
 
     for src in range(len(traffic)):
         for dst in range(src + 1, len(traffic)):
@@ -591,13 +619,185 @@ def _remove_unroutable_traffic(
             if load <= 0.0 or sp.dist[src][dst] < UNREACHABLE_DISTANCE:
                 continue
 
-            penalty_load = load * float(UNREACHABLE_DISTANCE)
-            max_penalty_load = max(max_penalty_load, penalty_load)
-            l2_penalty_load += penalty_load * penalty_load
+            unroutable.append(load)
             traffic[src][dst] = 0.0
             traffic[dst][src] = 0.0
 
-    return max_penalty_load, l2_penalty_load
+    return unroutable
+
+
+def _objective_float(value: Fraction) -> float:
+    """Round a rational score, preserving its sign on overflow."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value >= 0 else -math.inf
+
+
+def _binary_weight_units(weights: Iterable[float]) -> tuple[int, list[int]]:
+    """Express float weights in common integer units before a placement search."""
+    ratios = [weight.as_integer_ratio() for weight in weights]
+    scale = max((denominator for _, denominator in ratios), default=1)
+    return scale, [
+        numerator * (scale // denominator) for numerator, denominator in ratios
+    ]
+
+
+def _distance_weight_units(
+    edges: Sequence[tuple[int, int, float]],
+) -> tuple[int, tuple[tuple[int, int, int], ...]]:
+    scale, units = _binary_weight_units(weight for _, _, weight in edges)
+    return scale, tuple(
+        (i, j, unit) for (i, j, _), unit in zip(edges, units, strict=True)
+    )
+
+
+def _round_nonnegative_ratio(numerator: int, denominator: int) -> float:
+    """Round nonnegative objective terms, allowing unreportably large scores."""
+    try:
+        return numerator / denominator
+    except OverflowError:
+        return math.inf
+
+
+def _exact_congestion(
+    loads: Iterable[float | Fraction], unroutable: Iterable[float | Fraction]
+) -> Fraction:
+    return sum((Fraction(load) ** 2 for load in loads), Fraction()) + sum(
+        (Fraction(load) * UNREACHABLE_DISTANCE) ** 2 for load in unroutable
+    )
+
+
+def _exact_routed_congestion(
+    pairs: Iterable[tuple[int, int, float]],
+    sp: QpuShortestPaths,
+    tables: RoutingTables,
+) -> tuple[Fraction, Fraction]:
+    """Keep the demands unrounded through all routing and squaring."""
+    routed: list[tuple[int, int, float]] = []
+    virtual: dict[tuple[int, int], Fraction] = {}
+    for a, b, weight in pairs:
+        if a == b or not weight:
+            continue
+        src, dst = (a, b) if a < b else (b, a)
+        if sp.dist[src][dst] >= UNREACHABLE_DISTANCE:
+            key = (src, dst)
+            virtual[key] = virtual.get(key, Fraction()) + Fraction(weight)
+        else:
+            routed.append((src, dst, weight))
+    loads = _route_exact_link_pairs(routed, tables).values()
+    peak = max(
+        max(loads, default=Fraction()),
+        max(virtual.values(), default=Fraction()) * UNREACHABLE_DISTANCE,
+    )
+    return _exact_congestion(loads, virtual.values()), peak
+
+
+def _congestion_can_erase_demand(weights: Mapping[tuple[int, int], float]) -> bool:
+    """Detect a weight range wide enough to lose demand before squaring loads."""
+    largest = max(weights.values(), default=0.0)
+    if not largest:
+        return False
+    smallest = min(weight for weight in weights.values() if weight > 0)
+    return math.frexp(largest)[1] - math.frexp(smallest)[1] >= float_info.mant_dig - 1
+
+
+def _search_score(
+    objective: float | Fraction,
+    diagnostics: PartitionDiagnostics,
+    weights: Mapping[tuple[int, int], float],
+    part: list[int],
+) -> tuple[bool, float | Fraction]:
+    """Rank a placement with a reportable cut before one exceeding float range."""
+    # Every cut edge contributes at least once to weighted cut distance.
+    if diagnostics.weighted_cut_distance > float_info.max / 2:
+        try:
+            math.fsum(float(w) for (i, j), w in weights.items() if part[i] != part[j])
+        except OverflowError:
+            return True, objective
+    return False, objective
+
+
+def _search_precision(
+    weights: Mapping[tuple[int, int], float],
+    sp: QpuShortestPaths,
+    w_dist: float,
+    w_port: float,
+    w_cong: float,
+    w_ebit: float,
+    congestion_source: CongestionSource,
+) -> Literal["auto", "exact"]:
+    """Choose one score representation for the search's objective term scales."""
+    if (
+        w_cong
+        and congestion_source == "gates"
+        and _congestion_can_erase_demand(weights)
+    ):
+        return "exact"
+    # Congestion squares the total traffic on each routed link. A tiny edge
+    # in an otherwise ordinary graph does not set that term's scale.
+    largest_weight = max(weights.values(), default=0.0)
+    largest_edge_scale = math.frexp(largest_weight)[1]
+    smallest_edge_exponent = math.frexp(min(weights.values(), default=0.0))[1] - 1
+    max_distance = int(max(map(max, sp.dist)))
+    hop_scale = max_distance.bit_length() - 1
+    # Candidate cuts can differ on a small edge while retaining their large
+    # edges. Include that smaller scale even with a distance-only objective.
+    distance_scales = (
+        (smallest_edge_exponent + 1, largest_edge_scale + hop_scale)
+        if w_dist and largest_weight and max_distance
+        else ()
+    )
+    congestion_scales: tuple[int, ...] = (
+        ((2 * largest_edge_scale,) if largest_weight else ())
+        if congestion_source == "gates"
+        else (0,)
+    )
+    if congestion_scales and max_distance == UNREACHABLE_DISTANCE:
+        congestion_scales += (congestion_scales[-1] + 2 * hop_scale,)
+    congestion_floor = None
+    n_qpus = len(sp.dist)
+    if w_cong and n_qpus > 1:
+        # Even if ECMP spreads one demand over every possible link, the
+        # sum of squared loads is at least demand**2 / number of links.
+        max_links = n_qpus * (n_qpus - 1) // 2
+        link_exponent = (max_links - 1).bit_length()
+        if congestion_source == "ebits":
+            congestion_floor = -link_exponent
+        elif largest_weight:
+            congestion_floor = 2 * smallest_edge_exponent - link_exponent
+            # Either the raw congestion or its weighted contribution can
+            # leave the normal range. The squared total routed load is an
+            # upper bound, including the load on virtual unreachable links.
+            traffic_ceiling = largest_edge_scale + (len(weights) - 1).bit_length()
+            hop_ceiling = (max_distance - 1).bit_length()
+            coefficient_ceiling = max(0, math.frexp(w_cong)[1])
+            if (
+                congestion_floor < float_info.min_exp - 1
+                or 2 * (traffic_ceiling + hop_ceiling) + coefficient_ceiling
+                >= float_info.max_exp
+            ):
+                return "exact"
+
+    scales: list[int] = []
+    for coefficient, exponents, floor in (
+        (w_dist, distance_scales, smallest_edge_exponent if distance_scales else None),
+        (w_cong, congestion_scales, congestion_floor),
+        (w_port, (0,), 0),
+        (w_ebit, (0,), 0),
+    ):
+        if coefficient:
+            coefficient_exponent = math.frexp(coefficient)[1]
+            if floor is not None and coefficient_exponent + floor < float_info.min_exp:
+                # A positive term can lose its ordering or round all the
+                # way to zero even when it is the only term in the score.
+                return "exact"
+            scales.extend(coefficient_exponent + exponent for exponent in exponents)
+    if scales and max(scales) - min(scales) >= float_info.mant_dig - 1:
+        # A candidate can eliminate a smaller term entirely, so choose the
+        # precision before evaluating any candidate.
+        return "exact"
+    return "auto"
 
 
 @dataclass(frozen=True)
@@ -611,8 +811,12 @@ class _ObjectiveInputs:
     """
 
     edges: tuple[tuple[int, int, float], ...]
+    distance_edges: tuple[tuple[int, int, int], ...]
+    distance_scale: int
+    distances: list[list[int]]
     n_logical: int
     tables: RoutingTables
+    congestion_can_erase_demand: bool
 
 
 def _prepare_objective_inputs(
@@ -633,10 +837,15 @@ def _prepare_objective_inputs(
         for (i, j), w in normalized_weights.items()
         if i != j and w != 0.0
     )
+    distance_scale, distance_edges = _distance_weight_units(edges)
     return _ObjectiveInputs(
         edges=edges,
+        distance_edges=distance_edges,
+        distance_scale=distance_scale,
+        distances=[list(map(int, row)) for row in sp.dist],
         n_logical=n,
         tables=prepare_routing_tables(sp, n_qpus, congestion_routing),
+        congestion_can_erase_demand=_congestion_can_erase_demand(normalized_weights),
     )
 
 
@@ -654,7 +863,8 @@ def _objective_tpccap(
     w_ebit: float = 0.0,
     congestion_source: CongestionSource = "gates",
     prepared: _ObjectiveInputs | None = None,
-) -> tuple[float, PartitionDiagnostics]:
+    precision: Literal["float", "auto", "exact"] = "float",
+) -> tuple[float | Fraction, PartitionDiagnostics]:
     """Compute the TPCCAP objective and diagnostics.
 
     Objective (minimize):
@@ -680,13 +890,30 @@ def _objective_tpccap(
       transactions; but a teleported gate costs two EPR pairs for one unit of
       gate demand, and decayed weights shrink gate demand below one per gate.
     """
-    # Weighted cut distance
-    wcd = 0.0
-    for (i, j), w in weights.items():
+    # Fold the hop weights and the objective coefficient into integer units
+    # before rounding, including when the unscaled diagnostic would overflow.
+    if prepared is None:
+        distance_scale, distance_edges = _distance_weight_units(
+            tuple((i, j, float(w)) for (i, j), w in weights.items())
+        )
+        distances = [list(map(int, row)) for row in sp.dist]
+    else:
+        distance_scale, distance_edges = (
+            prepared.distance_scale,
+            prepared.distance_edges,
+        )
+        distances = prepared.distances
+    total_units = 0
+    for i, j, units in distance_edges:
         qi, qj = part[i], part[j]
         if qi != qj:
-            d = sp.dist[qi][qj]
-            wcd += float(w) * float(d)
+            total_units += units * distances[qi][qj]
+
+    wcd = _round_nonnegative_ratio(total_units, distance_scale)
+    coefficient_numerator, coefficient_denominator = w_dist.as_integer_ratio()
+    distance_numerator = total_units * coefficient_numerator
+    distance_denominator = distance_scale * coefficient_denominator
+    distance_term = _round_nonnegative_ratio(distance_numerator, distance_denominator)
 
     # Port pressure (boundary unique counts)
     if prepared is None:
@@ -705,42 +932,119 @@ def _objective_tpccap(
     # a pure-diagnostic run with w_ebit == 0.  It runs before congestion because
     # it can supply the traffic the congestion term routes.
     ebits = 0
+    hop_count = 0
     weighted_ebits = 0.0
     ebit_traffic: list[list[float]] | None = None
     if packets is not None:
         if congestion_source == "ebits":
             ebit_traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
-        ebits, weighted_ebits = _ebit_objective_fast(
+        ebits, hop_count = _ebit_objective_fast(
             packets, part, n_qpus, sp.dist, ebit_traffic
         )
+        weighted_ebits = float(hop_count)
 
     # Congestion (route traffic along shortest paths).  Disconnected topologies
     # can make some candidate cuts unroutable; remove that traffic before
     # invoking strict shortest-path routing and add virtual high-cost loads to
     # the diagnostics/objective instead.
-    traffic: list[list[float]]
-    if ebit_traffic is not None:
-        traffic = ebit_traffic
-    elif prepared is None:
-        traffic = compute_traffic_matrix(weights, part, n_qpus)
-    else:
-        traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
-        accumulate_traffic(prepared.edges, part, traffic)
-    unreachable_max, unreachable_l2 = _remove_unroutable_traffic(traffic, sp)
-    if prepared is None:
-        loads = route_link_loads(traffic, sp, mode=congestion_routing)
-    else:
-        loads = route_prepared_link_loads(traffic, prepared.tables)
-    cong = congestion_metrics(loads)
-    congestion_l2 = cong.l2_load + unreachable_l2
-    congestion_max = max(cong.max_load, unreachable_max)
+    def exact_route() -> tuple[Fraction, Fraction]:
+        # No QPU pair or link is rounded before an exact score uses it.
+        # This also avoids overflow in either intermediate load.
+        if ebit_traffic is None:
+            edges = (
+                ((i, j, float(w)) for (i, j), w in weights.items())
+                if prepared is None
+                else prepared.edges
+            )
+            pairs = ((part[i], part[j], weight) for i, j, weight in edges)
+        else:
+            pairs = (
+                (a, b, row[b])
+                for a, row in enumerate(ebit_traffic)
+                for b in range(a + 1, n_qpus)
+                if row[b]
+            )
+        tables = (
+            prepare_routing_tables(sp, n_qpus, congestion_routing)
+            if prepared is None
+            else prepared.tables
+        )
+        return _exact_routed_congestion(pairs, sp, tables)
 
-    obj = (
-        w_dist * wcd
-        + w_port * port_overflow_l2
-        + w_cong * congestion_l2
-        + w_ebit * weighted_ebits
+    exact_metrics = None
+    wide_weights = (
+        _congestion_can_erase_demand(weights)
+        if prepared is None
+        else prepared.congestion_can_erase_demand
     )
+    if (precision == "exact" and w_cong) or (
+        ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
+    ):
+        exact_metrics = exact_route()
+        congestion_term = _objective_float(Fraction(w_cong) * exact_metrics[0])
+    else:
+        if ebit_traffic is not None:
+            traffic = ebit_traffic
+        elif prepared is None:
+            traffic = compute_traffic_matrix(weights, part, n_qpus)
+        else:
+            traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
+            accumulate_traffic(prepared.edges, part, traffic)
+        unroutable = _remove_unroutable_traffic(traffic, sp)
+        if prepared is None:
+            loads = route_link_loads(traffic, sp, mode=congestion_routing)
+        else:
+            loads = route_prepared_link_loads(traffic, prepared.tables)
+        if unroutable:
+            # Combine physical and virtual link squares before rounding.
+            unrounded_congestion = _exact_congestion(loads.values(), unroutable)
+            peak = max(
+                Fraction(max(loads.values(), default=0.0)),
+                Fraction(max(unroutable)) * UNREACHABLE_DISTANCE,
+            )
+            congestion_max = _objective_float(peak)
+            congestion_l2 = _objective_float(unrounded_congestion)
+            congestion_term = _objective_float(Fraction(w_cong) * unrounded_congestion)
+        else:
+            cong = congestion_metrics(loads)
+            congestion_l2, congestion_max = cong.l2_load, cong.max_load
+            congestion_term = w_cong * congestion_l2 if w_cong else 0.0
+            # A small coefficient can recover an overflowing diagnostic,
+            # and a large one can recover squares lost in a subnormal sum.
+            if (
+                w_cong
+                and loads
+                and (
+                    congestion_l2 < float_info.min
+                    or (w_cong < 1.0 and math.isinf(congestion_l2))
+                )
+            ):
+                exact_metrics = exact_route()
+                congestion_term = _objective_float(Fraction(w_cong) * exact_metrics[0])
+
+    obj: float | Fraction = (
+        distance_term
+        + (w_port * port_overflow_l2 if w_port else 0.0)
+        + congestion_term
+        + (w_ebit * weighted_ebits if w_ebit else 0.0)
+    )
+    if precision == "exact" or (precision == "auto" and math.isinf(obj)):
+        # Exact scores distinguish placements when the float objective overflows
+        # or when adding the smaller objective terms would discard them.
+        distance = Fraction(distance_numerator, distance_denominator)
+        congestion = Fraction()
+        if w_cong:
+            if exact_metrics is None:
+                exact_metrics = exact_route()
+            congestion = exact_metrics[0]
+        obj = (
+            distance
+            + Fraction(w_port) * Fraction(port_overflow_l2)
+            + Fraction(w_cong) * congestion
+            + Fraction(w_ebit) * int(hop_count)
+        )
+    if exact_metrics is not None:
+        congestion_l2, congestion_max = map(_objective_float, exact_metrics)
     diag = PartitionDiagnostics(
         weighted_cut_distance=wcd,
         port_overflow_l2=port_overflow_l2,
@@ -752,38 +1056,36 @@ def _objective_tpccap(
     return obj, diag
 
 
-def _validate_sp_dimensions(sp: QpuShortestPaths, n_qpus: int) -> None:
+def _validate_sp_dimensions(
+    sp: QpuShortestPaths, n_qpus: int, *, check_routes: bool = False
+) -> None:
     """Validate shortest-path tables for shape and basic metric consistency."""
+    if not isinstance(sp, QpuShortestPaths):
+        raise ValueError("sp must be a QpuShortestPaths")
     if len(sp.dist) != n_qpus or len(sp.next_hop) != n_qpus:
         raise ValueError("shortest-path dimensions do not match n_qpus")
 
-    dist_rows: list[list[float]] = []
     for row in sp.dist:
         if len(row) != n_qpus:
             raise ValueError("shortest-path dimensions do not match n_qpus")
-        out_row: list[float] = []
-        for d in row:
-            if type(d) is bool:
-                raise ValueError("shortest-path distances must be numeric")
-            try:
-                d_float = float(d)
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError("shortest-path distances must be numeric") from None
-            if not math.isfinite(d_float):
-                raise ValueError("shortest-path distances must be finite")
-            if d_float < 0:
+        for distance in row:
+            if is_boolean(distance) or not isinstance(distance, Integral):
+                raise ValueError("shortest-path distances must contain integers")
+            if distance < 0:
                 raise ValueError("shortest-path distances must be non-negative")
-            out_row.append(d_float)
-        dist_rows.append(out_row)
+            if distance > UNREACHABLE_DISTANCE:
+                raise ValueError("shortest-path distance exceeds the unreachable value")
 
     for i in range(n_qpus):
-        if not math.isclose(dist_rows[i][i], 0.0, rel_tol=0.0, abs_tol=1e-12):
+        if sp.dist[i][i] != 0:
             raise ValueError("shortest-path distance diagonal must be zero")
         for j in range(i + 1, n_qpus):
-            if not math.isclose(
-                dist_rows[i][j], dist_rows[j][i], rel_tol=0.0, abs_tol=1e-12
-            ):
+            if sp.dist[i][j] != sp.dist[j][i]:
                 raise ValueError("shortest-path distances must be symmetric")
+            if sp.dist[i][j] == 0:
+                raise ValueError(
+                    "shortest-path distances between distinct QPUs must be positive"
+                )
 
     for i, row in enumerate(sp.next_hop):
         if len(row) != n_qpus:
@@ -795,11 +1097,29 @@ def _validate_sp_dimensions(sp: QpuShortestPaths, n_qpus: int) -> None:
                 raise ValueError("shortest-path next_hop contains invalid indices")
             if i == j and hop not in (-1, i):
                 raise ValueError("shortest-path next_hop diagonal must be -1 or self")
+            if check_routes and i != j:
+                distance = sp.dist[i][j]
+                if distance == UNREACHABLE_DISTANCE:
+                    consistent = hop == -1
+                else:
+                    consistent = (
+                        hop >= 0
+                        and sp.dist[i][hop] == 1
+                        and sp.dist[hop][j] == distance - 1
+                    )
+                if not consistent:
+                    raise ValueError("shortest-path next_hop must agree with distances")
+
+    if check_routes:
+        # A next hop can agree with its declared distance while the matrix
+        # still hides a shorter path or falsely disconnects part of the graph.
+        prepare_routing_tables(sp, n_qpus, "ecmp")
 
 
 def _tpccap_partition_from_normalized(
     n: int,
     normalized_weights: Mapping[tuple[int, int], float],
+    report_weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     capacity: int,
     comm_ports_per_qpu: int,
@@ -814,11 +1134,11 @@ def _tpccap_partition_from_normalized(
     packets: PacketDecomposition | None = None,
     w_ebit: float = 0.0,
     congestion_source: CongestionSource = "gates",
-) -> tuple[PartitionResult, PartitionDiagnostics]:
+) -> tuple[list[int], list[int], PartitionDiagnostics]:
     """TPCCAP search core operating on validated, normalized weights."""
-    rng = random.Random(seed)
+    rng = _seeded_rng(seed)
 
-    base = _balanced_greedy_partition_from_normalized(
+    part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
         n_qpus=n_qpus,
@@ -826,12 +1146,13 @@ def _tpccap_partition_from_normalized(
         seed=seed,
         alpha_balance=0.25,
     )
-    part = base.part[:]
-    loads = base.loads[:]
 
-    nbrs = _build_weighted_adjacency(n, normalized_weights)
     prepared = _prepare_objective_inputs(
         normalized_weights, n, n_qpus, sp, congestion_routing
+    )
+    nbrs = _build_weighted_adjacency(n, prepared.distance_edges)
+    precision = _search_precision(
+        normalized_weights, sp, w_dist, w_port, w_cong, w_ebit, congestion_source
     )
 
     best_obj, best_diag = _objective_tpccap(
@@ -848,22 +1169,21 @@ def _tpccap_partition_from_normalized(
         w_ebit=w_ebit,
         congestion_source=congestion_source,
         prepared=prepared,
+        precision=precision,
     )
+    best_score = _search_score(best_obj, best_diag, report_weights, part)
 
     topk = min(max_candidate_qpus, n_qpus)
 
     def candidate_qpus(v: int) -> list[int]:
-        aff = [0.0] * n_qpus
-        for u, w in nbrs[v]:
-            q = part[u]
-            if q >= 0:
-                aff[q] += w
-
-        out = heapq.nlargest(topk, range(n_qpus), key=aff.__getitem__)
         cur = part[v]
-        if cur not in out:
-            out.append(cur)
-        return out
+        available = (q for q in range(n_qpus) if q != cur and loads[q] < capacity)
+        # Compare the complete affinity in exact units before the candidate
+        # limit discards any of the destinations.
+        affinity = [0] * n_qpus
+        for u, unit in nbrs[v]:
+            affinity[part[u]] += unit
+        return heapq.nlargest(topk, available, key=affinity.__getitem__)
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -874,15 +1194,10 @@ def _tpccap_partition_from_normalized(
             old_q = part[v]
             cands = candidate_qpus(v)
             best_q = old_q
-            best_here_obj = best_obj
+            best_here_score = best_score
             best_here_diag = best_diag
 
             for q in cands:
-                if q == old_q:
-                    continue
-                if loads[q] >= capacity:
-                    continue
-
                 part[v] = q
                 loads[old_q] -= 1
                 loads[q] += 1
@@ -901,14 +1216,16 @@ def _tpccap_partition_from_normalized(
                     w_ebit=w_ebit,
                     congestion_source=congestion_source,
                     prepared=prepared,
+                    precision=precision,
                 )
+                score = _search_score(obj, diag, report_weights, part)
 
                 loads[q] -= 1
                 loads[old_q] += 1
                 part[v] = old_q
 
-                if obj < best_here_obj - 1e-9:
-                    best_here_obj = obj
+                if score < best_here_score:
+                    best_here_score = score
                     best_here_diag = diag
                     best_q = q
 
@@ -916,17 +1233,25 @@ def _tpccap_partition_from_normalized(
                 part[v] = best_q
                 loads[old_q] -= 1
                 loads[best_q] += 1
-                best_obj = best_here_obj
+                best_score = best_here_score
                 best_diag = best_here_diag
                 improved = True
 
         if not improved:
             break
 
-    res = PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
-    )
-    return res, best_diag
+    if max_passes and n <= capacity and best_score > (False, 0.0):
+        # Every objective term is nonnegative and vanishes when all qubits
+        # share a QPU. A sequence of improving single-qubit moves may be
+        # unable to reach that placement from the balanced seed.
+        qpu = part[0]
+        return (
+            [qpu] * n,
+            [n if i == qpu else 0 for i in range(n_qpus)],
+            _zero_partition_diagnostics(),
+        )
+
+    return part, loads, best_diag
 
 
 def tpccap_partition(
@@ -999,6 +1324,9 @@ def tpccap_partition(
         and requires ``packets``. With uniform weights and cat-servable gates,
         gate demand upper-bounds e-bit demand, so on an aggregating machine it
         reports congestion that never happens.
+    max_candidate_qpus:
+        Maximum destinations scored per qubit and pass, selected by interaction
+        weight from the other QPUs with free capacity.
 
     Returns
     -------
@@ -1009,6 +1337,10 @@ def tpccap_partition(
     This method is dependency-free. For extremely large circuits, consider
     coupling it with external hypergraph partitioners; for NISQ-scale studies
     (tens to low-hundreds of qubits), this is typically sufficient.
+    Refinement considers a zero-cost single-QPU placement when the entire
+    circuit fits.
+    Placements with a cut weight representable as a float take priority over
+    candidates whose cut exceeds that range.
     """
     _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1022,28 +1354,32 @@ def tpccap_partition(
         congestion_routing=congestion_routing,
     )
     w_ebit_value = _validate_nonnegative_float(w_ebit, label="w_ebit")
-    _validate_sp_dimensions(sp, n_qpus)
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
     )
+    _validate_sp_dimensions(
+        sp, n_qpus, check_routes=congestion_routing == "single_path"
+    )
     packets_value = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(
         congestion_source, packets=packets_value
     )
+    seed_value = _validate_seed(seed)
     if n == 0:
         return _empty_partition_result(n_qpus), _zero_partition_diagnostics()
 
-    return _tpccap_partition_from_normalized(
+    part, loads, diagnostics = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
+        report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
         comm_ports_per_qpu=comm_ports_per_qpu,
         sp=sp,
-        seed=seed,
+        seed=seed_value,
         w_dist=w_dist_value,
         w_port=w_port_value,
         w_cong=w_cong_value,
@@ -1053,6 +1389,10 @@ def tpccap_partition(
         packets=packets_value,
         w_ebit=w_ebit_value,
         congestion_source=congestion_source,
+    )
+    return (
+        PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads),
+        diagnostics,
     )
 
 
@@ -1118,14 +1458,13 @@ def tpccap_sa_partition(
     That asymmetry decides how results compare. Annealing returns the best state it
     saw under its own objective, so it never loses ground there, but the partition it
     returns can score worse than its seed when measured with the seed's weighting.
-    That is uncommon on random circuits -- 3 of 240 instances across 2 to 6 QPUs and
-    every interconnect, 3 of 72 at the default 10-QPU configuration with 80 logical
+    That is uncommon on random circuits -- 4 of 240 instances across 2 to 6 QPUs and
+    five interconnects, 4 of 72 at the default 10-QPU configuration with 80 logical
     qubits -- but it happens. Any comparison between
     ``tpccap`` and ``tpccap_sa`` therefore has to say which weighting it scored with,
     or the two are being ranked on different scales.
 
-    The defaults reproduce the historical behaviour exactly, so existing benchmark
-    numbers are unaffected by exposing these as parameters.
+    The default weights are the ones used in the published comparisons.
 
     ``congestion_source`` selects which demand the congestion term routes, and
     ``w_ebit`` which communication volume the objective prices; see
@@ -1152,14 +1491,14 @@ def tpccap_sa_partition(
     -------
     (PartitionResult, PartitionDiagnostics, AnnealDiagnostics)
     """
-    rng = random.Random(seed)
+    rng = _seeded_rng(seed)
     steps, temp0, temp_end, p_swap = _validate_sa_parameters(
         steps=steps,
         temp0=temp0,
         temp_end=temp_end,
         p_swap=p_swap,
     )
-    _validate_tpccap_parameters(comm_ports_per_qpu=comm_ports_per_qpu)
+    _validate_comm_ports_per_qpu(comm_ports_per_qpu)
     w_dist, w_port, w_cong = _validate_tpccap_objective_parameters(
         w_dist=w_dist,
         w_port=w_port,
@@ -1171,13 +1510,13 @@ def tpccap_sa_partition(
             anneal_w_cong, label="anneal_w_cong"
         )
     w_ebit = _validate_nonnegative_float(w_ebit, label="w_ebit")
-    _validate_sp_dimensions(sp, n_qpus)
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
     )
+    _validate_sp_dimensions(sp, n_qpus)
     packets = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(congestion_source, packets=packets)
     if n == 0:
@@ -1187,9 +1526,10 @@ def tpccap_sa_partition(
             AnnealDiagnostics(steps=steps, accepted=0, improved=0, best_objective=0.0),
         )
 
-    pres, _ = _tpccap_partition_from_normalized(
+    part, loads, _ = _tpccap_partition_from_normalized(
         n=n,
         normalized_weights=normalized_weights,
+        report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1206,14 +1546,16 @@ def tpccap_sa_partition(
         congestion_source=congestion_source,
     )
 
-    part = list(pres.part)
-    loads = list(pres.loads)
-
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
     prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
+    precision = _search_precision(
+        normalized_weights, sp, w_dist, w_port, anneal_cong, w_ebit, congestion_source
+    )
 
-    def objective(part_: list[int]) -> tuple[float, PartitionDiagnostics]:
-        return _objective_tpccap(
+    def objective(
+        part_: list[int],
+    ) -> tuple[tuple[bool, float | Fraction], PartitionDiagnostics]:
+        value, diagnostics = _objective_tpccap(
             weights=normalized_weights,
             part=part_,
             n_qpus=n_qpus,
@@ -1227,11 +1569,13 @@ def tpccap_sa_partition(
             w_ebit=w_ebit,
             congestion_source=congestion_source,
             prepared=prepared,
+            precision=precision,
         )
+        return _search_score(value, diagnostics, weights, part_), diagnostics
 
-    cur_obj, best_diag = objective(part)
+    cur_score, best_diag = objective(part)
     best_part = list(part)
-    best_obj = cur_obj
+    best_score = cur_score
 
     accepted = 0
     improved = 0
@@ -1338,13 +1682,19 @@ def tpccap_sa_partition(
             idx += 1
         return free_qpus[idx]
 
+    log_start, log_end = math.log(temp0), math.log(temp_end)
+    log_min, log_max = min(log_start, log_end), max(log_start, log_end)
     for step in range(steps):
-        # Exponential temperature schedule
-        if steps <= 1:
+        # Interpolate the logarithms: the ratio of two positive finite
+        # temperatures can still overflow or underflow.
+        if step == steps - 1:
             temp = temp_end
+        elif step == 0:
+            temp = temp0
         else:
-            frac = step / float(steps - 1)
-            temp = temp0 * ((temp_end / temp0) ** frac)
+            fraction = step / (steps - 1)
+            log_temp = log_start + fraction * (log_end - log_start)
+            temp = math.exp(min(log_max, max(log_min, log_temp)))
 
         proposal_swap = rng.random() < p_swap
         v = -1
@@ -1388,16 +1738,25 @@ def tpccap_sa_partition(
             refresh_free_qpu(old_q)
             refresh_free_qpu(new_q)
 
-        new_obj, new_diag = objective(part)
+        new_score, new_diag = objective(part)
 
-        delta = new_obj - cur_obj
-        accept = delta <= 0 or rng.random() < math.exp(-delta / max(temp, 1e-12))
+        accept = new_score <= cur_score
+        if not accept and new_score[0] == cur_score[0]:
+            current, proposed = cur_score[1], new_score[1]
+            exponent = (
+                _objective_float(
+                    (Fraction(current) - Fraction(proposed)) / Fraction(temp)
+                )
+                if isinstance(current, Fraction) or isinstance(proposed, Fraction)
+                else (current - proposed) / temp
+            )
+            accept = rng.random() < math.exp(exponent)
 
         if accept:
             accepted += 1
-            cur_obj = new_obj
-            if cur_obj < best_obj - 1e-9:
-                best_obj = cur_obj
+            cur_score = new_score
+            if cur_score < best_score:
+                best_score = cur_score
                 best_part = list(part)
                 best_diag = new_diag
                 improved += 1
@@ -1416,14 +1775,21 @@ def tpccap_sa_partition(
                 refresh_free_qpu(old_q)
                 refresh_free_qpu(new_q)
 
-    # finalize
+    # The annealing congestion coefficient may activate an objective term
+    # that was disabled when TPCCAP selected its initial placement.
+    if steps and n <= capacity and best_score > (False, 0.0):
+        best_part = [best_part[0]] * n
+        best_score = (False, 0.0)
+        best_diag = _zero_partition_diagnostics()
+
     part = best_part
     loads = [0] * n_qpus
     for x in part:
         loads[x] += 1
-    res = PartitionResult(
-        part=part, cut=cut_weight(normalized_weights, part), loads=loads
-    )
+    res = PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
+    best_obj = best_score[1]
+    if isinstance(best_obj, Fraction):
+        best_obj = _objective_float(best_obj)
     return (
         res,
         best_diag,
@@ -1460,9 +1826,9 @@ def ebit_partition(
       random partitions, up to 11x -- so it competes with the term it was meant
       to bias rather than nudging it. It measures the wrong resource anyway:
       what a cat-entanglement compiler needs a port for is a live cat copy, not
-      every boundary qubit. Under aggregation a port shortage is already priced
-      -- it costs an eviction and a fresh EPR pair -- so the penalty would be
-      double-counted.
+      every boundary qubit. A port shortage can evict copies and consume extra
+      EPR pairs in the scheduled plan. The partitioner's packet count assumes
+      unconstrained ports.
     - Congestion is kept, but routed from EPR demand rather than gate demand
       (``congestion_source="ebits"``), so it describes the same traffic the
       e-bit term prices.

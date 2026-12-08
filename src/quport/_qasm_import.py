@@ -1,0 +1,849 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the Apache-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Compatibility for the optional OpenQASM importer."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from fractions import Fraction
+from functools import cache, partial
+from math import isfinite, pi, remainder, tau
+from sys import float_info
+
+import openqasm3
+from openqasm3 import ast
+from openqasm3.parser import QASM3ParsingError
+from openqasm3.visitor import QASMVisitor
+from qiskit import QuantumCircuit
+from qiskit.circuit import (
+    CircuitError,
+    CircuitInstruction,
+    ClassicalRegister,
+    Clbit,
+    ForLoopOp,
+    Parameter,
+    ParameterExpression,
+)
+from qiskit.circuit.classical import expr, types
+from qiskit.circuit.library import GlobalPhaseGate
+from qiskit.qasm3.exceptions import QASM3ImporterError
+from qiskit_qasm3_import import ConversionError
+from qiskit_qasm3_import import types as import_types
+from qiskit_qasm3_import.converter import ConvertVisitor
+from qiskit_qasm3_import.data import Scope, Symbol
+from qiskit_qasm3_import.exceptions import raise_from_node
+from qiskit_qasm3_import.expression import ValueResolver
+from qiskit_qasm3_import.state import LocalScope, State
+
+from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
+
+_COMPARISONS = {
+    "==": expr.equal,
+    "!=": expr.not_equal,
+    "<": expr.less,
+    "<=": expr.less_equal,
+    ">": expr.greater,
+    ">=": expr.greater_equal,
+}
+_LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
+_PHASE_VALUE_TYPES = (
+    import_types.Int,
+    import_types.Uint,
+    import_types.Float,
+    import_types.Angle,
+)
+
+
+class _ScalarPhasePowerResolver(ValueResolver):
+    """Resolve OpenQASM power operators in scalar phase arguments."""
+
+    def visit_BinaryExpression(
+        self, node: ast.BinaryExpression
+    ) -> tuple[float | int | ParameterExpression, import_types.Type]:
+        if node.op.name != "**":
+            value, value_type = super().visit_BinaryExpression(node)
+            return value, value_type
+        base, base_type = self.visit(node.lhs)
+        exponent, exponent_type = self.visit(node.rhs)
+        if not isinstance(base_type, _PHASE_VALUE_TYPES) or not isinstance(
+            exponent_type, _PHASE_VALUE_TYPES
+        ):
+            raise_from_node(node, "a scalar phase power requires real numeric operands")
+        if (
+            isinstance(base, int)
+            and isinstance(exponent, int)
+            and exponent > 0
+            and (base.bit_length() - 1) * exponent >= float_info.max_exp
+        ):
+            raise_from_node(node, "a scalar phase power exceeds the supported range")
+        try:
+            value = base**exponent
+        except (OverflowError, TypeError, ValueError, ZeroDivisionError) as exc:
+            raise_from_node(node, f"invalid scalar phase power: {exc}")
+        if not isinstance(value, (int, float, ParameterExpression)):
+            raise_from_node(node, "a scalar phase power must have a real result")
+        const = base_type.const and exponent_type.const
+        return value, (
+            import_types.Int(const=const)
+            if isinstance(value, int)
+            else import_types.Float(const=const)
+        )
+
+
+def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
+    return not node.qubits and all(
+        modifier.modifier in (ast.GateModifierName.inv, ast.GateModifierName.pow)
+        for modifier in node.modifiers
+    )
+
+
+def _has_turn_constant(node: ast.Expression) -> bool:
+    if isinstance(node, ast.Identifier):
+        return node.name in {"pi", "π", "tau", "τ"}
+    if isinstance(node, ast.UnaryExpression):
+        return _has_turn_constant(node.expression)
+    if isinstance(node, ast.BinaryExpression):
+        return _has_turn_constant(node.lhs) or _has_turn_constant(node.rhs)
+    return False
+
+
+def _has_raw_phase(
+    node: ast.QuantumPhase, addends: Iterable[float | ParameterExpression]
+) -> bool:
+    # An authored expression such as 2*pi + eps means a full turn plus eps.
+    # A large decimal literal can instead represent a raw phase gate angle.
+    argument = node.argument
+    signed_literal = (
+        not node.modifiers
+        and isinstance(argument, ast.UnaryExpression)
+        and isinstance(argument.expression, (ast.IntegerLiteral, ast.FloatLiteral))
+    )
+    return any(
+        isinstance(term, (int, float))
+        and (abs(term) >= tau or (term < 0 and signed_literal))
+        for term in addends
+    ) and not _has_turn_constant(argument)
+
+
+def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
+    """Identify ordered phases and group entry phases in each lexical scope."""
+    ordered: set[int] = set()
+    groups: dict[int, int] = {}
+    switch_type = getattr(ast, "SwitchStatement", ())
+    compound_type = getattr(ast, "CompoundStatement", ())
+
+    def scan(statements: list[ast.Statement]) -> bool:
+        may_exit = False
+        entry = []
+        for statement in statements:
+            if isinstance(statement, (ast.BreakStatement, ast.ContinueStatement)):
+                may_exit = True
+            elif isinstance(statement, ast.QuantumPhase):
+                if _is_scalar_phase(statement):
+                    if may_exit:
+                        ordered.add(id(statement))
+                    else:
+                        entry.append(id(statement))
+            elif isinstance(statement, ast.QuantumGateDefinition):
+                scan(statement.body)
+            elif isinstance(statement, (ast.ForInLoop, ast.WhileLoop)):
+                # Break and continue stop at their own loop. Its body still
+                # needs a separate scan for phases in that loop's scope.
+                scan(statement.block)
+            elif isinstance(statement, ast.BranchingStatement):
+                exits_if = scan(statement.if_block)
+                exits_else = scan(statement.else_block)
+                may_exit = may_exit or exits_if or exits_else
+            elif isinstance(statement, ast.Box):
+                may_exit = scan(statement.body) or may_exit
+            elif isinstance(statement, switch_type):
+                for _, branch in statement.cases:
+                    may_exit = scan(branch.statements) or may_exit
+                if statement.default is not None:
+                    may_exit = scan(statement.default.statements) or may_exit
+            elif isinstance(statement, compound_type):
+                may_exit = scan(statement.statements) or may_exit
+        if len(entry) > 1:
+            groups.update(dict.fromkeys(entry, entry[-1]))
+        return may_exit
+
+    scan(program.statements)
+    return ordered, groups
+
+
+def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
+    while (
+        isinstance(node, ast.Cast)
+        and isinstance(node.type, ast.UintType)
+        and node.type.size is not None
+    ):
+        node = node.argument
+    return node if isinstance(node, (ast.Identifier, ast.IntegerLiteral)) else None
+
+
+def _comparison_operands(
+    node: ast.Expression,
+) -> tuple[ast.Expression, ast.Expression] | None:
+    if isinstance(node, ast.BinaryExpression) and node.op.name in _COMPARISONS:
+        lhs = _unsigned_atom(node.lhs)
+        rhs = _unsigned_atom(node.rhs)
+        if lhs is not None and rhs is not None:
+            return lhs, rhs
+    return None
+
+
+def _predicate_leaves(node: ast.Expression) -> Iterator[ast.Expression]:
+    if isinstance(node, ast.BinaryExpression) and node.op.name in _LOGICAL_BINARIES:
+        yield from _predicate_leaves(node.lhs)
+        yield from _predicate_leaves(node.rhs)
+    elif isinstance(node, ast.UnaryExpression) and node.op.name == "!":
+        yield from _predicate_leaves(node.expression)
+    else:
+        yield node
+
+
+class _UintLoopUsage(QASMVisitor):
+    """Find unsigned binders that can be represented as real-time variables."""
+
+    def __init__(self) -> None:
+        self.explicit_uint: set[int] = set()
+        self.referenced: set[int] = set()
+        self.conditional: set[int] = set()
+        self.capturing: set[int] = set()
+        self.conditions: set[int] = set()
+        self._binders: dict[str, ast.ForInLoop | None] = {}
+        self._loops: list[ast.ForInLoop] = []
+
+    def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
+        self.visit(node.type)
+        self.visit(node.set_declaration)
+        name = node.identifier.name
+        previous = self._binders.get(name)
+        if isinstance(node.type, ast.UintType) and node.type.size is not None:
+            self.explicit_uint.add(id(node))
+            self._binders[name] = node
+        else:
+            self._binders[name] = None
+        self._loops.append(node)
+        for statement in node.block:
+            self.visit(statement)
+        self._loops.pop()
+        self._binders[name] = previous
+
+    def visit_Identifier(self, node: ast.Identifier) -> None:
+        binder = self._binders.get(node.name)
+        if binder is not None:
+            self.referenced.add(id(binder))
+
+    def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
+        self._select(node.condition)
+        self.generic_visit(node)
+
+    def visit_WhileLoop(self, node: ast.WhileLoop) -> None:
+        self._select(node.while_condition)
+        self.generic_visit(node)
+
+    def _select(self, condition: ast.Expression) -> None:
+        for leaf in _predicate_leaves(condition):
+            for operand in _comparison_operands(leaf) or (_unsigned_atom(leaf),):
+                if isinstance(operand, ast.Identifier):
+                    binder = self._binders.get(operand.name)
+                    if binder is not None:
+                        self.conditions.add(id(condition))
+                        self.conditional.add(id(binder))
+                        for loop in reversed(self._loops):
+                            if loop is binder:
+                                break
+                            self.capturing.add(id(loop))
+
+
+def _fits_uint(value: int, width: int) -> bool:
+    return value >= 0 and value.bit_length() <= width
+
+
+class _CompatibilityConverter(ConvertVisitor):
+    def __init__(
+        self,
+        selected: set[int],
+        conditions: set[int],
+        *,
+        preserve_phases: bool,
+        ordered_phases: set[int],
+        phase_groups: dict[int, int],
+        exact_numeric: bool = True,
+    ) -> None:
+        super().__init__()
+        self._selected = selected
+        self._conditions = conditions
+        self._active: dict[expr.Var, bool] = {}
+        self._preserve_phases = preserve_phases
+        self._ordered_phases = ordered_phases
+        self._phase_groups = phase_groups
+        self._pending_phases: dict[
+            int,
+            list[
+                tuple[
+                    ast.QuantumPhase,
+                    float | ParameterExpression,
+                    tuple[float | ParameterExpression, ...],
+                ]
+            ],
+        ] = {}
+        self._exact_numeric = exact_numeric
+        self._last_gate_statement: ast.Statement | None = None
+        self.phase_repaired = False
+        self.numeric_phase_repaired = False
+
+    def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
+        converted: State = super().visit(node, context)
+        if self._preserve_phases and (
+            isinstance(node, ast.Program) or node is self._last_gate_statement
+        ):
+            # The importer is about to attach all still-unused formal
+            # parameters. The full scope is available, including late inputs.
+            circuit = converted.circuit
+            phase = circuit.global_phase
+            if self._dummy_erases_phase(phase, converted):
+                circuit.global_phase = 0.0
+                circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(phase)))
+                self.phase_repaired = True
+        return converted
+
+    def visit_QuantumGateDefinition(
+        self, node: ast.QuantumGateDefinition, context: State
+    ) -> State:
+        # Finish protection before the importer's GateScope closes, so the
+        # real formal-parameter bindings and their order stay with Qiskit.
+        self._last_gate_statement = node.body[-1] if node.body else None
+        try:
+            converted: State = super().visit_QuantumGateDefinition(node, context)
+            return converted
+        finally:
+            self._last_gate_statement = None
+
+    @staticmethod
+    def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
+        if not isinstance(phase, (int, float)) or not phase:
+            return False
+        for parameter in context.all_parameters - set(context.circuit.parameters):
+            # A dummy reference keeps an unused parameter bindable, but
+            # adding its symbolic zero can erase a tiny numeric phase.
+            zero = parameter - parameter
+            if phase + zero == zero:
+                return True
+        return False
+
+    def visit_QuantumPhase(self, node: ast.QuantumPhase, context: State) -> State:
+        if not _is_scalar_phase(node):
+            return super().visit_QuantumPhase(node, context)
+
+        # Check the ordinary argument first so evaluating its addends cannot
+        # turn a previously invalid expression into a series of valid angles.
+        angle = self._resolve_scalar_phase_angle(node.argument, context)
+        ordered = id(node) in self._ordered_phases
+        if (
+            not self._exact_numeric
+            and context.scope is Scope.LOCAL
+            and not ordered
+            and not node.modifiers
+            and isinstance(angle, (int, float))
+            and isfinite(angle)
+        ):
+            # Replay the original entry terms for the legacy writer's phase
+            # record. The stock parser and writer can round at different points.
+            context.circuit.append(GlobalPhaseGate(angle), [])
+            return context
+        group = self._phase_groups.get(id(node)) if self._exact_numeric else None
+        addends: tuple[float | ParameterExpression, ...] = (
+            tuple(self._phase_addends(node.argument, angle, context))
+            if self._preserve_phases or group is not None
+            else (angle,)
+        )
+        if node.modifiers:
+            addends = self._modify_scalar_phase(node, addends, context)
+        if group is not None:
+            pending = self._pending_phases.setdefault(group, [])
+            pending.append((node, angle, addends))
+            if id(node) == group:
+                del self._pending_phases[group]
+                grouped_addends = (term for _, _, items in pending for term in items)
+                raw = any(_has_raw_phase(item, terms) for item, _, terms in pending)
+                raw_group = all(
+                    not _has_turn_constant(item.argument) for item, _, _ in pending
+                )
+                if not self._set_exact_entry_phase(
+                    context, grouped_addends, raw=raw, raw_group=raw_group
+                ):
+                    for statement, resolved, terms in pending:
+                        self._apply_scalar_phase(statement, context, resolved, terms)
+        elif (
+            not self._exact_numeric
+            or ordered
+            or not _has_raw_phase(node, addends)
+            or not self._set_exact_entry_phase(context, addends, raw=True)
+        ):
+            self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
+        return context
+
+    def _set_exact_entry_phase(
+        self,
+        context: State,
+        addends: Iterable[float | ParameterExpression],
+        *,
+        raw: bool,
+        raw_group: bool = False,
+    ) -> bool:
+        """Keep raw, mixed, and canceling terms out of the rounded header."""
+        circuit = context.circuit
+        terms = [circuit.global_phase, *addends]
+        symbolic = [term for term in terms if isinstance(term, ParameterExpression)]
+        numeric = []
+        for term in terms:
+            if isinstance(term, (int, float)) and term:
+                angle = finite_phase_angle(term)
+                if angle is None:
+                    return False
+                numeric.append(angle)
+        symbolic_phase = sum(symbolic, 0.0)
+        separate_symbolic: list[ParameterExpression] = []
+        if len(symbolic) > 1:
+            try:
+                float(symbolic_phase)
+            except TypeError:
+                pass
+            else:
+                # Keep each binding and any individual term's domain when
+                # folding the statements would turn them into a constant.
+                separate_symbolic = symbolic
+                symbolic_phase = 0.0
+        total = sum(map(Fraction, numeric), Fraction())
+        raw = raw or (raw_group and abs(total) >= tau)
+        if not separate_symbolic and not (numeric and (raw or symbolic)):
+            return False
+        if raw:
+            # A rounded full turn cannot accurately range-reduce a raw angle.
+            corrections = split_raw_phase(total)
+        else:
+            phase, residuals = split_numeric_phase(total)
+            corrections = (phase, *residuals) if phase else residuals
+        circuit.global_phase = symbolic_phase
+        self._append_entry_phases(context, (*separate_symbolic, *corrections))
+        if context.scope is Scope.LOCAL and numeric:
+            self.numeric_phase_repaired = True
+        self.phase_repaired = True
+        return True
+
+    def _apply_scalar_phase(
+        self,
+        node: ast.QuantumPhase,
+        context: State,
+        angle: float | ParameterExpression,
+        addends: tuple[float | ParameterExpression, ...],
+        *,
+        ordered: bool = False,
+    ) -> None:
+        circuit = context.circuit
+        phase = 0.0 if ordered else circuit.global_phase
+        residuals: list[float] = []
+        numeric_repair = False
+        for addend in addends:
+            if (
+                self._exact_numeric
+                and not ordered
+                and len(addends) == 1
+                and isinstance(phase, (int, float))
+                and isinstance(addend, (int, float))
+                and isfinite(phase)
+                and isfinite(addend)
+            ):
+                # Stock import wraps each numeric operand separately, then
+                # rounds its sum into one global phase. Either step can erase
+                # an offset that matters once later statements cancel the head.
+                stock = (phase + addend % tau) % tau
+                phase, corrections = split_numeric_phase(
+                    Fraction(phase) + Fraction(addend)
+                )
+                residuals.extend(corrections)
+                numeric_repair = phase != stock
+                if context.scope is Scope.LOCAL and (corrections or numeric_repair):
+                    self.numeric_phase_repaired = True
+                continue
+            if isinstance(addend, (int, float)) and addend % tau == tau:
+                # Wrapping a tiny negative angle to an unsigned phase can
+                # round it to one full turn, which Qiskit then discards.
+                residuals.append(addend)
+                continue
+            combined = phase + addend
+            if isinstance(phase, ParameterExpression) and isinstance(
+                addend, (int, float)
+            ):
+                if addend and combined == phase:
+                    residuals.append(addend)
+                    continue
+            elif isinstance(addend, ParameterExpression) and isinstance(
+                phase, (int, float)
+            ):
+                if phase and combined == addend:
+                    residuals.append(phase)
+            phase = combined
+        if ordered:
+            # A block's global phase applies at entry. These statements may be
+            # skipped by an earlier exit, so append them to the active block.
+            for addend in (
+                addends if residuals else (phase if node.modifiers else angle,)
+            ):
+                circuit.append(GlobalPhaseGate(addend), [])
+            self.phase_repaired = True
+            return
+        if context.scope is Scope.LOCAL and isinstance(phase, (int, float)):
+            # The loss occurs at builder exit. Preserve the phase here so its
+            # effect is still present if a later statement exits the loop.
+            if self._dummy_erases_phase(phase, context):
+                residuals.append(phase)
+                phase = 0.0
+            elif self._dummy_erases_phase(wrapped := phase % tau, context):
+                # The stock importer normalizes numeric angles before it
+                # attaches the dummy parameter.
+                residuals.append(wrapped)
+                phase = 0.0
+        if not residuals and not numeric_repair and not node.modifiers:
+            # The argument has already been resolved at its source statement.
+            # Match the ordinary converter's unsigned wrapping of scalars.
+            circuit.global_phase += QuantumCircuit(global_phase=angle).global_phase
+            return
+
+        circuit.global_phase = phase
+        self._append_entry_phases(context, residuals)
+        self.phase_repaired = True
+
+    @staticmethod
+    def _append_entry_phases(
+        context: State, residuals: Iterable[float | ParameterExpression]
+    ) -> None:
+        circuit = context.circuit
+        if context.scope is Scope.LOCAL:
+            # QuantumCircuit.append targets the active builder. Updating data
+            # directly instead would attach these phases to the program root.
+            for residual in residuals:
+                circuit.append(GlobalPhaseGate(residual), [])
+        else:
+            for residual in residuals:
+                circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
+
+    def _modify_scalar_phase(
+        self,
+        node: ast.QuantumPhase,
+        addends: tuple[float | ParameterExpression, ...],
+        context: State,
+    ) -> tuple[float | ParameterExpression, ...]:
+        # Apply modifiers from the gate outwards, matching the ordinary
+        # importer. Integer powers preserve angle addition for any binding.
+        for modifier in reversed(node.modifiers):
+            if modifier.modifier is ast.GateModifierName.inv:
+                addends = tuple(-addend for addend in addends)
+                continue
+            if modifier.argument is None:
+                raise_from_node(modifier, "'pow' requires exactly one argument")
+            exponent = self._resolve_angle(modifier.argument, context)
+            if isinstance(exponent, ParameterExpression) and not exponent.parameters:
+                exponent = float(exponent)
+            if isinstance(exponent, (int, float)):
+                if not isfinite(exponent):
+                    raise_from_node(modifier, "'pow' requires a finite exponent")
+                if exponent == int(exponent):
+                    addends = tuple(addend * exponent for addend in addends)
+                    continue
+            # General powers act on the principal angle of the scalar
+            # unitary. A symbolic base can cross that branch cut when bound.
+            if any(
+                isinstance(term, ParameterExpression) and term.parameters
+                for term in addends
+            ):
+                raise_from_node(
+                    modifier,
+                    "nonconstant or fractional power of a symbolic phase is unsupported",
+                )
+            angle = remainder(sum(float(term) for term in addends), tau)
+            addends = (exponent * (pi if angle == -pi else angle),)
+        return addends
+
+    def _resolve_scalar_phase_angle(
+        self, node: ast.Expression, context: State
+    ) -> float | ParameterExpression:
+        try:
+            angle: float | ParameterExpression = self._resolve_angle(node, context)
+        except ConversionError:
+            resolved, value_type = _ScalarPhasePowerResolver(
+                context, strict=False
+            ).resolve(node)
+            if not isinstance(value_type, _PHASE_VALUE_TYPES):
+                raise_from_node(node, "required an angle-like value")
+            angle = resolved
+            self.phase_repaired = True
+        return angle
+
+    def _phase_addends(
+        self,
+        node: ast.Expression,
+        angle: float | ParameterExpression,
+        context: State,
+        sign: int = 1,
+    ) -> Iterator[float | ParameterExpression]:
+        if (
+            isinstance(angle, ParameterExpression)
+            and isinstance(node, ast.BinaryExpression)
+            and node.op.name in {"+", "-"}
+        ):
+            # Keep the original evaluation of any purely numeric subexpression.
+            left = self._resolve_scalar_phase_angle(node.lhs, context)
+            right = self._resolve_scalar_phase_angle(node.rhs, context)
+            yield from self._phase_addends(node.lhs, left, context, sign)
+            right_sign = sign if node.op.name == "+" else -sign
+            yield from self._phase_addends(node.rhs, right, context, right_sign)
+        else:
+            yield angle if sign == 1 else -angle
+
+    def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
+        if id(node) not in self._selected:
+            return super().visit_ForInLoop(node, context)
+
+        width = self._resolve_constant_int(node.type.size, context)
+        indexset, index_type = self._resolve_generic(
+            node.set_declaration, context, strict=True
+        )
+        if isinstance(index_type, import_types.Range):
+            if indexset.start is None or indexset.stop is None:
+                raise_from_node(node, "a typed loop range must have both endpoints")
+            step = 1 if indexset.step is None else indexset.step
+            indexset = range(indexset.start, indexset.stop, step)
+            bounds = (indexset[0], indexset[-1]) if indexset else ()
+        elif isinstance(index_type, import_types.Sequence):
+            bounds = indexset
+        else:
+            raise_from_node(node, "a typed loop needs a constant range or integer set")
+        if width <= 0 or any(not _fits_uint(value, width) for value in bounds):
+            raise_from_node(
+                node, "a loop value does not fit its declared unsigned width"
+            )
+        if not _supports_uint_loop_variables():
+            raise QASM3ImporterError(
+                "This Qiskit version cannot represent unsigned loop variables in classical conditions."
+            )
+
+        name = node.identifier.name
+        variable = expr.Var.new(name, types.Uint(width))
+        with context.circuit.for_loop(indexset, variable):
+            self._active[variable] = False
+            try:
+                with LocalScope(context) as inner:
+                    inner.symbol_table.insert(
+                        Symbol(
+                            name,
+                            variable,
+                            import_types.Uint(size=width),
+                            Scope.LOCAL,
+                            node,
+                        )
+                    )
+                    for statement in node.block:
+                        self.visit(statement, inner)
+                if self._active[variable] and not _supports_uint_loop_captures():
+                    raise QASM3ImporterError(
+                        f"This Qiskit version cannot represent the unsigned loop {name!r} "
+                        "with both its own typed index and a captured outer loop index."
+                    )
+            finally:
+                del self._active[variable]
+        return context
+
+    def _resolve_condition(self, node: ast.Expression, context: State) -> object:
+        if id(node) in self._conditions:
+            condition = self._resolve_predicate(node, context)
+            variables = [
+                var for var in expr.iter_vars(condition) if var in self._active
+            ]
+            for variable in variables:
+                for loop_variable in reversed(self._active):
+                    if loop_variable == variable:
+                        break
+                    self._active[loop_variable] = True
+            if variables:
+                if condition.type.kind is types.Uint:
+                    return expr.Cast(condition, types.Bool(), implicit=True)
+                return condition
+        return super()._resolve_condition(node, context)
+
+    def _resolve_predicate(self, node: ast.Expression, context: State) -> expr.Expr:
+        if isinstance(node, ast.UnaryExpression) and node.op.name == "!":
+            return expr.logic_not(self._resolve_predicate(node.expression, context))
+        if isinstance(node, ast.BinaryExpression):
+            if node.op.name in _LOGICAL_BINARIES:
+                return _LOGICAL_BINARIES[node.op.name](
+                    self._resolve_predicate(node.lhs, context),
+                    self._resolve_predicate(node.rhs, context),
+                )
+            if node.op.name in _COMPARISONS:
+                return self._resolve_comparison(node, context)
+        value = self._resolve_operand(node, context)
+        if isinstance(value, (expr.Expr, Clbit, bool)):
+            return expr.lift(value)
+        raise_from_node(
+            node, "a logical operand must be a Boolean or unsigned loop index"
+        )
+
+    def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+        if (
+            isinstance(node, ast.Cast)
+            and isinstance(node.type, ast.UintType)
+            and node.type.size is not None
+        ):
+            width = self._resolve_constant_int(node.type.size, context)
+            if width <= 0:
+                raise_from_node(node, "an unsigned cast width must be positive")
+            return expr.cast(
+                self._resolve_operand(node.argument, context), types.Uint(width)
+            )
+        return self._resolve_generic(node, context, strict=True)[0]
+
+    def _resolve_comparison(
+        self, node: ast.BinaryExpression, context: State
+    ) -> expr.Expr:
+        values = [
+            self._resolve_operand(operand, context) for operand in (node.lhs, node.rhs)
+        ]
+        if not all(
+            isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
+            for value in values
+        ):
+            raise_from_node(node, "a comparison operand must be a bit or integer")
+        width = next(
+            (
+                value.type.width
+                for value in values
+                if isinstance(value, expr.Expr) and value.type.kind is types.Uint
+            ),
+            None,
+        )
+        if width is not None:
+            for position, value in enumerate(values):
+                if type(value) is int:
+                    if not _fits_uint(value, width):
+                        raise_from_node(
+                            node,
+                            "a comparison operand does not fit the loop variable type",
+                        )
+                    values[position] = expr.Value(value, types.Uint(width))
+        return _COMPARISONS[node.op.name](*values)
+
+
+@cache
+def _supports_uint_loop_variables() -> bool:
+    variable = expr.Var.new("index", types.Uint(1))
+    try:
+        ForLoopOp((), variable, QuantumCircuit(inputs=[variable]))
+    except CircuitError:
+        return False
+    return True
+
+
+@cache
+def _supports_uint_loop_captures() -> bool:
+    index = expr.Var.new("index", types.Uint(1))
+    outer = expr.Var.new("outer", types.Uint(1))
+    circuit = QuantumCircuit()
+    try:
+        with circuit.for_loop((), outer):
+            with circuit.for_loop((), index):
+                with circuit.if_test(expr.equal(index, outer)):
+                    pass
+    except CircuitError:
+        return False
+    return True
+
+
+@cache
+def _loses_small_symbolic_phases() -> bool:
+    parameter = Parameter("quport_phase_probe")
+    values = {parameter: 0.0}
+    return any(
+        float(phase.bind(values)) == 0.0
+        for phase in (parameter + 1e-15, 1e-15 + (parameter - parameter))
+    )
+
+
+def load_compatible_qasm3(
+    source: str, *, required_comparisons: bool
+) -> QuantumCircuit | None:
+    """Apply the compatibility path for typed loops and scalar phases."""
+    if not all(
+        callable(getattr(ConvertVisitor, attr, None))
+        for attr in (
+            "convert",
+            "visit_ForInLoop",
+            "_resolve_constant_int",
+            "_resolve_generic",
+            "_resolve_condition",
+            "_resolve_angle",
+            "visit_QuantumPhase",
+        )
+    ):
+        return None
+    try:
+        program = openqasm3.parse(source)
+    except QASM3ParsingError:
+        return None
+    collector = _UintLoopUsage()
+    collector.visit(program)
+    selected = set(collector.conditional) if required_comparisons else set()
+    conditions = collector.conditions if required_comparisons else set()
+    unused = collector.explicit_uint - collector.referenced
+    if unused and _supports_uint_loop_variables():
+        if not _supports_uint_loop_captures():
+            # A legacy unused index leaves the parent variables capturable.
+            unused.difference_update(collector.capturing)
+        selected.update(unused)
+    has_phases = "gphase" in source
+    preserve_phases = has_phases and _loses_small_symbolic_phases()
+    ordered_phases, phase_groups = (
+        _phase_positions(program) if has_phases else (set(), {})
+    )
+    if not selected and not has_phases:
+        return None
+    conversion_errors = (
+        ConversionError,
+        CircuitError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    )
+    make_converter = partial(
+        _CompatibilityConverter,
+        selected,
+        conditions,
+        preserve_phases=preserve_phases,
+        ordered_phases=ordered_phases,
+        phase_groups=phase_groups,
+    )
+    try:
+        converter = make_converter()
+        state = converter.convert(program)
+    except conversion_errors:
+        # Keep the ordinary importer diagnostic for unsupported input.
+        return None
+    if converter.numeric_phase_repaired:
+        # An old bundle can record the rounded entry phase from these same
+        # statements, before the newer converter exposed a lost correction.
+        from quport.distributed import _remember_rounded_qasm_phases
+
+        try:
+            rounded = make_converter(exact_numeric=False).convert(program)
+        except conversion_errors:
+            pass
+        else:
+            _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
+    return state.circuit if selected or converter.phase_repaired else None

@@ -27,9 +27,12 @@ import math
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from numbers import Integral
-from typing import Callable, Literal, SupportsFloat, SupportsIndex, cast, get_args
+from sys import float_info
+from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
 
+from quport._validation import is_boolean
 from quport.config import InterTopology, MultiQPUConfig
 
 QpuEdge = tuple[int, int]  # undirected edge (min, max)
@@ -184,7 +187,8 @@ def build_qpu_graph(cfg: MultiQPUConfig) -> list[list[int]]:
     return [sorted(neighbors) for neighbors in adj_sets]
 
 
-def _validate_partition_assignments(part: list[int], n_qpus: int) -> None:
+def _validate_partition_assignments(part: list[int], n_qpus: int) -> int:
+    n_qpus = _coerce_int(n_qpus, label="n_qpus")
     if n_qpus <= 0:
         raise ValueError("n_qpus must be positive")
     for idx, qpu in enumerate(part):
@@ -196,6 +200,7 @@ def _validate_partition_assignments(part: list[int], n_qpus: int) -> None:
             raise ValueError(
                 f"partition assignment out of range at logical qubit {idx}: {qpu}"
             )
+    return n_qpus
 
 
 def _iter_validated_positive_weight_edges(
@@ -224,7 +229,7 @@ def _iter_validated_positive_weight_edges(
             raise ValueError("weights contain negative logical index")
         if i >= part_len or j >= part_len:
             raise ValueError("partition length is smaller than max logical index")
-        if type(w_raw) is bool:
+        if is_boolean(w_raw):
             raise ValueError("weights must be numeric values, not booleans")
         try:
             w = float(w_raw)
@@ -257,11 +262,31 @@ class QpuShortestPaths:
             raise ValueError("src and dst must be integer QPU indices")
         if src < 0 or dst < 0 or src >= n or dst >= n:
             raise ValueError("src and dst must be valid QPU indices")
+        if src == dst:
+            return [src]
+
+        adjacency = self.adj
+        expected_length: int | None = None
+        if adjacency is not None:
+            if not _is_nonstring_sequence(adjacency) or len(adjacency) != n:
+                raise ValueError("shortest-path adjacency dimensions are inconsistent")
+            if not _is_nonstring_sequence(self.dist) or len(self.dist) != n:
+                raise ValueError("shortest-path distance dimensions are inconsistent")
+            distance_row = self.dist[src]
+            if not _is_nonstring_sequence(distance_row) or len(distance_row) != n:
+                raise ValueError("shortest-path distance dimensions are inconsistent")
+            expected_length = _require_nonnegative_int(
+                distance_row[dst], label="shortest-path distance"
+            )
 
         out = [src]
         cur = src
         for _ in range(n):
             if cur == dst:
+                if expected_length is not None and len(out) - 1 != expected_length:
+                    raise ValueError(
+                        "shortest-path next_hop does not match the recorded distance"
+                    )
                 return out
             row = next_hop[cur]
             if not _is_nonstring_sequence(row):
@@ -271,10 +296,24 @@ class QpuShortestPaths:
             nxt = row[dst]
             if type(nxt) is not int:
                 raise ValueError("shortest-path next_hop must contain integer indices")
-            if nxt < 0:
+            if nxt == -1:
+                if (
+                    expected_length is not None
+                    and expected_length < UNREACHABLE_DISTANCE
+                ):
+                    raise ValueError(
+                        "shortest-path next_hop ends before reaching a connected QPU"
+                    )
                 return []
-            if nxt >= n:
+            if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
+            if adjacency is not None:
+                neighbors = adjacency[cur]
+                if not _is_nonstring_sequence(neighbors) or nxt not in neighbors:
+                    raise ValueError(
+                        f"shortest-path next_hop uses link ({cur}, {nxt}), "
+                        "which is missing from the graph"
+                    )
             out.append(nxt)
             cur = nxt
 
@@ -376,7 +415,7 @@ def _validate_square_rows(
 
 def _coerce_traffic_value(value: object) -> float:
     """Coerce a traffic-matrix entry to float with deterministic errors."""
-    if type(value) is bool:
+    if is_boolean(value):
         raise ValueError("traffic matrix must contain numeric values, not booleans")
     if isinstance(value, str | bytes | bytearray | memoryview):
         raise ValueError("traffic matrix must contain numeric values")
@@ -397,14 +436,11 @@ def compute_traffic_matrix(
     traffic[a][b] is the total 2Q interaction weight between logical qubits
     assigned to QPU a and those assigned to QPU b (a != b). Diagonal is 0.
     """
-    _validate_partition_assignments(part, n_qpus)
+    n_qpus = _validate_partition_assignments(part, n_qpus)
     traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
     if not weights:
         return traffic
 
-    # Stream validated edges directly into the matrix. Mirrored logical edges
-    # ((i, j) and (j, i)) naturally accumulate to the same QPU pair, so an
-    # intermediate normalized map is unnecessary.
     accumulate_traffic(
         _iter_validated_positive_weight_edges(weights, part_len=len(part)),
         part,
@@ -422,16 +458,37 @@ def accumulate_traffic(
 
     Split out so a caller that has validated its edges once -- the partition
     search evaluates thousands of candidates against one fixed edge set -- can
-    reuse them instead of re-validating every edge on every evaluation. The
-    accumulation order is the caller's iteration order, so a pre-extracted list
-    reproduces the streaming version exactly, floating-point rounding included.
+    reuse them instead of re-validating every edge on every evaluation. Each
+    QPU pair's weights are summed together before rounding into the matrix.
     """
+    by_source: list[dict[int, list[float]]] = [{} for _ in traffic]
     for i, j, w in edges:
         a, b = part[i], part[j]
         if a == b:
             continue
-        traffic[a][b] += w
-        traffic[b][a] += w
+        if a > b:
+            a, b = b, a
+        by_source[a].setdefault(b, []).append(w)
+
+    for a, by_destination in enumerate(by_source):
+        for b, weights in by_destination.items():
+            previous_forward, previous_backward = traffic[a][b], traffic[b][a]
+            try:
+                forward = math.fsum(
+                    [previous_forward, *weights] if previous_forward else weights
+                )
+                backward = (
+                    forward
+                    if previous_backward == previous_forward
+                    else math.fsum([previous_backward, *weights])
+                )
+            except OverflowError:
+                raise ValueError(
+                    f"traffic between QPU {a} and {b} must be finite"
+                ) from None
+            if not math.isfinite(forward) or not math.isfinite(backward):
+                raise ValueError(f"traffic between QPU {a} and {b} must be finite")
+            traffic[a][b], traffic[b][a] = forward, backward
 
 
 def compute_boundary_counts(
@@ -442,7 +499,7 @@ def compute_boundary_counts(
     A logical qubit is a boundary qubit for its QPU if it has at least one
     interaction edge to a qubit in another QPU.
     """
-    _validate_partition_assignments(part, n_qpus)
+    n_qpus = _validate_partition_assignments(part, n_qpus)
     if not weights:
         return [0] * n_qpus
 
@@ -526,6 +583,32 @@ def _validate_ecmp_distance_matrix(
     return dist_matrix
 
 
+def _add_link_load(
+    loads: dict[QpuEdge, list[float]], u: int, v: int, weight: float
+) -> None:
+    edge = (u, v) if u < v else (v, u)
+    loads.setdefault(edge, []).append(weight)
+
+
+def _round_link_loads(
+    loads: dict[QpuEdge, list[float]], exact_shares: dict[QpuEdge, Fraction]
+) -> dict[QpuEdge, float]:
+    rounded: dict[QpuEdge, float] = {}
+    for edge, terms in loads.items():
+        exact = exact_shares.get(edge)
+        try:
+            load = (
+                math.fsum(terms)
+                if exact is None
+                else float(sum(map(Fraction, terms), exact))
+            )
+        except OverflowError:
+            raise ValueError(f"routed load for link {edge} must be finite") from None
+        if load:
+            rounded[edge] = load
+    return rounded
+
+
 def route_link_loads(
     traffic: list[list[float]],
     sp: QpuShortestPaths,
@@ -533,8 +616,10 @@ def route_link_loads(
 ) -> dict[QpuEdge, float]:
     """Route traffic along shortest paths and accumulate per-link loads.
 
-    For each QPU pair (a,b), we route traffic[a][b] along one shortest path.
-    Loads are accumulated on undirected edges.
+    For each QPU pair ``(a, b)``, ``single_path`` follows one shortest path
+    and ``ecmp`` splits traffic equally among all shortest paths. Loads are
+    accumulated on undirected edges. Near-equal mirrored traffic entries
+    are rounded to a shared midpoint before routing.
 
     Returns
     -------
@@ -543,7 +628,6 @@ def route_link_loads(
     """
     traffic_rows = _as_nonstring_sequence(traffic, label="traffic matrix")
     n = len(traffic_rows)
-    loads: dict[QpuEdge, float] = {}
 
     traffic_matrix = _validate_square_rows(
         traffic_rows,
@@ -554,65 +638,31 @@ def route_link_loads(
     if mode not in ("single_path", "ecmp"):
         raise ValueError("routing mode must be 'single_path' or 'ecmp'")
 
-    zero_tol = 1e-12
     coerce_traffic = _coerce_traffic_value
-
-    def add_load(u: int, v: int, w: float) -> None:
-        e = (u, v) if u < v else (v, u)
-        loads[e] = loads.get(e, 0.0) + w
 
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
             row_a = traffic_matrix[a]
             diag = coerce_traffic(row_a[a])
-            if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+            if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError("traffic matrix diagonal must be zero")
             for b in range(a + 1, n):
                 w = coerce_traffic(row_a[b])
                 w_back = coerce_traffic(traffic_matrix[b][a])
                 if w < 0 or w_back < 0:
                     raise ValueError("traffic matrix must be non-negative")
-                if not math.isclose(w, w_back, rel_tol=0.0, abs_tol=zero_tol):
+                if not math.isclose(w, w_back, rel_tol=1e-12):
                     raise ValueError("traffic matrix must be symmetric")
-                if math.isclose(w, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+                if w == 0.0:
                     continue
+                # Equal entries are common. For a near match the rounded
+                # midpoint must also work at the subnormal and overflow edges.
+                if w != w_back:
+                    w = float((Fraction(w) + Fraction(w_back)) / 2)
                 yield a, b, w
 
     tables = prepare_routing_tables(sp, n, mode)
-
-    if mode == "ecmp":
-        dist_matrix = tables.dist
-        neighbors = tables.neighbors
-        # Lazily cache dist[:, dst] columns to avoid repeated O(n) rebuilds for
-        # each pair that shares the same destination.
-        dist_to_dst_cache: list[list[int] | None] = [None] * n
-
-        for a, b, w in iter_routed_pairs():
-            dist_to_dst = dist_to_dst_cache[b]
-            if dist_to_dst is None:
-                dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
-                dist_to_dst_cache[b] = dist_to_dst
-            _route_ecmp_pair(a, b, w, dist_matrix, dist_to_dst, neighbors, add_load)
-        return loads
-
-    hop_matrix = tables.next_hop
-
-    for a, b, w in iter_routed_pairs():
-        cur = a
-        steps = 0
-        while cur != b:
-            nxt = cast(int, hop_matrix[cur][b])
-            if nxt < 0:
-                raise ValueError(
-                    f"no path between QPU {a} and {b} for traffic load {w}"
-                )
-            add_load(cur, nxt, w)
-            cur = nxt
-            steps += 1
-            if steps > n:
-                raise ValueError("shortest-path routing contains a cycle")
-
-    return loads
+    return _route_link_pairs(iter_routed_pairs(), tables)
 
 
 @dataclass(frozen=True)
@@ -631,14 +681,12 @@ class RoutingTables:
     dist: list[list[int]]
     neighbors: list[tuple[int, ...]]
     next_hop: list[Sequence[object]]
-    #: Shortest-path DAGs, filled in as pairs are first routed. The DAG of a
-    #: pair depends on the interconnect alone, so the search that these tables
-    #: exist to serve builds each one once instead of once per evaluation.
+    #: Per-edge shares of each pair's shortest-path DAG, filled in as pairs
+    #: are first routed. The shares depend on the interconnect alone, so the
+    #: search builds each one once instead of once per evaluation.
     #:
-    #: One DAG per multi-hop pair, each sized by the QPU count, so the cache
-    #: grows as the cube of it: about 5 MiB at 50 QPUs and 45 MiB at 100, the
-    #: top of the range this module is written for. It lives and dies with the
-    #: tables, so a sweep over topologies pays for one at a time.
+    #: One entry per multi-hop pair, sized by the number of edges on its
+    #: shortest paths. A topology sweep pays for one network's cache at a time.
     ecmp_dags: dict[QpuEdge, "EcmpDag | None"] = field(default_factory=dict)
 
 
@@ -655,22 +703,26 @@ def prepare_routing_tables(
     """
     if mode not in ("single_path", "ecmp"):
         raise ValueError("routing mode must be 'single_path' or 'ecmp'")
+    n = _require_nonnegative_int(n, label="routing table size")
 
     if mode == "ecmp":
         dist_matrix = _validate_ecmp_distance_matrix(sp.dist, n=n)
         neighbors = _neighbors_from_distance_matrix(dist_matrix)
         if sp.adj is not None:
-            if len(sp.adj) != n:
+            adj_rows = _as_nonstring_sequence(sp.adj, label="shortest-path adjacency")
+            if len(adj_rows) != n:
                 raise ValueError(
                     "shortest-path adjacency dimensions do not match traffic matrix"
                 )
             normalized_adj = _normalize_undirected_adjacency(
-                sp.adj, label="shortest-path adjacency"
+                cast(Sequence[Sequence[int]], adj_rows),
+                label="shortest-path adjacency",
             )
             if normalized_adj != neighbors:
                 raise ValueError(
                     "shortest-path adjacency must align with unit distances"
                 )
+        _require_graph_distances(dist_matrix, neighbors)
         return RoutingTables(
             n=n, mode=mode, dist=dist_matrix, neighbors=neighbors, next_hop=[]
         )
@@ -688,7 +740,66 @@ def prepare_routing_tables(
                 raise ValueError("shortest-path next_hop must contain integer indices")
             if hop < -1 or hop >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
-    return RoutingTables(n=n, mode=mode, dist=[], neighbors=[], next_hop=hop_matrix)
+    if sp.adj is not None:
+        adj_rows = _as_nonstring_sequence(sp.adj, label="shortest-path adjacency")
+        if len(adj_rows) != n:
+            raise ValueError(
+                "shortest-path adjacency dimensions do not match traffic matrix"
+            )
+        _require_shortest_next_hops(
+            cast(Sequence[Sequence[int]], hop_matrix),
+            _normalize_undirected_adjacency(
+                cast(Sequence[Sequence[int]], adj_rows),
+                label="shortest-path adjacency",
+            ),
+        )
+    return RoutingTables(
+        n=n,
+        mode=mode,
+        dist=[],
+        neighbors=[],
+        next_hop=[tuple(row) for row in hop_matrix],
+    )
+
+
+def _require_shortest_next_hops(
+    next_hop: Sequence[Sequence[int]], neighbors: Sequence[Sequence[int]]
+) -> None:
+    """Require every next hop to be a neighbour one step closer to its target.
+
+    Single-path routing follows the next-hop table and nothing else, so a table
+    that steps across a link the graph lacks, or the long way round, would be
+    routed without complaint. When the adjacency is known it is the network,
+    and every route the table describes must be a shortest path through it --
+    what :func:`_require_graph_distances` asks of the distances in ECMP mode.
+    """
+    n = len(next_hop)
+    for dst in range(n):
+        # Distances to ``dst``; the graph is undirected, so a search from it.
+        found = [UNREACHABLE_DISTANCE] * n
+        found[dst] = 0
+        queue = deque([dst])
+        while queue:
+            u = queue.popleft()
+            for v in neighbors[u]:
+                if found[v] == UNREACHABLE_DISTANCE:
+                    found[v] = found[u] + 1
+                    queue.append(v)
+        for src in range(n):
+            if src == dst:
+                continue
+            hop = next_hop[src][dst]
+            if found[src] == UNREACHABLE_DISTANCE:
+                if hop != -1:
+                    raise ValueError(
+                        f"shortest-path next_hop routes QPU {src} towards {dst}, "
+                        "which the graph does not connect"
+                    )
+            elif hop not in neighbors[src] or found[hop] != found[src] - 1:
+                raise ValueError(
+                    f"shortest-path next_hop from QPU {src} towards {dst} is {hop}, "
+                    "not a neighbour one step closer"
+                )
 
 
 def route_prepared_link_loads(
@@ -704,39 +815,71 @@ def route_prepared_link_loads(
     the same order as the validating path, so the two agree exactly.
     """
     n = tables.n
-    loads: dict[QpuEdge, float] = {}
-    zero_tol = 1e-12
-
-    def add_load(u: int, v: int, w: float) -> None:
-        e = (u, v) if u < v else (v, u)
-        loads[e] = loads.get(e, 0.0) + w
 
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
             row_a = traffic[a]
             for b in range(a + 1, n):
                 w = row_a[b]
-                if math.isclose(w, 0.0, rel_tol=0.0, abs_tol=zero_tol):
+                if w == 0.0:
                     continue
                 yield a, b, w
 
+    return _route_link_pairs(iter_routed_pairs(), tables)
+
+
+def _route_link_pairs(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> dict[QpuEdge, float]:
+    return _round_link_loads(*_link_load_terms(pairs, tables))
+
+
+def _route_exact_link_pairs(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> dict[QpuEdge, Fraction]:
+    """Route individual demands without rounding before scores use the loads."""
+    loads, exact_shares = _link_load_terms(pairs, tables)
+    return {
+        edge: sum(map(Fraction, terms), exact_shares.get(edge, Fraction()))
+        for edge, terms in loads.items()
+    }
+
+
+def _link_load_terms(
+    pairs: Iterable[tuple[int, int, float]], tables: RoutingTables
+) -> tuple[dict[QpuEdge, list[float]], dict[QpuEdge, Fraction]]:
+    loads: dict[QpuEdge, list[float]] = {}
+    exact_shares: dict[QpuEdge, Fraction] = {}
     if tables.mode == "ecmp":
         dist_matrix = tables.dist
         neighbors = tables.neighbors
-        dist_to_dst_cache: list[list[int] | None] = [None] * n
+        # Cache dist[:, dst] columns for pairs with the same destination.
+        dist_to_dst_cache: list[list[int] | None] = [None] * tables.n
         dags = tables.ecmp_dags
-        for a, b, w in iter_routed_pairs():
+        for a, b, w in pairs:
+            if dist_matrix[a][b] == 1:
+                _add_link_load(loads, a, b, float(w))
+                continue
             dist_to_dst = dist_to_dst_cache[b]
             if dist_to_dst is None:
                 dist_to_dst = [dist_row[b] for dist_row in dist_matrix]
                 dist_to_dst_cache[b] = dist_to_dst
             _route_ecmp_pair(
-                a, b, w, dist_matrix, dist_to_dst, neighbors, add_load, dags
+                a,
+                b,
+                float(w),
+                dist_matrix,
+                dist_to_dst,
+                neighbors,
+                loads,
+                exact_shares,
+                dags,
             )
-        return loads
+        return loads, exact_shares
 
     hop_matrix = tables.next_hop
-    for a, b, w in iter_routed_pairs():
+    for a, b, w in pairs:
+        weight = float(w)
         cur = a
         steps = 0
         while cur != b:
@@ -745,12 +888,46 @@ def route_prepared_link_loads(
                 raise ValueError(
                     f"no path between QPU {a} and {b} for traffic load {w}"
                 )
-            add_load(cur, nxt, w)
+            _add_link_load(loads, cur, nxt, weight)
             cur = nxt
             steps += 1
-            if steps > n:
+            if steps > tables.n:
                 raise ValueError("shortest-path routing contains a cycle")
-    return loads
+    return loads, exact_shares
+
+
+def _require_graph_distances(
+    dist: Sequence[Sequence[int]], neighbors: Sequence[tuple[int, ...]]
+) -> None:
+    """Require ``dist`` to be the shortest-path distances of its own graph.
+
+    The unit entries define the graph; every other entry must then be what a
+    breadth-first search over it finds. A table that overstates a distance a
+    longer walk can realise would otherwise be routed along that walk without
+    complaint, charging links no shortest path uses.
+    """
+    n = len(dist)
+    for src in range(n):
+        found = [UNREACHABLE_DISTANCE] * n
+        found[src] = 0
+        queue = deque([src])
+        while queue:
+            u = queue.popleft()
+            for v in neighbors[u]:
+                if found[v] == UNREACHABLE_DISTANCE:
+                    found[v] = found[u] + 1
+                    queue.append(v)
+        for dst in range(n):
+            if found[dst] != dist[src][dst]:
+                actual = (
+                    "unreachable"
+                    if found[dst] == UNREACHABLE_DISTANCE
+                    else str(found[dst])
+                )
+                raise ValueError(
+                    f"shortest-path distance {dist[src][dst]} between QPU {src} and "
+                    f"{dst} does not match the graph's distance ({actual})"
+                )
 
 
 def _neighbors_from_distance_matrix(
@@ -763,9 +940,9 @@ def _neighbors_from_distance_matrix(
     ]
 
 
-#: The shortest-path DAG of one QPU pair: layers, predecessors, and the number
-#: of shortest paths reaching each node. Built from the interconnect alone.
-EcmpDag = tuple[list[list[int]], list[list[int]], list[int]]
+#: Per-edge fractions of one QPU pair's shortest paths. An exact power of
+#: two can be stored as a float and usually scales the load without rounding.
+EcmpDag = tuple[tuple[int, int, float | Fraction], ...]
 
 
 def _build_ecmp_dag(
@@ -775,7 +952,7 @@ def _build_ecmp_dag(
     dist_to_dst: Sequence[int],
     neighbors: list[tuple[int, ...]],
 ) -> EcmpDag | None:
-    """Build the shortest-path DAG from ``src`` to ``dst``, or None if trivial.
+    """Build shortest-path edge shares from ``src`` to ``dst``.
 
     Nothing here depends on how much traffic the pair carries, which is what
     lets a search that routes one interconnect thousands of times build it once
@@ -789,11 +966,12 @@ def _build_ecmp_dag(
         return None
 
     layers: list[list[int]] = [[] for _ in range(d + 1)]
-    succ: list[list[int]] = [[] for _ in range(n)]
     pred: list[list[int]] = [[] for _ in range(n)]
     seen = [False] * n
+    prefixes = [0] * n
     layers[0].append(src)
     seen[src] = True
+    prefixes[src] = 1
     for depth in range(d):
         for u in layers[depth]:
             dist_src_u = dist_src[u]
@@ -802,24 +980,39 @@ def _build_ecmp_dag(
                     continue
                 if dist_to_dst[v] + dist_src_u + 1 != d:
                     continue
-                succ[u].append(v)
                 pred[v].append(u)
+                prefixes[v] += prefixes[u]
                 if not seen[v]:
                     seen[v] = True
                     layers[depth + 1].append(v)
 
-    # Count number of shortest paths from src to each node in the DAG.
-    sigma = [0] * n
-    sigma[src] = 1
-    for depth in range(d):
-        for u in layers[depth]:
-            su = sigma[u]
-            if su == 0:
-                continue
-            for v in succ[u]:
-                sigma[v] += su
+    total = prefixes[dst]
+    if total == 0:
+        raise ValueError(f"no shortest path between QPU {src} and {dst}")
 
-    return layers, pred, sigma
+    # Every prefix reaching u combines with every suffix leaving v to form a
+    # shortest path using (u, v). Count paths before scaling by traffic weight,
+    # so rounding on branch edges cannot erase traffic along a shared edge.
+    suffixes = [0] * n
+    suffixes[dst] = 1
+    shares: list[tuple[int, int, float | Fraction]] = []
+    for depth in range(d, 0, -1):
+        for v in layers[depth]:
+            for u in pred[v]:
+                suffixes[u] += suffixes[v]
+                count = prefixes[u] * suffixes[v]
+                denominator, remainder = divmod(total, count)
+                if not remainder and (denominator & (denominator - 1)) == 0:
+                    # The exponent check keeps the scale exact even if a
+                    # very large interconnect has many shortest paths.
+                    exponent = 1 - denominator.bit_length()
+                    if exponent >= -1074:
+                        shares.append((u, v, math.ldexp(1.0, exponent)))
+                        continue
+                shares.append((u, v, Fraction(count, total)))
+    if suffixes[src] != total:
+        raise ValueError("ecmp path-count check failed")
+    return tuple(shares)
 
 
 def _route_ecmp_pair(
@@ -829,68 +1022,47 @@ def _route_ecmp_pair(
     dist: Sequence[Sequence[int]],
     dist_to_dst: Sequence[int],
     neighbors: list[tuple[int, ...]],
-    add_load: Callable[[int, int, float], None],
-    dag_cache: dict[QpuEdge, EcmpDag | None] | None = None,
+    loads: dict[QpuEdge, list[float]],
+    exact_shares: dict[QpuEdge, Fraction],
+    dag_cache: dict[QpuEdge, EcmpDag | None],
 ) -> None:
     """Split traffic equally across all shortest paths for a single pair.
 
     ``dag_cache`` keeps the pair's shortest-path DAG between calls. The DAG is a
     property of the interconnect, so a partition search that routes the same
-    fabric thousands of times need only build it once; the flow accumulation
-    below still runs per call, on the same values in the same order, so cached
-    and uncached routing agree bit for bit.
+    fabric thousands of times need only count the paths over each edge once.
     """
     dist_src = dist[src]
-    n = len(dist)
     d = dist_src[dst]
     if d >= UNREACHABLE_DISTANCE:
         raise ValueError(
             f"no path between QPU {src} and {dst} for traffic load {weight}"
         )
-    if d <= 0:
-        return
-    if d == 1:
-        add_load(src, dst, weight)
-        return
-
-    if dag_cache is None:
+    key = (src, dst)
+    if key not in dag_cache:
         built = _build_ecmp_dag(src, dst, dist, dist_to_dst, neighbors)
+        dag_cache[key] = built
     else:
-        key = (src, dst)
-        built = dag_cache.get(key, False)  # type: ignore[arg-type]
-        if built is False:
-            built = _build_ecmp_dag(src, dst, dist, dist_to_dst, neighbors)
-            dag_cache[key] = built
+        built = dag_cache[key]
     if built is None:  # pragma: no cover - d > 1 always builds a DAG
         raise ValueError(
             f"no path between QPU {src} and {dst} for traffic load {weight}"
         )
-    layers, pred, sigma = built
-
-    if sigma[dst] <= 0:
-        raise ValueError(
-            f"no path between QPU {src} and {dst} for traffic load {weight}"
-        )
-
-    # Backward flow accumulation. flow[v] is traffic entering v from src via shortest DAG.
-    flow = [0.0] * n
-    flow[dst] = weight
-    for depth in range(d, 0, -1):
-        for v in layers[depth]:
-            fv = flow[v]
-            if fv == 0.0:
+    exact_weight: Fraction | None = None
+    for u, v, scale in built:
+        if isinstance(scale, float):
+            share = weight * scale
+            if share > float_info.min or share / scale == weight:
+                _add_link_load(loads, u, v, share)
                 continue
-            sv = sigma[v]
-            if sv == 0:
-                continue
-            for u in pred[v]:
-                share = fv * (sigma[u] / sv)
-                if share:
-                    add_load(u, v, share)
-                    flow[u] += share
-
-    if not math.isclose(flow[src], weight, rel_tol=1e-12, abs_tol=1e-12):
-        raise ValueError("ecmp flow conservation check failed")
+            scale = Fraction(scale)
+        # The link may receive several shares smaller than a float, so keep
+        # a share that cannot be represented exactly until final aggregation.
+        if exact_weight is None:
+            exact_weight = Fraction(weight)
+        edge = (u, v) if u < v else (v, u)
+        loads.setdefault(edge, [])
+        exact_shares[edge] = exact_shares.get(edge, 0) + exact_weight * scale
 
 
 @dataclass(frozen=True)
@@ -912,9 +1084,7 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
     if not loads:
         return CongestionMetrics(max_load=0.0, l2_load=0.0)
 
-    edge_totals: dict[QpuEdge, float] = {}
-    mx = 0.0
-    l2 = 0.0
+    edge_totals: dict[QpuEdge, float | Fraction] = {}
     for edge, w_raw in loads.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("link-load keys must be 2-tuples of QPU indices")
@@ -926,7 +1096,7 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
         if u == v:
             raise ValueError("link-load keys cannot be self-loops")
 
-        if type(w_raw) is bool:
+        if is_boolean(w_raw):
             raise ValueError("link loads must be numeric values, not booleans")
         try:
             w = float(w_raw)
@@ -938,15 +1108,32 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
             raise ValueError("link loads must be non-negative")
 
         key = (u, v) if u < v else (v, u)
-        prev = edge_totals.get(key, 0.0)
-        total = prev + w
-        edge_totals[key] = total
+        previous = edge_totals.get(key)
+        edge_totals[key] = w if previous is None else Fraction(previous) + Fraction(w)
 
-        l2 += total * total - prev * prev
-        if total > mx:
-            mx = total
+    totals = edge_totals.values()
+    maximum = max(totals)
+    try:
+        max_load = float(maximum)
+    except OverflowError:
+        max_load = math.inf
 
-    return CongestionMetrics(max_load=mx, l2_load=l2)
+    # Align binary exponents before adding squares, which may individually
+    # underflow even when their total is representable.
+    squares = 0
+    exponent = 0
+    for total in totals:
+        numerator, denominator = total.as_integer_ratio()
+        square_exponent = 2 * (denominator.bit_length() - 1)
+        if square_exponent > exponent:
+            squares <<= square_exponent - exponent
+            exponent = square_exponent
+        squares += numerator * numerator << (exponent - square_exponent)
+    try:
+        l2_load = squares / (1 << exponent)
+    except OverflowError:
+        l2_load = math.inf
+    return CongestionMetrics(max_load=max_load, l2_load=l2_load)
 
 
 def path_edges(sp: QpuShortestPaths, src: int, dst: int) -> list[QpuEdge]:

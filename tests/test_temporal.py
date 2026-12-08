@@ -554,3 +554,233 @@ def test_result_reduction_is_zero_when_nothing_is_cut():
     assert result.cost.total == 0
     assert result.reduction == 0.0
     assert result.saved == 0
+
+
+def test_a_bad_first_window_is_reported_as_a_value_error() -> None:
+    qc = QuantumCircuit(2)
+    qc.cx(0, 1)
+    packets = build_distributable_packets(qc)
+    for windows in (((0, 1),), (TemporalWindow(0, 1), (1, 2))):
+        partition = TemporalPartition(
+            windows=cast(Any, windows), assignments=((0, 1),) * len(windows)
+        )
+        with pytest.raises(ValueError, match="TemporalWindow instances"):
+            temporal_ebit_cost(packets, partition, 2)
+
+
+def test_a_root_teleported_away_and_back_starts_a_new_epoch() -> None:
+    """Moving the root restarts its copies, whether or not it comes back."""
+    qc = QuantumCircuit(3)
+    qc.cx(0, 1)  # packet rooted at 0, window 0
+    qc.cx(2, 1)  # window 1
+    qc.cx(0, 1)  # same packet, window 2
+    packets = build_distributable_packets(qc)
+    windows = (TemporalWindow(0, 1), TemporalWindow(1, 2), TemporalWindow(2, 3))
+
+    def packet_ebits(*assignments: tuple[int, ...]) -> int:
+        partition = TemporalPartition(windows=windows, assignments=assignments)
+        return temporal_ebit_cost(packets, partition, 3).packet_ebits
+
+    assert packet_ebits((0, 2, 2), (0, 2, 2), (0, 2, 2)) == 1
+    assert packet_ebits((0, 2, 2), (1, 2, 2), (1, 2, 2)) == 2
+    assert packet_ebits((0, 2, 2), (1, 2, 2), (0, 2, 2)) == 2
+
+
+def test_a_plan_without_moves_reports_no_migration_saving() -> None:
+    """A short phase-one budget must not turn re-placement into "migration".
+
+    With ``max_passes=1`` the stationary phase stops early, and the temporal
+    phase keeps improving the static placement through its whole-circuit
+    interval. With migration priced out the plan moves nothing, so all of
+    that is re-placement.
+    """
+    from qiskit import transpile
+
+    from quport.pipeline import random_benchmark_circuit
+
+    qc = transpile(
+        random_benchmark_circuit(7, 10, 6),
+        basis_gates=["rz", "sx", "x", "cx"],
+        optimization_level=0,
+        seed_transpiler=6,
+    )
+    packets = build_distributable_packets(qc)
+    held = optimize_temporal_partition(
+        packets,
+        [qubit % 2 for qubit in range(7)],
+        2,
+        4,
+        split_windows(packets, 3),
+        migration_cost=10_000,
+        max_passes=1,
+        seed=6,
+    )
+
+    assert held.cost.moves == 0
+    assert held.cost.total == held.stationary_cost
+    assert held.migration_saved == 0
+    assert held.migration_reduction == 0.0
+
+
+def test_a_single_qpu_fit_cannot_need_temporal_migration() -> None:
+    circuit = QuantumCircuit(4)
+    for _ in range(4):
+        circuit.swap(0, 1)
+        circuit.swap(2, 3)
+    for _ in range(3):
+        circuit.swap(1, 2)
+    for _ in range(4):
+        circuit.swap(0, 1)
+        circuit.swap(2, 3)
+    packets = build_distributable_packets(circuit)
+    windows = (TemporalWindow(0, 8), TemporalWindow(8, 11), TemporalWindow(11, 19))
+
+    seed = optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 4, windows, max_passes=0, seed=0
+    )
+    optimized = optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 4, windows, seed=0
+    )
+
+    assert seed.cost.total == optimized.static_cost == 6
+    assert optimized.cost.total == optimized.stationary_cost == 0
+    assert optimized.migration_saved == optimized.cost.moves == 0
+    assert temporal_ebit_cost(packets, optimized.partition, 2) == optimized.cost
+
+
+def test_a_plan_never_loses_to_a_window_assignment_it_contains() -> None:
+    """Phase two re-places qubits too; its windows are stationary placements.
+
+    Here window 0's assignment held for the whole circuit costs 7 with no
+    migration, while the time-varying plan cost 7 with three moves and the
+    single-window search stopped at 9 -- so the plan claimed two pairs saved
+    by migration that a plain re-placement it had found already saved.
+    """
+    qc = QuantumCircuit(8)
+    qc.swap(6, 3)
+    qc.cx(2, 7)
+    qc.cz(6, 1)
+    qc.cz(4, 0)
+    qc.swap(4, 5)
+    qc.cx(4, 6)
+    qc.swap(3, 4)
+    qc.cx(5, 2)
+    qc.swap(7, 6)
+    qc.h(0)
+    qc.cx(0, 4)
+    qc.cx(1, 3)
+    qc.cx(0, 5)
+    qc.cx(0, 1)
+    packets = build_distributable_packets(qc)
+    windows = split_windows(packets, 2)
+
+    plan = optimize_temporal_partition(
+        packets, [2, 0, 2, 0, 0, 1, 1, 2], 3, 3, windows, migration_cost=1, seed=311
+    )
+
+    held = [
+        temporal_ebit_cost(
+            packets, static_temporal_partition(assignment, windows), 3
+        ).total
+        for assignment in plan.partition.assignments
+    ]
+    assert plan.stationary_cost <= min(held)
+    assert plan.cost.total <= plan.stationary_cost
+    assert (plan.cost.moves, plan.migration_saved) == (0, 0)
+    assert plan.cost.total == 7
+
+
+def test_temporal_search_keeps_the_stationary_cost_of_an_intermediate_plan() -> None:
+    qc = QuantumCircuit(7)
+    qc.swap(1, 2)
+    qc.swap(5, 6)
+    qc.cx(1, 3)
+    qc.swap(0, 3)
+    qc.swap(6, 3)
+    qc.cz(6, 2)
+    qc.swap(1, 2)
+    qc.cz(0, 1)
+    qc.cz(6, 1)
+    qc.swap(3, 2)
+    qc.cz(5, 0)
+    qc.cx(4, 5)
+    packets = build_distributable_packets(qc)
+    windows = split_windows(packets, 3)
+
+    plan = optimize_temporal_partition(
+        packets,
+        [q % 2 for q in range(7)],
+        2,
+        6,
+        windows,
+        migration_cost=0,
+        max_passes=2,
+        seed=916,
+    )
+
+    assert plan.stationary_cost == plan.cost.total == 1
+    assert plan.cost.moves == plan.migration_saved == 0
+    assert temporal_ebit_cost(packets, plan.partition, 2) == plan.cost
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_a_moving_plan_is_strictly_cheaper_than_each_placement_it_contains(
+    seed: int,
+) -> None:
+    from qiskit import transpile
+
+    from quport.pipeline import random_benchmark_circuit
+
+    rng = random.Random(seed)
+    n = rng.randint(5, 9)
+    qc = transpile(
+        random_benchmark_circuit(n, rng.randint(6, 14), seed),
+        basis_gates=["rz", "sx", "x", "cx"],
+        optimization_level=0,
+        seed_transpiler=0,
+    )
+    packets = build_distributable_packets(qc)
+    part = [qubit % 3 for qubit in range(n)]
+    windows = split_windows(packets, rng.randint(2, 4))
+    plan = optimize_temporal_partition(
+        packets,
+        part,
+        3,
+        -(-n // 3),
+        windows,
+        max_passes=rng.choice([1, 2, 8]),
+        seed=seed,
+    )
+
+    for assignment in set(plan.partition.assignments):
+        held = temporal_ebit_cost(
+            packets, static_temporal_partition(assignment, windows), 3
+        ).total
+        assert plan.stationary_cost <= held
+        if plan.cost.moves:
+            assert plan.cost.total < held
+
+
+def test_optimize_temporal_partition_validates_its_seed() -> None:
+    """random.Random refused a NumPy integer and took True as 1."""
+    import numpy as np
+
+    qc = QuantumCircuit(4)
+    qc.cx(0, 2)
+    qc.cx(1, 3)
+    qc.cx(0, 3)
+    qc.cx(1, 2)
+    packets = build_distributable_packets(qc)
+    windows = split_windows(packets, 2)
+
+    numpy_seeded = optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 2, windows, seed=np.int64(3)  # type: ignore[arg-type]
+    )
+    assert numpy_seeded == optimize_temporal_partition(
+        packets, [0, 0, 1, 1], 2, 2, windows, seed=3
+    )
+    for bad in (True, np.bool_(False), 1.5, "3"):
+        with pytest.raises(ValueError, match="seed must be an integer"):
+            optimize_temporal_partition(
+                packets, [0, 0, 1, 1], 2, 2, windows, seed=bad  # type: ignore[arg-type]
+            )

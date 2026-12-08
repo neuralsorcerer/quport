@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from fractions import Fraction
+from itertools import chain
 from numbers import Integral
+from sys import float_info
 from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
 
 from qiskit import QuantumCircuit
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
-from quport._validation import validate_nonnegative_integral
+from quport._validation import (
+    is_boolean,
+    validate_finite_result,
+    validate_nonnegative_integral,
+)
 
 WeightValue: TypeAlias = SupportsFloat | SupportsIndex | str
 
@@ -39,7 +47,7 @@ def _iter_validated_weights(
         j = int(j_raw)
         if i < 0 or j < 0 or i >= n_value or j >= n_value:
             raise ValueError("weights contain out-of-range logical indices")
-        if type(raw_weight) is bool:
+        if is_boolean(raw_weight):
             raise ValueError("weights must be numeric values, not booleans")
         try:
             weight = float(cast(SupportsFloat | SupportsIndex | str, raw_weight))
@@ -54,33 +62,94 @@ def _iter_validated_weights(
         yield i, j, weight
 
 
-def extract_twoq_weights(qc: QuantumCircuit) -> dict[tuple[int, int], int]:
+def _interaction_steps(
+    circuit: QuantumCircuit,
+    outer: Sequence[int],
+    *,
+    block_operands: bool = False,
+    top: bool = True,
+) -> Iterator[tuple[tuple[int, int], ...]]:
+    """The two-qubit interactions, in program order, a step at a time.
+
+    Each step is a tuple of sorted index pairs: one two-qubit gate's pair,
+    or the links a control-flow operation's operands share (below).
+
+    ``outer[k]`` is the index, in the circuit being analysed, of ``circuit``'s
+    qubit ``k``. The gates in a control-flow operation's bodies count on the
+    qubits the block applies them to -- once each, in every branch -- as
+    :func:`quport.metrics.compute_metrics` counts them, so wrapping gates in a
+    ``box`` or a condition does not hide them; the operation itself is no
+    interaction. A loop's ``break`` or ``continue`` spans the loop's qubits but
+    couples none.
+
+    With ``block_operands``, a top-level control-flow operation also links its
+    first operand to each other one: distributed compilation gathers the whole
+    operation on its first operand's QPU, teleporting each operand that sits
+    elsewhere, so splitting any of them off makes it a remote operation. Those
+    teleports all happen before the body runs, and each costs the same, so the
+    links are one step, ahead of the body's. A nested operation adds nothing
+    more, since it runs wherever its enclosing one is gathered.
+    """
+    position = {qubit: outer[index] for index, qubit in enumerate(circuit.qubits)}
+    for inst in circuit.data:
+        operation = inst.operation
+        if isinstance(operation, ControlFlowOp):
+            applied = [position[qubit] for qubit in inst.qubits]
+            if block_operands and top and applied:
+                first = applied[0]
+                links = tuple(
+                    (first, other) if first < other else (other, first)
+                    for other in dict.fromkeys(applied[1:])
+                    if other != first
+                )
+                if links:
+                    yield links
+            for block in operation.blocks:
+                yield from _interaction_steps(block, applied, top=False)
+            continue
+        if len(inst.qubits) != 2:
+            continue
+        # Compiler directives (e.g. a 2-qubit barrier) are not interactions.
+        if getattr(operation, "_directive", False):
+            continue
+        if isinstance(operation, BreakLoopOp | ContinueLoopOp):
+            continue
+        i = position[inst.qubits[0]]
+        j = position[inst.qubits[1]]
+        if i == j:
+            continue
+        yield ((i, j) if i < j else (j, i),)
+
+
+def extract_twoq_weights(
+    qc: QuantumCircuit, *, block_operands: bool = False
+) -> dict[tuple[int, int], int]:
     """Extract a weighted *undirected* interaction graph from a circuit.
 
     For each 2-qubit instruction acting on logical qubits (i, j), we increment
-    weight[(min(i,j), max(i,j))].
+    weight[(min(i,j), max(i,j))]. Instructions inside control-flow bodies count
+    too, once each, in every branch, on the qubits the block applies them to.
+    That is what global routing pays for. With ``block_operands``, a top-level
+    control-flow operation also links its first operand to each other one,
+    since distributed compilation gathers the whole operation on one QPU;
+    ``compile_distributed`` partitions on that.
 
     This works for random circuits and any circuits with 2Q ops (cx, cz, ecr, rxx, etc.).
     """
     weights: dict[tuple[int, int], int] = defaultdict(int)
-
-    # Fast index lookup
-    qindex = {q: i for i, q in enumerate(qc.qubits)}
-
-    for inst in qc.data:
-        if len(inst.qubits) != 2:
-            continue
-        # Compiler directives (e.g. a 2-qubit barrier) are not interactions.
-        if getattr(inst.operation, "_directive", False):
-            continue
-        i = qindex[inst.qubits[0]]
-        j = qindex[inst.qubits[1]]
-        if i == j:
-            continue
-        a, b = (i, j) if i < j else (j, i)
-        weights[(a, b)] += 1
-
+    steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
+    for step in steps:
+        for edge in step:
+            weights[edge] += 1
     return dict(weights)
+
+
+def _sum_weights(weights: Iterable[float]) -> float:
+    """Round a sum of nonnegative edge weights once."""
+    try:
+        return math.fsum(weights)
+    except OverflowError:
+        return math.inf
 
 
 def degree(weights: Mapping[tuple[int, int], WeightValue], n: int) -> list[float]:
@@ -91,11 +160,14 @@ def degree(weights: Mapping[tuple[int, int], WeightValue], n: int) -> list[float
     messages instead of accidental ``IndexError``/``TypeError`` exceptions.
     """
     n_value = validate_nonnegative_integral(n, label="n")
-    deg = [0.0] * n_value
+    incident: dict[int, list[float]] = defaultdict(list)
     for i, j, weight in _iter_validated_weights(weights, n_value):
-        deg[i] += weight
-        deg[j] += weight
-    return deg
+        incident[i].append(weight)
+        incident[j].append(weight)
+    degrees = [0.0] * n_value
+    for node, weights_at_node in incident.items():
+        degrees[node] = _sum_weights(weights_at_node)
+    return degrees
 
 
 def cut_weight(
@@ -110,16 +182,17 @@ def cut_weight(
         if int(qpu) < 0:
             raise ValueError(f"part[{idx}] must be non-negative")
 
-    cut = 0.0
-    for i, j, weight in _iter_validated_weights(weights, len(part)):
-        if int(part[i]) != int(part[j]):
-            cut += weight
-    return cut
+    cut = _sum_weights(
+        weight
+        for i, j, weight in _iter_validated_weights(weights, len(part))
+        if int(part[i]) != int(part[j])
+    )
+    return validate_finite_result(cut, label="cut weight")
 
 
 def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
     """Validate and normalize temporal 2Q-weight decay factors."""
-    if type(decay) is bool:
+    if is_boolean(decay):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
         decay_value = float(cast(SupportsFloat | SupportsIndex | str, decay))
@@ -132,9 +205,77 @@ def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
     return decay_value
 
 
+def _subnormal_temporal_weights(
+    steps: Iterable[tuple[tuple[int, int], ...]],
+    first_index: int,
+    decay: float,
+    contributions: dict[tuple[int, int], list[float]],
+) -> dict[tuple[int, int], float]:
+    """Combine the tail in integer units until each edge's result is rounded."""
+    numerator, denominator = decay.as_integer_ratio()
+    shift_per_step = denominator.bit_length() - 1
+    # 2**tail_growth bounds 1 / (1 - decay) from above.
+    tail_growth = denominator.bit_length() - (denominator - numerator).bit_length()
+    power = numerator**first_index
+    shift = shift_per_step * first_index
+    totals: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def sum_at_common_scale(
+        prior: int, prior_shift: int, extra: int
+    ) -> tuple[int, int]:
+        common_shift = max(prior_shift, shift)
+        total = (prior << (common_shift - prior_shift)) + (
+            extra << (common_shift - shift)
+        )
+        return total, common_shift
+
+    def combined_prefix(edge: tuple[int, int]) -> tuple[int, int]:
+        if edge not in totals:
+            earlier = sum(map(Fraction, contributions.get(edge, [])), Fraction())
+            contributions[edge] = []
+            totals[edge] = earlier.numerator, earlier.denominator.bit_length() - 1
+        return totals[edge]
+
+    def tail_can_change_a_weight() -> bool:
+        bound = power << tail_growth
+        if bound / (1 << shift):
+            # A new edge could still gain a representable weight.
+            return True
+        for edge in contributions:
+            prior, prior_shift = combined_prefix(edge)
+            upper, upper_shift = sum_at_common_scale(prior, prior_shift, bound)
+            if prior / (1 << prior_shift) != upper / (1 << upper_shift):
+                return True
+        return False
+
+    for index, step in enumerate(steps):
+        # Batch checks of the remaining geometric tail. Once even its upper
+        # bound cannot move a rounded weight, no later interaction can do so.
+        if index % 64 == 0 and not tail_can_change_a_weight():
+            break
+        for edge in step:
+            prior, prior_shift = combined_prefix(edge)
+            totals[edge] = sum_at_common_scale(prior, prior_shift, power)
+        power *= numerator
+        shift += shift_per_step
+
+    weights = {}
+    for edge, terms in contributions.items():
+        if edge in totals:
+            total, total_shift = totals[edge]
+            rounded = total / (1 << total_shift)
+        else:
+            rounded = math.fsum(terms)
+        if rounded:
+            weights[edge] = rounded
+    return weights
+
+
 def extract_temporal_twoq_weights(
     qc: QuantumCircuit,
     decay: object = 0.98,
+    *,
+    block_operands: bool = False,
 ) -> dict[tuple[int, int], float]:
     """Extract a *time-aware* 2Q interaction graph.
 
@@ -149,35 +290,39 @@ def extract_temporal_twoq_weights(
 
         w_t = decay ** t
 
-    where t is a monotonically increasing instruction index over 2Q ops.
+    where t is a monotonically increasing instruction index over 2Q ops, those
+    inside control-flow bodies included, in program order. With
+    ``block_operands``, the links a top-level control-flow operation adds share
+    one index, ahead of its body's.
 
     Parameters
     ----------
     decay:
         Exponential decay factor in (0,1]. Values closer to 1 approach the
         uniform weighting of :func:`extract_twoq_weights`.
+    block_operands:
+        As for :func:`extract_twoq_weights`.
 
     Returns
     -------
     dict[(i,j)] -> float
-        Accumulated time-decayed weights.
+        Accumulated time-decayed weights. Individually subnormal terms are
+        retained until each edge's total rounds to a float.
     """
     decay_value = validate_temporal_decay(decay)
 
-    weights: dict[tuple[int, int], float] = defaultdict(float)
-    qindex = {q: i for i, q in enumerate(qc.qubits)}
-    t = 0
-    for inst in qc.data:
-        if len(inst.qubits) != 2:
-            continue
-        # Compiler directives (e.g. a 2-qubit barrier) are not interactions.
-        if getattr(inst.operation, "_directive", False):
-            continue
-        i = qindex[inst.qubits[0]]
-        j = qindex[inst.qubits[1]]
-        if i == j:
-            continue
-        a, b = (i, j) if i < j else (j, i)
-        weights[(a, b)] += float(decay_value**t)
-        t += 1
-    return dict(weights)
+    if decay_value == 1.0:
+        uniform = extract_twoq_weights(qc, block_operands=block_operands)
+        return {edge: float(count) for edge, count in uniform.items()}
+
+    contributions: dict[tuple[int, int], list[float]] = defaultdict(list)
+    steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
+    for t, step in enumerate(steps):
+        weight = decay_value**t
+        if weight <= float_info.min:
+            return _subnormal_temporal_weights(
+                chain((step,), steps), t, decay_value, contributions
+            )
+        for edge in step:
+            contributions[edge].append(weight)
+    return {edge: math.fsum(terms) for edge, terms in contributions.items()}

@@ -401,6 +401,20 @@ def test_zero_qubit_qpu_preserves_empty_device_behavior() -> None:
     assert arch.build_interconnect_coupling_map().size() == 0
 
 
+@pytest.mark.parametrize("dimension", ["grid_rows", "grid_cols"])
+def test_grid_inference_uses_integer_dimensions(dimension: str) -> None:
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="grid2d",
+        **{dimension: 10**400},
+    )
+
+    edges = MultiQPUArchitecture(config).build_coupling_map().get_edges()
+    assert set(edges) == {(0, 1), (1, 0), (1, 2), (2, 1)}
+
+
 @pytest.mark.parametrize("qpu_id", [-1, 2, True, 1.5, "1"])
 def test_build_intra_coupling_map_reuses_qpu_id_validation(qpu_id: object) -> None:
     arch = MultiQPUArchitecture(
@@ -632,3 +646,41 @@ def test_all_blocks_returns_every_qpu_block_in_order() -> None:
 
     covered = [phys for block in blocks for phys in (*block.compute, *block.comm)]
     assert sorted(covered) == list(range(arch.n_phys))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"intra_topology": "grid2d", "grid_rows": 0}, "grid_rows must be positive"),
+        (
+            {"intra_topology": "grid2d", "grid_rows": 1, "grid_cols": 1},
+            r"grid_rows \* grid_cols must cover",
+        ),
+        (
+            {"inter_topology": "degree_d", "inter_degree": 2.5},
+            "inter_degree must be an integer",
+        ),
+    ],
+)
+def test_validate_architecture_config_checks_what_the_build_reads(
+    overrides: dict[str, object], match: str
+) -> None:
+    """It promises a buildable architecture, so it runs the build-time checks."""
+    from quport.architecture import validate_architecture_config
+
+    cfg = MultiQPUConfig(
+        n_qpus=4, compute_qubits_per_qpu=4, comm_qubits_per_qpu=1, **overrides  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match=match):
+        validate_architecture_config(cfg)
+
+
+def test_validate_architecture_config_ignores_fields_a_topology_never_reads() -> None:
+    from quport.architecture import validate_architecture_config
+
+    for overrides in (
+        {"intra_topology": "line", "grid_rows": 0},
+        {"inter_topology": "switch", "inter_degree": 2.5},
+        {"inter_topology": "degree_d", "inter_degree": -3},  # clamped by design
+    ):
+        validate_architecture_config(MultiQPUConfig(**overrides))  # type: ignore[arg-type]

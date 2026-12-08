@@ -60,17 +60,54 @@ program non-unitary and therefore unverifiable by the same route.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+import random
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from numbers import Integral
+from typing import Any, SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
-from qiskit.circuit import ClassicalRegister, ControlFlowOp
+from qiskit.circuit import (
+    AnnotatedOperation,
+    Barrier,
+    BreakLoopOp,
+    ClassicalRegister,
+    ContinueLoopOp,
+    ControlFlowOp,
+    ControlModifier,
+    Delay,
+    Gate,
+    Instruction,
+    InverseModifier,
+    Measure,
+    PowerModifier,
+    Reset,
+    Store,
+)
+from qiskit.circuit.library import (
+    Initialize,
+    PauliGate,
+    PermutationGate,
+    QFTGate,
+    UnitaryGate,
+)
+from qiskit.exceptions import QiskitError
+from qiskit.quantum_info import Clifford
 
-from quport.aggregation import AggregationPlan, RemoteBlock, aggregate_remote_operations
+from quport._validation import is_boolean
+from quport.aggregation import (
+    AggregationPlan,
+    _require_cat_copy_semantics,
+    _require_plan_for,
+    aggregate_remote_operations,
+)
 from quport.architecture import MultiQPUArchitecture
-from quport.distributed import RemoteOp, reassemble_distributed_program
-from quport.entanglement import is_directive
+from quport.distributed import (
+    RemoteOp,
+    _fresh_register_name,
+    reassemble_distributed_program,
+)
+from quport.entanglement import is_directive, is_standard_gate
 
 __all__ = [
     "TelegateProgram",
@@ -79,10 +116,19 @@ __all__ = [
     "verify_telegate_equivalence",
 ]
 
-#: Total qubit count above which state-vector verification is refused.
+#: Simulated qubit count above which state-vector verification is refused.
 #: 2**24 amplitudes is 256 MiB of complex128 per state vector, and a check
 #: holds a few at once.
 MAX_VERIFIABLE_QUBITS: int = 24
+
+# Wide operations with a compact synthesis need it before Statevector
+# constructs a dense operator. An eleven-qubit operator takes 64 MiB.
+_MAX_DENSE_SIMULATION_QUBITS = 10
+# Limit repetition so a large integer power does not expand into an unbounded
+# number of simulation steps. Controlled powers can use a small base matrix.
+_MAX_SPARSE_ANNOTATION_POWER = 32
+
+_STATE_NEUTRAL_OPERATIONS = (Barrier, Delay)
 
 
 @dataclass(frozen=True)
@@ -102,9 +148,8 @@ class TelegateProgram:
     blocks / epr_pairs:
         Blocks expanded and EPR pairs they consume, copied from the plan.
     unschedulable_gates:
-        Cross-QPU gates the plan could not serve. They are emitted verbatim, so
-        the circuit stays semantically faithful, but a real machine could not
-        run them as written.
+        Cross-QPU gates the plan leaves unserved, including gates added after
+        the plan was built. They are emitted verbatim.
     measured:
         True when the circuit uses mid-circuit measurement and classical
         feedforward instead of the coherent form.
@@ -159,6 +204,7 @@ def _validate_plan(
         return aggregate_remote_operations(mapped, arch, ports_per_qpu=ports_per_qpu)
     if not isinstance(plan, AggregationPlan):
         raise ValueError("plan must be an AggregationPlan")
+    _require_plan_for(plan, mapped, arch)
     return plan
 
 
@@ -182,10 +228,9 @@ def build_telegate_circuit(
         A pre-computed plan; one is built from the architecture's own port
         budget when omitted.
     coherent:
-        ``True`` (default) emits the deferred-measurement form: unitary, and
-        therefore checkable by :func:`verify_telegate_equivalence`. ``False``
-        emits real mid-circuit measurements with classical feedforward, which is
-        what a backend executes and what OpenQASM 3 export should carry.
+        ``True`` (default) emits unitary protocol gadgets using deferred
+        measurement. ``False`` emits protocol measurements with classical
+        feedforward. Both forms preserve operations from the mapped circuit.
     ports_per_qpu:
         Forwarded to :func:`quport.aggregation.aggregate_remote_operations` when
         ``plan`` is omitted.
@@ -202,65 +247,100 @@ def build_telegate_circuit(
     (each ancilla provably ends in :math:`|+\\rangle`) and in the measured form
     by an explicit ``reset``.
     """
+    return _build_telegate_circuit(
+        mapped,
+        arch,
+        plan,
+        coherent=coherent,
+        ports_per_qpu=ports_per_qpu,
+        validate_cat_copies=True,
+    )
+
+
+def _build_telegate_circuit(
+    mapped: QuantumCircuit,
+    arch: MultiQPUArchitecture,
+    plan: AggregationPlan | None,
+    *,
+    coherent: bool,
+    ports_per_qpu: int | Sequence[int] | None,
+    validate_cat_copies: bool,
+) -> TelegateProgram:
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
     if not isinstance(arch, MultiQPUArchitecture):
         raise ValueError("arch must be a MultiQPUArchitecture")
     if not isinstance(coherent, bool):
         raise ValueError("coherent must be a boolean")
+    if mapped.num_vars or getattr(mapped, "num_stretches", 0):
+        raise ValueError(
+            "build_telegate_circuit does not support circuits with classical "
+            "variables or stretches"
+        )
 
     resolved = _validate_plan(plan, mapped, arch, ports_per_qpu)
+    if plan is not None and validate_cat_copies:
+        _require_cat_copy_semantics(resolved, mapped)
 
     n_data = len(mapped.qubits)
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     cindex = {clbit: index for index, clbit in enumerate(mapped.clbits)}
 
-    starts: dict[int, list[RemoteBlock]] = {}
-    ends: dict[int, list[RemoteBlock]] = {}
-    members: dict[int, list[RemoteBlock]] = {}
-    for block in resolved.blocks:
-        starts.setdefault(block.start_index, []).append(block)
-        ends.setdefault(block.end_index, []).append(block)
+    blocks = resolved.blocks
+    starts: dict[int, list[int]] = {}
+    ends: dict[int, list[int]] = {}
+    members: dict[int, list[int]] = {}
+    for ordinal, block in enumerate(blocks):
+        starts.setdefault(block.start_index, []).append(ordinal)
+        ends.setdefault(block.end_index, []).append(ordinal)
         for gate_index in block.gate_indices:
-            members.setdefault(gate_index, []).append(block)
+            members.setdefault(gate_index, []).append(ordinal)
 
     # Two classical bits per cat block in the measured form; the coherent form
-    # needs none. Widths are counted before the register is created because a
-    # QuantumCircuit cannot grow a register mid-build without invalidating bits.
-    cat_blocks = sum(1 for block in resolved.blocks if block.protocol == "cat")
+    # needs none.
+    cat_blocks = sum(1 for block in blocks if block.protocol == "cat")
     protocol_bits = 0 if coherent else 2 * cat_blocks
 
-    # Worst case one ancilla per block; the pool recycles, so the real width is
-    # discovered during the walk and the register is trimmed afterwards.
-    max_ancillas = max(1, len(resolved.blocks) + 1)
-    work = QuantumRegister(n_data, "q")
-    ancilla_register = QuantumRegister(max_ancillas, "cat")
-    circuit = QuantumCircuit(work, ancilla_register)
+    # Count the peak pool width from block starts and ends. Each opening holds
+    # its own copy, with one temporary helper during a cat entangler.
+    max_ancillas = live = 0
+    for index in sorted(starts.keys() | ends.keys()):
+        for ordinal in starts.get(index, ()):
+            live += 1
+            max_ancillas = max(max_ancillas, live + (blocks[ordinal].protocol == "cat"))
+        live -= len(ends.get(index, ()))
+
+    # The mapped circuit's classical registers keep their names, so the
+    # registers added here take names none of them uses.
+    taken = {creg.name for creg in mapped.cregs}
+    work = QuantumRegister(n_data, _fresh_register_name("q", taken))
+    taken.add(work.name)
+    circuit = QuantumCircuit(work, global_phase=mapped.global_phase)
+    if max_ancillas:
+        ancilla_name = _fresh_register_name("cat", taken)
+        circuit.add_register(QuantumRegister(max_ancillas, ancilla_name))
+        taken.add(ancilla_name)
     if mapped.clbits:
         circuit.add_bits(mapped.clbits)
     for creg in mapped.cregs:
         circuit.add_register(creg)
     protocol_register: ClassicalRegister | None = None
     if protocol_bits:
-        protocol_register = ClassicalRegister(protocol_bits, "cat_c")
+        protocol_register = ClassicalRegister(
+            protocol_bits, _fresh_register_name("cat_c", taken)
+        )
         circuit.add_register(protocol_register)
 
     pool = _AncillaPool(n_data)
-    # Blocks are frozen dataclasses, but two teleport blocks emitted for one
-    # wide gate can compare equal on everything except their root, so the map is
-    # keyed on a tuple that includes it rather than on the block itself.
-    _BlockKey = tuple[str, int, int, tuple[int, ...]]
-    copy_of: dict[_BlockKey, int] = {}  # block identity -> ancilla holding the copy
+    copy_of: dict[int, int] = {}
     next_protocol_bit = 0
 
-    def block_key(block: RemoteBlock) -> _BlockKey:
-        return (block.protocol, block.root_phys, block.remote_qpu, block.gate_indices)
-
-    def open_block(block: RemoteBlock) -> None:
+    def open_block(ordinal: int) -> None:
         nonlocal next_protocol_bit
+        block = blocks[ordinal]
         root = block.root_phys
         copy = pool.acquire()
-        copy_of[block_key(block)] = copy
+        copy_of[ordinal] = copy
 
         if block.protocol == "teleport":
             # The two e-bits move the operand; the circuit shows the move.
@@ -285,10 +365,11 @@ def build_telegate_circuit(
             circuit.reset(helper)
         pool.release(helper)
 
-    def close_block(block: RemoteBlock) -> None:
+    def close_block(ordinal: int) -> None:
         nonlocal next_protocol_bit
+        block = blocks[ordinal]
         root = block.root_phys
-        copy = copy_of.pop(block_key(block))
+        copy = copy_of.pop(ordinal)
 
         if block.protocol == "teleport":
             circuit.swap(copy, root)
@@ -310,85 +391,59 @@ def build_telegate_circuit(
             circuit.reset(copy)
         pool.release(copy)
 
+    unserved = 0
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         clbits = [circuit.clbits[cindex[clbit]] for clbit in instruction.clbits]
 
+        if isinstance(operation, Barrier):
+            # A barrier on a root also orders gates that use its live copy.
+            # A barrier with no operands spans all data qubits.
+            qubits = qubits or list(range(n_data))
+            roots = set(qubits)
+            copies = [
+                copy
+                for ordinal, copy in copy_of.items()
+                if blocks[ordinal].root_phys in roots
+            ]
+            operands = qubits + copies
+            circuit.append(Barrier(len(operands), label=operation.label), operands)
+            continue
         if is_directive(operation) or not qubits:
             circuit.append(operation, [circuit.qubits[q] for q in qubits], clbits)
             continue
 
-        for block in starts.get(index, ()):
-            open_block(block)
+        for ordinal in starts.get(index, ()):
+            open_block(ordinal)
 
-        serving = members.get(index)
-        if serving:
-            substitution = {
-                block.root_phys: copy_of[block_key(block)] for block in serving
-            }
-            operands = [substitution.get(qubit, qubit) for qubit in qubits]
-        else:
-            operands = qubits
+        serving = members.get(index, ())
+        substitution = {
+            blocks[ordinal].root_phys: copy_of[ordinal] for ordinal in serving
+        }
+        operands = [substitution.get(qubit, qubit) for qubit in qubits]
+        # With no serving blocks, a cross-QPU gate is emitted verbatim.
+        if (
+            not serving
+            and len(qubits) > 1
+            and len({arch.qpu_of_phys(qubit) for qubit in qubits}) > 1
+        ):
+            unserved += 1
 
         circuit.append(operation, [circuit.qubits[q] for q in operands], clbits)
 
-        for block in ends.get(index, ()):
-            close_block(block)
-
-    used = pool.allocated
-    trimmed = _trim_unused_ancillas(circuit, work, mapped, protocol_register, used)
+        for ordinal in ends.get(index, ()):
+            close_block(ordinal)
 
     return TelegateProgram(
-        circuit=trimmed,
+        circuit=circuit,
         n_data=n_data,
-        ancillas=tuple(range(n_data, n_data + used)),
-        blocks=len(resolved.blocks),
+        ancillas=tuple(range(n_data, n_data + pool.allocated)),
+        blocks=len(blocks),
         epr_pairs=resolved.epr_pairs,
-        unschedulable_gates=resolved.unschedulable_gates,
+        unschedulable_gates=unserved,
         measured=not coherent,
     )
-
-
-def _trim_unused_ancillas(
-    circuit: QuantumCircuit,
-    work: QuantumRegister,
-    mapped: QuantumCircuit,
-    protocol_register: ClassicalRegister | None,
-    used: int,
-) -> QuantumCircuit:
-    """Rebuild ``circuit`` with only the ancillas the expansion actually used.
-
-    The ancilla register has to be sized before the walk, but recycling means
-    most of it usually goes untouched. Idle qubits would inflate every state
-    vector by a factor of two each, so they are dropped rather than kept.
-    """
-    n_data = len(work)
-    total = len(circuit.qubits)
-    if used == total - n_data:
-        return circuit
-
-    ancillas = QuantumRegister(used, "cat")
-    trimmed = QuantumCircuit(work, ancillas) if used else QuantumCircuit(work)
-    if mapped.clbits:
-        trimmed.add_bits(mapped.clbits)
-    for creg in mapped.cregs:
-        trimmed.add_register(creg)
-    if protocol_register is not None:
-        trimmed.add_register(protocol_register)
-
-    keep = n_data + used
-    index_of = {qubit: position for position, qubit in enumerate(circuit.qubits)}
-    for instruction in circuit.data:
-        positions = [index_of[qubit] for qubit in instruction.qubits]
-        if any(position >= keep for position in positions):  # pragma: no cover
-            raise RuntimeError("emitted circuit touched a trimmed ancilla")
-        trimmed.append(
-            instruction.operation,
-            [trimmed.qubits[position] for position in positions],
-            list(instruction.clbits),
-        )
-    return trimmed
 
 
 def verify_telegate_equivalence(
@@ -402,18 +457,16 @@ def verify_telegate_equivalence(
 ) -> bool:
     """Check that the emitted protocol circuit computes the mapped circuit.
 
-    The coherent expansion is run on a pseudo-random product input, the
-    ancillas are traced out, and the resulting state of the data qubits is
-    compared with the mapped circuit's state on the same input. Returning
-    ``True`` therefore establishes two things at once for that input: the data
-    come out right, **and** the ancillas are left unentangled from them --
-    residual entanglement would show up as a mixed reduced state and drive the
-    fidelity below one. One generic input is strong evidence for every input,
-    not a proof of it; see :func:`_random_product_state`.
+    Both circuits run on the same pseudo-random product input. The expected
+    state combines the mapped circuit's data state with every ancilla in
+    ``|0>``. Comparing against this joint state checks the data and catches
+    ancillas that could contaminate the next block when reused. The result is
+    specific to the sampled input and the fidelity tolerance ``atol``.
 
-    This is the empirical counterpart of :mod:`quport.entanglement`'s
-    diagonality rule. Aggregating across an operation that breaks the rule sends
-    the fidelity to zero rather than merely degrading it.
+    Aggregating across a root operation that violates
+    :mod:`quport.entanglement`'s diagonality rule can move the cat ancilla out
+    of ``|0>``. An intervening ``X`` puts it in ``|1>`` and makes the joint
+    fidelity zero.
 
     Parameters
     ----------
@@ -426,15 +479,27 @@ def verify_telegate_equivalence(
     Raises
     ------
     ValueError
-        If the expanded circuit is too wide to simulate
-        (:data:`MAX_VERIFIABLE_QUBITS`), or if the plan leaves gates
+        If the active data qubits and ancillas exceed
+        :data:`MAX_VERIFIABLE_QUBITS`, or if the plan leaves gates
         unschedulable, which would make the comparison meaningless.
     """
     import numpy as np
     from qiskit.quantum_info import Statevector
 
-    program = build_telegate_circuit(
-        mapped, arch, plan, coherent=True, ports_per_qpu=ports_per_qpu
+    if not isinstance(mapped, QuantumCircuit):
+        raise ValueError("mapped must be a QuantumCircuit")
+    tolerance = _validated_atol(atol)
+    _require_bound_parameters(mapped)
+    # Validate definitions before aggregation tries to inspect their unitary
+    # and diagonality to decide which operands can be copied.
+    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
+    program = _build_telegate_circuit(
+        mapped,
+        arch,
+        plan,
+        coherent=True,
+        ports_per_qpu=ports_per_qpu,
+        validate_cat_copies=False,
     )
     if program.unschedulable_gates:
         raise ValueError(
@@ -442,38 +507,31 @@ def verify_telegate_equivalence(
             "architecture enough comm ports first"
         )
 
-    total = len(program.circuit.qubits)
+    unitary_program = _unitary_part(program.circuit, label="the emitted protocol")
+    active = _acted_on_qubits(unitary_mapped, unitary_program)
+    data_qubits = [qubit for qubit in active if qubit < program.n_data]
+    n_data, total = len(data_qubits), len(active)
     if total > MAX_VERIFIABLE_QUBITS:
         raise ValueError(
-            f"circuit has {total} qubits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
+            f"circuit acts on {total} qubits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
             "state-vector verification limit"
         )
 
-    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
-    unitary_program = _unitary_part(program.circuit, label="the emitted protocol")
-
-    preparation = _random_product_state(program.n_data, seed)
+    preparation = _random_product_state(n_data, seed)
 
     protocol = _widen(preparation.copy(), total)
-    protocol.compose(unitary_program, qubits=range(total), inplace=True)
+    protocol.compose(_on_qubits(unitary_program, active), inplace=True)
 
     reference = preparation.copy()
-    reference.compose(unitary_mapped, qubits=range(program.n_data), inplace=True)
+    reference.compose(_on_qubits(unitary_mapped, data_qubits), inplace=True)
 
-    # Fidelity of the data qubits' reduced state with the expected one,
-    # <psi|rho|psi> = sum over ancilla basis states a of |<psi, a|phi>|^2.
-    # Summing the overlaps directly gives the same number as tracing the
-    # ancillas out, without building the reduced density matrix, whose
-    # 4**n_data entries outgrow memory long before the state vector does
-    # (16 GiB at 15 data qubits). Qubits are little-endian and the ancillas
-    # come after the data, so a row of the reshaped vector fixes the ancillas
-    # and runs over the data.
-    actual = Statevector(protocol).data
-    expected = Statevector(reference).data
-    by_ancilla = actual.reshape(2 ** (total - program.n_data), 2**program.n_data)
-    overlaps = by_ancilla @ expected.conj()
-    fidelity = float(np.vdot(overlaps, overlaps).real)
-    return bool(fidelity >= 1.0 - atol)
+    # Qubits are little-endian, and the ancillas follow the data. The first
+    # data-sized slice is the part of the state with every ancilla in |0>.
+    actual = Statevector(_lower_for_statevector(protocol)).data
+    expected = Statevector(_lower_for_statevector(reference)).data
+    overlap = float(abs(np.vdot(expected, actual[: expected.size])))
+    fidelity = _normalized_fidelity(overlap, actual, expected)
+    return bool(fidelity >= 1.0 - tolerance)
 
 
 def verify_distributed_program(
@@ -500,6 +558,15 @@ def verify_distributed_program(
     remote gates are physically realised; it checks the splitting, the local
     routing, and the manifest that ties them together.
 
+    Each measurement copies the observed basis value into an ancilla for its
+    classical bit. For each outcome, verification compares its probability
+    and the conditional state of the unmeasured data qubits. Returning the
+    routed circuit to its logical layout lets the verifier discard the same
+    measured qubits from both circuits. This accepts readout-equivalent gate
+    and routing changes while catching changes to the distribution or to the
+    remaining data. The mapped circuit must measure each qubit and write each
+    classical bit at most once.
+
     Parameters
     ----------
     remote_ops:
@@ -509,118 +576,682 @@ def verify_distributed_program(
     Raises
     ------
     ValueError
-        If the circuit is too wide to simulate
-        (:data:`MAX_VERIFIABLE_QUBITS`), or if the artifacts are inconsistent
-        enough that they cannot be merged at all.
+        If the circuit is too wide to simulate -- the qubits the programs or
+        the circuit act on, plus one ancilla per measured classical bit,
+        exceed :data:`MAX_VERIFIABLE_QUBITS` -- if
+        it measures a qubit or writes a classical bit more than once, or if the
+        artifacts are inconsistent enough that they cannot be merged at all.
     """
-    from qiskit.quantum_info import Statevector, state_fidelity
+    from qiskit.quantum_info import Statevector
 
+    if not isinstance(mapped, QuantumCircuit):
+        raise ValueError("mapped must be a QuantumCircuit")
+    tolerance = _validated_atol(atol)
+    _require_bound_parameters(mapped)
+    # Refuses mid-circuit measurement, reset and classical control in mapped.
+    # The comparison below allows routing swaps after measurements in merged.
+    _unitary_part(mapped, label="the mapped circuit")
+    expected_writes = _single_measurement_writes(mapped)
     merged = reassemble_distributed_program(
         mapped, local_routed, remote_ops, arch, restore_layout=True
     )
-    unitary_mapped = _unitary_part(mapped, label="the mapped circuit")
-    merged = _drop_measurements(merged)
+    _require_bound_parameters(merged)
+    if _measurement_writes(merged) != expected_writes:
+        # The programs record a different set of classical bits, or record one
+        # of them a different number of times: not the same computation.
+        return False
 
-    width = len(merged.qubits)
-    if width > MAX_VERIFIABLE_QUBITS:
+    # The merged circuit spans the whole architecture, but a qubit nothing acts
+    # on keeps its input state on both sides, so only the qubits something
+    # acts on are simulated.
+    active = _acted_on_qubits(merged, mapped)
+    merged_active = _on_qubits(merged, active)
+    mapped_active = _on_qubits(mapped, active)
+    width = len(active)
+    outcome_slots = _outcome_slots(width, mapped_active, merged_active)
+    total = width + len(outcome_slots)
+    if total > MAX_VERIFIABLE_QUBITS:
         raise ValueError(
-            f"circuit has {width} qubits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
+            f"the programs act on {width} qubits, with {len(outcome_slots)} "
+            f"measured classical bits, above the {MAX_VERIFIABLE_QUBITS}-qubit "
             "state-vector verification limit"
         )
 
-    preparation = _random_product_state(width, seed)
+    preparation = _widen(_random_product_state(width, seed), total)
 
     actual = preparation.copy()
-    actual.compose(merged, qubits=range(width), inplace=True)
+    actual.compose(
+        _measurements_into_ancillas(merged_active, total, outcome_slots),
+        qubits=range(total),
+        inplace=True,
+    )
 
-    expected = _widen(preparation.copy(), width)
+    expected = preparation.copy()
     expected.compose(
-        unitary_mapped, qubits=range(len(unitary_mapped.qubits)), inplace=True
+        _measurements_into_ancillas(mapped_active, total, outcome_slots),
+        qubits=range(total),
+        inplace=True,
     )
 
-    return bool(
-        state_fidelity(Statevector(actual), Statevector(expected), validate=False)
-        >= 1.0 - atol
+    measured_qubits = {
+        mapped_active.find_bit(instruction.qubits[0]).index
+        for instruction in mapped_active.data
+        if isinstance(instruction.operation, Measure)
+    }
+    fidelity = _measurement_fidelity(
+        Statevector(_lower_for_statevector(actual)).data,
+        Statevector(_lower_for_statevector(expected)).data,
+        n_data=width,
+        measured_qubits=measured_qubits,
     )
+    return bool(fidelity >= 1.0 - tolerance)
 
 
-_NON_UNITARY_OPS = frozenset({"measure", "reset", "initialize"})
+#: Qiskit's non-unitary operations, recognised by class -- as the simulator
+#: recognises them -- so that a unitary gate merely named ``measure`` is a gate.
+_NON_UNITARY_KINDS = (
+    (Measure, "measure"),
+    (Reset, "reset"),
+    (Initialize, "initialize"),
+)
+
+
+def _unsupported_simulation_work(
+    operation: Any, ancestors: frozenset[int] = frozenset()
+) -> tuple[str, str] | None:
+    """Identify work the verifier cannot simulate, including inside definitions."""
+    if id(operation) in ancestors:
+        raise ValueError(
+            f"cannot verify an operation with a cyclic definition ({operation.name})"
+        )
+    for kind, name in _NON_UNITARY_KINDS:
+        if isinstance(operation, kind):
+            return "nonunitary", name
+    if isinstance(operation, Store):
+        return "store", "store"
+    if isinstance(operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)):
+        return "controlled", operation.name
+    # A stored unitary runs directly from its matrix. Reading its definition
+    # would synthesize a decomposition that the simulator does not use.
+    if isinstance(
+        operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS)
+    ) or is_standard_gate(operation):
+        return None
+    nested: Iterable[Any] = ()
+    if isinstance(operation, AnnotatedOperation):
+        nested = (operation.base_op,)
+    else:
+        definition = getattr(operation, "definition", None)
+        if isinstance(definition, QuantumCircuit):
+            nested = (instruction.operation for instruction in definition.data)
+    parents = ancestors | {id(operation)}
+    for child in nested:
+        if unsupported := _unsupported_simulation_work(child, parents):
+            category, name = unsupported
+            return category, f"{name} (inside {operation.name})"
+    if operation.num_clbits:
+        return "controlled", operation.name
+    return None
+
+
+def _require_bound_parameters(circuit: QuantumCircuit) -> None:
+    """Refuse a circuit with unbound parameters, which has no state to simulate."""
+    if circuit.parameters:
+        names = ", ".join(sorted(parameter.name for parameter in circuit.parameters))
+        raise ValueError(
+            f"cannot verify a circuit with unbound parameters ({names}); assign "
+            "them values first"
+        )
+
+
+def _compact_builtin_gate(operation: Any) -> Gate | None:
+    # These circuits implement the matrices provided by the exact Qiskit
+    # classes. Subclasses can supply their own matrix semantics.
+    if type(operation) is Clifford:
+        return operation.to_instruction()
+    if type(operation) is PauliGate:
+        # Its matrix reads the current label even if its definition is cached.
+        return PauliGate(operation.params[0]).definition.to_gate()
+    if type(operation) is PermutationGate:
+        from qiskit.synthesis.permutation import synth_permutation_basic
+
+        pattern = PermutationGate(operation.pattern).pattern
+        return synth_permutation_basic(pattern).to_gate()
+    if type(operation) is QFTGate:
+        # Its matrix is the exact transform regardless of its cached definition.
+        return QFTGate(operation.num_qubits).definition.to_gate()
+    return None
+
+
+def _permutation_power(pattern: Sequence[int], exponent: int) -> list[int]:
+    """Raise a validated qubit permutation to a signed integer power."""
+    powered = list(range(len(pattern)))
+    remaining = set(powered)
+    while remaining:
+        start = remaining.pop()
+        cycle = [start]
+        successor = pattern[start]
+        while successor != start:
+            cycle.append(successor)
+            remaining.remove(successor)
+            successor = pattern[successor]
+        shift = exponent % len(cycle)
+        for source, target in zip(cycle, cycle[shift:] + cycle[:shift]):
+            powered[source] = target
+    return powered
+
+
+def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Use compact circuit implementations where Statevector would form a matrix."""
+    lowered: QuantumCircuit | None = None
+    for index, instruction in enumerate(circuit.data):
+        operation = instruction.operation
+        wide = operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
+        if isinstance(operation, AnnotatedOperation):
+            if not wide:
+                continue
+            replacement = _synthesize_wide_annotation(operation)
+            if replacement is None:
+                continue
+        elif wide and (compact := _compact_builtin_gate(operation)) is not None:
+            replacement = compact
+        else:
+            if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+                continue
+            definition = getattr(operation, "definition", None)
+            if not isinstance(definition, QuantumCircuit):
+                continue
+            rewritten = _lower_for_statevector(definition)
+            if rewritten is definition:
+                continue
+            # Qiskit's immutable singleton instructions return themselves
+            # from copy(). A definition rewrite needs a mutable instance.
+            replacement = (
+                operation.to_mutable()
+                if isinstance(operation, Instruction)
+                else operation.copy()
+            )
+            replacement.definition = rewritten
+
+        if replacement.num_qubits != operation.num_qubits:
+            raise ValueError(
+                f"cannot synthesize {operation.name} for verification: "
+                "its operands do not match the instruction width"
+            )
+        if lowered is None:
+            lowered = circuit.copy()
+        lowered.data[index] = lowered.data[index].replace(operation=replacement)
+    return circuit if lowered is None else lowered
+
+
+def _base_for_annotation_synthesis(
+    base: Any, ancestors: frozenset[int] = frozenset()
+) -> Any:
+    """Preserve the matrix that Qiskit uses before adding controls or inverting."""
+    if id(base) in ancestors:
+        return None
+    compact = _compact_builtin_gate(base)
+    if compact is not None:
+        return compact if compact.num_qubits == base.num_qubits else None
+
+    parents = ancestors | {id(base)}
+    if type(base) is AnnotatedOperation:
+        operation = base.base_op
+        child = _base_for_annotation_synthesis(operation, parents)
+        if child is None:
+            return None
+        if child is operation:
+            return base
+        return AnnotatedOperation(child, base.modifiers)
+
+    to_matrix = getattr(base, "to_matrix", None)
+    uses_gate_method = getattr(to_matrix, "__func__", None) is Gate.to_matrix
+    matrix = None
+    if to_matrix is not None and (not uses_gate_method or hasattr(base, "__array__")):
+        # Standard gates supply exact control circuits and efficient synthesis.
+        # Custom subclasses can inherit their marker but override the matrix.
+        if (
+            uses_gate_method
+            and is_standard_gate(base)
+            and (base.base_class.__module__ or "").startswith(
+                "qiskit.circuit.library.standard_gates."
+            )
+        ):
+            return base
+        if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+            return None
+        try:
+            matrix = to_matrix()
+        except QiskitError:
+            pass
+    if matrix is not None:
+        try:
+            unitary = UnitaryGate(matrix)
+            if unitary.num_qubits == base.num_qubits:
+                return unitary.definition.to_gate()
+        except QiskitError:
+            pass
+        return None
+
+    # Qiskit uses each child's matrix before its definition. Normalize the
+    # children before high-level control synthesis unrolls their definitions.
+    definition = getattr(base, "definition", None)
+    if not isinstance(definition, QuantumCircuit):
+        return base
+    replacement: QuantumCircuit | None = None
+    for index, instruction in enumerate(definition.data):
+        operation = instruction.operation
+        child = _base_for_annotation_synthesis(operation, parents)
+        if child is None:
+            return None
+        if child is operation:
+            continue
+        if replacement is None:
+            replacement = definition.copy()
+        replacement.data[index] = instruction.replace(operation=child)
+    if replacement is None:
+        return base
+    try:
+        return replacement.to_gate()
+    except QiskitError:
+        return None
+
+
+def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
+    """Lower eligible wide annotations without building a full controlled matrix."""
+    from qiskit.transpiler import PassManager, TranspilerError
+    from qiskit.transpiler.passes import HighLevelSynthesis
+
+    base = operation
+    modifiers: list[Any] = []
+    while isinstance(base, AnnotatedOperation):
+        if type(base) is not AnnotatedOperation:
+            return None
+        modifiers[0:0] = base.modifiers
+        base = base.base_op
+
+    controls: list[ControlModifier] = []
+    powers: list[InverseModifier | PowerModifier] = []
+    exponent = 1
+    integer_power = True
+    for modifier in modifiers:
+        if isinstance(modifier, ControlModifier):
+            controls.append(modifier)
+        elif isinstance(modifier, InverseModifier):
+            powers.append(modifier)
+            exponent = -exponent
+        elif isinstance(modifier, PowerModifier):
+            try:
+                factor = int(modifier.power)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            powers.append(modifier)
+            integer_power &= factor == modifier.power
+            exponent *= factor
+        else:
+            return None
+
+    if integer_power and type(base) is PauliGate:
+        if len(base.params[0]) == base.num_qubits:
+            # A Pauli squares to the identity, even under controls. Rebuild
+            # its definition from the current label before synthesizing it.
+            exponent %= 2
+            base = _compact_builtin_gate(base)
+    elif integer_power and type(base) is QFTGate:
+        # The square of the Fourier transform negates the basis index modulo
+        # the dimension. Its fourth power is exactly the identity.
+        exponent = (exponent + 1) % 4 - 1
+        base = _compact_builtin_gate(base)
+    elif integer_power and type(base) is PermutationGate:
+        pattern = PermutationGate(base.pattern).pattern.tolist()
+        if len(pattern) == base.num_qubits:
+            base = PermutationGate(_permutation_power(pattern, exponent))
+            exponent = 1
+
+    if not integer_power or abs(exponent) > _MAX_SPARSE_ANNOTATION_POWER:
+        if not controls or base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+            return None
+        # A controlled unitary is the identity on its inactive subspace.
+        # Each inverse or principal power leaves that identity unchanged, so
+        # only the base needs a matrix. Keep the order of its modifiers:
+        # principal powers need not combine by multiplying their exponents.
+        try:
+            unitary = UnitaryGate(AnnotatedOperation(base, powers).to_matrix())
+            base = unitary.definition.to_gate()
+        except QiskitError:
+            return None
+        # Additional controls are prepended to the operand list, so their
+        # state occupies the low bits of the combined control register.
+        control_count = control_state = 0
+        for modifier in controls:
+            control_count += modifier.num_ctrl_qubits
+            control_state <<= modifier.num_ctrl_qubits
+            control_state |= cast(int, modifier.ctrl_state)
+        controls = [ControlModifier(control_count, control_state)]
+        exponent = 1
+
+    lowered = QuantumCircuit(operation.num_qubits)
+    if exponent == 0:
+        return lowered.to_gate()
+    if controls or exponent < 0:
+        base = _base_for_annotation_synthesis(base)
+        if base is None:
+            return None
+
+    # Integer powers and inversion commute with adding controls. Synthesize
+    # the controls on the base once, then compose powers of that circuit in
+    # the original qubit order. This also preserves conditional global phase.
+    lowered.append(
+        AnnotatedOperation(base, controls) if controls else base, lowered.qubits
+    )
+    if controls:
+        synthesis = HighLevelSynthesis(
+            basis_gates=["u", "cx"], qubits_initially_zero=False
+        )
+        try:
+            lowered = PassManager(synthesis).run(lowered)
+        except TranspilerError as exc:
+            raise ValueError(
+                "cannot synthesize a wide annotated gate for verification"
+            ) from exc
+    else:
+        lowered = _lower_for_statevector(lowered)
+    try:
+        if exponent < 0:
+            lowered = lowered.inverse()
+        if abs(exponent) > 1:
+            lowered = lowered.repeat(abs(exponent))
+        return lowered.to_gate()
+    except QiskitError:
+        # For example, a custom gate can provide a matrix but no circuit
+        # inverse. Leave that gate to the existing state-vector path.
+        return None
+
+
+#: The smallest accepted tolerance on ``1 - fidelity`` leaves room for
+#: floating-point rounding.
+MIN_VERIFICATION_ATOL = 1e-12
+
+
+def _validated_atol(atol: object) -> float:
+    """Return a tolerance on ``1 - fidelity`` that can still decide a check.
+
+    A boolean is not a tolerance, and one of 1 or more -- or an infinite one --
+    passes every circuit, while NaN fails every one; each would turn the
+    verification into a constant. A tolerance below the rounding floor can
+    reject equivalent states.
+    """
+    if is_boolean(atol):
+        raise ValueError("atol must be numeric, not boolean")
+    try:
+        value = float(cast(SupportsFloat | SupportsIndex | str, atol))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("atol must be numeric") from None
+    if not math.isfinite(value) or not MIN_VERIFICATION_ATOL <= value < 1.0:
+        raise ValueError(
+            f"atol must be a finite tolerance in [{MIN_VERIFICATION_ATOL:g}, 1): "
+            "below that, rounding in the simulation fails correct programs"
+        )
+    return value
 
 
 def _unitary_part(circuit: QuantumCircuit, *, label: str) -> QuantumCircuit:
     """Return ``circuit`` without its terminating measurements.
 
     Verification compares state vectors, so it can only speak about the state a
-    circuit prepares. Measurements that come last are dropped -- they read that
+    circuit prepares. Terminating measurements are dropped -- they read that
     state out without changing it -- while a measurement or reset that other
     operations depend on genuinely changes what the circuit computes, and is
     refused rather than quietly ignored. So is classical control: an operation
     conditioned on a classical bit, or any other control-flow block, has no
-    state-vector evolution to compare.
+    state-vector evolution to compare. Barriers and delays are dropped because
+    they do not change the ideal state.
     """
-    trimmed = circuit.remove_final_measurements(inplace=False)
-    if trimmed is None:  # pragma: no cover - defensive across Qiskit versions
-        trimmed = circuit
-    surviving = {
-        instruction.operation.name
-        for instruction in trimmed.data
-        if instruction.operation.name in _NON_UNITARY_OPS
+    terminating = _terminating_measurements(circuit)
+    trimmed = QuantumCircuit(len(circuit.qubits), global_phase=circuit.global_phase)
+    position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
+    blockers: dict[str, set[str]] = {
+        "nonunitary": set(),
+        "controlled": set(),
+        "store": set(),
     }
-    if surviving:
+    for index, instruction in enumerate(circuit.data):
+        operation = instruction.operation
+        if index in terminating or isinstance(operation, _STATE_NEUTRAL_OPERATIONS):
+            continue
+        if unsupported := _unsupported_simulation_work(operation):
+            category, name = unsupported
+            blockers[category].add(name)
+        else:
+            trimmed.append(
+                operation, [trimmed.qubits[position[q]] for q in instruction.qubits]
+            )
+    if surviving := blockers["nonunitary"]:
         raise ValueError(
             f"cannot verify {label}: it contains mid-circuit "
             f"{', '.join(sorted(surviving))}, which state-vector comparison "
             "cannot represent"
         )
-    controlled = {
-        instruction.operation.name
-        for instruction in trimmed.data
-        if instruction.clbits or isinstance(instruction.operation, ControlFlowOp)
-    }
-    if controlled:
+    if controlled := blockers["controlled"]:
         raise ValueError(
             f"cannot verify {label}: it contains classically controlled "
             f"{', '.join(sorted(controlled))}, which state-vector comparison "
             "cannot represent"
         )
+    if stores := blockers["store"]:
+        raise ValueError(
+            f"cannot verify {label}: it contains a classical {', '.join(sorted(stores))}, which "
+            "state-vector comparison cannot represent"
+        )
     return trimmed
 
 
-def _random_product_state(n_qubits: int, seed: int) -> QuantumCircuit:
-    """Deterministic single-qubit rotations giving every qubit a generic state.
+def _terminating_measurements(circuit: QuantumCircuit) -> set[int]:
+    """Positions of the measurements nothing later depends on.
 
-    The angles give each qubit non-zero amplitude on both basis vectors, so the
-    input overlaps every computational basis state. That makes agreement on it
-    a strong check rather than a proof: one input is not a spanning set, and two
-    circuits can agree on a particular state while differing elsewhere. A wrong
-    protocol passes only if it happens to map this one generic input correctly.
+    A measurement terminates its qubit when nothing but barriers, delays, and
+    other terminating measurements acts on that qubit afterwards. A barrier
+    across the whole register can order a later gate on other qubits without
+    reading the qubit that was measured.
     """
-    if type(seed) is bool or not isinstance(seed, int):
+    used_later: set[Any] = set()
+    terminating: set[int] = set()
+    for index in range(len(circuit.data) - 1, -1, -1):
+        instruction = circuit.data[index]
+        operation = instruction.operation
+        if isinstance(operation, _STATE_NEUTRAL_OPERATIONS):
+            continue
+        if isinstance(operation, Measure) and used_later.isdisjoint(instruction.qubits):
+            terminating.add(index)
+            continue
+        used_later.update(instruction.qubits)
+    return terminating
+
+
+def _measurement_writes(circuit: QuantumCircuit) -> dict[Any, int]:
+    """How many measurements write each classical bit of ``circuit``."""
+    writes: dict[Any, int] = {}
+    for instruction in circuit.data:
+        if isinstance(instruction.operation, Measure):
+            for clbit in instruction.clbits:
+                writes[clbit] = writes.get(clbit, 0) + 1
+    return writes
+
+
+def _single_measurement_writes(circuit: QuantumCircuit) -> dict[Any, int]:
+    """Return the bits ``circuit`` measures into, refusing repeated measurement.
+
+    The reference comparison groups terminal measurements by the logical
+    qubits they discard and the classical bits they write. Each reference
+    readout must have one qubit and one distinct destination.
+    """
+    measured: set[Any] = set()
+    for instruction in circuit.data:
+        if not isinstance(instruction.operation, Measure):
+            continue
+        for qubit in instruction.qubits:
+            if qubit in measured:
+                raise ValueError(
+                    "cannot verify a circuit that measures qubit "
+                    f"{circuit.find_bit(qubit).index} more than once"
+                )
+            measured.add(qubit)
+    writes = _measurement_writes(circuit)
+    for clbit, count in writes.items():
+        if count > 1:
+            raise ValueError(
+                "cannot verify a circuit that writes classical bit "
+                f"{circuit.find_bit(clbit).index} with more than one measurement"
+            )
+    return writes
+
+
+def _acted_on_qubits(*circuits: QuantumCircuit) -> list[int]:
+    """Indices of the qubits an instruction of any of ``circuits`` acts on.
+
+    Barriers and delays leave the ideal state alone. The circuits share their
+    qubits by index, as a merged circuit and the one it was split from do.
+    """
+    active: set[int] = set()
+    for circuit in circuits:
+        position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
+        for instruction in circuit.data:
+            if not isinstance(instruction.operation, _STATE_NEUTRAL_OPERATIONS):
+                active.update(position[qubit] for qubit in instruction.qubits)
+    return sorted(active)
+
+
+def _on_qubits(circuit: QuantumCircuit, qubits: Sequence[int]) -> QuantumCircuit:
+    """``circuit`` on the given qubits alone, renumbered in order.
+
+    Every other qubit must be idle. Barriers and delays are dropped. The
+    classical bits are kept as they are, so two circuits restricted alike
+    still share them.
+    """
+    out = QuantumCircuit(
+        QuantumRegister(len(qubits), "q"), global_phase=circuit.global_phase
+    )
+    out.add_bits(circuit.clbits)
+    renamed = {
+        circuit.qubits[old]: out.qubits[new]
+        for new, old in enumerate(qubits)
+        if old < len(circuit.qubits)
+    }
+    for instruction in circuit.data:
+        if isinstance(instruction.operation, _STATE_NEUTRAL_OPERATIONS):
+            continue
+        out.append(
+            instruction.operation,
+            [renamed[qubit] for qubit in instruction.qubits],
+            instruction.clbits,
+        )
+    return out
+
+
+def _random_product_state(n_qubits: int, seed: int) -> QuantumCircuit:
+    """Prepare a generic product input state.
+
+    Each qubit has at least 45 percent probability on either basis value.
+    This keeps even the least likely basis state above the default fidelity
+    tolerance at the simulation width limit. The phase and probability are
+    sampled independently. Different circuits can still agree on this input.
+    """
+    if is_boolean(seed) or not isinstance(seed, Integral):
         raise ValueError("seed must be an integer")
+    rng = random.Random(int(seed))
     circuit = QuantumCircuit(QuantumRegister(n_qubits, "q"))
     for qubit in range(n_qubits):
-        step = (seed * 7 + qubit * 13 + 1) % 17
-        circuit.ry(0.31 + step * math.pi / 11.0, qubit)
-        circuit.rz(0.17 + step * math.pi / 13.0, qubit)
+        probability_one = rng.uniform(0.45, 0.55)
+        circuit.ry(2 * math.asin(math.sqrt(probability_one)), qubit)
+        circuit.rz(rng.uniform(0, math.tau), qubit)
     return circuit
 
 
-def _drop_measurements(circuit: QuantumCircuit) -> QuantumCircuit:
-    """Return ``circuit`` with read-out instructions removed.
+def _outcome_slots(width: int, *circuits: QuantumCircuit) -> dict[Any, int]:
+    """Give every classical bit any of ``circuits`` measures into an ancilla.
 
-    The merged circuit ends with the swaps that undo routing, so its
-    measurements are no longer literally final and
-    :meth:`~qiskit.circuit.QuantumCircuit.remove_final_measurements` will not
-    touch them. They were final in the circuit that was split -- which
-    :func:`_unitary_part` checks on that circuit -- so dropping them here
-    compares the same pre-measurement state.
+    The ancillas follow the ``width`` data qubits, in the order of the first
+    circuit's classical bits, so the circuits being compared -- which share
+    their classical bits -- assign every bit the same ancilla.
     """
-    out = QuantumCircuit(*circuit.qregs)
+    measured = {
+        clbit
+        for circuit in circuits
+        for instruction in circuit.data
+        if isinstance(instruction.operation, Measure)
+        for clbit in instruction.clbits
+    }
+    order = [clbit for circuit in circuits for clbit in circuit.clbits]
+    slots: dict[Any, int] = {}
+    for clbit in order:
+        if clbit in measured and clbit not in slots:
+            slots[clbit] = width + len(slots)
+    return slots
+
+
+def _measurements_into_ancillas(
+    circuit: QuantumCircuit, total: int, outcome_slots: Mapping[Any, int]
+) -> QuantumCircuit:
+    """Defer each readout by copying its outcome into a zeroed ancilla."""
+    out = QuantumCircuit(QuantumRegister(total, "q"))
+    position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
     for instruction in circuit.data:
-        if instruction.operation.name in _NON_UNITARY_OPS:
+        operation = instruction.operation
+        qubits = [position[qubit] for qubit in instruction.qubits]
+        if isinstance(operation, Measure):
+            out.cx(qubits[0], outcome_slots[instruction.clbits[0]])
             continue
-        out.append(instruction.operation, instruction.qubits, [])
+        if unsupported := _unsupported_simulation_work(operation):
+            _, name = unsupported
+            raise ValueError(
+                f"cannot verify a program containing {name}, "
+                "which state-vector comparison cannot represent"
+            )
+        out.append(operation, [out.qubits[qubit] for qubit in qubits])
     return out
+
+
+def _measurement_fidelity(
+    actual: Any, expected: Any, *, n_data: int, measured_qubits: set[int]
+) -> float:
+    """Compare outcome probabilities and conditional unmeasured states."""
+    import numpy as np
+
+    if not measured_qubits:
+        return _normalized_fidelity(
+            float(abs(np.vdot(expected, actual))), actual, expected
+        )
+
+    rows = actual.size >> n_data
+    shape = (rows,) + (2,) * n_data
+    axes = tuple(range(n_data + 1))
+    # Axis 0 is the classical outcome, and data-qubit axes are little endian.
+    discarded = tuple(sorted(n_data - qubit for qubit in measured_qubits))
+    retained = tuple(axis for axis in axes if axis not in discarded)
+    # In the reference, each outcome fixes all discarded qubits to one basis
+    # label. Summing over those labels picks out its unnormalized pure state
+    # on the remaining data, with the norm encoding the outcome probability.
+    expected_live = expected.reshape(shape).sum(axis=discarded)
+    # For each outcome, project the actual state onto that reference live state
+    # and take the norm over the discarded wires. This also applies when the
+    # actual live state is mixed after those wires are traced out.
+    projections = np.einsum(
+        expected_live.conj(), retained, actual.reshape(shape), axes, (0, *discarded)
+    )
+    overlaps = np.linalg.norm(projections.reshape(rows, -1), axis=1)
+    return _normalized_fidelity(float(np.sum(overlaps)), actual, expected)
+
+
+def _normalized_fidelity(overlap: float, actual: Any, expected: Any) -> float:
+    """Square an overlap after removing simulator drift from the state norms."""
+    import numpy as np
+
+    norm_product = float(
+        np.vdot(actual, actual).real * np.vdot(expected, expected).real
+    )
+    if not math.isfinite(norm_product) or norm_product <= 0:
+        return 0.0
+    return overlap**2 / norm_product
 
 
 def _widen(circuit: QuantumCircuit, total: int) -> QuantumCircuit:

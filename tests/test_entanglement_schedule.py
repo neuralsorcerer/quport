@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from math import ulp
 
 import pytest
 
@@ -62,6 +63,23 @@ def test_timings_match_the_protocol_by_hand() -> None:
     assert summary.qpu_busy_time == pytest.approx((0.0, 20.0))
 
 
+def test_qpu_busy_time_keeps_small_parallel_gate_durations() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    large = 2.0**53
+    arch = _arch(n_qpus=1, compute_qubits_per_qpu=3, comm_qubits_per_qpu=0)
+    model = LatencyModel(oneq=large, twoq=1.0)
+    qc = QuantumCircuit(3)
+    qc.h(0)
+    qc.cx(1, 2)
+    qc.cx(1, 2)
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == large
+    assert summary.qpu_busy_time == (large + 2.0,)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
 def test_aggregation_beats_one_transaction_per_gate() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)
@@ -97,6 +115,140 @@ def test_epr_success_probability_scales_distribution_time() -> None:
     assert heralded.makespan == pytest.approx(
         deterministic.makespan + 3.0 * deterministic.entanglement_time
     )
+
+
+def test_entanglement_rounds_expected_distribution_after_accumulating() -> None:
+    from dataclasses import replace
+    from fractions import Fraction
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=1.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+        epr_success_prob=0.9,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        qc.cx(0, arch.block_of_qpu(1).compute[0])
+        qc.h(0)
+
+    expected = float(3 / Fraction(model.epr_success_prob))
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == summary.entanglement_time == expected
+    assert summary.port_busy_time == (expected, expected)
+    assert summary.link_busy_time == (((0, 1), expected),)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+    legacy_time = 3 * model.expected_epr_time()
+    assert legacy_time != expected
+    legacy = replace(
+        summary,
+        makespan=legacy_time,
+        entanglement_time=legacy_time,
+        port_busy_time=(legacy_time, legacy_time),
+        link_busy_time=(((0, 1), legacy_time),),
+    )
+    assert audit_entanglement_schedule(legacy, qc, arch, model) == ()
+
+
+def test_entanglement_keeps_finite_setup_with_probabilistic_distribution() -> None:
+    from sys import float_info
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=float.fromhex("0x1.9999999999998p+1021"),
+        classical_rtt=0.0,
+        remote_gate_overhead=float.fromhex("0x1.8p+971"),
+        epr_success_prob=0.2,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == float_info.max
+    assert summary.port_busy_time == (float_info.max, float_info.max)
+    assert summary.entanglement_time == model.expected_epr_time()
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+def test_entanglement_uses_a_custom_distribution_model() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return 13.0 if hops == 2 else 3.0
+
+    arch = _arch(n_qpus=4, inter_topology="ring", async_classical=False)
+    model = CustomLatency(
+        epr_gen=1.0,
+        epr_success_prob=0.9,
+        twoq=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(2).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == 13.0
+    assert summary.entanglement_time == 26.0
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+def test_entanglement_keeps_finite_setup_with_partly_hidden_messages() -> None:
+    from sys import float_info
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=True, async_overlap=2.0**-54)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=float_info.max / 2,
+        remote_gate_overhead=2.0**970,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == summary.port_busy_time[1] == float_info.max
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+@pytest.mark.parametrize(("overlap", "busy"), [(0.5, ulp(0.0)), (0.75, 0.0)])
+def test_entanglement_counts_ports_whose_busy_time_rounds_to_zero(
+    overlap: float, busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=True, async_overlap=overlap)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=ulp(0.0),
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == busy
+    assert summary.port_busy_time == (0.0, busy)
+    assert summary.peak_ports_in_use == (1, 1)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+    forged = replace(summary, peak_ports_in_use=(0, 1))
+    problems = audit_entanglement_schedule(forged, qc, arch, model)
+    assert any("QPU 0 reports no occupied ports" in problem for problem in problems)
 
 
 @pytest.mark.parametrize("probability", [0.0, -0.5, 1.5])
@@ -235,6 +387,79 @@ def test_teleport_block_pays_for_the_return_trip() -> None:
     assert summary.entanglement_time == pytest.approx(400.0)
 
 
+def test_teleport_return_reserves_the_receiver_port() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=2, link_capacity=1)
+    model = LatencyModel(
+        swap=5.0, twoq=10.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.swap(arch.block_of_qpu(1).compute[0], arch.block_of_qpu(0).compute[0])
+    qc.cx(arch.block_of_qpu(0).compute[1], arch.block_of_qpu(2).compute[0])
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+
+    # QPU 0's only port is needed for the outward distribution at t=0..10
+    # and the return at t=15..25. The ten-unit distribution for the CX cannot
+    # fit between them, even though it uses a different link.
+    assert summary.makespan == 45.0
+    assert summary.port_busy_time == (30.0, 25.0, 20.0)
+    assert summary.peak_ports_in_use == (1, 1, 1)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("ports", "gate_time", "teleport"),
+    [
+        ((2, 2), 10.0, False),
+        ((1, 2, 1), 10.0, False),
+        ((1, 1), 0.0, False),
+        ((1, 2, 1), 10.0, True),
+    ],
+    ids=["link", "source-port", "host-port", "return-port"],
+)
+def test_zero_width_reservations_leave_the_previous_availability(
+    ports: tuple[int, ...], gate_time: float, teleport: bool
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=len(ports),
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=max(ports),
+        link_capacity=1,
+    )
+    model = LatencyModel(
+        oneq=100.0,
+        twoq=gate_time,
+        swap=gate_time,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    late_root, early_root = arch.block_of_qpu(0).compute
+    late_target = arch.block_of_qpu(1).compute[0]
+    early_target = arch.block_of_qpu(len(ports) - 1).compute[1]
+    qc.x(late_root)
+    if teleport:
+        qc.swap(late_target, late_root)
+    else:
+        qc.cx(late_root, late_target)
+    qc.cx(early_root, early_target)
+    qc.x(early_target)
+
+    summary = estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=ports)
+
+    assert summary.makespan == 100.0 + gate_time
+    assert summary.entanglement_time == 0.0
+    assert summary.unschedulable_gates == 0
+    assert (
+        audit_entanglement_schedule(summary, qc, arch, model, ports_per_qpu=ports) == ()
+    )
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_port_budget_is_never_exceeded(seed: int) -> None:
     from quport.compiler import compile_distributed
@@ -338,6 +563,44 @@ def test_schedule_rejects_invalid_arguments() -> None:
         estimate_entanglement_schedule(qc, arch, LatencyModel(), ports_per_qpu=[1])
 
 
+def test_schedule_and_audit_reject_a_plan_for_a_different_circuit() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2)
+    model = LatencyModel()
+    remote = QuantumCircuit(arch.n_phys)
+    remote.cx(0, arch.block_of_qpu(1).compute[0])
+    plan = aggregate_remote_operations(remote, arch)
+
+    local = QuantumCircuit(arch.n_phys)
+    local.cx(0, 1)
+    with pytest.raises(ValueError, match="serves instruction 0"):
+        estimate_entanglement_schedule(local, arch, model, plan=plan)
+
+    summary = estimate_entanglement_schedule(local, arch, model)
+    problems = audit_entanglement_schedule(summary, local, arch, model, plan=plan)
+    assert any("serves instruction 0" in problem for problem in problems)
+
+
+def test_schedule_rejects_a_plan_that_keeps_a_cat_copy_across_a_root_flip() -> None:
+    arch = _arch()
+    model = LatencyModel()
+    partner = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, partner)
+    mapped.z(0)
+    mapped.cx(0, partner)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert len(plan.blocks) == 1
+
+    altered = QuantumCircuit(arch.n_phys)
+    altered.cx(0, partner)
+    altered.x(0)
+    altered.cx(0, partner)
+    with pytest.raises(ValueError, match="cat copy of root 0 live at instruction 1"):
+        estimate_entanglement_schedule(altered, arch, model, plan=plan)
+
+
 # ---------------------------------------------------------------------------
 # Auditing a finished entanglement schedule
 # ---------------------------------------------------------------------------
@@ -439,6 +702,333 @@ def test_audit_catches_a_schedule_that_cannot_be_true():
         assert any(
             expected in problem for problem in problems
         ), f"audit reported {problems} for {expected!r}"
+
+
+def test_audit_holds_a_schedule_to_the_plan_it_describes():
+    """The plan fixes a schedule's link traffic, gate time, unserved gates and a
+    floor on its port time whatever the timing; each of these used to pass."""
+    import dataclasses
+
+    from quport.schedule import UNSCHEDULABLE_PENALTY, audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    links = dict(summary.link_busy_time)
+    zeroed = tuple(0.0 for _ in summary.port_busy_time)
+
+    cases = {
+        "not a finite non-negative number": dataclasses.replace(
+            summary, qpu_busy_time=tuple(-1.0 for _ in summary.qpu_busy_time)
+        ),
+        "listed more than once": dataclasses.replace(
+            summary, link_busy_time=summary.link_busy_time[:1] * 2
+        ),
+        "holds at most": dataclasses.replace(
+            summary, peak_ports_in_use=tuple(0 for _ in summary.peak_ports_in_use)
+        ),
+        "its gates take": dataclasses.replace(
+            summary, qpu_busy_time=tuple(0.0 for _ in summary.qpu_busy_time)
+        ),
+        "the plan's blocks put": dataclasses.replace(
+            summary,
+            link_busy_time=tuple((edge, 0.0) for edge in links),
+            entanglement_time=0.0,
+        ),
+        "hold ports for at least": dataclasses.replace(
+            summary,
+            port_busy_time=zeroed,
+            peak_ports_in_use=tuple(0 for _ in zeroed),
+        ),
+        "leaves 0 unserved": dataclasses.replace(
+            summary, unschedulable_gates=1, makespan=UNSCHEDULABLE_PENALTY
+        ),
+        "each charged": dataclasses.replace(summary, unschedulable_gates=1),
+        "not a link of the interconnect": dataclasses.replace(
+            summary,
+            link_busy_time=summary.link_busy_time + (((0, arch.cfg.n_qpus), 0.0),),
+        ),
+    }
+
+    for expected, broken in cases.items():
+        problems = audit_entanglement_schedule(broken, mapped, arch, model, plan=plan)
+        assert any(
+            expected in problem for problem in problems
+        ), f"audit reported {problems} for {expected!r}"
+
+
+def test_audit_reports_malformed_numeric_fields_before_arithmetic() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    malformed = replace(
+        summary,
+        remote_gates=True,
+        port_busy_time=("invalid", *summary.port_busy_time[1:]),  # type: ignore[arg-type]
+    )
+
+    problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
+    assert any("remote_gates is True" in problem for problem in problems)
+    assert any("port_busy_time[0] is 'invalid'" in problem for problem in problems)
+
+
+def test_audit_reports_a_link_entry_without_a_busy_time() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    malformed = replace(summary, link_busy_time=(((0, 1),),))  # type: ignore[arg-type]
+    problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
+    assert any("must contain an edge and busy time" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(
+    "field", ["peak_ports_in_use", "port_busy_time", "qpu_busy_time"]
+)
+def test_audit_reports_occupancy_vectors_reloaded_as_null(field: str) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    malformed = replace(summary, **{field: None})
+    problems = audit_entanglement_schedule(malformed, mapped, arch, model, plan=plan)
+    assert any(f"{field} must contain a sequence" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("latency", [1e-12, 1e-300, ulp(0.0)])
+def test_audit_detects_missing_work_at_small_time_scales(latency: float) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(
+        oneq=latency,
+        twoq=latency,
+        swap=latency,
+        epr_gen=latency,
+        classical_rtt=latency,
+        remote_gate_overhead=latency,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    no_span = replace(summary, makespan=0.0)
+    problems = audit_entanglement_schedule(no_span, mapped, arch, model)
+    assert any("makespan is 0.0" in problem for problem in problems)
+
+    no_total = replace(summary, entanglement_time=0.0)
+    problems = audit_entanglement_schedule(no_total, mapped, arch, model)
+    assert any("per-link busy times sum to" in problem for problem in problems)
+
+    no_work = replace(
+        summary,
+        makespan=0.0,
+        entanglement_time=0.0,
+        peak_ports_in_use=(0, 0),
+        port_busy_time=(0.0, 0.0),
+        qpu_busy_time=(0.0, 0.0),
+        link_busy_time=tuple((edge, 0.0) for edge, _busy in summary.link_busy_time),
+    )
+    problems = audit_entanglement_schedule(no_work, mapped, arch, model)
+    assert any("makespan is 0.0" in problem for problem in problems)
+    assert any("gates take" in problem for problem in problems)
+    assert any("plan's blocks put" in problem for problem in problems)
+
+
+def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=4, link_capacity=2)
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    first, second = arch.block_of_qpu(1).compute
+    mapped.cx(0, first)
+    mapped.cx(1, second)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.peak_ports_in_use == (2, 2)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, peak_ports_in_use=(1, 1))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("simultaneously occupied ports" in problem for problem in problems)
+
+    forged = replace(summary, peak_ports_in_use=(3, 3))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("only 2 port acquisitions" in problem for problem in problems)
+
+
+def test_audit_bounds_rounding_of_large_link_and_gate_totals() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        twoq=1e16, epr_gen=1e16, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    forged = replace(
+        summary,
+        entanglement_time=summary.entanglement_time + 5e6,
+        link_busy_time=(((0, 1), 1e16 - 5e6),),
+        qpu_busy_time=(0.0, 1e16 + 5e6),
+    )
+    problems = audit_entanglement_schedule(forged, qc, arch, model)
+    assert any("per-link busy times sum to" in problem for problem in problems)
+    assert any("plan's blocks put" in problem for problem in problems)
+    assert any("gates take" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("dependency", ["barrier", "classical"])
+def test_audit_checks_local_dependency_chains_between_qpus(dependency: str) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(oneq=1.0)
+    target = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(3):
+        mapped.x(0)
+    if dependency == "barrier":
+        mapped.append(Barrier(0), [], [])
+        mapped.x(target)
+        expected = 4.0
+    else:
+        mapped.measure(0, 0)
+        mapped.store(mapped.clbits[1], mapped.clbits[0])
+        with mapped.if_test((mapped.clbits[1], 1)):
+            mapped.x(target)
+        expected = 5.0
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, makespan=expected - 1.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("along a local dependency chain" in problem for problem in problems)
+
+
+def test_audit_follows_dependencies_through_a_remote_cat_gate() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    model = LatencyModel(
+        oneq=100.0, twoq=10.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    root = arch.block_of_qpu(0).compute[0]
+    target = arch.block_of_qpu(1).compute[0]
+    serial = QuantumCircuit(arch.n_phys)
+    serial.x(root)
+    serial.cx(root, target)
+    serial.x(target)
+    summary = estimate_entanglement_schedule(serial, arch, model)
+    assert summary.makespan == 210.0
+
+    forged = replace(summary, makespan=110.0)
+    assert audit_entanglement_schedule(summary, serial, arch, model) == ()
+    problems = audit_entanglement_schedule(forged, serial, arch, model)
+    assert any("along a local dependency chain" in problem for problem in problems)
+
+    large = replace(model, oneq=1e308)
+    with pytest.raises(ValueError, match="makespan must be finite"):
+        estimate_entanglement_schedule(serial, arch, large)
+    clipped = replace(
+        summary,
+        makespan=1e308,
+        peak_ports_in_use=(0, 0),
+        port_busy_time=(0.0, 0.0),
+        qpu_busy_time=(1e308, 1e308),
+    )
+    problems = audit_entanglement_schedule(clipped, serial, arch, large)
+    assert any("exceeds finite makespan range" in problem for problem in problems)
+
+    overlap = QuantumCircuit(arch.n_phys)
+    overlap.h(target)
+    overlap.cx(root, target)
+    overlap.z(root)
+    overlap.cx(root, target)
+    summary = estimate_entanglement_schedule(overlap, arch, model)
+    assert summary.makespan == 120.0
+    assert audit_entanglement_schedule(summary, overlap, arch, model) == ()
+
+
+def test_audit_checks_the_full_time_a_teleported_root_is_unavailable() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=4, link_capacity=4, async_classical=False)
+    model = LatencyModel(
+        swap=3.0, epr_gen=10.0, classical_rtt=5.0, remote_gate_overhead=4.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    partner = arch.block_of_qpu(1).compute[0]
+    for _ in range(3):
+        mapped.swap(0, partner)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 111.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, makespan=100.0, peak_ports_in_use=(2, 2))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("teleport returns" in problem for problem in problems)
+
+
+def test_audit_counts_the_gates_a_portless_plan_leaves_unserved():
+    """With no ports both remote gates go unserved, and are charged the penalty."""
+    import dataclasses
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    mapped.cx(1, 3)
+    plan = aggregate_remote_operations(mapped, arch)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    forged = dataclasses.replace(summary, unschedulable_gates=0, makespan=0.0)
+
+    assert summary.unschedulable_gates == plan.unschedulable_gates == 2
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    assert any(
+        "leaves 2 unserved" in problem
+        for problem in audit_entanglement_schedule(forged, mapped, arch, model)
+    )
+
+
+def test_audit_rebuilds_the_plan_it_is_not_given():
+    """Without ``plan`` the audit checks the one the estimator builds itself."""
+    import dataclasses
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, _plan = _scheduled_case()
+    broken = dataclasses.replace(summary, blocks=summary.blocks + 1)
+
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    assert any(
+        "the plan has" in problem
+        for problem in audit_entanglement_schedule(broken, mapped, arch, model)
+    )
 
 
 def test_widening_a_resource_never_lengthens_one_fixed_plan():
@@ -622,3 +1212,605 @@ def test_a_swap_is_charged_swap_time_not_two_qubit_time() -> None:
         )
         == ()
     )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"link_capacity": 0}, {"inter_topology": "degree_d", "inter_degree": 0}],
+    ids=["no-link-capacity", "no-route"],
+)
+def test_every_gate_of_an_infeasible_block_pays_the_penalty(
+    overrides: dict[str, object],
+) -> None:
+    """Each unschedulable gate is charged, not each block that would serve it.
+
+    Charging once per block made three lost gates cost one penalty when one
+    block would have aggregated them, and three when the plan split them --
+    and three again when no port could serve them at all.
+    """
+    from quport.schedule import UNSCHEDULABLE_PENALTY
+
+    arch = _arch(**overrides)
+    qc = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        qc.cx(0, 4)
+
+    plan = aggregate_remote_operations(qc, arch)
+    assert len(plan.blocks) == 1
+    summary = estimate_entanglement_schedule(qc, arch, LatencyModel(), plan=plan)
+
+    assert summary.unschedulable_gates == 3
+    assert summary.makespan >= 3 * UNSCHEDULABLE_PENALTY
+
+    unserved = estimate_entanglement_schedule(qc, arch, LatencyModel(), ports_per_qpu=0)
+    assert unserved.makespan == pytest.approx(summary.makespan, rel=1e-6)
+
+
+@pytest.mark.parametrize("before_barrier", [True, False])
+def test_a_barrier_over_a_root_orders_the_gates_its_cat_copy_serves(
+    before_barrier: bool,
+) -> None:
+    """Gates on a cat copy run on the copy's timeline, not the root's.
+
+    A barrier over the root still has to order them against the work on its
+    other side, or the makespan drops below the circuit's dependency chain.
+    """
+    arch = _arch()
+    model = LatencyModel(oneq=1.0, twoq=10.0, epr_gen=0.0)
+    qc = QuantumCircuit(arch.n_phys)
+    if before_barrier:
+        for _ in range(100):
+            qc.x(4)
+        qc.cz(0, 4)  # the copy of qubit 0 serves this on QPU 1 ...
+        qc.barrier(0, 1)
+        for _ in range(100):
+            qc.x(1)  # ... and this must wait for it
+        qc.cz(0, 4)
+    else:
+        qc.cz(0, 4)
+        for _ in range(100):
+            qc.x(1)
+        qc.barrier(0, 1)
+        qc.cz(0, 4)  # must wait for the x(1) run before the barrier ...
+        for _ in range(100):
+            qc.x(4)  # ... and this for it
+
+    plan = aggregate_remote_operations(qc, arch)
+    assert len(plan.blocks) == 1, "the copy must stay live across the barrier"
+    summary = estimate_entanglement_schedule(qc, arch, model, plan=plan)
+
+    # 100 x-gates, a remote gate (10), then 100 more x-gates on the far side.
+    assert summary.makespan >= 210.0
+
+
+def test_a_huge_comm_budget_measures_the_unconstrained_schedule() -> None:
+    """Passing a large budget is the documented way to lift a constraint."""
+    import sys
+
+    arch = _arch()
+    qc = random_benchmark_circuit(arch.n_phys, 6, 3)
+    model = LatencyModel()
+
+    ample = estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=64)
+    for budget in (sys.maxsize, 2**64):
+        huge = estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=budget)
+        assert huge.makespan == ample.makespan
+
+    wide = MultiQPUArchitecture(
+        MultiQPUConfig(**{**arch.cfg.__dict__, "link_capacity": sys.maxsize})
+    )
+    roomy = MultiQPUArchitecture(
+        MultiQPUConfig(**{**arch.cfg.__dict__, "link_capacity": 64})
+    )
+    assert (
+        estimate_entanglement_schedule(qc, wide, model).makespan
+        == estimate_entanglement_schedule(qc, roomy, model).makespan
+    )
+
+
+def test_a_classical_store_synchronizes_nothing() -> None:
+    """A store is a directive with no qubits, not a barrier over the machine."""
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import (
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_parallel_makespan_topology,
+    )
+
+    arch = _arch()
+    model = LatencyModel(oneq=1.0)
+    for with_store in (False, True):
+        qc = QuantumCircuit(arch.n_phys, 1)
+        for _ in range(50):
+            qc.x(0)
+        if with_store:
+            qc.store(qc.clbits[0], expr.lift(True))
+        qc.x(4)  # independent work on the other QPU
+        for estimator in (
+            estimate_parallel_makespan,
+            estimate_parallel_makespan_layered,
+            estimate_parallel_makespan_topology,
+            estimate_entanglement_schedule,
+        ):
+            assert estimator(qc, arch, model).makespan == 50.0, estimator.__name__
+
+
+def test_the_linear_estimator_schedules_classical_variables() -> None:
+    """It no longer needs a split, which a circuit with variables cannot make."""
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import estimate_parallel_makespan
+
+    arch = _arch()
+    qc = QuantumCircuit(arch.n_phys)
+    flag = qc.add_var("flag", False)
+    qc.x(0)
+    qc.cx(0, 4)
+    qc.store(flag, expr.lift(True))
+
+    summary = estimate_parallel_makespan(qc, arch, LatencyModel())
+    assert summary.remote_ops == 1
+
+
+def test_a_relabelling_inside_one_qpu_leaves_the_makespan_alone() -> None:
+    """A wide gate's teleports were served in order of physical index, so
+    swapping two qubit labels inside one QPU changed which took the link first."""
+    from qiskit import QuantumCircuit
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import LatencyModel, MultiQPUConfig
+    from quport.schedule import estimate_entanglement_schedule
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=2,
+            inter_topology="ring",
+            link_capacity=1,
+        )
+    )
+    spans = []
+    for a, b in ((5, 3), (3, 5)):  # QPU 1 holds 3, 4 and 5
+        qc = QuantumCircuit(arch.n_phys)
+        qc.ccx(0, a, b)
+        qc.cx(b, 0)
+        plan = aggregate_remote_operations(qc, arch)
+        spans.append(
+            (
+                [block.root_phys for block in plan.blocks],
+                estimate_entanglement_schedule(qc, arch, LatencyModel()).makespan,
+            )
+        )
+    assert spans[0][0] == [5, 3, 3] and spans[1][0] == [3, 5, 5]
+    assert spans[0][1] == spans[1][1]
+
+
+@pytest.mark.parametrize("field", ["ports", "link_capacity"])
+def test_the_audit_takes_a_budget_beyond_float_range(field: str) -> None:
+    """A large budget is the documented way to lift a constraint; one beyond
+    float range crashed the audit with OverflowError."""
+    from qiskit import QuantumCircuit
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import LatencyModel, MultiQPUConfig
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    huge = 10**400
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        link_capacity=huge if field == "link_capacity" else 1,
+    )
+    arch = MultiQPUArchitecture(cfg)
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 2)
+    ports = huge if field == "ports" else None
+    summary = estimate_entanglement_schedule(
+        qc, arch, LatencyModel(), ports_per_qpu=ports
+    )
+
+    assert (
+        audit_entanglement_schedule(
+            summary, qc, arch, LatencyModel(), ports_per_qpu=ports
+        )
+        == ()
+    )
+
+
+def test_audit_holds_the_makespan_to_a_cat_copy_serving_its_gates_in_turn():
+    """One copy serves 1000 gates one after another while its host's port is
+    held, so neither that port's time nor the makespan can be shorter; both
+    floors used to count only the entangler and local gates."""
+    import dataclasses
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2)
+    model = LatencyModel()
+    root = arch.block_of_qpu(0).compute[0]
+    partner = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(1000):
+        mapped.cz(root, partner)
+    plan = aggregate_remote_operations(mapped, arch)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert len(plan.blocks) == 1
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    forged = dataclasses.replace(
+        summary,
+        makespan=290.0,
+        port_busy_time=tuple(min(busy, 290.0) for busy in summary.port_busy_time),
+    )
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("shorter than" in problem for problem in problems)
+    assert any("hold ports for at least" in problem for problem in problems)
+
+
+def test_entanglement_preserves_small_port_holds_far_out_on_a_timeline():
+    """The setup, gate, and release must retain their durations after penalties."""
+
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=1, async_classical=False)
+    model = LatencyModel(
+        oneq=1e-8,
+        twoq=1e-7,
+        swap=3e-7,
+        epr_gen=5e-7,
+        classical_rtt=5e-7,
+        remote_gate_overhead=5e-7,
+    )
+    first, second, third = (arch.block_of_qpu(qpu).compute[0] for qpu in range(3))
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(18):
+        mapped.cz(first, third)
+    mapped.cx(first, second)
+    ports = [1, 1, 0]
+    plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
+    summary = estimate_entanglement_schedule(
+        mapped, arch, model, plan=plan, ports_per_qpu=ports
+    )
+
+    assert summary.unschedulable_gates == 18 and len(plan.blocks) == 1
+    assert summary.makespan == 1.8e10 + ulp(1.8e10)
+    assert summary.peak_ports_in_use == (1, 1, 0)
+    assert summary.port_busy_time == pytest.approx((1.5e-6, 2.1e-6, 0.0))
+    assert (
+        audit_entanglement_schedule(
+            summary, mapped, arch, model, plan=plan, ports_per_qpu=ports
+        )
+        == ()
+    )
+    forged = replace(
+        summary, port_busy_time=(0.0, 0.0, 0.0), peak_ports_in_use=(0, 0, 0)
+    )
+    problems = audit_entanglement_schedule(
+        forged, mapped, arch, model, plan=plan, ports_per_qpu=ports
+    )
+    assert sum("hold ports for at least" in problem for problem in problems) == 2
+
+
+def test_audit_takes_a_summary_rebuilt_from_json():
+    """``to_dict`` writes each link as a list, which the audit's link checks
+    could not hash."""
+    import dataclasses
+    import json
+
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+    links = json.loads(json.dumps(summary.to_dict()))["link_busy_time"]
+    rebuilt = dataclasses.replace(
+        summary,
+        link_busy_time=tuple((entry["edge"], entry["busy"]) for entry in links),
+    )
+
+    assert isinstance(rebuilt.link_busy_time[0][0], list)
+    assert audit_entanglement_schedule(rebuilt, mapped, arch, model, plan=plan) == ()
+
+
+def test_audit_holds_the_makespan_to_the_penalties_on_one_qubit():
+    """Two unserved gates on one pair of qubits cost two penalties in turn, but
+    the makespan floor counted only gates that stay on one QPU, and a makespan
+    of a single penalty passed."""
+    import dataclasses
+
+    from quport.schedule import UNSCHEDULABLE_PENALTY, audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=0)
+    model = LatencyModel()
+    first = arch.block_of_qpu(0).compute[0]
+    second = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(first, second)
+    mapped.cx(first, second)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.unschedulable_gates == 2
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = dataclasses.replace(summary, makespan=UNSCHEDULABLE_PENALTY)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("serialises on one qubit" in problem for problem in problems)
+
+
+def test_audit_holds_the_makespan_to_a_partner_serving_many_roots():
+    """Each root's copy serves one gate, so no single hold is long, but every
+    gate runs on the shared partner in turn."""
+    import dataclasses
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=3, comm_qubits_per_qpu=3)
+    model = LatencyModel(twoq=1000.0)
+    partner = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(5):
+        for root in arch.block_of_qpu(0).compute:
+            mapped.h(root)
+            mapped.cx(root, partner)
+    plan = aggregate_remote_operations(mapped, arch)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+    assert summary.makespan >= 15 * 1000.0
+
+    forged = dataclasses.replace(summary, makespan=summary.makespan / 3)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("serialises on one qubit" in problem for problem in problems)
+
+
+def test_audit_holds_the_makespan_to_a_root_rooting_blocks_in_turn():
+    """A root waits for each of its blocks' entanglers, but the per-qubit floor
+    counted nothing on roots, so a makespan a tenth of the genuine one passed."""
+    import dataclasses
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=10, comm_qubits_per_qpu=10, link_capacity=10)
+    model = LatencyModel()
+    root = arch.block_of_qpu(0).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    for partner in arch.block_of_qpu(1).compute:
+        mapped.cx(root, partner)
+        mapped.h(root)
+    plan = aggregate_remote_operations(mapped, arch)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert len(plan.blocks) == 10
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    forged = dataclasses.replace(summary, makespan=summary.makespan / 9.5)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("entanglers" in problem for problem in problems)
+
+
+def test_audit_allows_port_time_rounded_past_its_reported_budget():
+    """Rounding the makespan first can hide real occupancy on parallel ports."""
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    from quport.schedule import audit_entanglement_schedule
+
+    large = 2.0**53
+    arch = _arch(comm_qubits_per_qpu=3, link_capacity=3, async_classical=False)
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=large,
+        classical_rtt=0.0,
+        remote_gate_overhead=1.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for root, partner in zip(
+        arch.block_of_qpu(0).compute, arch.block_of_qpu(1).compute
+    ):
+        mapped.cz(root, partner)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == large
+    assert summary.port_busy_time == (3 * large + 4.0, 3 * large + 4.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    over = replace(
+        summary,
+        port_busy_time=tuple(nextafter(busy, inf) for busy in summary.port_busy_time),
+    )
+    problems = audit_entanglement_schedule(over, mapped, arch, model)
+    assert any("ports over a" in problem for problem in problems)
+
+
+def test_audit_follows_work_through_a_barrier_on_an_open_cat_root() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        oneq=100.0,
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    root, local, _ = arch.block_of_qpu(0).compute
+    first, second, _ = arch.block_of_qpu(1).compute
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(first)
+    mapped.cz(root, first)
+    mapped.barrier(root, local)
+    mapped.h(local)
+    mapped.cz(root, second)
+    plan = aggregate_remote_operations(mapped, arch)
+
+    assert len(plan.blocks) == 1 and plan.blocks[0].gate_indices == (1, 4)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.makespan == 200.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+    forged = replace(summary, makespan=100.0)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("local dependency chain" in problem for problem in problems)
+
+
+def test_audit_keeps_a_huge_link_capacity_finite_on_a_short_timeline() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(link_capacity=10**400, async_classical=False)
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=1e-320,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cz(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(
+        summary, link_busy_time=(((0, 1), 1e100),), entanglement_time=1e100
+    )
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("channels over" in problem for problem in problems)
+
+
+def test_audit_accepts_a_legacy_summary_with_small_rounding_drift() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        oneq=0.1,
+        twoq=0.0,
+        epr_gen=0.1,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(6):
+        mapped.h(0)
+    mapped.cz(0, arch.block_of_qpu(1).compute[0])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 0.7000000000000001
+    assert summary.port_busy_time == (0.1, 0.1)
+
+    legacy = replace(summary, makespan=0.7, port_busy_time=(0.7 - 0.6,) * 2)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize("max_block_gates", [1, 6])
+def test_audit_excludes_free_remote_work_from_makespan_tolerance(
+    max_block_gates: int,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    host = arch.block_of_qpu(1).compute[0]
+    model = LatencyModel(
+        oneq=1.0, twoq=0.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(0)
+    mapped.x(0)
+    for _ in range(6):
+        mapped.cx(0, host)
+    mapped.x(host)
+    mapped.x(host)
+
+    plan = aggregate_remote_operations(mapped, arch, max_block_gates=max_block_gates)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.blocks == 6 // max_block_gates
+    assert summary.unschedulable_gates == 0
+    assert summary.makespan == 4.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+    legacy = replace(summary, makespan=summary.makespan - ulp(summary.makespan))
+    assert audit_entanglement_schedule(legacy, mapped, arch, model, plan=plan) == ()
+
+    forged = replace(summary, makespan=4.0 - 5 * ulp(4.0))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("local dependency chain" in problem for problem in problems)
+
+    forged = replace(summary, makespan=2.0 - 5 * ulp(2.0))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
+    assert any("busiest single qubit" in problem for problem in problems)
+    assert any("serialises on one qubit" in problem for problem in problems)
+
+
+def test_audit_excludes_free_remote_gates_from_host_hold_tolerance() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    host = arch.block_of_qpu(1).compute[0]
+    model = LatencyModel(
+        twoq=0.0, epr_gen=0.0, classical_rtt=1.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(6):
+        mapped.cx(0, host)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.blocks == 1
+    assert summary.makespan == 2.0
+    assert summary.port_busy_time == (1.0, 2.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    short = summary.makespan - 8 * ulp(summary.makespan)
+    forged = replace(summary, makespan=short, port_busy_time=(1.0, short))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("holds its host's port" in problem for problem in problems)
+
+
+def test_audit_bounds_clock_rounding_on_a_short_schedule() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    model = LatencyModel(oneq=2.0**53)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    forged = replace(summary, makespan=summary.makespan * (1.0 - 1e-10))
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any("busiest single qubit" in problem for problem in problems)
+
+
+def test_audit_keeps_a_finite_total_when_rounded_link_times_overflow() -> None:
+    from sys import float_info
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4, compute_qubits_per_qpu=1, inter_topology="ring", async_classical=False
+    )
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=0.0,
+        epr_gen=float.fromhex("0x1.9999999999999p+1021"),
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots = [arch.block_of_qpu(index).compute[0] for index in range(4)]
+    for source, host, repetitions in ((0, 1, 2), (2, 3, 3)):
+        for _ in range(repetitions):
+            mapped.cz(roots[source], roots[host])
+            mapped.h(roots[source])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.entanglement_time == float_info.max
+    assert sum(busy for _edge, busy in summary.link_busy_time) == float("inf")
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()

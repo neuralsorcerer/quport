@@ -4,6 +4,7 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from math import pi
 from pathlib import Path
 from typing import Any, cast
 
@@ -12,6 +13,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit.circuit import Instruction
 
 from quport.architecture import MultiQPUArchitecture
 from quport.config import MultiQPUConfig
@@ -189,8 +191,12 @@ def test_split_into_qpus_multiqubit_remote_op_preserves_qpu_local_operand_order(
     assert [q0_local.find_bit(q).index for q in barrier_inst.qubits] == [0, 1]
 
 
-def test_split_into_qpus_zero_qubit_instruction_is_broadcast() -> None:
+def test_split_into_qpus_puts_a_zero_qubit_instruction_in_one_program() -> None:
+    """No QPU owns it, but it must run once: a copy per program ran it once
+    per QPU, and reassembly then dropped every copy."""
     from qiskit.circuit import Instruction
+
+    from quport.distributed import reassemble_distributed_program
 
     cfg = MultiQPUConfig(
         n_qpus=2,
@@ -207,9 +213,14 @@ def test_split_into_qpus_zero_qubit_instruction_is_broadcast() -> None:
     program = split_into_qpus(mapped, arch)
 
     assert program.remote_ops == []
-    for qpu in range(cfg.n_qpus):
-        local = program.local_circuits[qpu]
-        assert local.count_ops().get("global_sync", 0) == 1
+    assert [
+        program.local_circuits[qpu].count_ops().get("global_sync", 0)
+        for qpu in range(cfg.n_qpus)
+    ] == [1, 0]
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+    assert merged.count_ops().get("global_sync", 0) == 1
 
 
 def test_split_into_qpus_preserves_single_qpu_clbit_operations() -> None:
@@ -236,8 +247,10 @@ def test_split_into_qpus_preserves_single_qpu_clbit_operations() -> None:
     assert program.local_circuits[1].count_ops().get("measure", 0) == 0
 
 
-def test_split_into_qpus_zero_qubit_clbit_instruction_is_broadcast() -> None:
+def test_split_into_qpus_keeps_a_zero_qubit_clbit_instruction_once() -> None:
     from qiskit.circuit import Instruction
+
+    from quport.distributed import reassemble_distributed_program
 
     cfg = MultiQPUConfig(
         n_qpus=2,
@@ -254,10 +267,18 @@ def test_split_into_qpus_zero_qubit_clbit_instruction_is_broadcast() -> None:
     program = split_into_qpus(mapped, arch)
 
     assert program.remote_ops == []
-    for qpu in range(cfg.n_qpus):
-        local = program.local_circuits[qpu]
-        inst = next(i for i in local.data if i.operation.name == "classical_sync")
-        assert [local.find_bit(c).index for c in inst.clbits] == [1]
+    local = program.local_circuits[0]
+    inst = next(i for i in local.data if i.operation.name == "classical_sync")
+    assert [local.find_bit(c).index for c in inst.clbits] == [1]
+    assert not program.local_circuits[1].data
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+    assert [
+        [merged.find_bit(c).index for c in i.clbits]
+        for i in merged.data
+        if i.operation.name == "classical_sync"
+    ] == [[1]]
 
 
 def test_split_into_qpus_remote_op_preserves_clbit_indices() -> None:
@@ -702,6 +723,89 @@ def test_write_distributed_program_exports_qasm_and_remote_manifest(
     assert payload == [program.remote_ops[0].to_dict()]
 
 
+def test_bundle_recovers_legacy_marker_positions_before_export(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(3, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(4)
+    mapped.barrier(0, 4)
+    mapped.ccx(4, 0, 2)
+    mapped.cx(0, 4)
+    program = split_into_qpus(mapped, arch)
+    wide, narrow = program.remote_ops
+    legacy_wide = replace(wide, qpu0_marker=None, markers=())
+    legacy_narrow = replace(
+        narrow, qpu0_marker=None, qpu1_marker=None, operands=(), markers=()
+    )
+    program.remote_ops[:] = [legacy_wide, legacy_narrow]
+
+    files = write_distributed_program(program, tmp_path)
+    records = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert records == [wide.to_dict(), replace(narrow, operands=()).to_dict()]
+    assert program.remote_ops[0] is legacy_wide
+    assert program.remote_ops[1] is legacy_narrow
+    # The OpenQASM files have no labels, so only the written positions can
+    # identify the barriers when reconstructing the circuit.
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    restored = reassemble_distributed_program(
+        mapped,
+        local,
+        [
+            replace(
+                op,
+                qpu0_marker=record["qpu0_marker"],
+                qpu1_marker=record["qpu1_marker"],
+                markers=tuple((m["qpu"], m["marker"]) for m in record["markers"]),
+            )
+            for op, record in zip(program.remote_ops, records, strict=True)
+        ],
+        arch,
+    )
+    assert Operator(restored).equiv(Operator(mapped))
+
+
+def test_bundle_refuses_qubit_declarations_that_change_physical_indices(
+    tmp_path: Path,
+) -> None:
+    from qiskit.circuit import Qubit
+
+    from quport.distributed import remote_barrier_label, write_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    before = {path: path.read_bytes() for path in files.values()}
+
+    register = QuantumRegister(arch.n_phys - 1, "r")
+    circuit = QuantumCircuit()
+    circuit.add_bits([register[0], Qubit(), *register[1:]])
+    circuit.add_register(register)
+    circuit.barrier(register[0], label=remote_barrier_label(0))
+    program.local_circuits[0] = circuit
+
+    # The barrier is on in-memory qubit zero, but OpenQASM declares the loose
+    # qubit first and would reload the barrier on qubit one.
+    with pytest.raises(ValueError, match="change the physical qubit indices"):
+        write_distributed_program(program, tmp_path)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_write_distributed_program_can_skip_empty_local_circuits(
     tmp_path: Path,
 ) -> None:
@@ -1024,6 +1128,87 @@ def test_compile_distributed_accepts_circuits_with_control_flow() -> None:
         qasm3.dumps(local)
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_compile_distributed_preserves_a_qasm_typed_loop(
+    remote: bool, conditional: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    index = _uint_loop_index("index")
+    circuit = QuantumCircuit(2)
+    with circuit.for_loop(range(0, 7, 2), index):
+        if conditional:
+            with circuit.if_test(expr.equal(index, 2)):
+                circuit.cx(0, 1)
+        else:
+            circuit.cx(0, 1)
+    path = tmp_path / "input.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    loaded_index = loaded.data[0].operation.params[1]
+    assert isinstance(loaded_index, expr.Var)
+    assert loaded_index != index
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1 if remote else 2,
+        comm_qubits_per_qpu=0 if remote else 1,
+        optimization_level=0,
+    )
+    result = compile_distributed(loaded, cfg, strategy="balanced", seed=0)
+
+    assert [op.name for op in result.routed_remote_ops] == (
+        ["for_loop"] if remote else []
+    )
+    mapped = result.physical_circuit
+    programs = result.local_routed
+    operations = result.routed_remote_ops
+    if remote:
+        exported = tmp_path / "mapped.qasm"
+        exported.write_text(qasm3_text(mapped), encoding="utf-8")
+        mapped = _load_qasm_circuit(exported)
+        (operation,) = operations
+        payload = json.loads(json.dumps(operation.to_dict()))
+        operations = [
+            replace(
+                operation,
+                params=tuple(payload["params"]),
+                control=payload["control"],
+                source_operands=tuple(payload["source_operands"]),
+            )
+        ]
+    else:
+        owner = result.partition[0]
+        assert programs[owner].data[0].operation.params[1] == loaded_index
+        exported = tmp_path / "local.qasm"
+        exported.write_text(qasm3_text(programs[owner]), encoding="utf-8")
+        programs = programs | {owner: _load_qasm_circuit(exported)}
+        assert programs[owner].data[0].operation.params[1] != loaded_index
+    merged = reassemble_distributed_program(
+        mapped,
+        programs,
+        operations,
+        MultiQPUArchitecture(cfg),
+    )
+    values, bound, body = merged.data[0].operation.params
+    assert tuple(values) == (0, 2, 4, 6)
+    assert bound.type == types.Uint(8)
+    assert tuple(body.iter_input_vars()) == (bound,)
+    if conditional:
+        assert body.data[0].operation.condition == expr.equal(bound, 2)
+    else:
+        assert body.data[0].operation.name == "cx"
+
+
 def test_split_preserves_measurements_on_their_own_qpu() -> None:
     from quport.distributed import split_into_qpus
 
@@ -1332,8 +1517,11 @@ def test_zero_qubit_barrier_is_broadcast_to_every_qpu() -> None:
     program = split_into_qpus(circuit, arch)
 
     assert len(program.local_circuits) == cfg.n_qpus
-    for local in program.local_circuits.values():
+    for qpu, local in program.local_circuits.items():
         assert [inst.operation.name for inst in local.data] == ["barrier"]
+        marked = [local.find_bit(qubit).index for qubit in local.data[0].qubits]
+        block = arch.block_of_qpu(qpu)
+        assert marked == block.compute + block.comm
     assert program.remote_ops == []
 
 
@@ -1440,8 +1628,8 @@ def test_routed_manifest_follows_qubits_that_local_routing_moved() -> None:
     routing. Routing permutes qubits inside a QPU whenever the intra-QPU
     topology is not a clique, so pairing the original manifest with routed
     programs would point a consumer at the wrong qubit. Here routing moves the
-    remote operation's operand from physical qubit 0 to 2, and the shipped
-    manifest has to say 2.
+    remote operation's operand from physical qubit 0, and the shipped manifest
+    has to say where it landed.
     """
     from qiskit import transpile
 
@@ -1488,7 +1676,7 @@ def test_routed_manifest_follows_qubits_that_local_routing_moved() -> None:
         if instruction.operation.name == "barrier"
     )
     moved_to = local_routed[0].find_bit(marker.qubits[0]).index
-    assert moved_to == 2
+    assert moved_to != 0
     assert [(op.q0_phys, op.q1_phys) for op in routed_ops] == [(moved_to, 4)]
 
     # Everything else about the operation is untouched.
@@ -1557,6 +1745,48 @@ def test_remap_validates_its_inputs() -> None:
         remap_remote_ops_to_routed([], [])  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="must be a QuantumCircuit"):
         remap_remote_ops_to_routed([], {0: object()})  # type: ignore[dict-item]
+
+
+@pytest.mark.parametrize(
+    ("qpu", "ordinal", "qubits", "message"),
+    [
+        (0, 1, [0], "unknown remote operation"),
+        (2, 0, [6], "markers on unexpected QPUs"),
+        (0, 0, [0, 1, 2], "more than the operation uses"),
+    ],
+)
+def test_remap_rejects_markers_that_do_not_describe_remote_ops(
+    qpu: int, ordinal: int, qubits: list[int], message: str
+) -> None:
+    from quport.distributed import remap_remote_ops_to_routed, remote_barrier_label
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    edited = program.local_circuits[qpu]
+    if len(qubits) > 1:
+        edited.data.clear()
+    edited.barrier(*qubits, label=remote_barrier_label(ordinal))
+
+    with pytest.raises(ValueError, match=message):
+        remap_remote_ops_to_routed(program.remote_ops, program.local_circuits)
+
+
+def test_remap_preserves_endpoint_only_records_for_wide_operations() -> None:
+    from dataclasses import replace
+
+    from quport.distributed import remap_remote_ops_to_routed
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.ccx(0, 3, 6)
+    program = split_into_qpus(mapped, arch)
+    old_record = replace(program.remote_ops[0], operands=(), markers=())
+
+    remapped = remap_remote_ops_to_routed([old_record], program.local_circuits)
+
+    assert remapped == [old_record]
 
 
 def test_compile_distributed_ships_a_manifest_matching_its_routed_programs() -> None:
@@ -1700,10 +1930,7 @@ def test_reassembly_accepts_programs_read_back_from_qasm() -> None:
     from qiskit import qasm3
 
     from quport.compiler import compile_distributed
-    from quport.distributed import (
-        reassemble_distributed_program,
-        remote_barrier_label,
-    )
+    from quport.distributed import reassemble_distributed_program
     from quport.pipeline import random_benchmark_circuit
     from quport.protocol import verify_distributed_program
 
@@ -1718,30 +1945,13 @@ def test_reassembly_accepts_programs_read_back_from_qasm() -> None:
     result = compile_distributed(random_benchmark_circuit(8, 10, 3), cfg, seed=3)
     assert result.routed_remote_ops, "the fixture must produce remote operations"
 
-    # Emitted QASM carries no barrier labels, so a consumer restores them from
-    # the manifest's marker positions -- which is what those fields are for.
+    # Emitted QASM carries no barrier labels. The manifest positions identify
+    # the markers when the physical programs are loaded back.
     reloaded: dict[int, QuantumCircuit] = {}
     for qpu, circuit in result.local_routed.items():
-        wanted = {
-            getattr(op, f"qpu{side}_marker"): ordinal
-            for ordinal, op in enumerate(result.routed_remote_ops)
-            for side in (0, 1)
-            if getattr(op, f"qpu{side}") == qpu
-        }
         loaded = qasm3.loads(qasm3.dumps(circuit))
         assert loaded.layout is not None, "the fixture must exercise the bad layout"
-        rebuilt = loaded.copy_empty_like()
-        seen = 0
-        for instruction in loaded.data:
-            operation = instruction.operation
-            if getattr(operation, "_directive", False):
-                ordinal = wanted.get(seen)
-                seen += 1
-                if ordinal is not None:
-                    operation = operation.copy()
-                    operation.label = remote_barrier_label(ordinal)
-            rebuilt.append(operation, instruction.qubits, instruction.clbits)
-        reloaded[qpu] = rebuilt
+        reloaded[qpu] = loaded
 
     merged = reassemble_distributed_program(
         result.physical_circuit, reloaded, result.routed_remote_ops, arch
@@ -1793,6 +2003,1736 @@ def test_reassembly_keeps_classical_feedforward_across_qpus_in_order() -> None:
     )
 
     assert _instruction_trace(merged) == _instruction_trace(mapped)
+
+
+@pytest.mark.parametrize("representation", ["split", "routed", "openqasm"])
+def test_reassembly_keeps_implicit_condition_after_its_measurement(
+    representation: str,
+) -> None:
+    from qiskit.circuit import IfElseOp
+
+    from quport.distributed import (
+        _hold_cross_qpu_order,
+        _release_order_barriers,
+        _route_local_program,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.x(3)
+    mapped.measure(3, 0)
+    mapped.reset(3)
+    body = QuantumCircuit(1)
+    body.x(0)
+    mapped.append(IfElseOp((mapped.clbits[0], 1), body), [0])
+    mapped.cx(0, 3)
+    mapped.measure(0, 0)
+    assert not mapped.data[3].clbits
+    program = split_into_qpus(mapped, arch)
+    circuits, remote_ops = program.local_circuits, program.remote_ops
+
+    if representation == "routed":
+        circuits = {}
+        for qpu, (local, label) in _hold_cross_qpu_order(program, mapped, arch).items():
+            block = arch.block_of_qpu(qpu)
+            routed = _route_local_program(
+                local,
+                arch.build_intra_coupling_map(qpu),
+                block.compute + block.comm,
+                order_label=label,
+                basis_gates=["cx", "rz", "sx", "x"],
+                optimization_level=0,
+                layout_method="trivial",
+                routing_method="sabre",
+                seed_transpiler=0,
+            )
+            circuits[qpu] = _release_order_barriers(routed, label)
+        remote_ops = remap_remote_ops_to_routed(remote_ops, circuits)
+    elif representation == "openqasm":
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        circuits = {
+            qpu: qasm3.loads(qasm3.dumps(circuit)) for qpu, circuit in circuits.items()
+        }
+
+    merged = reassemble_distributed_program(mapped, circuits, remote_ops, arch)
+    order = [instruction.operation.name for instruction in merged.data]
+    measurements = [index for index, name in enumerate(order) if name == "measure"]
+    assert measurements[0] < order.index("if_else") < measurements[1]
+    assert measurements[0] < order.index("reset") < order.index("cx")
+
+
+@pytest.mark.parametrize("kind", ["expression", "switch", "while"])
+def test_reassembly_keeps_implicit_remote_reads_before_overwrites(kind: str) -> None:
+    from qiskit.circuit import BreakLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(3, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    bit = mapped.clbits[0]
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    if kind == "expression":
+        operation = IfElseOp(expr.logic_not(bit), body)
+    elif kind == "switch":
+        operation = SwitchCaseOp(mapped.cregs[0], [(0, body)])
+    else:
+        body.append(BreakLoopOp(2, 0), body.qubits)
+        operation = WhileLoopOp((bit, 0), body)
+    mapped.append(operation, [0, 3])
+    mapped.x(6)
+    mapped.measure(6, 0)
+    program = split_into_qpus(mapped, arch)
+    assert not program.remote_ops[0].clbits
+
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+    order = [instruction.operation.name for instruction in merged.data]
+    assert order.index(operation.name) < order.index("measure")
+
+
+def test_reassembly_rejects_a_condition_reading_an_unknown_classical_bit() -> None:
+    from qiskit.circuit import Clbit, IfElseOp
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    body = QuantumCircuit(1)
+    body.x(0)
+    mapped.append(IfElseOp((mapped.clbits[0], 1), body), [0])
+    program = split_into_qpus(mapped, arch)
+    local = program.local_circuits[0]
+    local.data[0] = local.data[0].replace(operation=IfElseOp((Clbit(), 1), body))
+
+    with pytest.raises(
+        ValueError, match="classical bits the mapped circuit does not have"
+    ):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
+def test_compact_local_routing_keeps_nested_classical_scopes() -> None:
+    from quport import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    body = QuantumCircuit(1, 2)
+    with body.if_test((body.clbits[1], 0)):
+        body.x(0)
+    input_circuit = QuantumCircuit(4, 4)
+    input_circuit.if_test((input_circuit.clbits[3], 1), body, [2], [3, 1])
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=0,
+    )
+    result = compile_distributed(input_circuit, cfg, seed=0)
+    merged = reassemble_distributed_program(
+        result.physical_circuit,
+        result.local_routed,
+        result.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+    assert merged == result.physical_circuit
+    outer = merged.data[0].operation
+    block = outer.blocks[0]
+    inner = block.data[0].operation
+    assert outer.condition == (merged.clbits[3], 1)
+    assert inner.condition == (block.clbits[1], 0)
+
+
+@pytest.mark.parametrize(
+    "kind", ["legacy", "expression", "switch", "while", "nested", "nested operation"]
+)
+def test_persisted_manifest_detects_changed_remote_control(kind: str) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import BreakLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+
+    def circuit(choice: int) -> QuantumCircuit:
+        mapped = QuantumCircuit(arch.n_phys, 4)
+        body = QuantumCircuit(2)
+        body.cx(0, 1)
+        if kind in {"nested", "nested operation"}:
+            block = QuantumCircuit(2, 2)
+            if kind == "nested":
+                block.if_test((block.clbits[1], choice), body, [0, 1], [])
+            else:
+                control = IfElseOp if choice == 0 else WhileLoopOp
+                block.append(control((block.clbits[1], 1), body), [0, 1])
+            mapped.if_test((mapped.clbits[3], 1), block, [0, 3], [3, 1])
+            return mapped
+        bit = mapped.clbits[0]
+        if kind == "switch":
+            selector = expr.index(mapped.cregs[0], 0)
+            operation = SwitchCaseOp(
+                selector, [(choice, body), (CASE_DEFAULT, QuantumCircuit(2))]
+            )
+        elif kind == "while":
+            body.append(BreakLoopOp(2, 0), body.qubits)
+            operation = WhileLoopOp((bit, choice), body)
+        else:
+            condition = (
+                expr.logic_and(bit, expr.equal(mapped.clbits[1], bool(choice)))
+                if kind == "expression"
+                else (bit, choice)
+            )
+            operation = IfElseOp(condition, body)
+        mapped.append(operation, [0, 3])
+        return mapped
+
+    original = circuit(0)
+    program = split_into_qpus(original, arch)
+    op = program.remote_ops[0]
+    saved = json.loads(json.dumps(op.to_dict()))
+    persisted = replace(op, params=tuple(saved["params"]), control=saved["control"])
+    assert saved["control"] != split_into_qpus(circuit(1), arch).remote_ops[0].control
+    if kind == "switch":
+        assert saved["control"]["cases"] == [[0], [None]]
+
+    assert (
+        reassemble_distributed_program(
+            original, program.local_circuits, [persisted], arch
+        )
+        == original
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            circuit(1), program.local_circuits, [persisted], arch
+        )
+
+    legacy = replace(persisted, control=None, source_operands=())
+    assert "control" not in legacy.to_dict()
+    assert (
+        reassemble_distributed_program(original, program.local_circuits, [legacy], arch)
+        == original
+    )
+
+
+def test_persisted_manifest_keeps_remote_uint_loop_indices_in_scope() -> None:
+    import json
+    from copy import deepcopy
+    from dataclasses import replace
+
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+
+    def circuit(
+        name: str, value: int, *, stop: int, inner_count: int = 2
+    ) -> QuantumCircuit:
+        index = _uint_loop_index(name)
+        mapped = QuantumCircuit(arch.n_phys)
+        with mapped.for_loop(range(0, stop, 2), index):
+            with mapped.for_loop(range(inner_count)):
+                with mapped.if_test(expr.equal(index, value)):
+                    mapped.cx(0, 3)
+        return mapped
+
+    original = circuit("index", 2, stop=8)
+    program = split_into_qpus(original, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    persisted = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    index_record = {"kind": "loop_index", "type": "Uint", "width": 8}
+    assert saved["params"][1] == index_record
+    inner_loop = saved["control"]["nested"][0]["control"]
+    condition = inner_loop["nested"][0]["control"]["condition"]
+    assert inner_loop["index_set"] == {"start": 0, "last": 1, "step": 1}
+    assert condition["left"] == index_record | {"depth": 0}
+
+    # The reloaded circuit has fresh classical identities, and can spell the
+    # end of the range differently while still computing the same sequence.
+    reloaded = circuit("renamed", 2, stop=7)
+    assert reloaded.data[0].operation.params[1] != original.data[0].operation.params[1]
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [persisted], arch
+    )
+    assert merged == reloaded
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            circuit("index", 4, stop=8), program.local_circuits, [persisted], arch
+        )
+    changed_range = circuit("index", 2, stop=8, inner_count=3)
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            changed_range, program.local_circuits, [persisted], arch
+        )
+    partial = deepcopy(saved["control"])
+    del partial["nested"][0]["control"]["index_set"]
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            reloaded,
+            program.local_circuits,
+            [replace(persisted, control=partial)],
+            arch,
+        )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            reloaded,
+            program.local_circuits,
+            [replace(persisted, control=None, source_operands=())],
+            arch,
+        )
+    legacy_control = {
+        "loop_index": index_record,
+        "index_set": {"start": 0, "last": 6, "step": 2},
+        "nested": [
+            {
+                "block": 0,
+                "instruction": 0,
+                "control": {
+                    "nested": [
+                        {
+                            "block": 0,
+                            "instruction": 0,
+                            "control": {"condition": condition},
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    legacy = replace(persisted, control=legacy_control, source_operands=())
+    for earlier_mapped in (reloaded, changed_range):
+        assert (
+            reassemble_distributed_program(
+                earlier_mapped, program.local_circuits, [legacy], arch
+            )
+            == earlier_mapped
+        )
+
+
+@pytest.mark.parametrize("uses_parameter", [False, True])
+def test_persisted_ordinary_loop_keeps_its_range_through_qasm(
+    uses_parameter: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import ForLoopOp, Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    index = Parameter("index") if uses_parameter else None
+
+    def circuit(inner_count: int) -> QuantumCircuit:
+        gates = QuantumCircuit(2)
+        gates.cx(0, 1)
+        if index is not None:
+            gates.rx(index, 0)
+        body = QuantumCircuit(2)
+        body.append(ForLoopOp(range(inner_count), None, gates), [0, 1])
+        mapped = QuantumCircuit(arch.n_phys)
+        mapped.append(ForLoopOp(range(0, 8, 2), index, body), [0, 3])
+        return mapped
+
+    original = circuit(2)
+    program = split_into_qpus(original, arch)
+    (operation,) = program.remote_ops
+    payload = json.loads(json.dumps(operation.to_dict()))
+    persisted = replace(
+        operation, params=tuple(payload["params"]), control=payload["control"]
+    )
+    assert payload["params"][1] == (
+        {"kind": "loop_parameter", "used": True} if uses_parameter else None
+    )
+
+    path = tmp_path / "ordinary.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    assert reloaded.data[0].operation.params[1] != index
+    assert (
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [persisted], arch
+        )
+        == reloaded
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            circuit(3), program.local_circuits, [persisted], arch
+        )
+
+    earlier = replace(
+        operation,
+        params=tuple(original.data[0].operation.params),
+        control=None,
+        source_operands=(),
+    )
+    old_payload = json.loads(json.dumps(earlier.to_dict()))
+    earlier = replace(earlier, params=tuple(old_payload["params"]))
+    assert (
+        reassemble_distributed_program(
+            original, program.local_circuits, [earlier], arch
+        )
+        == original
+    )
+
+
+@pytest.mark.parametrize("uses_parameter", [False, True])
+def test_persisted_loop_with_rational_phase_keeps_index_usage(
+    uses_parameter: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    index, drive, theta = (Parameter(name) for name in ("index", "drive", "theta"))
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(1, 3), index):
+        mapped.append(GlobalPhaseGate((index if uses_parameter else theta) / drive), [])
+        mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    legacy_index = {"kind": "loop_parameter"}
+    active = legacy_index | {"used": True}
+    expected = active if uses_parameter else None
+    assert saved["params"][1] == saved["control"]["loop_index"] == expected
+    persisted = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    path = tmp_path / "phase.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    assert (
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [persisted], arch
+        )
+        == reloaded
+    )
+    (reloaded_operation,) = split_into_qpus(reloaded, arch).remote_ops
+    reloaded_record = reloaded_operation.to_dict()
+    assert (
+        reloaded_record["params"][1]
+        == reloaded_record["control"]["loop_index"]
+        == expected
+    )
+
+    def with_index_record(record: object) -> RemoteOp:
+        return replace(
+            persisted,
+            params=(saved["params"][0], record, saved["params"][2]),
+            control=saved["control"] | {"loop_index": record},
+        )
+
+    if uses_parameter:
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                reloaded, program.local_circuits, [with_index_record(None)], arch
+            )
+    else:
+        # Older writers could label the importer's tracked dummy as active.
+        legacy = with_index_record(legacy_index)
+        assert (
+            reassemble_distributed_program(
+                reloaded, program.local_circuits, [legacy], arch
+            )
+            == reloaded
+        )
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                reloaded,
+                program.local_circuits,
+                [replace(legacy, control=persisted.control)],
+                arch,
+            )
+
+
+@pytest.mark.parametrize("denominator", ["", "/drive"])
+def test_persisted_loop_rejects_index_removal_with_opaque_phase(
+    denominator: str, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    path = tmp_path / "phase.qasm"
+    qasm = (
+        "OPENQASM 3.0;\n"
+        'include "stdgates.inc";\n'
+        "input float[64] theta;\n"
+        "input float[64] drive;\n"
+        f"qubit[{arch.n_phys}] q;\n"
+        "for int index in [1:2] {\n"
+        f"  gphase(index + theta**9{denominator});\n"
+        "  cx q[0], q[3];\n"
+        "}\n"
+    )
+    path.write_text(qasm, encoding="utf-8")
+    original = _load_qasm_circuit(path)
+    program = split_into_qpus(original, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    assert saved["params"][1] == {"kind": "loop_parameter", "used": True}
+    assert not any(
+        key.endswith("expressions") for key in saved["control"]["phase_segments"][0]
+    )
+    persisted = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    legacy_index = {"kind": "loop_parameter"}
+    legacy = replace(
+        persisted,
+        params=(saved["params"][0], legacy_index, saved["params"][2]),
+        control=saved["control"] | {"loop_index": legacy_index},
+    )
+    assert (
+        reassemble_distributed_program(original, program.local_circuits, [legacy], arch)
+        == original
+    )
+
+    path.write_text(qasm.replace("index + theta", "theta"), encoding="utf-8")
+    modified = _load_qasm_circuit(path)
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(
+            modified, program.local_circuits, [persisted], arch
+        )
+    if not denominator:
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                modified, program.local_circuits, [legacy], arch
+            )
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_persisted_remote_control_recovers_formal_operand_order(
+    routed: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import ForLoopOp
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    pytest.importorskip("qiskit_qasm3_import")
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=0,
+    )
+    arch = MultiQPUArchitecture(cfg)
+
+    def source(order: list[int]) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.cx(0, 2)
+        body = QuantumCircuit(3)
+        body.cx(order.index(0), order.index(3))
+        body.cx(order.index(2), order.index(0))
+        circuit.append(ForLoopOp(range(2), None, body), order)
+        return circuit
+
+    def read_source(circuit: QuantumCircuit) -> QuantumCircuit:
+        path = tmp_path / "mapped.qasm"
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    def order(circuit: QuantumCircuit) -> list[int]:
+        return [circuit.find_bit(qubit).index for qubit in circuit.data[1].qubits]
+
+    # Choose a formal order different from what this importer reconstructs.
+    reloaded_order = order(read_source(source([0, 2, 3])))
+    local_order = [phys for phys in reversed(reloaded_order) if phys != 3]
+    original_order = local_order + [3] if reloaded_order[0] == 3 else [3] + local_order
+    original = source(original_order)
+    reloaded = read_source(original)
+    assert order(reloaded) == reloaded_order
+    assert original_order != reloaded_order
+
+    program = split_into_qpus(original, arch)
+    original_operation = program.remote_ops[0]
+    local = program.local_circuits
+    (operation,) = program.remote_ops
+    if routed:
+        local = _route_locally(program, cfg)
+        (operation,) = remap_remote_ops_to_routed(program.remote_ops, local)
+        assert operation.operands != original_operation.operands
+    assert operation.source_operands == tuple(original_order)
+    assert operation.qpu0 == arch.qpu_of_phys(original_order[0])
+
+    files = write_distributed_program(
+        DistributedProgram(local_circuits=local, remote_ops=[operation]),
+        tmp_path / "qpus",
+    )
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert saved["source_operands"] == original_order
+    saved["operands"] = tuple((item["qpu"], item["phys"]) for item in saved["operands"])
+    saved["markers"] = tuple((item["qpu"], item["marker"]) for item in saved["markers"])
+    saved["source_operands"] = tuple(saved["source_operands"])
+    manifest = RemoteOp(**saved)
+    reloaded_local = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in local}
+    merged = reassemble_distributed_program(
+        reloaded, reloaded_local, [manifest], arch, restore_layout=False
+    )
+    expected = reassemble_distributed_program(
+        original, local, [operation], arch, restore_layout=False
+    )
+    unroll = UnrollForLoops()
+    assert Operator(unroll(merged)).equiv(Operator(unroll(expected)))
+    restored = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert Operator(unroll(restored)).equiv(Operator(unroll(original)))
+
+    # A changed source slot changes the association even within one QPU.
+    first, second = [original_order.index(phys) for phys in local_order]
+    mismatched_order = list(original_order)
+    mismatched_order[first], mismatched_order[second] = (
+        mismatched_order[second],
+        mismatched_order[first],
+    )
+    bad_source = replace(manifest, source_operands=tuple(mismatched_order))
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(reloaded, reloaded_local, [bad_source], arch)
+
+    tampered = original.copy_empty_like()
+    tampered.append(original.data[0])
+    tampered.append(original.data[1].operation, mismatched_order)
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(tampered, reloaded_local, [manifest], arch)
+
+    reversed_marker = list(manifest.operands)
+    reversed_marker[first], reversed_marker[second] = (
+        reversed_marker[second],
+        reversed_marker[first],
+    )
+    bad_marker = replace(manifest, operands=tuple(reversed_marker))
+    with pytest.raises(ValueError, match="does not match these programs"):
+        reassemble_distributed_program(reloaded, reloaded_local, [bad_marker], arch)
+
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            original, reloaded_local, [replace(manifest, source_operands=())], arch
+        )
+
+    assert manifest.control is not None
+    legacy = replace(
+        manifest,
+        source_operands=(),
+        control={
+            key: manifest.control[key]
+            for key in ("operation", "loop_index", "index_set")
+        },
+    )
+    reassemble_distributed_program(original, reloaded_local, [legacy], arch)
+    with pytest.raises(ValueError, match="first operands on distinct QPUs"):
+        reassemble_distributed_program(reloaded, reloaded_local, [legacy], arch)
+
+
+@pytest.mark.parametrize("authored_delay", [False, True])
+@pytest.mark.parametrize("cross_qpu_body", [False, True])
+def test_reassembly_preserves_idle_formal_operands_in_reloaded_loops(
+    tmp_path: Path, authored_delay: bool, cross_qpu_body: bool
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Delay, ForLoopOp
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys)
+    body = QuantumCircuit(4)
+    body.cx(0, 1)
+    body.barrier(0, 1)
+    if authored_delay:
+        body.delay(0, 2)
+    operands = [0, 3, 4, 1] if cross_qpu_body else [0, 1, 4, 3]
+    source.append(ForLoopOp(range(3), None, body), operands)
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(program.remote_ops[0], params=tuple(saved["params"]))
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+
+    exported = qasm3_text(source)
+    reloaded = qasm3.loads(exported)
+    assert set(reloaded.data[0].qubits) == {reloaded.qubits[i] for i in operands}
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    restored = merged.data[0]
+    restored_body = restored.operation.blocks[0]
+    padding_wires = [
+        merged.find_bit(
+            restored.qubits[restored_body.find_bit(item.qubits[0]).index]
+        ).index
+        for item in restored_body.data
+        if isinstance(item.operation, Delay) and item.operation.duration == 0
+    ]
+    assert set(padding_wires) == set(operands[2:])
+    assert len(padding_wires) == 2
+    assert len(body.data) == 2 + authored_delay
+    assert [item.operation.name for item in restored_body.data] == [
+        "cx",
+        "barrier",
+        "delay",
+        "delay",
+    ]
+    unroll = UnrollForLoops()
+    assert Operator(unroll(merged)) == Operator(unroll(source))
+
+    generated = f"delay[0dt] q[{operands[-1]}];"
+    changed = qasm3.loads(exported.replace(generated, generated.replace("0dt", "1dt")))
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(changed, local, [manifest], arch)
+    shortened = qasm3.loads(exported.replace(generated, ""))
+    with pytest.raises(ValueError, match="source_operands do not match"):
+        reassemble_distributed_program(shortened, local, [manifest], arch)
+
+
+def test_qasm3_pads_an_idle_formal_operand_only_once_across_arms() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import qasm3_text
+
+    source = QuantumCircuit(3, 1)
+    true_body = QuantumCircuit(3, 1)
+    false_body = true_body.copy_empty_like()
+    true_body.x(0)
+    false_body.h(1)
+    source.if_else((source.clbits[0], 0), true_body, false_body, [0, 1, 2], [0])
+
+    restored = qasm3.loads(qasm3_text(source)).data[0]
+    assert len(restored.qubits) == 3
+    first, second = restored.operation.blocks
+    assert [item.operation.name for item in first.data] == ["x", "delay"]
+    assert [item.operation.name for item in second.data] == ["h"]
+
+
+def test_persisted_remote_conditional_keeps_an_explicit_empty_else(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    true_body = QuantumCircuit(3, 1)
+    false_body = true_body.copy_empty_like()
+    true_body.cx(0, 1)
+    source.if_else((source.clbits[0], 1), true_body, false_body, [0, 3, 4], [0])
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(program.remote_ops[0], params=tuple(saved["params"]))
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+
+    reloaded = qasm3.loads(qasm3_text(source))
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    (instruction,) = merged.data
+    assert {merged.find_bit(qubit).index for qubit in instruction.qubits} == {0, 3, 4}
+    _, restored_else = instruction.operation.blocks
+    assert not restored_else.data
+    assert restored_else.global_phase == 0
+    assert not false_body.data
+
+
+@pytest.mark.parametrize("false_body", ["empty", "scalar identity", "nonzero phase"])
+def test_qasm3_preserves_a_qubitless_explicit_else(false_body: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import qasm3_text
+
+    source = QuantumCircuit(0, 1)
+    first = QuantumCircuit(0, 1)
+    first.global_phase = 0.25
+    second = QuantumCircuit(0, 1)
+    if false_body == "scalar identity":
+        second.append(QuantumCircuit(0).to_gate(), [])
+    if false_body == "nonzero phase":
+        second.global_phase = 0.125
+    source.if_else((source.clbits[0], 1), first, second, [], [0])
+
+    exported = qasm3_text(source)
+    assert exported.count("gphase(") == 2
+    reloaded = qasm3.loads(exported)
+    restored_first, restored_second = reloaded.data[0].operation.blocks
+    assert restored_first.global_phase == 0.25
+    assert restored_second.global_phase == second.global_phase
+    assert not restored_second.data
+    assert not reloaded.num_qubits
+
+
+@pytest.mark.parametrize("with_loose_bit", [False, True])
+def test_persisted_remote_control_recovers_classical_operands(
+    with_loose_bit: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit, ForLoopOp
+
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+
+    def source(read: int = 0, destination: int = 2) -> QuantumCircuit:
+        if with_loose_bit:
+            circuit = QuantumCircuit(arch.n_phys)
+            circuit.add_register(ClassicalRegister(1, "first"))
+            circuit.add_register(ClassicalRegister(1, "second"))
+            circuit.add_bits([Clbit()])
+        else:
+            circuit = QuantumCircuit(arch.n_phys, 3)
+        order = [2, 0, 1]
+        body = QuantumCircuit(2, 3)
+        with body.if_test((body.clbits[order.index(read)], 1)):
+            body.x(0)
+            body.measure(0, order.index(destination))
+        body.measure(1, order.index(1))
+        body.measure(0, order.index(0))
+        body.measure(1, order.index(2))
+        circuit.append(ForLoopOp(range(2), None, body), [0, 3], order)
+        return circuit
+
+    mapped = source()
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    record["operands"] = [(item["qpu"], item["phys"]) for item in record["operands"]]
+    record["markers"] = [(item["qpu"], item["marker"]) for item in record["markers"]]
+    manifest = RemoteOp(**record)
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    reloaded = qasm3.loads(qasm3_text(mapped))
+    assert tuple(reloaded.find_bit(bit).index for bit in reloaded.data[0].clbits) != (
+        2,
+        0,
+        1,
+    )
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(reloaded)
+
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            qasm3.loads(qasm3_text(source(read=1))), local, [manifest], arch
+        )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            qasm3.loads(qasm3_text(source(destination=0))), local, [manifest], arch
+        )
+    with pytest.raises(ValueError, match="names classical bits"):
+        reassemble_distributed_program(
+            reloaded, local, [replace(manifest, clbits=(0, 2, 1))], arch
+        )
+    assert manifest.control is not None
+    modified = dict(manifest.control)
+    first, second, last = modified["source_clbits"]
+    modified["source_clbits"] = [[first[0], second[1]], [second[0], first[1]], last]
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            reloaded, local, [replace(manifest, control=modified)], arch
+        )
+
+
+def test_reassembly_preserves_an_operandless_barrier_in_a_remote_loop(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Barrier, ForLoopOp
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys)
+    body = QuantumCircuit(3)
+    body.cx(0, 1)
+    body.append(Barrier(0), [])
+    operands = [0, 3, 1]
+    source.append(ForLoopOp(range(3), None, body), operands)
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    (operation,) = program.remote_ops
+    assert saved["control"]["nested"][1] == {
+        "block": 0,
+        "instruction": 1,
+        "control": {"qubits": [[0, 0], [3, 1], [1, 2]]},
+    }
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = qasm3.load(path)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    (loop,) = merged.data
+    restored_body = loop.operation.blocks[0]
+    barrier = restored_body.data[1]
+    assert isinstance(barrier.operation, Barrier)
+    assert [
+        merged.find_bit(loop.qubits[restored_body.find_bit(qubit).index]).index
+        for qubit in barrier.qubits
+    ] == operands
+
+    legacy_control = saved["control"] | {"nested": saved["control"]["nested"][:1]}
+    legacy = replace(manifest, control=legacy_control)
+    reassemble_distributed_program(source, local, [legacy], arch)
+
+    tampered = qasm3.loads(
+        path.read_text(encoding="utf-8").replace(
+            "barrier q[0], q[3], q[1];", "barrier q[0], q[1];"
+        )
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(tampered, local, [manifest], arch)
+
+
+def test_persisted_control_rejects_a_boolean_wire_index() -> None:
+    import json
+    from dataclasses import replace
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    with mapped.if_test((mapped.clbits[1], 1)):
+        mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    op = program.remote_ops[0]
+    saved = json.loads(json.dumps(op.to_dict()))
+    saved["control"]["condition"]["index"] = True
+    invalid = replace(op, params=tuple(saved["params"]), control=saved["control"])
+
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(mapped, program.local_circuits, [invalid], arch)
+
+
+@pytest.mark.parametrize("phase_form", ["scope", "instruction", "definition", "signed"])
+def test_persisted_remote_control_accepts_folded_scalar_phases(
+    phase_form: str, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    body = QuantumCircuit(2, global_phase=0.25 if phase_form == "scope" else 0)
+    if phase_form == "instruction":
+        body.append(GlobalPhaseGate(0.25), [])
+    elif phase_form == "signed":
+        body.append(GlobalPhaseGate(-1e-17), [])
+    elif phase_form == "definition":
+        scalar = QuantumCircuit(name="scalar", global_phase=0.125)
+        scalar.append(GlobalPhaseGate(0.125), [])
+        body.append(scalar.to_gate(), [])
+    body.cx(0, 1)
+    mapped.append(IfElseOp((mapped.clbits[0], True), body), [0, 3])
+
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert saved["control"]["phase_segments"] == [
+        {
+            "entry": 0.0 if phase_form == "signed" else 0.25,
+            "entry_residuals": [-1e-17] if phase_form == "signed" else [],
+            "after_exits": [],
+        }
+    ]
+    assert saved["control"]["nested"][0]["instruction"] == 0
+    manifest = replace(
+        program.remote_ops[0], params=tuple(saved["params"]), control=saved["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(mapped)
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(reloaded)
+    merged_body = merged.data[0].operation.blocks[0]
+    if phase_form == "signed":
+        assert any(
+            type(item.operation) is GlobalPhaseGate
+            and item.operation.params[0] == -1e-17
+            for item in merged_body.data
+        )
+    else:
+        assert merged_body.global_phase == 0.25
+
+    # Numeric phase metadata is checked even though the persisted body's
+    # parameter entry is a drawing that cannot be compared as source code.
+    changed = (
+        original.replace("  gphase(-1e-17);\n", "")
+        if phase_form == "signed"
+        else original.replace("0.125", "0.5", 1).replace("0.25", "0.5", 1)
+    )
+    assert changed != original
+    path.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(str(path)), local, [manifest], arch
+        )
+
+    legacy_control = {
+        key: value
+        for key, value in saved["control"].items()
+        if key not in {"phase_segments", "phase_encoding"}
+    }
+    legacy_control["nested"] = [
+        saved["control"]["nested"][0] | {"instruction": len(body.data) - 1}
+    ]
+    legacy = replace(manifest, control=legacy_control)
+    assert reassemble_distributed_program(mapped, local, [legacy], arch) == mapped
+
+
+@pytest.mark.parametrize("terms", [(1.0, 1e-17, -1.0), (-0.1,)])
+def test_persisted_remote_numeric_phase_keeps_exact_entry_sum(
+    terms: tuple[float, ...], tmp_path: Path
+) -> None:
+    import json
+    import math
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    with source.if_test((source.clbits[0], True)):
+        for phase in terms:
+            source.append(GlobalPhaseGate(phase), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    assert control["phase_encoding"] == 2
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    reassemble_distributed_program(reloaded, program.local_circuits, [manifest], arch)
+
+    if len(terms) > 1:
+        assert control["phase_segments"][0]["entry"] == 1e-17
+        path.write_text(original.replace("  gphase(1e-17);\n", ""), encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(str(path)), program.local_circuits, [manifest], arch
+            )
+    else:
+        # QuPort c043 recorded the wrapped entry before exposing its correction.
+        legacy = {
+            key: value for key, value in control.items() if key != "phase_encoding"
+        }
+        legacy["phase_segments"] = [
+            {"entry": terms[0] % math.tau, "entry_residuals": [], "after_exits": []}
+        ]
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [replace(manifest, control=legacy)], arch
+        )
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
+    tmp_path: Path, combined: bool
+) -> None:
+    import json
+    import math
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    phase = math.tau if combined else math.ldexp(math.tau, 50)
+    angles = (math.pi, math.pi) if combined else (phase,)
+    with source.if_test((source.clbits[0], True)):
+        for angle in angles:
+            source.append(GlobalPhaseGate(angle), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert segment["entry"] == 0.0
+    assert segment["raw_entry"] == list(phase.as_integer_ratio())
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    assert merged.data[0].operation.blocks[0].data[0].operation.params == [phase]
+
+    different = original.replace(f"gphase({angles[0]});", "gphase(0.0);")
+    assert different != original
+    path.write_text(different, encoding="utf-8")
+    changed = _load_qasm_circuit(str(path))
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            changed, program.local_circuits, [manifest], arch
+        )
+
+    old_control = control | {
+        "phase_segments": [
+            {key: value for key, value in segment.items() if key != "raw_entry"}
+        ]
+    }
+    for legacy in (
+        old_control,
+        {k: v for k, v in old_control.items() if k != "phase_encoding"},
+    ):
+        old_manifest = replace(manifest, control=legacy)
+        reassemble_distributed_program(
+            changed, program.local_circuits, [old_manifest], arch
+        )
+
+
+@pytest.mark.parametrize(
+    ("terms", "legacy_entry"),
+    [
+        ((1.0, 1e-17, -1.0), 0.0),
+        ((1.0, -0.9999999999999999), 0.0),
+        ((-0.1, -0.2, 0.3), 6.283185307179585),
+        ((-1.0, 0.9999999999999999), "symbolic"),
+    ],
+)
+def test_legacy_remote_phase_replays_original_rounding(
+    terms: tuple[float, ...], legacy_entry: float | str, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+    from fractions import Fraction
+    from math import tau
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    with source.if_test((source.clbits[0], True)):
+        if legacy_entry == "symbolic":
+            source.append(GlobalPhaseGate(Parameter("theta")), [])
+        for phase in terms:
+            source.append(GlobalPhaseGate(phase), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    control = saved["control"]
+    del control["phase_encoding"]
+    control["phase_segments"] = [
+        {"entry": legacy_entry, "entry_residuals": [], "after_exits": []}
+    ]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(saved["params"]), control=control
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    body = merged.data[0].operation.blocks[0]
+    if legacy_entry == "symbolic":
+        assert str(body.global_phase) == "theta"
+    exact_phase = sum(
+        (
+            Fraction(item.operation.params[0])
+            for item in body.data
+            if type(item.operation) is GlobalPhaseGate
+        ),
+        Fraction(body.global_phase) if isinstance(legacy_entry, float) else Fraction(),
+    )
+    assert exact_phase % Fraction(tau) == sum(map(Fraction, terms)) % Fraction(tau)
+
+    # The replay no longer describes the block after an in-memory phase edit.
+    body = reloaded.data[0].operation.blocks[0]
+    if legacy_entry == "symbolic":
+        body.global_phase *= 2
+    else:
+        body.append(GlobalPhaseGate(1e-20), [])
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(reloaded, local, [manifest], arch)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
+    tmp_path: Path, offset: int
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, index = Parameter("pi"), Parameter("q")
+    with source.for_loop(range(3), index):
+        source.append(GlobalPhaseGate(theta + (index + offset) / 2), [])
+        source.append(GlobalPhaseGate(0.125), [])
+        with source.if_test((source.clbits[0], True)):
+            source.break_loop()
+        source.append(GlobalPhaseGate(theta - index), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    expressions = control["phase_segments"][0]["expressions"]
+    assert list(expressions) == ["0", "1"]
+    assert ["loop_0", 1, 2] in expressions["0"]
+    assert ["", 4 * offset + 1, 8] in expressions["0"]
+    assert ["loop_0", -1, 1] in expressions["1"]
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    assert "quport_input_7069" in original
+    assert "quport_loop_index" in original
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    local = program.local_circuits
+    reassemble_distributed_program(reloaded, local, [manifest], arch)
+
+    # Both replacements keep a symbolic phase at the same position.
+    for changed in (
+        original.replace("gphase(0.125);", "gphase(0.25);"),
+        original.replace("/2", "/4", 1),
+    ):
+        assert changed != original
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(str(path)), local, [manifest], arch
+            )
+
+
+@pytest.mark.parametrize("denominator", [2, 3])
+def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
+    tmp_path: Path, denominator: int
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta = Parameter("theta")
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate((theta + 1) / denominator), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (remote,) = program.remote_ops
+    saved = json.loads(json.dumps(remote.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert segment["expressions"] == {
+        "0": [["", 1, denominator], ["input_7468657461", 1, denominator]]
+    }
+    manifest = replace(remote, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    body = merged.assign_parameters({"theta": 2}).data[0].operation.blocks[0]
+    assert body.global_phase == 3 / denominator
+
+
+def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
+    tmp_path: Path,
+) -> None:
+    import json
+    import re
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, index = Parameter("pi"), Parameter("q")
+    with source.for_loop(range(3), index):
+        source.append(GlobalPhaseGate(theta * index / 2), [])
+        with source.if_test((source.clbits[0], True)):
+            source.break_loop()
+        source.append(GlobalPhaseGate(theta**2 - index**2), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    segment = control["phase_segments"][0]
+    phases = segment["polynomial_expressions"]
+    alias = "quport_input_7069".encode().hex()
+    parameter = f"input_{alias}"
+    assert list(phases) == ["0", "1"]
+    assert phases["0"] == [[[parameter, "loop_0"], 1, 2]]
+    assert phases["1"] == [
+        [[parameter, parameter], 1, 1],
+        [["loop_0", "loop_0"], -1, 1],
+    ]
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    local = program.local_circuits
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    phase_lines = [
+        line for line in original.splitlines() if line.lstrip().startswith("gphase(")
+    ]
+    assert len(phase_lines) == 2
+    loop_alias = re.search(r"\bquport_loop_index\w*\b", original)
+    assert loop_alias is not None
+    index_name = loop_alias.group()
+    theta_name = "quport_input_7069"
+    factored = f"gphase(({theta_name} + {index_name}) * ({theta_name} - {index_name}));"
+    path.write_text(
+        original.replace(phase_lines[1].lstrip(), factored), encoding="utf-8"
+    )
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    # Changing the phase on either side of the break keeps its symbolic presence.
+    for line in phase_lines:
+        prefix, _, angle = line.partition("gphase(")
+        changed = original.replace(line, f"{prefix}gphase(2 * ({angle[:-2]}));", 1)
+        path.write_text(changed, encoding="utf-8")
+        modified = _load_qasm_circuit(str(path))
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(modified, local, [manifest], arch)
+
+    # Older v2 manifests contained only placement checks for these phases.
+    segment.pop("polynomial_expressions")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+
+def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, drive, index = map(Parameter, ("theta", "drive", "index"))
+    with source.for_loop(range(3), index):
+        source.append(GlobalPhaseGate(theta / (drive + index)), [])
+        with source.if_test((source.clbits[0], True)):
+            source.break_loop()
+        source.append(GlobalPhaseGate(index / (2 * drive * (drive + 1))), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    segment = control["phase_segments"][0]
+    phases = segment["rational_expressions"]
+    drive_label = "input_" + "drive".encode().hex()
+    theta_label = "input_" + "theta".encode().hex()
+    ordered_denominator = [[[drive_label], 1, 1], [[drive_label, drive_label], 1, 1]]
+    assert phases == {
+        "0": [[[theta_label], [[[drive_label], 1, 1], [["loop_0"], 1, 1]], 1, 1]],
+        "1": [[["loop_0"], ordered_denominator, 1, 2]],
+    }
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    local = program.local_circuits
+    path.write_text(original, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    entry_phase, ordered_phase = [
+        line.strip() for line in original.splitlines() if "gphase(" in line
+    ]
+    equivalent = original.replace(
+        entry_phase, "gphase((-2 * theta) / (-2 * index - 2 * drive));"
+    ).replace(ordered_phase, "gphase(index / 2 / drive / (1 + drive));")
+    path.write_text(equivalent, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    for previous, changed in (
+        (entry_phase, "gphase(theta / (drive + index + 1));"),
+        (ordered_phase, "gphase(index / (2 * drive));"),
+        # This expression agrees where both are defined, but fails at drive=0.
+        (entry_phase, "gphase(drive * theta / (drive * drive + drive * index));"),
+    ):
+        path.write_text(original.replace(previous, changed), encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(str(path)), local, [manifest], arch
+            )
+
+    # Bundles made before denominator metadata retain their existing checks.
+    segment.pop("rational_expressions")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+
+@pytest.mark.parametrize("numeric_terms", [(), (-0.1,), (0.1, 0.2), (-0.1, -1e-17)])
+def test_persisted_remote_symbolic_definition_falls_back_for_inexact_folds(
+    numeric_terms: tuple[float, ...], tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta = Parameter("theta")
+    scalar = QuantumCircuit(name="scalar", global_phase=theta / 2)
+    for term in numeric_terms:
+        scalar.append(GlobalPhaseGate(term), [])
+    with source.if_test((source.clbits[0], True)):
+        source.append(scalar.to_gate(), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    segment = control["phase_segments"][0]
+    assert ("expressions" in segment) == (not numeric_terms)
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), program.local_circuits, [manifest], arch
+    )
+
+    if not numeric_terms:
+        changed = original.replace("theta/2", "theta/3")
+    elif numeric_terms[-1] == -1e-17:
+        assert segment["entry_residuals"] == [-1e-17]
+        changed = original.replace("  gphase(-1e-17);\n", "")
+    else:
+        return
+    assert changed != original
+    path.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(str(path)), program.local_circuits, [manifest], arch
+        )
+
+
+@pytest.mark.parametrize("exit_statement", ["break", "continue"])
+def test_persisted_remote_loop_detects_a_phase_moved_across_an_exit(
+    exit_statement: str, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(2)):
+        mapped.append(GlobalPhaseGate(0.125), [])
+        with mapped.if_test((mapped.clbits[0], True)):
+            if exit_statement == "break":
+                mapped.break_loop()
+            else:
+                mapped.continue_loop()
+        mapped.append(GlobalPhaseGate(0.25), [])
+        mapped.append(GlobalPhaseGate(-1e-17), [])
+        mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert saved["control"]["phase_segments"] == [
+        {"entry": 0.125, "entry_residuals": [], "after_exits": [[0.25, -1e-17]]}
+    ]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(saved["params"]), control=saved["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(mapped)
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(reloaded)
+
+    for changed in (
+        original.replace("gphase(0.125);", "gphase(0.375);").replace(
+            "  gphase(0.25);\n", ""
+        ),
+        original.replace("  gphase(-1e-17);\n", ""),
+    ):
+        assert changed != original
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(str(path)), local, [manifest], arch
+            )
+
+
+@pytest.mark.parametrize("kind", ["idle", "all-idle", "nested-idle", "implicit"])
+def test_persisted_remote_control_matches_classical_accesses(kind: str) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import ForLoopOp, IfElseOp
+
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+
+    def source(changed: bool = False) -> QuantumCircuit:
+        mapped = QuantumCircuit(arch.n_phys, 2)
+        if kind == "implicit":
+            body = QuantumCircuit(2)
+            body.cx(0, 1)
+            mapped.append(IfElseOp((mapped.clbits[int(changed)], 1), body), [0, 3])
+            return mapped
+
+        body = QuantumCircuit(2, 2)
+        body.cx(0, 1)
+        if kind == "nested-idle":
+            branch = QuantumCircuit(2, 2)
+            branch.measure(0, int(changed))
+            body.append(IfElseOp((body.clbits[0], 1), branch), [0, 1], [0, 1])
+        elif kind == "idle" or changed:
+            body.measure(0, int(changed))
+        mapped.append(ForLoopOp(range(2), None, body), [0, 3], [1, 0])
+        return mapped
+
+    mapped = source()
+    program = split_into_qpus(mapped, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    expected_accesses = {"all-idle": [], "implicit": [0]}.get(kind, [1])
+    assert saved["control"]["classical_accesses"] == expected_accesses
+
+    reloaded = qasm3.loads(qasm3_text(mapped))
+    assert len(reloaded.data[0].clbits) != len(mapped.data[0].clbits)
+    local = {
+        qpu: qasm3.loads(qasm3_text(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(reloaded)
+    assert reassemble_distributed_program(mapped, local, [manifest], arch) == mapped
+
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            qasm3.loads(qasm3_text(source(changed=True))), local, [manifest], arch
+        )
+    assert manifest.control is not None
+    changed_accesses = [0] if expected_accesses != [0] else [1]
+    tampered = replace(
+        manifest, control=dict(manifest.control, classical_accesses=changed_accesses)
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(reloaded, local, [tampered], arch)
+
+    if kind == "idle":
+        legacy_control = dict(manifest.control)
+        legacy_control.pop("classical_accesses")
+        legacy = replace(manifest, control=legacy_control)
+        assert reassemble_distributed_program(mapped, local, [legacy], arch) == mapped
+        with pytest.raises(ValueError, match="names classical bits"):
+            reassemble_distributed_program(reloaded, local, [legacy], arch)
 
 
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
@@ -1875,3 +3815,4720 @@ def test_routed_reassembly_keeps_classical_feedforward_in_order() -> None:
     expected = classical(_instruction_trace(result.physical_circuit))
     assert expected == ["measure", "if_else", "measure"]
     assert classical(_instruction_trace(merged)) == expected
+
+
+def test_local_control_flow_routing_keeps_the_full_layout_and_phase() -> None:
+    from quport.distributed import (
+        _route_local_program,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    condition = ClassicalRegister(1, "condition")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), condition)
+    mapped.global_phase = 0.5
+    with mapped.if_test((condition, 1)):
+        mapped.x(0)
+    with mapped.if_test((condition, 0)):
+        mapped.x(3)
+    mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    local_routed = {}
+    for qpu, local in program.local_circuits.items():
+        block = arch.block_of_qpu(qpu)
+        local_routed[qpu] = _route_local_program(
+            local,
+            arch.build_intra_coupling_map(qpu),
+            block.compute + block.comm,
+            basis_gates=["cx", "rz", "sx", "x"],
+            optimization_level=0,
+            layout_method="trivial",
+            routing_method="sabre",
+            seed_transpiler=0,
+        )
+        assert local_routed[qpu].layout.final_index_layout() == list(range(arch.n_phys))
+
+    routed_ops = remap_remote_ops_to_routed(program.remote_ops, local_routed)
+    merged = reassemble_distributed_program(mapped, local_routed, routed_ops, arch)
+
+    assert merged.global_phase == pytest.approx(mapped.global_phase)
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+
+
+def test_marker_indices_count_barriers_nested_in_control_flow() -> None:
+    """The emitted program inlines an ``if`` body, barriers and all.
+
+    A consumer counting barrier statements in the OpenQASM file must land on
+    the marker; skipping the nested barrier pointed it one statement early, at
+    a barrier on another qubit.
+    """
+    from qiskit import qasm3
+
+    from quport.distributed import remap_remote_ops_to_routed
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(1)
+    mapped.measure(1, 0)
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.x(1)
+        mapped.barrier(1)
+    mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    marker = program.remote_ops[0].qpu0_marker
+    statements = [
+        line.strip()
+        for line in qasm3.dumps(program.local_circuits[0]).splitlines()
+        if line.strip().startswith("barrier")
+    ]
+
+    assert marker == 1
+    assert statements[marker] == "barrier q[0];"
+    remapped = remap_remote_ops_to_routed(program.remote_ops, program.local_circuits)
+    assert remapped[0].qpu0_marker == marker
+
+
+def test_unlabelled_markers_count_preceding_control_flow_barriers() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    condition = ClassicalRegister(1, "condition")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), condition)
+    mapped.measure(0, 0)
+    with mapped.if_test((condition, 0)):
+        mapped.x(0)
+        mapped.barrier(0)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+
+
+@pytest.mark.parametrize("register_name", ["c", "measure"])
+def test_reassembly_rebinds_classical_bits_from_openqasm(register_name: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    c = ClassicalRegister(2, register_name)
+    control, measured = Clbit(), Clbit()
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"))
+    # The exporter declares loose bits ahead of register members, so directly
+    # matching the reloaded bits by their overall positions would be wrong.
+    mapped.add_bits([c[0], control, c[1], measured])
+    mapped.add_register(c)
+    mapped.measure(0, control)
+    mapped.measure(0, c[0])
+    with mapped.if_test((control, 1)):
+        mapped.x(3)
+        mapped.measure(3, measured)
+    with mapped.if_test((c, 0)):
+        mapped.x(3)
+    mapped.cx(0, 3)
+    mapped.measure(3, measured)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
+    assert merged.cregs == mapped.cregs
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+    assert qasm3.dumps(merged) == qasm3.dumps(mapped)
+
+
+@pytest.mark.parametrize("outer", ["if_test", "while_loop"])
+@pytest.mark.parametrize("reload", [False, True])
+def test_reassembly_keeps_actual_classical_accesses_in_control_flow(
+    outer: str, reload: bool
+) -> None:
+    from qiskit.circuit import BreakLoopOp, ControlFlowOp, Measure
+
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    mapped.measure(2, 0)
+    mapped.x(2)
+    mapped.measure(2, 2)
+    body = QuantumCircuit(1, 3)
+    with body.if_test((body.clbits[0], 1)):
+        body.x(0)
+    if outer == "while_loop":
+        body.append(BreakLoopOp(1, 3), body.qubits, body.clbits)
+    # The inner condition reads outer bit 2 through the body's first slot.
+    # The middle slot is idle, including when passed to the loop exit.
+    getattr(mapped, outer)((mapped.clbits[1], 0), body, [0], [2, 0, 1])
+    mapped.cx(0, 2)
+    mapped.measure(2, 0)
+    mapped.measure(2, 2)
+
+    program = split_into_qpus(mapped, arch)
+    circuits = program.local_circuits
+    if reload:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        circuits = {
+            qpu: qasm3.loads(qasm3_text(circuit)) for qpu, circuit in circuits.items()
+        }
+        block = next(
+            item
+            for item in circuits[0].data
+            if isinstance(item.operation, ControlFlowOp)
+        )
+        assert circuits[0].clbits[0] not in block.clbits
+
+    merged = reassemble_distributed_program(mapped, circuits, program.remote_ops, arch)
+    condition = next(
+        i
+        for i, item in enumerate(merged.data)
+        if isinstance(item.operation, ControlFlowOp)
+    )
+    first, last = [
+        i
+        for i, item in enumerate(merged.data)
+        if isinstance(item.operation, Measure) and item.clbits == (merged.clbits[2],)
+    ]
+    assert first < condition < last
+
+
+def test_qasm_bundle_keeps_an_operandless_barrier_inside_its_qpu_scope(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Barrier
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    body = QuantumCircuit(1, 1)
+    body.x(0)
+    body.append(Barrier(0, label="within_scope"), [])
+    mapped.if_test((mapped.clbits[0], 0), body, [0], [0])
+    mapped.cx(0, 2)
+    program = split_into_qpus(mapped, arch)
+
+    assert program.remote_ops[0].qpu0_marker == 1
+    paths = write_distributed_program(program, tmp_path)
+    original = program.local_circuits[0].data[0].operation.blocks[0].data[1]
+    assert original.operation.label == "within_scope" and not original.qubits
+    reloaded = {
+        qpu: qasm3.loads(paths[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+    restored_body = merged.data[0].operation.blocks[0]
+    assert restored_body.data[1].qubits == tuple(restored_body.qubits)
+
+
+def test_qasm_bundle_refuses_to_widen_a_barrier_in_a_qubitless_block(
+    tmp_path: Path,
+) -> None:
+    from qiskit import qasm3
+    from qiskit.circuit import Barrier
+
+    from quport.distributed import qasm3_text, write_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.append(Barrier(0), [])
+    assert qasm3_text(mapped) == qasm3.dumps(mapped)
+    with mapped.if_test((mapped.clbits[0], 0)):
+        mapped.append(Barrier(0), [])
+
+    output = tmp_path / "bundle"
+    with pytest.raises(ValueError, match="control-flow block with no qubits"):
+        write_distributed_program(split_into_qpus(mapped, arch), output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("nesting", ["plain", "if", "loop"])
+def test_qasm_bundle_preserves_idle_formal_wires_of_atomic_boxes(
+    tmp_path: Path, nesting: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import BoxOp, BreakLoopOp, Delay, ForLoopOp
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    body = QuantumCircuit(2, 1)
+    if nesting == "if":
+        arm = QuantumCircuit(2, 1)
+        arm.x(1)
+        body.if_test((body.clbits[0], 0), arm, body.qubits, body.clbits)
+    elif nesting == "loop":
+        arm = QuantumCircuit(2, 1)
+        arm.x(1)
+        arm.append(BreakLoopOp(2, 1), arm.qubits, arm.clbits)
+        body.append(ForLoopOp(range(2), None, arm), body.qubits, body.clbits)
+    else:
+        body.x(1)
+    mapped.append(BoxOp(body, duration=40, unit="dt", label="atomic"), [1, 0], [0])
+    mapped.h(1)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+
+    paths = write_distributed_program(program, tmp_path)
+    source_box = program.local_circuits[0].data[0].operation
+    assert source_box.label == "atomic"
+    assert len(source_box.blocks[0].data) == 1
+    assert program.remote_ops[0].qpu0_marker == 0
+    reloaded = {
+        qpu: qasm3.loads(paths[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+    box = merged.data[0]
+    assert isinstance(box.operation, BoxOp)
+    assert set(box.qubits) == {merged.qubits[0], merged.qubits[1]}
+    assert box.operation.duration == 40 and box.operation.unit == "dt"
+    restored_body = box.operation.blocks[0]
+    active = restored_body.data[0]
+    if nesting != "plain":
+        arm = active.operation.blocks[0]
+        active_wire = active.qubits[arm.find_bit(arm.data[0].qubits[0]).index]
+        delay = arm.data[-1]
+        padded_wire = active.qubits[arm.find_bit(delay.qubits[0]).index]
+    else:
+        active_wire = active.qubits[0]
+        delay = restored_body.data[-1]
+        padded_wire = delay.qubits[0]
+    assert isinstance(delay.operation, Delay) and delay.operation.duration == 0
+    assert box.qubits[restored_body.find_bit(padded_wire).index] == merged.qubits[1]
+    assert box.qubits[restored_body.find_bit(active_wire).index] == merged.qubits[0]
+    assert _instruction_trace(merged)[1:] == _instruction_trace(mapped)[1:]
+
+
+def test_reassembly_keeps_nested_loose_bit_scopes_after_openqasm() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.add_bits([Clbit() for _ in range(4)])
+    body = QuantumCircuit(1, 2)
+    with body.if_test((body.clbits[1], 0)):
+        body.x(0)
+    mapped.if_test((mapped.clbits[3], 1), body, [3], [3, 1])
+    mapped.cx(3, 0)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+    merged = reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+
+    assert qasm3.dumps(merged) == qasm3.dumps(mapped)
+
+
+@pytest.mark.parametrize("parameter_case", ["plain", "colliding", "vector"])
+def test_reassembly_reuses_source_parameters_after_openqasm(
+    parameter_case: str,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter, ParameterVector
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import reassemble_distributed_program
+
+    if parameter_case == "vector":
+        angles = ParameterVector("angle", 11)
+        first, second = angles[2], angles[10]
+    elif parameter_case == "colliding":
+        first, second = Parameter("rx"), Parameter("rx_0")
+    else:
+        first, second = Parameter("first"), Parameter("second")
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    if parameter_case == "colliding":
+        # Parameters reserve their symbols before a same-named register or
+        # user-defined gate is emitted, as they do in the lookup template.
+        mapped.add_register(ClassicalRegister(1, "rx_0"))
+        custom = QuantumCircuit(1, name="rx_0")
+        custom.h(0)
+        mapped.append(custom.to_gate(), [0])
+    mapped.rx(first + 2 * second, 0)
+    mapped.crz(first, 0, 3)
+    mapped.ry(second + 2 * first, 3)
+    program = split_into_qpus(mapped, arch)
+    reloaded = {
+        qpu: qasm3.loads(qasm3.dumps(circuit))
+        for qpu, circuit in program.local_circuits.items()
+    }
+    saved = json.loads(json.dumps(program.remote_ops_payload()))
+    remote_ops = [
+        replace(op, params=tuple(record["params"]))
+        for op, record in zip(program.remote_ops, saved, strict=True)
+    ]
+
+    merged = reassemble_distributed_program(mapped, reloaded, remote_ops, arch)
+
+    assert set(merged.parameters) == {first, second}
+    values = {first: 0.25, second: 0.625}
+    assert Operator(merged.assign_parameters(values)).equiv(
+        Operator(mapped.assign_parameters(values))
+    )
+
+
+@pytest.mark.parametrize(
+    ("removed_name", "kept_name", "loaded_name", "error"),
+    [
+        ("h", "rx", "rx_0", None),
+        ("rx", "rx_0", "rx_0", "cannot uniquely identify"),
+        ("h", "rx", "unknown", "cannot uniquely identify"),
+        ("h", "rx", "rx_999", "names do not match"),
+    ],
+)
+def test_reassembly_rebinds_changed_openqasm_parameter_suffixes(
+    removed_name: str, kept_name: str, loaded_name: str, error: str | None
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import RZGate
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import InverseCancellation
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    removed, kept = Parameter(removed_name), Parameter(kept_name)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rz(removed, 0)
+    mapped.rz(-removed, 0)
+    mapped.rx(kept, 0)
+    mapped.crz(kept, 0, 3)
+    program = split_into_qpus(mapped, arch)
+    optimized = PassManager(
+        [InverseCancellation([(RZGate(removed), RZGate(-removed))])]
+    ).run(program.local_circuits[0])
+    assert list(optimized.parameters) == [kept]
+    reloaded = {
+        **program.local_circuits,
+        0: qasm3.loads(qasm3.dumps(optimized).replace("rx_0", loaded_name)),
+    }
+    assert [parameter.name for parameter in reloaded[0].parameters] == [loaded_name]
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            reassemble_distributed_program(mapped, reloaded, program.remote_ops, arch)
+    else:
+        merged = reassemble_distributed_program(
+            mapped, reloaded, program.remote_ops, arch
+        )
+        assert list(merged.parameters) == [kept]
+
+
+def test_remap_counts_barriers_and_not_every_directive() -> None:
+    """A classical store is a directive too, but it is not a barrier."""
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import remap_remote_ops_to_routed
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+
+    # A store reaches a program only if someone edits it in, since the split
+    # refuses one; the marker count must still skip it.
+    edited: dict[int, QuantumCircuit] = {}
+    for qpu, circuit in program.local_circuits.items():
+        rebuilt = circuit.copy_empty_like()
+        rebuilt.store(rebuilt.clbits[0], expr.lift(True))
+        for instruction in circuit.data:
+            rebuilt.append(instruction)
+        edited[qpu] = rebuilt
+
+    remapped = remap_remote_ops_to_routed(program.remote_ops, edited)
+    assert (remapped[0].qpu0_marker, remapped[0].qpu1_marker) == (0, 0)
+
+
+def _with_classical_storage(kind: str, n_qubits: int) -> QuantumCircuit:
+    from qiskit.circuit.classical import expr, types
+
+    captures = [expr.Var.new("flag", types.Bool())] if kind == "capture" else []
+    circuit = QuantumCircuit(n_qubits, 1, captures=captures)
+    circuit.h(0)
+    circuit.cx(0, 3)
+    if kind == "store":
+        circuit.store(circuit.clbits[0], expr.lift(True))
+    elif kind == "var":
+        circuit.add_var("flag", expr.lift(False))
+    elif kind == "capture":
+        with circuit.if_test(captures[0]):
+            circuit.x(0)
+    elif kind == "nested stretch":
+        with circuit.box():
+            stretch = circuit.add_stretch("gap")
+            circuit.delay(stretch, 0)
+    else:
+        circuit.add_stretch("gap")
+    return circuit
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("store", "classical store"),
+        ("var", "classical variables"),
+        ("capture", "classical variables"),
+        ("stretch", "stretches"),
+        ("nested stretch", "stretches"),
+    ],
+)
+def test_split_and_reassembly_refuse_classical_storage(kind: str, message: str) -> None:
+    """A store was broadcast to every program and then dropped by the merge."""
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = _with_classical_storage(kind, arch.n_phys)
+
+    with pytest.raises(ValueError, match=message):
+        split_into_qpus(mapped, arch)
+    with pytest.raises(ValueError, match=message):
+        reassemble_distributed_program(mapped, {}, [], arch)
+
+
+def test_a_classical_register_called_q_survives_the_round_trip() -> None:
+    """The per-QPU programs add a quantum register of their own, also ``q``."""
+    from qiskit import qasm3
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(
+        QuantumRegister(arch.n_phys, "data"), ClassicalRegister(1, "q")
+    )
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    for circuit in program.local_circuits.values():
+        qasm3.dumps(circuit)
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch, restore_layout=False
+    )
+
+    assert _instruction_trace(merged) == _instruction_trace(mapped)
+    assert [register.name for register in merged.cregs] == ["q"]
+
+
+def test_a_bad_manifest_leaves_an_existing_bundle_untouched(tmp_path: Path) -> None:
+    """Every artifact is validated before the first one is written."""
+    from quport.distributed import RemoteOp, write_distributed_program
+
+    bundle = tmp_path / "bundle"
+    write_distributed_program(
+        DistributedProgram(local_circuits={0: QuantumCircuit(2)}, remote_ops=[]),
+        bundle,
+    )
+    before = {path.name: path.read_text() for path in bundle.iterdir()}
+
+    changed = QuantumCircuit(2)
+    changed.h(0)
+    bad = DistributedProgram(
+        local_circuits={0: changed},
+        remote_ops=[
+            RemoteOp(
+                name="cx",
+                q0_phys=0,
+                q1_phys=0,
+                qpu0=0,
+                qpu1=1,
+                params=(),
+                clbits=(),
+                index=0,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="distinct"):
+        write_distributed_program(bad, bundle)
+
+    assert {path.name: path.read_text() for path in bundle.iterdir()} == before
+
+
+def test_routed_reassembly_accepts_a_decomposed_instruction_writing_a_bit_twice() -> (
+    None
+):
+    """Routing turns one ``parity_readout`` into two accesses to its bit.
+
+    The order across QPUs is read from ``mapped``, which lists the instruction
+    once; a QPU whose accesses to a bit form a single run owns all of them.
+    """
+    from qiskit import transpile
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1, intra_topology="line"
+    )
+    arch = MultiQPUArchitecture(cfg)
+    readout = QuantumCircuit(2, 1, name="parity_readout")
+    readout.measure(0, 0)
+    readout.measure(1, 0)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.append(readout.to_instruction(), [0, 1], [0])
+
+    program = split_into_qpus(mapped, arch)
+    routed = {
+        qpu: transpile(
+            circuit,
+            coupling_map=arch.build_intra_coupling_map(qpu),
+            initial_layout=list(range(arch.n_phys)),
+            basis_gates=list(cfg.basis_gates),
+            optimization_level=0,
+            layout_method="trivial",
+            seed_transpiler=0,
+        )
+        for qpu, circuit in program.local_circuits.items()
+    }
+    assert [i.operation.name for i in routed[0].data].count("measure") == 2
+
+    merged = reassemble_distributed_program(
+        mapped, routed, remap_remote_ops_to_routed(program.remote_ops, routed), arch
+    )
+
+    assert merged.count_ops()["measure"] == 2
+    measured = [
+        merged.find_bit(instruction.qubits[0]).index
+        for instruction in merged.data
+        if instruction.operation.name == "measure"
+    ]
+    assert sorted(measured) == [0, 1]
+
+
+def _route_locally(program: DistributedProgram, cfg: MultiQPUConfig) -> dict[int, Any]:
+    from qiskit import transpile
+
+    arch = MultiQPUArchitecture(cfg)
+    return {
+        qpu: transpile(
+            circuit,
+            coupling_map=arch.build_intra_coupling_map(qpu),
+            initial_layout=list(range(arch.n_phys)),
+            basis_gates=list(cfg.basis_gates),
+            optimization_level=0,
+            layout_method="trivial",
+            seed_transpiler=0,
+        )
+        for qpu, circuit in program.local_circuits.items()
+    }
+
+
+def _clbit_trace(circuit: QuantumCircuit) -> list[tuple[str, int]]:
+    return [
+        (instruction.operation.name, circuit.find_bit(instruction.qubits[0]).index)
+        for instruction in circuit.data
+        if instruction.clbits
+    ]
+
+
+@pytest.mark.parametrize("expanded", ["first", "second"])
+def test_reassembly_tracks_individual_occurrences_of_partially_decomposed_readouts(
+    expanded: str,
+) -> None:
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    readout = QuantumCircuit(2, 1, name="readout")
+    readout.measure(0, 0)
+    readout.measure(1, 0)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.x(0)
+    mapped.append(readout.to_instruction(label="first"), [0, 1], [0])
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.x(2)
+    mapped.append(readout.to_instruction(label="second"), [0, 1], [0])
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    local[0] = local[0].decompose(gates_to_decompose=expanded)
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+
+    decomposed = [("measure", 0), ("measure", 1)]
+    intact = [("readout", 0)]
+    first = decomposed if expanded == "first" else intact
+    second = decomposed if expanded == "second" else intact
+    assert _clbit_trace(merged) == [*first, ("if_else", 2), *second]
+
+
+def test_reassembly_skips_declared_only_bits_of_partially_decomposed_wrappers() -> None:
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    pulse = QuantumCircuit(1, 1, name="pulse")
+    pulse.x(0)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.append(pulse.to_instruction(label="expand"), [0], [0])
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.x(2)
+    mapped.cx(2, 0)
+    mapped.append(pulse.to_instruction(), [0], [0])
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    local[0] = local[0].decompose(gates_to_decompose="expand")
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+
+    assert [instruction.operation.name for instruction in merged.data] == [
+        "x",
+        "if_else",
+        "cx",
+        "pulse",
+    ]
+
+
+@pytest.mark.parametrize("later", ["read", "declared_only"])
+@pytest.mark.parametrize("readout_kind", ["ordinary", "namesake", "nested_namesake"])
+def test_routed_reassembly_orders_a_decomposed_instruction_among_several_runs(
+    later: str, readout_kind: str
+) -> None:
+    """The readout's two measurements both precede QPU 1's read of the bit.
+
+    With a second run of accesses on QPU 0, counting the decomposed readout as
+    one access either stalled the merge ("read") or -- when QPU 0's later
+    instruction only declares the bit and so loses it in decomposition --
+    silently put QPU 1's read between the two measurements.
+    """
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        basis_gates=("rz", "sx", "x", "cx", "if_else"),
+    )
+    arch = MultiQPUArchitecture(cfg)
+    name = "parity_readout" if readout_kind == "ordinary" else "measure"
+    readout = QuantumCircuit(2, 1, name=name)
+    readout.measure(0, 0)
+    readout.measure(1, 0)
+    if readout_kind == "nested_namesake":
+        wrapper = QuantumCircuit(2, 1, name="readout_wrapper")
+        wrapper.append(readout.to_instruction(), [0, 1], [0])
+        readout = wrapper
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.append(readout.to_instruction(), [0, 1], [0])
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.x(4)
+    if later == "read":
+        with mapped.if_test((mapped.clbits[0], 1)):
+            mapped.x(2)
+    else:
+        flagged = QuantumCircuit(1, 1, name="flagged_x")
+        flagged.x(0)
+        mapped.append(flagged.to_instruction(), [2], [0])
+
+    program = split_into_qpus(mapped, arch)
+    routed = _route_locally(program, cfg)
+    merged = reassemble_distributed_program(
+        mapped,
+        routed,
+        remap_remote_ops_to_routed(program.remote_ops, routed),
+        arch,
+        restore_layout=False,
+    )
+
+    expected = [("measure", 0), ("measure", 1), ("if_else", 4)]
+    if later == "read":
+        expected.append(("if_else", 2))
+    assert _clbit_trace(merged) == expected
+
+    # Unrouted programs keep the instructions whole and merge as before.
+    unrouted = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch, restore_layout=False
+    )
+    assert _instruction_trace(unrouted) == _instruction_trace(mapped)
+
+
+@pytest.mark.parametrize("field", ["name", "params"])
+def test_an_unencodable_manifest_leaves_an_existing_bundle_untouched(
+    tmp_path: Path, field: str
+) -> None:
+    """A lone surrogate passes every check on a str and fails only on encoding."""
+    from dataclasses import replace
+
+    from quport.distributed import write_distributed_program
+
+    bundle = tmp_path / "bundle"
+    write_distributed_program(
+        DistributedProgram(local_circuits={0: QuantumCircuit(2)}, remote_ops=[]),
+        bundle,
+    )
+    before = {path.name: path.read_text() for path in bundle.iterdir()}
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    changed = QuantumCircuit(2)
+    changed.h(0)
+    changed.cx(0, 1)
+    program = split_into_qpus(changed, arch)
+    op = program.remote_ops[0]
+    if field == "name":
+        program.remote_ops[0] = replace(op, name="\ud800")
+    else:
+        program.remote_ops[0] = replace(op, params=("\ud800",))
+    with pytest.raises(ValueError, match="cannot be encoded as UTF-8"):
+        write_distributed_program(program, bundle)
+
+    assert {path.name: path.read_text() for path in bundle.iterdir()} == before
+
+
+def test_reassembly_validates_its_manifest_entries() -> None:
+    """A manifest read back from JSON, or naming other instructions, crashed deep inside."""
+    import dataclasses
+    import json
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.cx(1, 4)
+    program = split_into_qpus(mapped, arch)
+    ops = program.remote_ops
+
+    cases = [
+        (json.loads(json.dumps([op.to_dict() for op in ops])), "must be a RemoteOp"),
+        (ops[:1], "remote_ops is missing mapped instructions"),
+        ([dataclasses.replace(ops[0], index=0), ops[1]], "names a local instruction"),
+        ([dataclasses.replace(ops[0], index=10**6), ops[1]], "does not have"),
+        ([ops[0], dataclasses.replace(ops[1], index=ops[0].index)], "earlier entry"),
+        (iter(ops), "sequence of RemoteOp"),
+    ]
+    for manifest, message in cases:
+        with pytest.raises(ValueError, match=message):
+            reassemble_distributed_program(
+                mapped, program.local_circuits, manifest, arch  # type: ignore[arg-type]
+            )
+
+    with pytest.raises(ValueError, match="QPU id must be an integer"):
+        reassemble_distributed_program(
+            mapped, {**program.local_circuits, "x": QuantumCircuit(1)}, ops, arch  # type: ignore[dict-item]
+        )
+
+
+def test_reassembly_rejects_duplicate_marker_labels() -> None:
+    from quport.distributed import reassemble_distributed_program, remote_barrier_label
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    program.local_circuits[0].barrier(0, label=remote_barrier_label(0))
+
+    with pytest.raises(ValueError, match="marked twice on QPU 0"):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
+def test_reassembly_rejects_a_gate_outside_its_programs_block() -> None:
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(0)
+    program = split_into_qpus(mapped, arch)
+    programs = {0: program.local_circuits[1], 1: program.local_circuits[0]}
+
+    with pytest.raises(ValueError, match="QPU 1 acts on physical qubits .* outside"):
+        reassemble_distributed_program(mapped, programs, program.remote_ops, arch)
+
+
+def test_reassembly_rejects_a_routing_layout_that_leaves_its_block() -> None:
+    from qiskit.transpiler import Layout, TranspileLayout
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    program = split_into_qpus(mapped, arch)
+    routed = program.local_circuits[0]
+    initial = dict(zip(routed.qubits, range(arch.n_phys)))
+    final = dict(initial)
+    final[routed.qubits[0]], final[routed.qubits[3]] = 3, 0
+    routed._layout = TranspileLayout(
+        Layout(initial), initial, Layout(final), arch.n_phys, routed.qubits
+    )
+
+    with pytest.raises(ValueError, match="routing layout for QPU 0 must permute"):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+
+
+@pytest.mark.parametrize(
+    ("permutation", "diagnostic"),
+    [
+        ([0, 1, 2], "must name every physical qubit"),
+        ([0, 0, 2, 3], "QPU 0 must permute its own block"),
+        ([0, 2, 1, 3], "QPU 0 must permute its own block"),
+        ([0, 1, 2, 4], "QPU 1 must permute its own block"),
+        ([False, 1, 2, 3], "position must be an integer"),
+    ],
+)
+def test_reassembly_checks_an_explicit_routing_permutation(
+    permutation: list[int], diagnostic: str
+) -> None:
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    program = split_into_qpus(mapped, arch)
+
+    with pytest.raises(ValueError, match=diagnostic):
+        reassemble_distributed_program(
+            mapped,
+            program.local_circuits,
+            program.remote_ops,
+            arch,
+            routing_permutation=permutation,
+        )
+
+
+def test_reassembly_checks_an_explicit_permutation_against_live_layout() -> None:
+    from qiskit.transpiler import Layout, TranspileLayout
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    program = split_into_qpus(mapped, arch)
+    routed = program.local_circuits[0]
+    initial = dict(zip(routed.qubits, range(arch.n_phys), strict=True))
+    permutation = [1, 0, 2, 3]
+    routed._layout = TranspileLayout(
+        Layout(initial),
+        initial,
+        Layout(dict(zip(routed.qubits, permutation, strict=True))),
+        arch.n_phys,
+        routed.qubits,
+    )
+    args = (mapped, program.local_circuits, program.remote_ops, arch)
+
+    assert reassemble_distributed_program(*args, routing_permutation=permutation) == (
+        reassemble_distributed_program(*args)
+    )
+    with pytest.raises(ValueError, match="disagrees with the live layout for QPU 0"):
+        reassemble_distributed_program(
+            *args, routing_permutation=list(range(arch.n_phys))
+        )
+    with pytest.raises(ValueError, match="requires restore_layout=True"):
+        reassemble_distributed_program(
+            *args, restore_layout=False, routing_permutation=permutation
+        )
+
+    routed._layout = TranspileLayout(
+        Layout(initial), initial, None, arch.n_phys, routed.qubits
+    )
+    with pytest.raises(ValueError, match="disagrees with the live layout for QPU 0"):
+        reassemble_distributed_program(*args, routing_permutation=permutation)
+
+
+def _cx_named(name: str) -> Any:
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    gate = body.to_gate()
+    gate.name = name
+    return gate
+
+
+def test_a_gate_named_barrier_is_split_as_a_gate() -> None:
+    """Split replaced it with a real barrier: the gate vanished from every
+    program and its remote operation from the manifest."""
+    from quport.compiler import compile_distributed
+    from quport.protocol import verify_distributed_program
+
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    arch = MultiQPUArchitecture(cfg)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.append(_cx_named("barrier"), [0, 2])
+
+    program = split_into_qpus(mapped, arch)
+
+    assert [op.name for op in program.remote_ops] == ["barrier"]
+    qc = QuantumCircuit(4)
+    qc.h(0)
+    qc.h(2)
+    for _ in range(3):
+        qc.cx(0, 1)
+        qc.cx(2, 3)
+    qc.append(_cx_named("barrier"), [1, 2])
+    res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+    assert verify_distributed_program(
+        res.physical_circuit, res.local_routed, res.routed_remote_ops, arch
+    )
+
+
+def test_a_gate_named_store_compiles_as_a_gate() -> None:
+    """It was refused as a classical store, so a valid OpenQASM 2 program
+    defining ``gate store`` failed in compile-dist, ebits, optimal and migrate."""
+    from qiskit import qasm2
+
+    from quport.compiler import compile_distributed
+    from quport.protocol import verify_distributed_program
+
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    try:
+        qc = qasm2.loads(
+            'OPENQASM 2.0;\ninclude "qelib1.inc";\ngate store a { x a; }\nqreg q[2];\n'
+            "creg c[2];\nh q[0];\ncx q[0], q[1];\nstore q[1];\nmeasure q -> c;\n"
+        )
+    except IndexError:
+        # Some Qiskit releases interpret every instruction named "store" as
+        # Store, both when building a circuit and when parsing OpenQASM 2.
+        probe = QuantumCircuit(1)
+        try:
+            probe.append(Instruction("store", 1, 0, []), [0])
+        except IndexError:
+            pytest.skip("this Qiskit release cannot represent a gate named store")
+        raise
+
+    res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+
+    assert "store" not in res.basis_circuit.count_ops()
+    assert verify_distributed_program(
+        res.physical_circuit,
+        res.local_routed,
+        res.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+
+def test_a_store_inside_a_control_flow_body_is_refused() -> None:
+    """Only top-level stores were refused: a nested toggle was copied into every
+    program, so it ran once per QPU, and reassembly then dropped it."""
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    qc = QuantumCircuit(arch.n_phys, 2)
+    qc.h(0)
+    qc.measure(0, 0)
+    with qc.if_test((qc.clbits[0], 1)):
+        with qc.if_test((qc.clbits[0], 1)):
+            qc.store(qc.clbits[1], expr.logic_not(qc.clbits[1]))
+    with qc.if_test((qc.clbits[1], 1)):
+        qc.x(3)
+
+    with pytest.raises(ValueError, match="classical store"):
+        split_into_qpus(qc, arch)
+    with pytest.raises(ValueError, match="classical store"):
+        reassemble_distributed_program(qc, {}, [], arch)
+
+
+def _cross_qpu_compile(qc: QuantumCircuit, **settings: Any) -> Any:
+    from quport.compiler import compile_distributed
+
+    cfg = MultiQPUConfig(**settings)
+    return compile_distributed(qc, cfg, seed=0, strategy="balanced"), (
+        MultiQPUArchitecture(cfg)
+    )
+
+
+def test_routing_keeps_a_local_access_after_the_remote_read_it_follows() -> None:
+    """Routing moved the measurement that overwrites c[0] ahead of the marker
+    of the remote ``if`` that reads it, and chained them with its swaps: the
+    routed programs demanded the bit be overwritten before it was read."""
+    from quport.distributed import reassemble_distributed_program
+
+    qc = QuantumCircuit(6, 1)
+    qc.cx(0, 1)
+    with qc.if_test((qc.clbits[0], 1)):  # spans both QPUs and reads c[0]
+        qc.cx(1, 4)
+        qc.x(2)
+    qc.measure(5, 0)  # local, and overwrites c[0] after the read
+    qc.cx(5, 1)
+    res, arch = _cross_qpu_compile(
+        qc,
+        n_qpus=2,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=3,
+    )
+
+    reassemble_distributed_program(
+        res.physical_circuit, res.local_routed, res.routed_remote_ops, arch
+    )
+    for routed in res.local_routed.values():
+        assert not any(
+            instruction.operation.label == "quport_order"
+            for instruction in routed.data
+            if instruction.operation.name == "barrier"
+        )
+
+
+def test_routing_holds_cross_qpu_events_in_order_and_then_lets_go() -> None:
+    from qiskit.circuit import Barrier
+
+    from quport.distributed import _hold_cross_qpu_order, _release_order_barriers
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=3, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    mapped.measure(0, 0)  # read on QPU 1 below: shared
+    mapped.measure(1, 1)  # read on QPU 1 below: shared
+    mapped.measure(2, 2)  # nobody else reads it: private
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.x(4)
+    with mapped.if_test((mapped.clbits[1], 1)):
+        mapped.x(5)
+    program = split_into_qpus(mapped, arch)
+
+    held = _hold_cross_qpu_order(program, mapped, arch)
+    first, first_label = held[0]
+    second, _ = held[1]
+
+    def shape(circuit: QuantumCircuit) -> list[tuple[str, list[int]]]:
+        return [
+            (i.operation.name, [circuit.find_bit(q).index for q in i.qubits])
+            for i in circuit.data
+        ]
+
+    assert shape(first) == [
+        ("measure", [0]),
+        ("barrier", [0, 1]),
+        ("measure", [1]),
+        ("measure", [2]),
+    ]
+    assert shape(second) == [("if_else", [4]), ("barrier", [4, 5]), ("if_else", [5])]
+    order = [i.operation for i in first.data if isinstance(i.operation, Barrier)]
+    assert [barrier.label for barrier in order] == ["quport_order"]
+    assert shape(_release_order_barriers(first, first_label)) == shape(
+        program.local_circuits[0]
+    )
+
+
+def test_reassembly_keeps_a_block_routing_emptied_of_qubits() -> None:
+    """Routing contracts a block whose body cancels to no qubits; reassembly
+    skipped every instruction without qubits, so it dropped the block, or
+    stalled when another QPU read the same bit afterwards."""
+    from quport.distributed import reassemble_distributed_program
+
+    settings = {"n_qpus": 2, "compute_qubits_per_qpu": 2, "comm_qubits_per_qpu": 1}
+    single = QuantumCircuit(4, 2)
+    single.h(0)
+    single.measure(0, 0)
+    with single.if_test((single.clbits[0], 1)):
+        single.x(0)
+        single.x(0)
+    single.cx(0, 3)
+    single.cx(1, 2)
+
+    shared = QuantumCircuit(4, 2)
+    shared.h(0)
+    shared.measure(0, 0)
+    with shared.if_test((shared.clbits[0], 1)):
+        shared.x(1)
+        shared.x(1)
+    shared.cx(1, 2)
+    shared.cx(2, 3)
+    shared.cx(0, 3)
+    shared.measure(1, 1)
+    with shared.if_test((shared.clbits[0], 1)):
+        shared.x(3)
+
+    for qc in (single, shared):
+        res, arch = _cross_qpu_compile(qc, optimization_level=3, **settings)
+        emptied = [
+            instruction
+            for routed in res.local_routed.values()
+            for instruction in routed.data
+            if instruction.operation.name == "if_else" and not instruction.qubits
+        ]
+        assert emptied, "the fixture must have routing contract a block"
+
+        merged = reassemble_distributed_program(
+            res.physical_circuit, res.local_routed, res.routed_remote_ops, arch
+        )
+
+        assert merged.count_ops()["if_else"] == qc.count_ops()["if_else"]
+
+
+def test_reassembly_refuses_a_store_that_routing_unrolled_into_a_program() -> None:
+    """A custom instruction can carry a store in its definition; once routing
+    unrolled it, reassembly skipped the store and the toggle was lost."""
+    from qiskit import transpile
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    body = QuantumCircuit(1, 1)
+    body.measure(0, 0)
+    body.store(body.clbits[0], expr.logic_not(body.clbits[0]))
+    readflip = body.to_instruction()
+    readflip.name = "readflip"
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    mapped.append(readflip, [0], [0])
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    routed = {
+        qpu: transpile(local, basis_gates=["rz", "sx", "x", "cx"], optimization_level=1)
+        for qpu, local in program.local_circuits.items()
+    }
+
+    with pytest.raises(ValueError, match="classical store"):
+        reassemble_distributed_program(mapped, routed, program.remote_ops, arch)
+
+
+def test_routing_keeps_the_order_of_a_block_it_contracts() -> None:
+    """The order tie ran through each event's first qubit; routing dropped that
+    idle wire from the block, the block moved ahead of the remote marker, and
+    reassembly refused the routed bundle."""
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    c = ClassicalRegister(2, "c")
+    qc = QuantumCircuit(QuantumRegister(8, "q"), c)
+    with qc.if_test((c[1], 1)):
+        qc.cx(3, 7)
+        qc.cx(3, 7)
+        qc.x(7)
+    qc.cx(1, 0)
+    with qc.if_test((c, 0)):  # spans two QPUs: a remote op reading c
+        qc.cx(3, 1)
+    qc.cx(3, 7)
+    with qc.if_test((c[1], 1)):  # local, read after the remote op
+        qc.cx(0, 4)
+        qc.cx(0, 4)  # cancels: routing contracts the block off qubit 0
+        qc.x(4)
+    for level in (1, 3):
+        cfg = MultiQPUConfig(
+            n_qpus=3,
+            compute_qubits_per_qpu=3,
+            comm_qubits_per_qpu=1,
+            intra_topology="line",
+            optimization_level=level,
+        )
+        res = compile_distributed(qc, cfg, seed=5031, strategy="cluster")
+
+        reassemble_distributed_program(
+            res.physical_circuit,
+            res.local_routed,
+            res.routed_remote_ops,
+            MultiQPUArchitecture(cfg),
+        )
+
+
+def test_local_routing_keeps_two_final_measurements_into_one_bit_in_order() -> None:
+    """Qiskit's routing put the final measurements back in qubit order, so the
+    earlier of two measurements into c[0] decided it."""
+    from qiskit import transpile
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    from quport.compiler import compile_distributed
+
+    qc = QuantumCircuit(8, 1)
+    for a, b in ((0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)):
+        qc.cx(a, b)
+    qc.x(3)
+    qc.cx(0, 3)
+    qc.measure(3, 0)  # 1, overwritten by
+    qc.measure(1, 0)  # 0
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=0,
+    )
+    res = compile_distributed(qc, cfg, seed=3, strategy="balanced")
+    simulator = BasicSimulator()
+
+    for routed in res.local_routed.values():
+        if any(instruction.operation.name == "measure" for instruction in routed.data):
+            counts = (
+                simulator.run(transpile(routed, simulator), shots=64, seed_simulator=1)
+                .result()
+                .get_counts()
+            )
+            assert counts == {"0": 64}
+
+
+def test_a_remote_operation_names_every_operand_and_marker() -> None:
+    """The manifest named only two QPUs, so the marker and operand on a third
+    could not be found from the files, and nothing held the operation there."""
+    import json
+    import re
+
+    from qiskit import qasm3
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import remap_remote_ops_to_routed
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(4)
+    mapped.ccx(0, 2, 4)  # QPUs 0, 1 and 2
+    entry = split_into_qpus(mapped, arch).remote_ops[0].to_dict()
+
+    assert entry["operands"] == [
+        {"qpu": 0, "phys": 0},
+        {"qpu": 1, "phys": 2},
+        {"qpu": 2, "phys": 4},
+    ]
+    assert entry["markers"] == [
+        {"qpu": 0, "marker": 0},
+        {"qpu": 1, "marker": 0},
+        {"qpu": 2, "marker": 0},
+    ]
+
+    cfg = MultiQPUConfig(
+        n_qpus=3,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=1,
+    )
+    qc = QuantumCircuit(6, 1)
+    for a, b in ((0, 1), (2, 3), (4, 5)):
+        for _ in range(4):
+            qc.cx(a, b)
+    qc.h(0)
+    qc.measure(0, 0)
+    qc.barrier(5)
+    with qc.if_test((qc.clbits[0], 1)):
+        qc.x(1)
+        qc.x(3)
+        qc.x(5)
+    res = compile_distributed(qc, cfg, seed=1, strategy="balanced")
+    wide = [op for op in res.routed_remote_ops if len(op.markers) == 3]
+    assert wide, "the fixture must have a block across three QPUs"
+    statements = {
+        qpu: [
+            [int(n) for n in re.findall(r"\$(\d+)", arguments)]
+            for arguments in re.findall(r"barrier ([^;]*);", qasm3.dumps(circuit))
+        ]
+        for qpu, circuit in res.local_routed.items()
+    }
+    for op in wide:
+        entry = json.loads(json.dumps(op.to_dict()))
+        for marker in entry["markers"]:
+            mine = [o["phys"] for o in entry["operands"] if o["qpu"] == marker["qpu"]]
+            barrier = statements[marker["qpu"]][marker["marker"]]
+            assert barrier[: len(mine)] == mine
+    assert remap_remote_ops_to_routed(res.routed_remote_ops, res.local_routed) == (
+        res.routed_remote_ops
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"operands": ((0, 1), (1, 3))}, "start with"),
+        ({"operands": ((0, 0), (0, 0), (1, 3))}, "distinct"),
+        ({"operands": ((0, 0), (1, 3, 4))}, "pair"),
+        ({"markers": ((0, 0), (0, 1))}, "each QPU once"),
+        ({"markers": ((1, 0), (0, 0))}, "order"),
+        ({"markers": ((0, 2), (1, 0))}, "qpu0_marker"),
+    ],
+)
+def test_remote_op_refuses_operands_or_markers_that_disagree(
+    change: dict[str, Any], message: str
+) -> None:
+    import dataclasses
+
+    from quport.distributed import RemoteOp
+
+    op = RemoteOp(
+        name="cx",
+        q0_phys=0,
+        q1_phys=3,
+        qpu0=0,
+        qpu1=1,
+        params=(),
+        clbits=(),
+        index=0,
+        qpu0_marker=0,
+        qpu1_marker=0,
+        operands=((0, 0), (1, 3)),
+        markers=((0, 0), (1, 0)),
+    )
+    op.to_dict()
+
+    with pytest.raises(ValueError, match=message):
+        dataclasses.replace(op, **change).to_dict()
+
+
+def test_writing_a_bundle_removes_programs_an_earlier_bundle_left() -> None:
+    import tempfile
+
+    from quport.distributed import write_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    out = Path(tempfile.mkdtemp())
+    first = QuantumCircuit(arch.n_phys)
+    first.h(0)
+    first.cx(0, 3)
+    first.x(4)
+    write_distributed_program(split_into_qpus(first, arch), out)
+    (out / "qpu_notes.qasm").write_text("not a program", encoding="utf-8")
+    second = QuantumCircuit(arch.n_phys)
+    second.h(0)
+    second.cx(0, 1)  # QPU 1 now has nothing to do
+
+    written = write_distributed_program(
+        split_into_qpus(second, arch), out, include_empty_circuits=False
+    )
+
+    assert sorted(written) == ["qpu_0", "remote_ops"]
+    assert sorted(path.name for path in out.iterdir()) == [
+        "qpu_0.qasm",
+        "qpu_notes.qasm",
+        "remote_ops.json",
+    ]
+
+
+_SWAP_BASIS = ("rz", "sx", "x", "cx", "swap")
+
+
+def test_markers_stay_in_order_when_routing_could_elide_a_swap() -> None:
+    """From level 2 Qiskit elides a SWAP by renaming every later qubit, which
+    moved a marker off the wire chaining it to the QPU's previous one, and
+    reassembly refused compile_distributed's own routed bundle."""
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=3,
+        basis_gates=_SWAP_BASIS,
+    )
+    qc = QuantumCircuit(6)
+    for kind, a, b in [
+        ("swap", 4, 0),
+        ("cx", 3, 4),
+        ("cx", 1, 2),
+        ("cx", 1, 2),
+        ("cx", 3, 4),
+        ("cx", 3, 5),
+        ("swap", 4, 2),
+        ("swap", 1, 5),
+        ("cx", 1, 3),
+    ]:
+        getattr(qc, kind)(a, b)
+    res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+
+    reassemble_distributed_program(
+        res.physical_circuit,
+        res.local_routed,
+        res.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_a_routed_bundle_holds_its_classical_order_through_an_elided_swap(
+    level: int,
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    q = QuantumRegister(6, "q")
+    c = ClassicalRegister(3, "c")
+    qc = QuantumCircuit(q, c)
+    qc.cx(5, 4)
+    with qc.switch(c) as case:
+        with case(0):
+            qc.cx(5, 3)
+        with case(case.DEFAULT):
+            qc.x(5)
+            qc.t(5)
+    qc.measure(2, 0)
+    with qc.if_test((c[0], 0)):
+        qc.measure(2, 2)
+        qc.x(0)
+    qc.cx(5, 4)
+    qc.measure(1, 1)
+    qc.measure(4, 1)
+    qc.swap(2, 5)
+    qc.cx(2, 3)
+    qc.measure(3, 0)
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=2,
+        intra_topology="line",
+        inter_topology="ring",
+        optimization_level=level,
+        basis_gates=_SWAP_BASIS,
+    )
+    res = compile_distributed(qc, cfg, seed=196, strategy="balanced")
+
+    reassemble_distributed_program(
+        res.physical_circuit,
+        res.local_routed,
+        res.routed_remote_ops,
+        MultiQPUArchitecture(cfg),
+    )
+
+
+def _later_measurement_decides() -> QuantumCircuit:
+    """Two measurements into c[0] on one qubit; the later reads H|0>."""
+    qc = QuantumCircuit(4, 1)
+    qc.swap(0, 1)
+    qc.ccx(2, 0, 3)
+    qc.measure(3, 0)  # always 0
+    qc.swap(3, 0)
+    qc.h(3)
+    qc.measure(3, 0)  # 50/50, and the one that must decide c[0]
+    return qc
+
+
+def _counts(circuit: QuantumCircuit) -> dict[str, int]:
+    from qiskit import transpile
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    simulator = BasicSimulator()
+    return dict(
+        simulator.run(transpile(circuit, simulator), shots=400, seed_simulator=7)
+        .result()
+        .get_counts()
+    )
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_routing_keeps_measurements_on_one_qubit_in_order_past_an_elided_swap(
+    level: int,
+) -> None:
+    """The two measurements share a wire, so no tie was added; the elided SWAP
+    then moved the later one off it, and the earlier outcome decided c[0]."""
+    from quport.compiler import compile_distributed
+    from quport.pipeline import map_and_transpile, transpile_baseline
+
+    qc = _later_measurement_decides()
+    small = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=level,
+        basis_gates=_SWAP_BASIS,
+    )
+    wide = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=level,
+        basis_gates=_SWAP_BASIS,
+    )
+    routed = compile_distributed(qc, wide, seed=37, strategy="balanced").local_routed
+    outputs = [
+        transpile_baseline(qc, small, seed=37).mapped_circuit,
+        map_and_transpile(qc, small, seed=37, strategy="balanced").mapped_circuit,
+        max(routed.values(), key=lambda circuit: len(circuit.data)),
+    ]
+
+    for output in outputs:
+        counts = _counts(output)
+        assert set(counts) == {"0", "1"}, counts
+        assert min(counts.values()) > 120, counts
+
+
+def test_routing_without_a_held_order_is_plain_transpile() -> None:
+    """Only a circuit holding markers or ties is routed differently."""
+    from qiskit import qasm3, transpile
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+    from quport.pipeline import random_benchmark_circuit
+
+    qc = random_benchmark_circuit(5, 6, 3)
+    options = dict(
+        coupling_map=CouplingMap.from_line(5),
+        initial_layout=list(range(5)),
+        basis_gates=list(_SWAP_BASIS),
+        optimization_level=3,
+        layout_method="trivial",
+        routing_method="sabre",
+        seed_transpiler=3,
+    )
+
+    assert qasm3.dumps(_route_keeping_order(qc, **options)) == qasm3.dumps(
+        transpile(qc, **options)
+    )
+
+
+def test_reassembly_takes_operands_and_markers_as_lists() -> None:
+    """A manifest rebuilt from JSON holds lists; reassembly compared them
+    with tuples and called the manifest mismatched."""
+    import dataclasses
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    program = split_into_qpus(mapped, arch)
+    listed = [
+        dataclasses.replace(
+            op,
+            operands=[list(pair) for pair in op.operands],  # type: ignore[arg-type]
+            markers=[list(pair) for pair in op.markers],  # type: ignore[arg-type]
+        )
+        for op in program.remote_ops
+    ]
+
+    reassemble_distributed_program(mapped, program.local_circuits, listed, arch)
+
+
+def test_reassembly_keeps_the_global_phase() -> None:
+    """The programs started at phase zero and the merge added none, so the
+    reassembled circuit matched the mapped one only up to a phase."""
+    import math
+
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import reassemble_distributed_program
+
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0, optimization_level=1
+    )
+    arch = MultiQPUArchitecture(cfg)
+    qc = QuantumCircuit(2, global_phase=math.pi / 2)
+    qc.h(0)
+    qc.cx(0, 1)
+    res = compile_distributed(qc, cfg, seed=0, strategy="balanced")
+    physical = res.physical_circuit
+    program = split_into_qpus(physical, arch)
+
+    for local, ops in (
+        (res.local_routed, res.routed_remote_ops),
+        (program.local_circuits, program.remote_ops),
+    ):
+        merged = reassemble_distributed_program(physical, local, ops, arch)
+        reference = QuantumCircuit(merged.num_qubits)
+        reference.compose(physical, qubits=range(physical.num_qubits), inplace=True)
+        assert Operator(merged) == Operator(reference)
+
+
+def test_reassembly_rebinds_an_imported_global_phase_parameter() -> None:
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    phase = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=phase)
+    mapped.x(0)
+    imported = qasm3.loads(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "qubit[2] q; x q[0]; gphase(theta);"
+    )
+    assert list(imported.parameters) != [phase]
+
+    merged = reassemble_distributed_program(mapped, {0: imported}, [], arch)
+
+    assert list(merged.parameters) == [phase]
+    assert Operator(merged.assign_parameters({phase: 0.5})) == Operator(
+        mapped.assign_parameters({phase: 0.5})
+    )
+
+
+def test_manifest_params_with_no_json_form_are_compared_by_type() -> None:
+    """A unitary's matrix and a branch body are written as text, which NumPy's
+    print options and the terminal's width change, so a genuine manifest read
+    back in another process was refused as naming other parameters."""
+    import dataclasses
+    import json
+
+    import numpy as np
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import random_unitary
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.append(UnitaryGate(random_unitary(4, seed=3)), [0, 3])
+    mapped.measure(0, 0)
+    with mapped.if_test((mapped.clbits[0], 1)):
+        mapped.cx(1, 4)
+    program = split_into_qpus(mapped, arch)
+
+    def as_read_back(op: Any, **change: Any) -> Any:
+        params = json.loads(json.dumps(op.to_dict()["params"]))
+        for value in params:
+            if isinstance(value, dict) and "repr" in value:
+                value["repr"] = "drawn at another width"
+                value.update(change)
+        return dataclasses.replace(op, params=params)
+
+    with np.printoptions(precision=3):
+        read_back = [as_read_back(op) for op in program.remote_ops]
+    reassemble_distributed_program(mapped, program.local_circuits, read_back, arch)
+
+    retyped = [as_read_back(program.remote_ops[0], type="QuantumCircuit")]
+    retyped += read_back[1:]
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(mapped, program.local_circuits, retyped, arch)
+
+
+def test_a_circuit_whose_registers_share_bits_is_refused_before_writing(
+    tmp_path: Path,
+) -> None:
+    """Registers sharing bits can only be written as aliases, and Qiskit writes
+    those in a form OpenQASM 3 parsers, its own included, cannot read back. The
+    exporter's own error escaped as a traceback; writing the aliases anyway
+    made files nobody could load. Refuse clearly, leaving the old bundle."""
+    from qiskit import qasm3
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import qasm3_text, write_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    bits = [Clbit() for _ in range(2)]
+    mapped = QuantumCircuit(
+        QuantumRegister(arch.n_phys, "q"),
+        ClassicalRegister(bits=bits, name="c"),
+        ClassicalRegister(bits=bits[:1], name="first"),
+    )
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.measure(0, bits[0])
+    mapped.measure(3, bits[1])
+    earlier = tmp_path / "remote_ops.json"
+    earlier.write_text("[]\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="registers share bits"):
+        write_distributed_program(split_into_qpus(mapped, arch), tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["remote_ops.json"]
+    assert earlier.read_text(encoding="utf-8") == "[]\n"
+
+    plain = QuantumCircuit(2, 2)
+    plain.h(0)
+    plain.measure([0, 1], [0, 1])
+    assert qasm3_text(plain) == qasm3.dumps(plain)
+
+
+def test_qasm3_text_preserves_symbolic_phase_before_an_early_loop_exit() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import BreakLoopOp, Parameter
+
+    from quport.distributed import qasm3_text
+
+    phase, index = Parameter("quport_global_phase"), Parameter("i")
+    body = QuantumCircuit(1, global_phase=phase + index)
+    body.x(0)
+    body.append(BreakLoopOp(1, 0), [0])
+    circuit = QuantumCircuit(1, global_phase=0.375)
+    circuit.for_loop(range(2), index, body, [0], [])
+    source = qasm3_text(circuit)
+    assert source.index("\n  gphase(") < source.index("\n  break;")
+    assert "input float[64] quport_global_phase;" in source
+
+    loaded = qasm3.loads(source)
+    assert loaded.global_phase == pytest.approx(0.375)
+    _, loaded_index, loaded_body = loaded.data[0].operation.params
+    (loaded_phase,) = loaded_body.global_phase.parameters - {loaded_index}
+    assert loaded_phase.name == phase.name
+    assert (
+        float(loaded_body.global_phase.bind({loaded_phase: 0.25, loaded_index: 1}))
+        == 1.25
+    )
+    assert body.global_phase == phase + index
+    assert len(body.data) == 2
+
+
+@pytest.mark.parametrize("form", ["direct", "gate", "parameter"])
+def test_native_compilation_preserves_an_explicit_root_phase(form: str) -> None:
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+    from quport.pipeline import _translate_to_basis
+
+    phase = -1e-17
+    parameter = Parameter("theta")
+    circuit = QuantumCircuit(1)
+    if form == "gate":
+        body = QuantumCircuit(1, name="phaseful")
+        body.x(0)
+        body.append(GlobalPhaseGate(phase), [])
+        circuit.append(body.to_gate(), [0])
+    else:
+        circuit.x(0)
+        circuit.append(GlobalPhaseGate(parameter if form == "parameter" else phase), [])
+
+    basis = ["x", "cx"]
+    translated = _translate_to_basis(circuit, basis, seed=0)
+    routed = _route_keeping_order(
+        translated,
+        basis_gates=basis,
+        coupling_map=CouplingMap.from_full(1),
+        initial_layout=[0],
+        optimization_level=0,
+        seed_transpiler=0,
+    )
+    for output in (translated, routed):
+        if form == "parameter":
+            output = output.assign_parameters({parameter: phase})
+        assert Operator(output).data[1, 0] == pytest.approx(
+            1 + phase * 1j, rel=0, abs=1e-20
+        )
+
+
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("width", [0, 3])
+def test_routing_keeps_scalar_phases_between_loop_exit_boundaries(
+    width: int, optimization_level: int
+) -> None:
+    from qiskit.circuit import CASE_DEFAULT, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+
+    angle = Parameter("theta")
+    circuit = QuantumCircuit(width, 2)
+    with circuit.for_loop(range(2)):
+        circuit.append(GlobalPhaseGate(0.125), [])
+        with circuit.if_test((circuit.clbits[1], True), label="first"):
+            circuit.break_loop()
+        circuit.append(GlobalPhaseGate(0.25), [])
+        if width:
+            circuit.cx(0, 2)
+        with circuit.switch(circuit.clbits[0], label="second") as case:
+            with case(CASE_DEFAULT):
+                circuit.continue_loop()
+        circuit.append(GlobalPhaseGate(angle), [])
+
+    routed = _route_keeping_order(
+        circuit,
+        basis_gates=["cx", "u"],
+        coupling_map=CouplingMap.from_line(3),
+        initial_layout=list(range(width)),
+        optimization_level=optimization_level,
+        seed_transpiler=0,
+    )
+    (loop,) = routed.data
+    (body,) = loop.operation.blocks
+    sequence = [
+        (
+            (item.operation.name, item.operation.label, item.operation.params[0])
+            if type(item.operation) is GlobalPhaseGate
+            else (item.operation.name, item.operation.label)
+        )
+        for item in body.data
+        if item.operation.name in {"global_phase", "if_else", "switch_case"}
+        and (
+            type(item.operation) is not GlobalPhaseGate
+            or item.operation.params[0] in (0.125, 0.25, angle)
+        )
+    ]
+    assert sequence == [
+        ("global_phase", None, 0.125),
+        ("if_else", "first"),
+        ("global_phase", None, 0.25),
+        ("switch_case", "second"),
+        ("global_phase", None, angle),
+    ]
+    for item in body.data:
+        if item.operation.name in {"if_else", "switch_case"}:
+            assert item.operation.blocks[0].data[0].operation.label is None
+
+
+@pytest.mark.parametrize("optimization_level", range(4))
+@pytest.mark.parametrize("annotated", [False, True])
+def test_basis_and_routing_keep_generated_gate_phase_after_loop_exit(
+    optimization_level: int, annotated: bool
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+    from qiskit.circuit.library import SXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import _route_keeping_order
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)) as index:
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.break_loop()
+        if annotated:
+            circuit.append(AnnotatedOperation(SXGate(), InverseModifier()), [0])
+        else:
+            circuit.h(0)
+        circuit.rx(index, 0)
+
+    basis = ["cx", "u"]
+    translated = _translate_to_basis(circuit, basis, seed=0)
+    routed = _route_keeping_order(
+        translated,
+        basis_gates=basis,
+        coupling_map=CouplingMap.from_full(1),
+        initial_layout=[0],
+        optimization_level=optimization_level,
+        seed_transpiler=0,
+    )
+    expected = QuantumCircuit(1)
+    if annotated:
+        expected.sxdg(0)
+    else:
+        expected.h(0)
+    expected.rx(0.625, 0)
+    for output in (translated, routed):
+        (loop,) = output.data
+        (body,) = loop.operation.blocks
+        assert float(body.global_phase) == 0.0
+        assert body.data[0].operation.name == "if_else"
+        executed = body.copy_empty_like()
+        for item in body.data[1:]:
+            assert item.operation.name in {"global_phase", "u"}
+            executed.append(item)
+        bound = executed.assign_parameters({loop.operation.params[1]: 0.625})
+        assert Operator(bound) == Operator(expected)
+
+
+@pytest.mark.parametrize("quotient", [False, True])
+def test_reloaded_remote_block_preserves_canceling_symbolic_statements(
+    quotient: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, drive = Parameter("theta"), Parameter("drive")
+    phase = theta / drive if quotient else theta
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(phase), [])
+        source.append(GlobalPhaseGate(-phase), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (remote,) = program.remote_ops
+    saved = json.loads(json.dumps(remote.to_dict()))
+    manifest = replace(remote, params=tuple(saved["params"]), control=saved["control"])
+    path = tmp_path / "canceling.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    (control,) = merged.data
+    (body,) = control.operation.blocks
+    first, second, gate = body.data
+    assert type(first.operation) is type(second.operation) is GlobalPhaseGate
+    assert gate.operation.name == "cx"
+    binding = {parameter: 0.5 for parameter in merged.parameters}
+    phases = [float(item.operation.params[0].bind(binding)) for item in (first, second)]
+    assert sum(phases) == 0
+    if quotient:
+        with pytest.raises(ZeroDivisionError):
+            merged.assign_parameters({"theta": 0.5, "drive": 0.0})
+
+
+def test_basis_translation_sums_numeric_phases_at_entry() -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = 1e-17
+    circuit = QuantumCircuit(1)
+    for term in (1.0, angle, -1.0):
+        circuit.append(GlobalPhaseGate(term), [])
+    circuit.x(0)
+
+    translated = _translate_to_basis(circuit, ["x"], seed=0)
+    assert Operator(translated).data[0, 1] == complex(1.0, angle)
+
+
+def test_basis_and_routing_sum_numeric_phases_within_each_loop_exit_segment(
+    tmp_path: Path,
+) -> None:
+    from importlib.util import find_spec
+
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import CouplingMap
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+    from quport.pipeline import _translate_to_basis
+
+    angle = 1e-17
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.break_loop()
+        for term in (1.0, angle, -1.0):
+            circuit.append(GlobalPhaseGate(term), [])
+        circuit.x(0)
+        with circuit.if_test((circuit.clbits[0], False)):
+            circuit.continue_loop()
+        for term in (2.0, -angle, -2.0):
+            circuit.append(GlobalPhaseGate(term), [])
+        circuit.x(0)
+
+    basis = ["cx", "x"]
+    translated = _translate_to_basis(circuit, basis, seed=0)
+    routed = _route_keeping_order(
+        translated,
+        basis_gates=basis,
+        coupling_map=CouplingMap.from_full(1),
+        initial_layout=[0],
+        optimization_level=3,
+        seed_transpiler=0,
+    )
+    outputs = [translated, routed]
+    if find_spec("qiskit_qasm3_import") is not None:
+        path = tmp_path / "phases.qasm"
+        path.write_text(qasm3_text(routed), encoding="utf-8")
+        outputs.append(_load_qasm_circuit(str(path)))
+    for output in outputs:
+        (loop,) = output.data
+        (body,) = loop.operation.blocks
+        first_exit, *middle, last_exit, late_phase, late_x = body.data
+        assert first_exit.operation.name == last_exit.operation.name == "if_else"
+        assert late_x.operation.name == "x"
+        assert late_phase.operation.params == [-angle]
+        executed = body.copy_empty_like()
+        for item in middle:
+            executed.append(item)
+        assert Operator(executed).data[0, 1] == complex(1.0, angle)
+
+
+@pytest.mark.parametrize("change", ["reverse", "drop", "duplicate"])
+def test_transpilation_rejects_changed_loop_exits_around_a_phase(change: str) -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(0, 2)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], True)):
+            circuit.break_loop()
+        circuit.append(GlobalPhaseGate(0.125), [])
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.continue_loop()
+
+    def alter_exits(prepared: QuantumCircuit) -> QuantumCircuit:
+        loop = prepared.data[0].operation
+        original = loop.blocks[0]
+        marker, first, second = original.data
+        reordered = {
+            "reverse": (second, first),
+            "drop": (first,),
+            "duplicate": (first, second, first),
+        }[change]
+        body = original.copy_empty_like()
+        for item in (marker, *reordered):
+            body.append(item)
+        out = prepared.copy_empty_like()
+        out.append(prepared.data[0].replace(operation=loop.replace_blocks((body,))))
+        return out
+
+    with pytest.raises(
+        ValueError, match="changed the loop exits around a scalar phase"
+    ):
+        _transpile_preserving_residual_phases(circuit, alter_exits)
+
+
+@pytest.mark.parametrize("drop_gate", [False, True])
+def test_transpilation_refuses_a_moved_or_lost_phased_gate(drop_gate: bool) -> None:
+    from quport.distributed import _transpile_preserving_residual_phases
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.continue_loop()
+        circuit.h(0)
+
+    def alter_gate(prepared: QuantumCircuit) -> QuantumCircuit:
+        loop = prepared.data[0].operation
+        original = loop.blocks[0]
+        marker, early_exit, gate = original.data
+        body = original.copy_empty_like()
+        body.append(marker)
+        if not drop_gate:
+            body.append(gate)
+        body.append(early_exit)
+        out = prepared.copy_empty_like()
+        out.append(prepared.data[0].replace(operation=loop.replace_blocks((body,))))
+        return out
+
+    message = "lost a phased gate" if drop_gate else "moved a phased gate"
+    with pytest.raises(ValueError, match=message):
+        _transpile_preserving_residual_phases(circuit, alter_gate)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qasm3_text_preserves_small_conditional_phases(explicit: bool) -> None:
+    import math
+
+    import numpy as np
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    def phased_gate(phase: float) -> Gate:
+        definition = QuantumCircuit(1, name="phase_box")
+        definition.x(0)
+        if explicit:
+            definition.append(GlobalPhaseGate(phase), [])
+        else:
+            definition.global_phase = phase
+        return definition.to_gate()
+
+    plain = phased_gate(0.0)
+    phased = phased_gate(1e-15)
+    source = QuantumCircuit(2)
+    source.append(plain, [0])
+    source.append(plain.control(ctrl_state=0), [0, 1])
+    source.append(phased.control(ctrl_state=0), [0, 1])
+    source.append(phased, [1])
+    # This angle is close enough to pi for Qiskit's display printer to round.
+    source.p(math.pi + 1e-10, 0)
+
+    reloaded = qasm3.loads(qasm3_text(source))
+    np.testing.assert_allclose(
+        Operator(reloaded).data, Operator(source).data, atol=1e-16, rtol=0
+    )
+
+
+def test_qasm3_text_preserves_an_explicit_global_phase_gate() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import qasm3_text
+
+    phase = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=0.25)
+    circuit.x(0)
+    circuit.append(GlobalPhaseGate(phase), [])
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    assert [item.operation.name for item in loaded.data] == ["x"]
+    assert loaded.assign_parameters({"theta": 0.5}).global_phase == pytest.approx(0.75)
+    assert circuit.global_phase == 0.25
+    assert isinstance(circuit.data[1].operation, GlobalPhaseGate)
+
+
+@pytest.mark.parametrize("width", [0, 1])
+def test_qasm3_text_rejects_recursive_gate_definitions(width: int) -> None:
+    from qiskit.circuit import Gate
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    from quport.distributed import qasm3_text
+
+    gate = Gate("recursive_gate", width, [])
+    definition = QuantumCircuit(width)
+    definition.append(gate, definition.qubits, copy=False)
+    gate.definition = definition
+    source = QuantumCircuit(width)
+    source.append(gate, source.qubits, copy=False)
+
+    with pytest.raises(
+        QASM3ExporterError, match="recursive definition.*recursive_gate"
+    ):
+        qasm3_text(source)
+
+
+def test_qasm3_text_inlines_nested_zero_qubit_custom_gates() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("scalar_phase")
+    inner = QuantumCircuit(name="inner_scalar", global_phase=angle / 2)
+    outer = QuantumCircuit(name="outer_scalar", global_phase=0.019)
+    outer.append(inner.to_gate(), [])
+    outer.append(GlobalPhaseGate(0.17), [])
+    scalar = outer.to_gate()
+    definition = scalar.definition
+
+    body = QuantumCircuit(1, name="phased_h")
+    body.h(0)
+    body.append(scalar, [])
+    circuit = QuantumCircuit(1)
+    circuit.append(body.to_gate(), [0])
+    circuit.append(scalar, [])
+    source = qasm3_text(circuit)
+    loaded = qasm3.loads(source)
+
+    assert "inner_scalar" not in source and "outer_scalar" not in source
+    assert source.count("gphase(0.019);") == 2
+    assert source.count("gphase(0.17);") == 2
+    values = {"scalar_phase": 0.44}
+    np.testing.assert_allclose(
+        Operator(loaded.assign_parameters(values)).data,
+        Operator(circuit.assign_parameters(values)).data,
+        rtol=0,
+        atol=1e-15,
+    )
+    assert scalar.definition is definition
+    assert definition.global_phase == 0.019
+    assert len(definition.data) == 2
+
+
+@pytest.mark.parametrize("binding", ["unbound", "numeric", "shared", "expression"])
+def test_qasm3_text_round_trips_partially_bound_nested_custom_gates(
+    binding: str,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    first, second, extra = map(Parameter, ["first", "second", "extra"])
+    body = QuantumCircuit(1, name="angled_inner", global_phase=first - second)
+    body.rx(first, 0)
+    body.ry(first + 2 * second, 0)
+    outer = QuantumCircuit(1, name="angled_outer")
+    outer.append(body.to_gate(), [0])
+    circuit = QuantumCircuit(1)
+    circuit.append(outer.to_gate(), [0])
+    replacements = {
+        "numeric": 0.137,
+        "shared": 2 * second,
+        "expression": second + extra,
+    }
+    if binding != "unbound":
+        circuit = circuit.assign_parameters({first: replacements[binding]})
+    gate = circuit.data[0].operation
+    definition = gate.definition
+    parameters = tuple(gate.params)
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    values = {
+        parameter.name: (index + 1) * 0.31
+        for index, parameter in enumerate(circuit.parameters)
+    }
+    assert {parameter.name for parameter in loaded.parameters} == values.keys()
+    np.testing.assert_allclose(
+        Operator(loaded.assign_parameters(values)).data,
+        Operator(circuit.assign_parameters(values)).data,
+        rtol=0,
+        atol=1e-15,
+    )
+    assert gate.definition is definition
+    assert tuple(gate.params) == parameters
+
+
+def test_qasm3_text_preserves_custom_gate_argument_order_through_renames() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    alpha, beta, rx, rx0 = map(Parameter, ["alpha", "beta", "rx", "rx0"])
+    body = QuantumCircuit(1, name="aliased_formals", global_phase=alpha / 2)
+    body.ry(beta, 0)
+    circuit = QuantumCircuit(1)
+    circuit.append(body.to_gate({beta: rx0, alpha: rx}), [0])
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    np.testing.assert_array_equal(
+        Operator(loaded.assign_parameters({"rx_0": 0.4, "rx0": 0.8})).data,
+        Operator(circuit.assign_parameters({rx: 0.4, rx0: 0.8})).data,
+    )
+
+
+@pytest.mark.parametrize("phase", [1e-15, 0.3817269451286057])
+def test_qasm3_text_preserves_decimal_phases_in_custom_gates(phase: float) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    body = QuantumCircuit(1, name="phase_h", global_phase=phase)
+    body.h(0)
+    gate = body.to_gate()
+    definition = gate.definition
+    circuit = QuantumCircuit(1, global_phase=phase)
+    circuit.append(gate, [0])
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    assert loaded.global_phase == phase
+    assert loaded.data[0].operation.definition.global_phase == phase
+    np.testing.assert_array_equal(Operator(loaded).data, Operator(circuit).data)
+    assert gate.definition is definition
+    assert definition.global_phase == phase
+
+
+def test_qasm3_retains_full_precision_of_symbolic_phase_coefficients() -> None:
+    import math
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    first = math.pi / 2
+    second = math.nextafter(first, math.inf)
+    alpha, beta = Parameter("alpha"), Parameter("beta")
+    circuit = QuantumCircuit(1, global_phase=first * alpha + second * beta)
+    circuit.x(0)
+
+    source = qasm3_text(circuit)
+    assert repr(first) in source
+    assert repr(second) in source
+    loaded = qasm3.loads(source)
+    first_phase = loaded.assign_parameters({"alpha": 0.5, "beta": 0}).global_phase
+    second_phase = loaded.assign_parameters({"alpha": 0, "beta": 0.5}).global_phase
+    assert float(first_phase) == first / 2
+    assert float(second_phase) == second / 2
+
+
+@pytest.mark.parametrize("exponent", [-3, -2, -1, 1, 2])
+def test_qasm3_text_reloads_integral_phase_powers_with_distinct_names(
+    tmp_path: Path, exponent: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    # θ and ϑ normalize to the same Python identifier. OpenQASM also
+    # allows "class" as an identifier.
+    theta, variant, offset = map(Parameter, ("θ", "ϑ", "class"))
+    phase = (theta - variant) ** exponent + offset
+    circuit = QuantumCircuit(1, global_phase=phase)
+    circuit.x(0)
+
+    path = tmp_path / "power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    assert {parameter.name for parameter in loaded.parameters} == {"θ", "ϑ", "class"}
+    for values in (
+        {"θ": 1.5, "ϑ": 0.5, "class": 0.125},
+        {"θ": 1.0, "ϑ": 3.0, "class": 0.25},
+    ):
+        np.testing.assert_allclose(
+            Operator(loaded.assign_parameters(values)).data,
+            Operator(circuit.assign_parameters(values)).data,
+            rtol=0.0,
+            atol=1e-15,
+        )
+    if exponent < 0:
+        with pytest.raises(ZeroDivisionError):
+            loaded.assign_parameters({"θ": 1, "ϑ": 1, "class": 0})
+
+
+@pytest.mark.parametrize(
+    ("exponent", "value"),
+    [
+        (2, -2.8551032227445335e-16),
+        (3, -488607.4667404198),
+        (-2, 1e155),
+        (-2, 1e-154),
+        (0.5, 2.0),
+        (0, 0.7),
+    ],
+)
+def test_qasm3_text_keeps_phase_power_evaluation(
+    tmp_path: Path, exponent: float, value: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=theta**exponent)
+    path = tmp_path / "power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    assert (
+        loaded.assign_parameters({"theta": value}).global_phase
+        == circuit.assign_parameters({theta: value}).global_phase
+    )
+
+
+def test_qasm3_text_keeps_rational_phase_power(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=theta ** (theta / theta / 2))
+    path = tmp_path / "rational-power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    assert loaded.assign_parameters({"theta": 2.25}).global_phase == 1.5
+
+
+def test_qasm3_text_reloads_reciprocal_loop_index_phase(tmp_path: Path) -> None:
+    import math
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(1)
+    index = Parameter("i")
+    with circuit.for_loop([2, -2], index):
+        circuit.append(GlobalPhaseGate(index**-3), [])
+        circuit.x(0)
+
+    path = tmp_path / "loop.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    values, loaded_index, body = loaded.data[0].operation.params
+    assert tuple(values) == (2, -2)
+    assert float(body.assign_parameters({loaded_index: 2}).global_phase) == 0.125
+    assert float(
+        body.assign_parameters({loaded_index: -2}).global_phase
+    ) == pytest.approx(math.tau - 0.125)
+
+
+def test_qasm3_text_reloads_phase_powers_in_custom_gate(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    definition = QuantumCircuit(1, name="phased_power", global_phase=theta**2)
+    definition.x(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(definition.to_gate(), [0])
+
+    path = tmp_path / "custom.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    values = {"theta": -2.8551032227445335e-16}
+    np.testing.assert_array_equal(
+        Operator(loaded.assign_parameters(values)).data,
+        Operator(circuit.assign_parameters(values)).data,
+    )
+
+
+def test_qasm3_text_keeps_distinct_phases_in_same_name_gate_definitions() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    plain = QuantumCircuit(1, name="phase_x")
+    plain.x(0)
+    phased = plain.copy()
+    phased.global_phase = 1e-15
+    outer = QuantumCircuit(1, name="outer")
+    outer.append(plain.to_gate(), [0])
+    phased_outer = outer.copy_empty_like()
+    phased_outer.append(phased.to_gate(), [0])
+
+    circuit = QuantumCircuit(1)
+    circuit.append(outer.to_gate(), [0])
+    phased_gate = phased_outer.to_gate()
+    circuit.append(phased_gate, [0])
+    circuit.append(phased_gate, [0])
+
+    source = qasm3_text(circuit)
+    loaded = qasm3.loads(source)
+    assert source.count("gphase(1e-15);") == 1
+    assert loaded.data[0].operation.name == "outer"
+    assert loaded.data[1].operation.name != "outer"
+    assert loaded.data[2].operation.name == loaded.data[1].operation.name
+    np.testing.assert_array_equal(Operator(loaded).data, Operator(circuit).data)
+
+
+@pytest.mark.parametrize("bind_before_export", [False, True])
+def test_qasm3_text_keeps_phases_in_nested_controlled_definitions(
+    bind_before_export: bool,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit import qasm3
+    from qiskit.circuit import ControlledGate, Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("theta")
+    base = QuantumCircuit(1, name="phase_h", global_phase=angle)
+    base.h(0)
+    nested = QuantumCircuit(2, name="nested_phase", global_phase=angle / 2)
+    nested.ch(0, 1)
+    nested.p(angle, 0)
+    definition = QuantumCircuit(2, global_phase=-angle / 2)
+    definition.append(nested.to_gate(), [0, 1])
+    controlled = ControlledGate(
+        "controlled_phase_h",
+        2,
+        [angle],
+        num_ctrl_qubits=1,
+        ctrl_state=0,
+        base_gate=base.to_gate(),
+        definition=definition,
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(controlled, [0, 1])
+    values = {"theta": 0.3817269451286057}
+    bound = circuit.assign_parameters(values)
+
+    source = qasm3_text(bound if bind_before_export else circuit)
+    assert source.count("gphase(") == 2
+    loaded = qasm3.loads(source)
+    if not bind_before_export:
+        loaded = loaded.assign_parameters(values)
+    np.testing.assert_allclose(Operator(loaded).data, Operator(bound).data, atol=1e-15)
+    assert list(circuit.parameters) == [angle]
+    assert controlled.ctrl_state == 0
+    assert definition.global_phase == -angle / 2
+    assert nested.global_phase == angle / 2
+
+
+def test_bundle_round_trip_preserves_a_phase_only_qpu(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    phase = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=phase)
+    mapped.x(arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    assert not program.local_circuits[0].data
+
+    files = write_distributed_program(program, tmp_path, include_empty_circuits=False)
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+
+    assert list(merged.parameters) == [phase]
+    assert merged.global_phase == phase
+    assert len(merged.data) == 1
+
+
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_keeps_tiny_phase_across_routed_local_phases(
+    tmp_path: Path, symbolic: bool, reload_programs: bool
+) -> None:
+    from math import pi
+
+    import numpy as np
+    from qiskit import qasm3, transpile
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    theta = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=1e-17)
+    mapped.p(theta if symbolic else pi, 1)
+    if not symbolic:
+        mapped.p(-pi, 2)
+    mapped.cx(1, 2)
+    program = split_into_qpus(mapped, arch)
+    routed = {
+        qpu: transpile(local, basis_gates=["rz", "cx"], optimization_level=0)
+        for qpu, local in program.local_circuits.items()
+    }
+    assert not routed[0].data
+    assert routed[1].global_phase == (theta / 2 if symbolic else pi / 2)
+    remote = remap_remote_ops_to_routed(program.remote_ops, routed)
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        files = write_distributed_program(
+            DistributedProgram(routed, remote), tmp_path, include_empty_circuits=False
+        )
+        routed = {
+            qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+            for qpu in routed
+        }
+
+    merged = reassemble_distributed_program(mapped, routed, remote, arch)
+    if symbolic:
+        assert list(merged.parameters) == [theta]
+        mapped = mapped.assign_parameters({theta: 0.0})
+        merged = merged.assign_parameters({theta: 0.0})
+    actual = Operator(merged).data
+    expected = Operator(mapped).data
+    # The near-zero cosine of the RZ half-turn keeps multiplication roundoff
+    # well below the tiny phase, independent of the matrix library used.
+    assert actual[0, 0].imag == pytest.approx(expected[0, 0].imag, abs=1e-29, rel=0)
+    assert expected[0, 0].imag == 1e-17
+    np.testing.assert_allclose(actual, expected, atol=1e-15, rtol=0)
+
+
+def test_bundle_reloads_remote_indices_after_root_phases_fold(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    import numpy as np
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped.h(0)
+    mapped.append(GlobalPhaseGate(0.125), [])
+    mapped.cx(0, other)
+    mapped.z(other)
+    scalar = QuantumCircuit(global_phase=0.375).to_gate()
+    mapped.append(scalar, [])
+    mapped.cx(0, other)
+    mapped.cx(other, 0)
+
+    program = split_into_qpus(mapped, arch)
+    assert [op.index for op in program.remote_ops] == [2, 5, 6]
+    assert [op.index_without_phases for op in program.remote_ops] == [1, 3, 4]
+    written = write_distributed_program(program, tmp_path)
+    records = json.loads(written["remote_ops"].read_text(encoding="utf-8"))
+    assert [record["index"] for record in records] == [2, 5, 6]
+    assert [record["index_without_phases"] for record in records] == [1, 3, 4]
+    for record in records:
+        record["operands"] = [
+            (item["qpu"], item["phys"]) for item in record["operands"]
+        ]
+        record["markers"] = [
+            (item["qpu"], item["marker"]) for item in record["markers"]
+        ]
+    remote_ops = [RemoteOp(**record) for record in records]
+    reloaded = qasm3.loads(qasm3_text(mapped))
+    assert len(reloaded.data) == 5
+    assert reloaded.global_phase == 0.5
+    local = {
+        qpu: qasm3.loads(written[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, remote_ops, arch)
+    np.testing.assert_allclose(Operator(merged).data, Operator(mapped).data, atol=1e-15)
+
+    legacy = [replace(op, index_without_phases=None) for op in remote_ops]
+    assert "index_without_phases" not in legacy[0].to_dict()
+    live = reassemble_distributed_program(mapped, program.local_circuits, legacy, arch)
+    np.testing.assert_allclose(Operator(live).data, Operator(mapped).data, atol=1e-15)
+    with pytest.raises(ValueError, match="names a local instruction 2"):
+        reassemble_distributed_program(reloaded, local, legacy, arch)
+
+    changed = replace(remote_ops[0], index_without_phases=0)
+    with pytest.raises(ValueError, match="names a local instruction 0"):
+        reassemble_distributed_program(
+            reloaded, local, [changed, *remote_ops[1:]], arch
+        )
+
+    missing = replace(remote_ops[0], index=10, index_without_phases=9)
+    with pytest.raises(ValueError, match="gives index_without_phases 9"):
+        reassemble_distributed_program(
+            reloaded, local, [missing, *remote_ops[1:]], arch
+        )
+
+    duplicate = replace(remote_ops[1], index_without_phases=1)
+    duplicated = [remote_ops[0], duplicate, remote_ops[2]]
+    with pytest.raises(ValueError, match="names instruction 1, as an earlier entry"):
+        reassemble_distributed_program(reloaded, local, duplicated, arch)
+    bundle = DistributedProgram(program.local_circuits, duplicated)
+    manifest_text = written["remote_ops"].read_bytes()
+    with pytest.raises(
+        ValueError, match="multiple remote operations give index_without_phases 1"
+    ):
+        write_distributed_program(bundle, tmp_path)
+    assert written["remote_ops"].read_bytes() == manifest_text
+
+
+def test_reassembly_combines_explicit_and_header_phases_before_rounding() -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys, global_phase=1.0)
+    mapped.append(GlobalPhaseGate(-1.0), [])
+    mapped.append(GlobalPhaseGate(1e-17), [])
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+
+    program = split_into_qpus(mapped, arch)
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+
+    assert merged.global_phase == 0
+    assert [item.operation.name for item in merged.data] == ["cx", "global_phase"]
+    assert merged.data[-1].operation.params == [1e-17]
+    assert Operator(merged).data[0, 0] == pytest.approx(1 + 1e-17j, rel=0, abs=1e-30)
+
+
+@pytest.mark.parametrize(
+    ("header", "scalars", "tolerance"),
+    [
+        (0.0, (1e16,), 1e-15),
+        (0.25, (-1e18,), 1e-15),
+        (0.0, (1e308, 1e308), 1e-15),
+        (0.0, (-0.1,), 1e-30),
+        (pi, (pi,), 1e-30),
+        (0.0, (2**53 + 1,), 1e-30),
+    ],
+)
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_keeps_raw_angles_without_wrapping(
+    tmp_path: Path,
+    header: float,
+    scalars: tuple[float, ...],
+    tolerance: float,
+    reload_programs: bool,
+) -> None:
+    import numpy as np
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys, global_phase=header)
+    for angle in scalars:
+        mapped.append(GlobalPhaseGate(angle), [])
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    source = mapped
+    local = program.local_circuits
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        path = tmp_path / "mapped.qasm"
+        path.write_text(qasm3_text(mapped), encoding="utf-8")
+        source = _load_qasm_circuit(str(path))
+        files = write_distributed_program(program, tmp_path / "bundle")
+        local = {qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"])) for qpu in local}
+        np.testing.assert_allclose(
+            Operator(source).data, Operator(mapped).data, atol=tolerance, rtol=0
+        )
+
+    merged = reassemble_distributed_program(source, local, program.remote_ops, arch)
+    np.testing.assert_allclose(
+        Operator(merged).data, Operator(mapped).data, atol=tolerance, rtol=0
+    )
+
+
+def test_reassembly_leaves_a_scalar_outside_binary64_range_intact() -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    phase = 10**309
+    mapped.append(GlobalPhaseGate(phase), [])
+    program = split_into_qpus(mapped, arch)
+
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+
+    assert merged.data == mapped.data
+
+
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_keeps_small_raw_angle_after_large_terms_cancel(
+    tmp_path: Path, symbolic: bool, reload_programs: bool
+) -> None:
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    theta = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=theta if symbolic else 0.0)
+    for angle in (1e308, 1e-17, 1e308, -1e308, -1e308):
+        mapped.append(GlobalPhaseGate(angle), [])
+    program = split_into_qpus(mapped, arch)
+    local = program.local_circuits
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        files = write_distributed_program(program, tmp_path)
+        local = {qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"])) for qpu in local}
+
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+    if symbolic:
+        assert list(merged.parameters) == [theta]
+        merged = merged.assign_parameters({theta: 0.0})
+
+    assert Operator(merged).data[0, 0] == pytest.approx(1 + 1e-17j, rel=0, abs=1e-30)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_bundle_source_index_survives_a_scalar_at_program_entry(
+    tmp_path: Path, explicit: bool
+) -> None:
+    import numpy as np
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(
+        arch.n_phys, global_phase=0.0 if explicit else Parameter("theta")
+    )
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    if explicit:
+        # The importer keeps this offset as an instruction at scope entry.
+        mapped.append(GlobalPhaseGate(-1e-17), [])
+    program = split_into_qpus(mapped, arch)
+    (remote,) = program.remote_ops
+    assert remote.index == remote.index_without_phases == 0
+
+    source_file = tmp_path / "mapped.qasm"
+    source_file.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(source_file))
+    assert reloaded.data[0].operation.name == ("global_phase" if explicit else "cx")
+    files = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, [remote], arch)
+    if not explicit:
+        mapped = mapped.assign_parameters({"theta": 0.3})
+        merged = merged.assign_parameters({"theta": 0.3})
+    np.testing.assert_allclose(
+        Operator(merged).data, Operator(mapped).data, atol=1e-18, rtol=0
+    )
+
+
+@pytest.mark.parametrize("offset", [True, -1, 3])
+def test_remote_op_refuses_an_invalid_index_without_phases(offset: int) -> None:
+    from quport.distributed import RemoteOp
+
+    remote = RemoteOp("cx", 0, 1, 0, 1, (), (), 2, index_without_phases=offset)
+    with pytest.raises(ValueError, match="index_without_phases"):
+        remote.to_dict()
+
+
+def test_qasm3_phase_export_preserves_physical_wire_spelling() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3, transpile
+    from qiskit.transpiler import CouplingMap
+
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(3, global_phase=0.375)
+    circuit.cx(0, 2)
+    routed = transpile(
+        circuit,
+        coupling_map=CouplingMap.from_line(3),
+        initial_layout=[0, 1, 2],
+        optimization_level=0,
+        seed_transpiler=0,
+    )
+    layout = routed.layout
+    before = qasm3.dumps(routed).splitlines()
+    exported = qasm3_text(routed)
+    retained = [
+        line for line in exported.splitlines() if not line.startswith("gphase(")
+    ]
+
+    assert retained == before
+    assert qasm3.loads(exported).global_phase == pytest.approx(0.375)
+    assert routed.layout is layout
+    assert qasm3.dumps(routed).splitlines() == before
+
+
+@pytest.mark.parametrize("used_index", [False, True])
+@pytest.mark.parametrize(
+    ("angle", "expected"), [("1e-15", 1e-15), ("2*pi + 1e-15", 8.881784197001252e-16)]
+)
+def test_qasm_loop_keeps_numeric_phase_before_conditional_exit(
+    tmp_path: Path, used_index: bool, angle: str, expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter, ParameterExpression
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    gate = "rx(i) q;" if used_index else "x q;"
+    path = tmp_path / "loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit flag; '
+        f"for int i in [0:1] {{gphase({angle}); if (flag) {{break;}} {gate}}}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(str(path))
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    for loaded in (circuit, _load_qasm_circuit(str(path))):
+        values, binder, body = loaded.data[0].operation.params
+        assert values == range(2)
+        assert isinstance(binder, Parameter)
+        if used_index:
+            assert body.data[-1].operation.params == [binder]
+        phase = body.global_phase
+        if isinstance(phase, ParameterExpression):
+            phase = phase.bind({parameter: 0.0 for parameter in phase.parameters})
+        offsets = []
+        for instruction in body.data:
+            if instruction.operation.name == "if_else":
+                break
+            if isinstance(instruction.operation, GlobalPhaseGate):
+                offsets.append(instruction.operation.params[0])
+        assert float(phase) + sum(offsets) == pytest.approx(expected, rel=0, abs=1e-18)
+
+
+@pytest.mark.parametrize("scope", ["program", "gate"])
+def test_qasm_unused_formal_keeps_numeric_phase(tmp_path: Path, scope: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from math import cos
+
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+
+    path = tmp_path / "formal.qasm"
+    content = (
+        "qubit q; gphase(1e-15); input float spare;"
+        if scope == "program"
+        else "gate phased(drive, spare) q {gphase(1e-15); rx(drive) q;} "
+        "qubit q; phased(0.5, 0.3) q;"
+    )
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; ' + content, encoding="utf-8"
+    )
+    circuit = _load_qasm_circuit(str(path))
+    if scope == "program":
+        assert [parameter.name for parameter in circuit.parameters] == ["spare"]
+        circuit = circuit.assign_parameters({"spare": 3.0})
+        expected = 1e-15
+    else:
+        assert circuit.data[0].operation.params == [0.5, 0.3]
+        expected = cos(0.25) * 1e-15
+    assert Operator(circuit).data[0, 0].imag == pytest.approx(
+        expected, rel=0, abs=1e-18
+    )
+
+
+def test_qasm3_text_preserves_nested_integer_loop_headers() -> None:
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(1, 1)
+    index = Parameter("i")
+    with circuit.for_loop(range(2)):
+        with circuit.for_loop(range(4, 0, -1), index):
+            circuit.rx(index, 0)
+            with circuit.if_test((circuit.clbits[0], 1)):
+                circuit.continue_loop()
+            circuit.break_loop()
+    with circuit.for_loop(()):
+        circuit.x(0)
+
+    source = qasm3_text(circuit)
+    assert "\nfor int _ in [0:1] {\n" in source
+    assert "\n  for int i in [4:-1:1] {\n" in source
+    assert "\nfor int _ in [0:-1] {\n" in source
+    assert "rx(i) q[0];" in source
+    assert "continue;" in source
+    assert "break;" in source
+
+
+def test_qasm3_text_keeps_colliding_nested_indices_and_free_angles_distinct() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("a b")
+    outer = Parameter("a-b")
+    inner = Parameter("a+b")
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(2), outer):
+        with circuit.for_loop(range(3), inner):
+            circuit.rx(angle - outer + 2 * inner, 0)
+    original = circuit.copy()
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    _, restored_outer, outer_body = loaded.data[0].operation.params
+    _, restored_inner, inner_body = outer_body.data[0].operation.params
+    (rotation,) = inner_body.data[0].operation.params
+    (restored_angle,) = rotation.parameters - {restored_outer, restored_inner}
+    assert restored_outer != restored_inner
+    assert (
+        float(
+            rotation.bind({restored_angle: 0.25, restored_outer: 1, restored_inner: 2})
+        )
+        == 3.25
+    )
+    assert circuit == original
+
+
+def test_qasm3_text_keeps_the_free_use_of_a_loop_parameter() -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    angle = Parameter("theta")
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(2), angle):
+        circuit.rx(angle, 0)
+    circuit.rz(angle, 0)
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    _, local_index, body = loaded.data[0].operation.params
+    (external_angle,) = loaded.data[1].operation.params
+    assert local_index != external_angle
+    assert body.data[0].operation.params == [local_index]
+    assert external_angle.name == "theta"
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_qasm3_text_keeps_loop_variables_from_shadowing_quantum_registers(
+    implicit: bool,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import QuantumRegister, qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    register = QuantumRegister(1, "_" if implicit else "index")
+    index = None if implicit else Parameter(register.name)
+    circuit = QuantumCircuit(register)
+    with circuit.for_loop(range(2), index):
+        circuit.rx(0.25 if index is None else index, 0)
+
+    loaded = qasm3.loads(qasm3_text(circuit))
+    _, restored_index, body = loaded.data[0].operation.params
+    assert body.data[0].qubits == (body.qubits[0],)
+    assert body.data[0].operation.params == [0.25 if implicit else restored_index]
+
+
+def test_qasm3_text_keeps_a_classical_input_visible_inside_a_loop() -> None:
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import expr, types
+
+    from quport.distributed import qasm3_text
+
+    flag = expr.Var.new("flag", types.Bool())
+    index = Parameter("flag")
+    circuit = QuantumCircuit(1, inputs=[flag])
+    with circuit.for_loop(range(2), index):
+        with circuit.if_test(flag):
+            circuit.rx(index, 0)
+
+    source = qasm3_text(circuit)
+    assert "input bool flag;" in source
+    assert "if (flag) {" in source
+    assert "for int flag in" not in source
+
+
+def _uint_loop_index(name: str) -> Any:
+    from qiskit.circuit import CircuitError, ForLoopOp
+    from qiskit.circuit.classical import expr, types
+
+    index = expr.Var.new(name, types.Uint(8))
+    try:
+        ForLoopOp(range(2), index, QuantumCircuit(inputs=[index]))
+    except CircuitError as error:
+        if "expects a loop_parameter parameter" not in str(error):
+            raise
+        pytest.skip("this Qiskit version supports only legacy loop indices")
+    return index
+
+
+def test_qasm3_text_keeps_a_typed_index_and_its_uses_in_scope() -> None:
+    from qiskit import QuantumRegister
+    from qiskit.circuit import ForLoopOp
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import _qasm_export_view, qasm3_text
+
+    index = _uint_loop_index("i")
+    body = QuantumCircuit(1, inputs=[index])
+    with body.if_test(expr.equal(index, 1)):
+        body.x(0)
+    loop = ForLoopOp(range(2), index, body)
+
+    circuit = QuantumCircuit(QuantumRegister(1, "i"))
+    circuit.append(loop, [0])
+    exported = _qasm_export_view(circuit)
+    _, restored_index, restored_body = exported.data[0].operation.params
+    assert restored_index != index
+    assert restored_index.type == index.type
+    assert restored_body.data[0].operation.condition == expr.equal(restored_index, 1)
+    source = qasm3_text(circuit)
+    assert "for uint[8] i in" not in source
+    assert "x i[0];" in source
+
+
+@pytest.mark.parametrize(
+    ("indexset", "index_name"),
+    [
+        (range(1, 5, 2), "loop index"),
+        (range(4, -2, -2), "loop index"),
+        (range(-4, -1, -1), "loop index"),
+        ((), "loop index"),
+        ((3, -1, 0, 3), "loop index"),
+        (range(2), "index𝟎"),
+    ],
+)
+def test_qasm3_export_round_trips_integer_loop_values(
+    indexset: range | tuple[int, ...],
+    index_name: str,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(1, 1)
+    index = Parameter(index_name)
+    with circuit.for_loop(indexset, index):
+        circuit.rx(index, 0)
+        with circuit.if_test((circuit.clbits[0], 1)):
+            circuit.continue_loop()
+        circuit.break_loop()
+
+    loaded = qasm3.loads(qasm3_text(circuit)).data[0].operation
+    values, loaded_index, body = loaded.params
+    assert tuple(values) == tuple(indexset)
+    assert body.data[0].operation.params == [loaded_index]
+    assert body.data[1].operation.blocks[0].data[0].operation.name == "continue_loop"
+    assert body.data[2].operation.name == "break_loop"
+
+
+@pytest.mark.parametrize(
+    ("angle_name", "first_index_name"), [("angle", "i0"), ("a-b", "a b")]
+)
+def test_qasm_bundle_restores_loop_scopes_and_remote_markers(
+    tmp_path: Path, angle_name: str, first_index_name: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    source = QuantumCircuit(arch.n_phys, 1)
+    angle = Parameter(angle_name)
+    for index_name, values in ((first_index_name, range(6, -1, -2)), ("i1", ())):
+        index = Parameter(index_name)
+        with source.for_loop(values, index):
+            source.rx(index + angle, 0)
+            source.barrier(0)
+    source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0],
+        qpu0_marker=record["qpu0_marker"],
+        qpu1_marker=record["qpu1_marker"],
+        markers=tuple((entry["qpu"], entry["marker"]) for entry in record["markers"]),
+    )
+    assert manifest.qpu0_marker == 2
+
+    restored = reassemble_distributed_program(source, local, [manifest], arch)
+    assert [entry.operation.name for entry in restored.data] == [
+        "for_loop",
+        "for_loop",
+        "cx",
+    ]
+    for entry, wanted in zip(restored.data[:2], ((6, 4, 2, 0), ()), strict=True):
+        values, index, body = entry.operation.params
+        assert tuple(values) == wanted
+        expression = body.data[0].operation.params[0]
+        assert expression.parameters == {angle, index}
+        assert float(expression.bind({angle: 0.25, index: 2})) == 2.25
+
+
+@pytest.mark.parametrize("legacy_writer", [False, True])
+def test_reassembly_accepts_legacy_loop_parameter_declaration_suffixes(
+    legacy_writer: bool,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    angle, index = Parameter("a-b"), Parameter("a b")
+    with mapped.for_loop(range(2), index):
+        mapped.rx(index, 0)
+    mapped.ry(angle, 0)
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+
+    program = split_into_qpus(mapped, arch)
+    # In legacy QASM the index can shadow a global name safely if no
+    # expression in the loop references the global input. Qiskit 2.0 also
+    # reserves the index's global name before removing its declaration.
+    local = {}
+    for qpu, circuit in program.local_circuits.items():
+        text = qasm3.dumps(circuit).replace("for _a_b in", "for int _a_b in")
+        if legacy_writer:
+            text = text.replace("input float[64] _a_b;", "input float[64] _a_b_0;")
+            text = text.replace("ry(_a_b)", "ry(_a_b_0)")
+        local[qpu] = qasm3.loads(text)
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+
+    _, restored_index, body = merged.data[0].operation.params
+    assert body.data[0].operation.params == [restored_index]
+    assert merged.data[1].operation.params == [angle]
+
+
+@pytest.mark.parametrize("input_name", ["23", "2theta", "angle𝟎", "π", "angle·"])
+def test_bundle_uses_portable_names_for_legacy_openqasm_inputs(
+    tmp_path: Path, input_name: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys)
+    angle = Parameter(input_name)
+    # A portable alias must also be distinct from a name already used by
+    # another input. The loop uses the same object with a separate scope.
+    other = Parameter(f"quport_input_{input_name.encode().hex()}")
+    with source.for_loop(range(2), angle):
+        source.rx(angle, 0)
+    source.rz(2 * angle + other, 0)
+    source.cx(0, arch.block_of_qpu(1).compute[0])
+
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(source, local, program.remote_ops, arch)
+
+    assert source.data[0].operation.params[1] == angle
+    _, loaded_index, body = merged.data[0].operation.params
+    assert loaded_index != angle
+    assert body.data[0].operation.params == [loaded_index]
+    expression = merged.data[1].operation.params[0]
+    assert expression.parameters == {angle, other}
+    assert float(expression.bind({angle: 0.25, other: 1.25})) == 1.75
+
+
+@pytest.mark.parametrize(
+    ("qubit_name", "bit_name", "gate_name"),
+    [("2qubits", "count𝟎", "gate²"), ("ℇ", "τ", "pi"), ("data·", ";", "gate·")],
+)
+def test_qasm3_text_uses_portable_register_and_gate_names(
+    tmp_path: Path, qubit_name: str, bit_name: str, gate_name: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    qubits = QuantumRegister(arch.n_phys, qubit_name)
+    bits = ClassicalRegister(2, bit_name)
+    same_alias = ClassicalRegister(1, f"quport_symbol_{bit_name.encode().hex()}")
+    source = QuantumCircuit(qubits, bits, same_alias)
+    definition = QuantumCircuit(1)
+    definition.rx(0.61, 0)
+    gate = definition.to_gate()
+    gate.name = gate_name
+    source.measure(0, bits[0])
+    source.measure(1, same_alias[0])
+    with source.if_test((bits, 1)):
+        source.append(gate, [0])
+    source.cx(0, arch.block_of_qpu(1).compute[0])
+
+    reloaded = qasm3.loads(qasm3_text(source))
+    assert reloaded.num_qubits == source.num_qubits
+    assert reloaded.qregs[0].name != qubit_name
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path)
+    locals_from_qasm = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(
+        source, locals_from_qasm, program.remote_ops, arch
+    )
+
+    assert merged.cregs == [bits, same_alias]
+    tests = [item.operation for item in merged.data if item.operation.name == "if_else"]
+    (condition,) = tests
+    assert condition.condition == (bits, 1)
+    (body,) = condition.blocks
+    assert Operator(body) == Operator(definition)
+    assert source.qregs == [qubits]
+    assert source.cregs == [bits, same_alias]
+
+
+def test_qasm3_text_reserves_a_portable_classical_alias_against_loop_shadowing() -> (
+    None
+):
+    openqasm3 = pytest.importorskip("openqasm3.parser")
+    from openqasm3 import ast
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import types
+
+    from quport.distributed import qasm3_text
+
+    source = QuantumCircuit(1)
+    flag = source.add_input("π", types.Bool())
+    index = Parameter(f"quport_symbol_{flag.name.encode().hex()}")
+    with source.for_loop(range(2), index):
+        with source.if_test(flag):
+            source.rx(index, 0)
+
+    program = openqasm3.parse(qasm3_text(source))
+    declaration = next(
+        item for item in program.statements if isinstance(item, ast.IODeclaration)
+    )
+    loop = next(item for item in program.statements if isinstance(item, ast.ForInLoop))
+    assert declaration.identifier.name == index.name
+    assert loop.identifier.name != index.name
+    assert loop.block[0].condition.name == declaration.identifier.name
+
+
+@pytest.mark.parametrize("kind", ["parameter", "unitary", "if_body"])
+def test_a_manifest_naming_other_live_parameters_is_refused(kind: str) -> None:
+    """Comparing every value without a JSON form by its type alone let a manifest
+    for another angle, another matrix or another branch body pass, even when it
+    was never written to a file."""
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import random_unitary
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+
+    def circuit(variant: int) -> QuantumCircuit:
+        qc = QuantumCircuit(arch.n_phys, 1)
+        if kind == "parameter":
+            qc.rzz(Parameter("theta" if variant else "phi"), 0, 3)
+        elif kind == "unitary":
+            qc.append(UnitaryGate(random_unitary(4, seed=variant)), [0, 3])
+        else:
+            qc.measure(0, 0)
+            with qc.if_test((qc.clbits[0], 1)):
+                qc.cx(1, 4)
+                if variant:
+                    qc.h(1)
+        return qc
+
+    honest, other = circuit(1), circuit(0)
+    program = split_into_qpus(honest, arch)
+    reassemble_distributed_program(
+        honest, program.local_circuits, program.remote_ops, arch
+    )
+    foreign = split_into_qpus(other, arch).remote_ops
+
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(honest, program.local_circuits, foreign, arch)
+
+
+def test_the_library_writer_removes_another_bundles_summaries(
+    tmp_path: Path,
+) -> None:
+    """A compile-dist run's layout and schedule summaries describe its own
+    manifest, and the library writer replaced that manifest but left them."""
+    from quport.distributed import write_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    for name in ("layout.json", "schedule.json", "schedule_trace.json"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    (tmp_path / "entanglement_plan.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("mine", encoding="utf-8")
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+
+    write_distributed_program(split_into_qpus(mapped, arch), tmp_path)
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "notes.txt",
+        "qpu_0.qasm",
+        "qpu_1.qasm",
+        "remote_ops.json",
+    ]
+
+
+def test_bundle_updates_replace_links_and_remove_stale_names(tmp_path: Path) -> None:
+    import os
+
+    from quport.distributed import write_distributed_program
+
+    source = tmp_path / "source.txt"
+    source.write_text("source", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    current = bundle / "qpu_0.qasm"
+    manifest = bundle / "remote_ops.json"
+    try:
+        current.symlink_to(source)
+        (bundle / "qpu_1.qasm").symlink_to(current)
+        (bundle / "qpu_2.qasm").symlink_to(bundle / "missing")
+        os.link(source, manifest)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support links: {exc}")
+
+    write_distributed_program(DistributedProgram({0: QuantumCircuit(1)}, []), bundle)
+
+    assert source.read_text(encoding="utf-8") == "source"
+    assert not current.is_symlink()
+    assert not manifest.samefile(source)
+    assert sorted(path.name for path in bundle.iterdir()) == [
+        "qpu_0.qasm",
+        "remote_ops.json",
+    ]
+
+
+def test_bundle_checks_every_destination_before_replacing_artifacts(
+    tmp_path: Path,
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    target = tmp_path / "qpu_0.qasm"
+    target.write_text("previous program", encoding="utf-8")
+    (tmp_path / "remote_ops.json").mkdir()
+
+    with pytest.raises(ValueError, match="bundle artifact path"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
+        )
+    assert target.read_text(encoding="utf-8") == "previous program"
+
+
+@pytest.mark.parametrize("name", ["qpu_0.qasm", "qpu_7_routed.qasm"])
+def test_bundle_checks_read_only_attributes_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    from quport.distributed import _preflight_bundle_output, write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    artifact = tmp_path / name
+    if not artifact.exists():
+        artifact.write_text("stale program", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_lstat = Path.lstat
+
+    def windows_lstat(path: Path) -> os.stat_result:
+        entry = original_lstat(path)
+        if path == artifact:
+            return cast(
+                os.stat_result,
+                SimpleNamespace(
+                    st_mode=entry.st_mode,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_READONLY,
+                ),
+            )
+        return entry
+
+    monkeypatch.setattr(Path, "lstat", windows_lstat)
+
+    with pytest.raises(PermissionError, match="read-only bundle artifact"):
+        _preflight_bundle_output(tmp_path)
+    with pytest.raises(PermissionError, match="read-only bundle artifact"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
+        )
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_bundle_read_only_windows_file_can_be_retried(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    from quport.distributed import write_distributed_program
+
+    if os.name != "nt":
+        pytest.skip("uses the Windows read-only file attribute")
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    artifact = tmp_path / "qpu_0.qasm"
+    replacement = DistributedProgram({0: QuantumCircuit(1)}, [])
+    artifact.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError, match="read-only bundle artifact"):
+            write_distributed_program(replacement, tmp_path)
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+    finally:
+        artifact.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    write_distributed_program(replacement, tmp_path)
+    assert artifact.read_bytes() != before[artifact.name]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing-qpu",
+        "missing-marker",
+        "ambiguous-label",
+        "missing-label",
+        "wrong-wire",
+        "duplicate-index",
+    ],
+)
+def test_bundle_refuses_manifest_that_disagrees_with_its_programs(
+    tmp_path: Path, damage: str
+) -> None:
+    from dataclasses import replace
+
+    from quport.distributed import remote_barrier_label, write_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    mapped.cz(1, 4)
+    program = split_into_qpus(mapped, arch)
+    write_distributed_program(program, tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    if damage == "missing-qpu":
+        del program.local_circuits[1]
+        message = "bundle has no program"
+    elif damage == "missing-marker":
+        op = program.remote_ops[0]
+        program.remote_ops[0] = replace(op, qpu0_marker=2, markers=((0, 2), (1, 0)))
+        message = "references missing marker"
+    elif damage in ("ambiguous-label", "missing-label"):
+        op = program.remote_ops[0]
+        program.remote_ops[0] = replace(op, qpu0_marker=None, markers=())
+        circuit = program.local_circuits[0]
+        if damage == "ambiguous-label":
+            circuit.barrier(0, label=remote_barrier_label(0))
+        else:
+            del circuit.data[0]
+        message = "no marker position or uniquely labeled marker"
+    elif damage == "duplicate-index":
+        first, second = program.remote_ops
+        program.remote_ops[1] = replace(second, index=first.index)
+        message = "multiple remote operations name source instruction"
+    else:
+        program.local_circuits[0].data.clear()
+        program.local_circuits[0].barrier(1, label=remote_barrier_label(0))
+        message = "does not mark the operands"
+
+    with pytest.raises(ValueError, match=message):
+        write_distributed_program(program, tmp_path)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("endpoint", [0, 1])
+@pytest.mark.parametrize("duplicate_label", [False, True])
+def test_bundle_checks_explicit_offsets_against_remote_marker_labels(
+    tmp_path: Path, endpoint: int, duplicate_label: bool
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remote_barrier_label,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.barrier(0, 2)
+    mapped.x(0)
+    mapped.ry(0.71, 2)
+    mapped.cx(0, 2)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    (remote,) = program.remote_ops
+    assert remote.markers == ((0, 1), (1, 1))
+
+    if duplicate_label:
+        local = program.local_circuits[endpoint]
+        local.barrier(2 * endpoint, label=remote_barrier_label(0))
+    else:
+        # The earlier barrier has the same wires as the real marker. Using
+        # it would move the CX ahead of that QPU's single-qubit gate.
+        offsets = [1, 1]
+        offsets[endpoint] = 0
+        program.remote_ops[0] = replace(
+            remote,
+            qpu0_marker=offsets[0],
+            qpu1_marker=offsets[1],
+            markers=tuple(enumerate(offsets)),
+        )
+
+    with pytest.raises(ValueError, match="disagrees with the labeled barriers"):
+        write_distributed_program(program, tmp_path)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    reloaded = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in (0, 1)
+    }
+    reloaded_remote = replace(
+        remote,
+        qpu0_marker=record["qpu0_marker"],
+        qpu1_marker=record["qpu1_marker"],
+        markers=tuple((m["qpu"], m["marker"]) for m in record["markers"]),
+    )
+    restored = reassemble_distributed_program(mapped, reloaded, [reloaded_remote], arch)
+    assert Operator(restored).equiv(Operator(mapped))
+    rewrite = write_distributed_program(
+        DistributedProgram(reloaded, [reloaded_remote]), tmp_path
+    )
+    assert json.loads(rewrite["remote_ops"].read_text(encoding="utf-8")) == [record]
+
+
+def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    (tmp_path / "qpu_7_routed.qasm").write_text("stale program", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = Path.replace
+
+    def fail_manifest(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest)
+
+    with pytest.raises(PermissionError, match="manifest is busy"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), tmp_path
+        )
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_bundle_preserves_originals_when_restoration_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    program = DistributedProgram({0: QuantumCircuit(1)}, [])
+    write_distributed_program(program, tmp_path)
+    previous_qasm = (tmp_path / "qpu_0.qasm").read_bytes()
+    original_replace = Path.replace
+
+    def block_publish_and_restore(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        if source.parent.name == "previous" and target.name == "qpu_0.qasm":
+            raise PermissionError("program is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", block_publish_and_restore)
+
+    with pytest.raises(OSError, match="could not restore the previous bundle"):
+        write_distributed_program(program, tmp_path)
+
+    backup = tmp_path / ".quport-write" / "previous" / "qpu_0.qasm"
+    assert backup.read_bytes() == previous_qasm
+
+
+def test_bundle_restores_other_entries_when_one_backup_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    first, second = QuantumCircuit(1), QuantumCircuit(1)
+    first.x(0)
+    second.h(0)
+    write_distributed_program(DistributedProgram({0: first, 1: second}, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = Path.replace
+
+    def block_one_backup(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            raise PermissionError("manifest is busy")
+        if source.parent.name == "previous" and target.name == "qpu_1.qasm":
+            raise PermissionError("this stale program is busy")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", block_one_backup)
+    with pytest.raises(OSError, match="could not restore the previous bundle"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1), 2: QuantumCircuit(1)}, []),
+            tmp_path,
+        )
+
+    for name in ("qpu_0.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    assert not (tmp_path / "qpu_2.qasm").exists()
+    backup = tmp_path / ".quport-write" / "previous" / "qpu_1.qasm"
+    assert backup.read_bytes() == before["qpu_1.qasm"]
+
+
+@pytest.mark.parametrize("phase", ["backup", "publish"])
+def test_bundle_restores_previous_files_after_interrupt_during_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    replacement = DistributedProgram({0: QuantumCircuit(1), 1: QuantumCircuit(1)}, [])
+    original_replace = Path.replace
+
+    def interrupt_after_rename(source: Path, target: Path) -> Path:
+        result = original_replace(source, target)
+        if phase == "backup" and source == tmp_path / "qpu_0.qasm":
+            raise KeyboardInterrupt
+        if (
+            phase == "publish"
+            and source.parent.name == "new"
+            and target.name == "qpu_1.qasm"
+        ):
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupt_after_rename)
+
+    with pytest.raises(KeyboardInterrupt):
+        write_distributed_program(replacement, tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_bundle_refuses_an_overlapping_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from quport.distributed import write_distributed_program
+
+    ready = Event()
+    resume = Event()
+    original_replace = Path.replace
+
+    def pause_writer(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "qpu_0.qasm":
+            ready.set()
+            assert resume.wait(timeout=10)
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", pause_writer)
+    program = DistributedProgram({0: QuantumCircuit(1)}, [])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = pool.submit(write_distributed_program, program, tmp_path)
+        try:
+            assert ready.wait(timeout=10)
+            with pytest.raises(OSError, match="bundle write already in progress"):
+                write_distributed_program(program, tmp_path)
+        finally:
+            resume.set()
+        assert initial.result(timeout=10)["qpu_0"].is_file()
+
+    write_distributed_program(program, tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "qpu_0.qasm",
+        "remote_ops.json",
+    ]
+
+
+def test_genuine_array_parameters_survive_the_manifest_check() -> None:
+    """A one-element array is written to JSON as its number, an array with a
+    NaN is not equal to itself element by element, and an array nested in a
+    dict was still compared by its printed text: all three genuine manifests
+    were refused."""
+    import dataclasses
+    import json
+
+    import numpy as np
+    from qiskit.circuit import Instruction
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+
+    class Tagged(Instruction):
+        def validate_parameter(self, parameter: Any) -> Any:
+            return parameter
+
+    for param, from_json in [
+        (np.array([0.5]), True),
+        (np.array(0.5), True),
+        (np.array([np.nan, 1.0]), False),
+        ({"m": np.arange(4.0).reshape(2, 2)}, True),
+    ]:
+        definition = QuantumCircuit(2)
+        definition.cx(0, 1)
+        tagged = Tagged("tagged", 2, 0, [param])
+        tagged.definition = definition
+        mapped = QuantumCircuit(arch.n_phys)
+        mapped.append(tagged, [0, 3])
+        program = split_into_qpus(mapped, arch)
+        ops = program.remote_ops
+        if from_json:
+            with np.printoptions(precision=2):
+                ops = [
+                    dataclasses.replace(
+                        op, params=json.loads(json.dumps(op.to_dict()["params"]))
+                    )
+                    for op in ops
+                ]
+        reassemble_distributed_program(mapped, program.local_circuits, ops, arch)
+
+
+class _Tagged(Instruction):
+    """An instruction that takes any parameter as it is given."""
+
+    def validate_parameter(self, parameter: Any) -> Any:
+        return parameter
+
+
+def _mapped_with_tagged(arch: MultiQPUArchitecture, param: Any) -> QuantumCircuit:
+    definition = QuantumCircuit(2)
+    definition.cx(0, 1)
+    tagged = _Tagged("tagged", 2, 0, [param])
+    tagged.definition = definition
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(tagged, [0, 3])
+    return mapped
+
+
+@pytest.mark.parametrize(
+    ("first_dtype", "first_value", "other_dtype", "other"),
+    [
+        ("int64", 2**53 + 1, "float64", float(2**53)),
+        ("int64", 2**53 + 1, "complex128", complex(2**53)),
+        ("uint64", 2**64 - 1, "float64", float(2**64)),
+        ("int64", 2**63 - 1, "uint64", 2**63),
+        ("int64", 5, "complex128", 5 + 1j),
+        ("int64", 5, "float64", 5.5),
+        ("int64", 5, "float64", float("inf")),
+        ("timedelta64[D]", 1, "int64", 1),
+        ("timedelta64[D]", 2**63 - 1, "timedelta64[s]", -86400),
+        ("datetime64[D]", 2**63 - 1, "datetime64[s]", -86400),
+        ("timedelta64[Y]", 2**62, "timedelta64[M]", 0),
+        ("timedelta64[M]", 2**63 - 1, "timedelta64[ns]", 2**63 - 1),
+        ("timedelta64[M]", 0, "timedelta64[D]", 0),
+        ("timedelta64[0D]", 1, "timedelta64[D]", 1),
+        ("datetime64[M]", 362, "datetime64[D]", 11016),
+    ],
+)
+def test_a_live_manifest_naming_different_mixed_dtype_array_values_is_refused(
+    first_dtype: str, first_value: int, other_dtype: str, other: int | float | complex
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    first = np.array([first_value], dtype=first_dtype)
+    second = np.array([other], dtype=other_dtype)
+    for actual, named in ((first, second), (second, first)):
+        mapped = _mapped_with_tagged(arch, actual)
+        program = split_into_qpus(mapped, arch)
+        foreign = replace(program.remote_ops[0], params=(named,))
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                mapped, program.local_circuits, [foreign], arch
+            )
+
+
+@pytest.mark.parametrize(
+    "other_dtype", ["uint64", "float64", "complex128", "longdouble", "clongdouble"]
+)
+def test_a_live_manifest_accepts_equivalent_mixed_dtype_arrays(
+    other_dtype: str,
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    other = np.zeros(1, dtype=other_dtype)
+    other.real[0] = 2**53 + 1
+    integer = np.array([int(other[0].real)], dtype=np.int64)
+    for actual, named in ((integer, other), (other, integer)):
+        mapped = _mapped_with_tagged(arch, actual)
+        program = split_into_qpus(mapped, arch)
+        same = replace(program.remote_ops[0], params=(named,))
+        reassemble_distributed_program(mapped, program.local_circuits, [same], arch)
+
+
+@pytest.mark.parametrize(
+    ("left_dtype", "left_count", "right_dtype", "right_count"),
+    [
+        ("datetime64[D]", 1, "datetime64[h]", 24),
+        ("timedelta64[D]", 1, "timedelta64[h]", 24),
+        ("timedelta64[2s]", 3 * 2**61, "timedelta64[3s]", 2 * 2**61),
+        ("datetime64[2Y]", 3 * 2**61, "datetime64[3Y]", 2 * 2**61),
+        ("timedelta64[2Y]", 3 * 2**61, "timedelta64[3Y]", 2 * 2**61),
+        ("timedelta64[W]", 0, "timedelta64[as]", 0),
+        ("datetime64[Y]", 0, "datetime64[as]", 0),
+        ("datetime64[M]", -4801, "datetime64[D]", -146128),
+        ("datetime64[M]", 362, "datetime64[D]", 11017),
+        ("datetime64[Y]", 400 * 10**10, "datetime64[D]", 146097 * 10**10),
+        ("timedelta64[M]", -(2**63), "timedelta64[ns]", -(2**63)),
+        ("timedelta64", 1, "timedelta64[2D]", 1),
+        ("timedelta64[0D]", 1, "timedelta64[0D]", 2),
+        (">M8[2D]", 4, "<M8[D]", 8),
+    ],
+)
+def test_a_live_manifest_accepts_equivalent_temporal_array_units(
+    left_dtype: str, left_count: int, right_dtype: str, right_count: int
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    arrays = []
+    for dtype, count in ((left_dtype, left_count), (right_dtype, right_count)):
+        raw_dtype = np.dtype("int64").newbyteorder(np.dtype(dtype).byteorder)
+        arrays.append(np.array([count, -(2**63)], dtype=raw_dtype).view(dtype))
+    first, other = arrays
+    mapped = _mapped_with_tagged(arch, first)
+    program = split_into_qpus(mapped, arch)
+    same = replace(program.remote_ops[0], params=(other,))
+    reassemble_distributed_program(mapped, program.local_circuits, [same], arch)
+
+
+def test_temporal_array_parameters_survive_manifest_json() -> None:
+    import json
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = _mapped_with_tagged(arch, np.array([1], dtype="datetime64[M]"))
+    program = split_into_qpus(mapped, arch)
+    (op,) = program.remote_ops
+    params = tuple(json.loads(json.dumps(op.to_dict()["params"])))
+    assert params == ({"type": "date", "repr": "1970-02-01"},)
+    persisted = replace(op, params=params)
+    reassemble_distributed_program(mapped, program.local_circuits, [persisted], arch)
+
+
+@pytest.mark.parametrize("dtype", ["longdouble", "clongdouble"])
+def test_live_object_array_parameters_preserve_extended_precision(dtype: str) -> None:
+    import json
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    scalar = np.zeros(1, dtype=dtype)
+    scalar.real[0] = np.nextafter(np.longdouble(0.5), np.longdouble(1))
+    if dtype == "clongdouble":
+        scalar.imag[0] = 0.25
+    wide = scalar[0]
+    narrow = float(wide) if dtype == "longdouble" else complex(wide)
+    mapped = _mapped_with_tagged(arch, np.array([{"value": wide}], dtype=object))
+    program = split_into_qpus(mapped, arch)
+    (op,) = program.remote_ops
+    params = tuple(json.loads(json.dumps(op.to_dict()["params"])))
+    persisted = replace(op, params=params)
+    reassemble_distributed_program(mapped, program.local_circuits, [persisted], arch)
+
+    other = replace(op, params=(np.array([{"value": narrow}], dtype=object),))
+    if wide.real.as_integer_ratio() == narrow.real.as_integer_ratio():
+        reassemble_distributed_program(mapped, program.local_circuits, [other], arch)
+    else:
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                mapped, program.local_circuits, [other], arch
+            )
+
+
+@pytest.mark.parametrize("kind", ["values", "shape", "body"])
+def test_a_live_manifest_naming_other_nested_values_is_refused(kind: str) -> None:
+    """An array or a circuit inside a dict parameter was compared by its type
+    alone even in a live manifest, so one naming other values passed."""
+    import dataclasses
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    first, second = QuantumCircuit(2), QuantumCircuit(2)
+    first.cx(0, 1)
+    second.cz(0, 1)
+    named, actual = {
+        "values": ({"m": np.array([1.0, 2.0])}, {"m": np.array([3.0, 4.0])}),
+        "shape": ({"m": np.zeros(2)}, {"m": np.zeros((3, 3))}),
+        "body": ({"b": first}, {"b": second}),
+    }[kind]
+    mapped = _mapped_with_tagged(arch, actual)
+    program = split_into_qpus(mapped, arch)
+    reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+    foreign = [dataclasses.replace(op, params=(named,)) for op in program.remote_ops]
+
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(mapped, program.local_circuits, foreign, arch)
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+def test_subclassed_and_object_array_parameters_survive_the_manifest_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an exact ``ndarray`` or ``QuantumCircuit`` read back from JSON was
+    compared by its type, so a matrix or a circuit subclass written at another
+    print precision or terminal width was refused; and an object array with a
+    NaN never matched its own copy."""
+    import copy
+    import dataclasses
+    import json
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+
+    class Body(QuantumCircuit):
+        pass
+
+    wide = Body(2)
+    for _ in range(40):
+        wide.h(0)
+    wide.cx(0, 1)
+    for param in (np.matrix([[0.123456789, 2.0]]), wide):
+        mapped = _mapped_with_tagged(arch, param)
+        program = split_into_qpus(mapped, arch)
+        monkeypatch.setenv("COLUMNS", "40")
+        with np.printoptions(precision=2):
+            text = json.dumps(program.remote_ops[0].to_dict()["params"])
+        monkeypatch.setenv("COLUMNS", "200")
+        ops = [dataclasses.replace(program.remote_ops[0], params=json.loads(text))]
+        reassemble_distributed_program(mapped, program.local_circuits, ops, arch)
+
+    mapped = _mapped_with_tagged(arch, np.array([np.nan, "a"], dtype=object))
+    program = split_into_qpus(mapped, arch)
+    reassemble_distributed_program(
+        mapped, program.local_circuits, copy.deepcopy(program.remote_ops), arch
+    )
+
+
+@pytest.mark.parametrize("kind", ["int-key-array", "int-key-circuit", "one-element"])
+def test_a_json_manifest_is_read_by_the_form_it_was_written_in(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Only a circuit or an array the check reached by walking the Python
+    value had its text reduced to its type, so one the writer put in another
+    form -- under a dict with other than string keys, or as the element of a
+    one-element array -- was compared by text, and refused when written at
+    another print precision or terminal width."""
+    import dataclasses
+    import json
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    body = QuantumCircuit(2)
+    for _ in range(40):
+        body.h(0)
+    body.cx(0, 1)
+    if kind == "int-key-array":
+        param: Any = {0: np.array([0.123456789, 2.0])}
+    elif kind == "int-key-circuit":
+        param = {0: body}
+    else:
+        param = np.empty(1, dtype=object)
+        param[0] = {"m": np.array([0.123456789, 2.0]), "b": body}
+    mapped = _mapped_with_tagged(arch, param)
+    program = split_into_qpus(mapped, arch)
+    monkeypatch.setenv("COLUMNS", "40")
+    with np.printoptions(precision=2):
+        text = json.dumps(program.remote_ops[0].to_dict()["params"])
+    monkeypatch.setenv("COLUMNS", "200")
+    ops = [dataclasses.replace(program.remote_ops[0], params=json.loads(text))]
+
+    reassemble_distributed_program(mapped, program.local_circuits, ops, arch)
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.parametrize("dtype", ["text", "object"])
+def test_a_text_or_object_matrix_parameter_matches_its_copy(dtype: str) -> None:
+    """A raveled matrix is still a matrix, so comparing its elements one by
+    one compared the matrix with itself again, without end."""
+    import copy
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    param = (
+        np.matrix([["a", "b"]])
+        if dtype == "text"
+        else np.matrix([[1, None]], dtype=object)
+    )
+    mapped = _mapped_with_tagged(arch, param)
+    program = split_into_qpus(mapped, arch)
+
+    reassemble_distributed_program(
+        mapped, program.local_circuits, copy.deepcopy(program.remote_ops), arch
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["deque-arrays", "deque-circuits", "subarray-field", "nan-keyed"]
+)
+def test_a_live_manifest_naming_other_values_in_any_container_is_refused(
+    kind: str,
+) -> None:
+    """A circuit or an array the check reached only through the written form
+    -- in a deque, a structured array's field, or a dict whose NaN key is
+    another object -- was compared by its type alone, as if read back from
+    JSON, so a live manifest naming other values passed."""
+    import collections
+    import dataclasses
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    first, second = np.array([1.0, 2.0]), np.array([3.0, 4.0])
+    cx, cz = QuantumCircuit(2), QuantumCircuit(2)
+    cx.cx(0, 1)
+    cz.cz(0, 1)
+    field = [("a", "f8", (2,))]
+    actual, named = {
+        "deque-arrays": (collections.deque([first]), collections.deque([second])),
+        "deque-circuits": (collections.deque([cx]), collections.deque([cz])),
+        "subarray-field": (
+            np.array([([1.0, 2.0],), ([5.0, 6.0],)], dtype=field),
+            np.array([([3.0, 4.0],), ([5.0, 6.0],)], dtype=field),
+        ),
+        "nan-keyed": ({float("nan"): first}, {float("nan"): second}),
+    }[kind]
+    mapped = _mapped_with_tagged(arch, actual)
+    program = split_into_qpus(mapped, arch)
+    foreign = [dataclasses.replace(op, params=(named,)) for op in program.remote_ops]
+
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(mapped, program.local_circuits, foreign, arch)
+
+
+def test_a_set_is_written_in_one_order_whatever_the_print_options() -> None:
+    """Items were sorted by their repr, which for a NumPy scalar follows the
+    print options, so a genuine manifest written under legacy printing listed
+    them in another order and was refused."""
+    import json
+
+    import numpy as np
+
+    from quport.distributed import _json_safe_value, _params_match
+
+    param = frozenset({np.float64(0.25), 1.0, "x"})
+    with np.printoptions(legacy="1.25"):
+        legacy = json.loads(json.dumps(_json_safe_value(param)))
+
+    assert legacy == _json_safe_value(param)
+    assert _params_match([legacy], [param])
+
+
+def test_extended_precision_parameters_are_written_as_numbers() -> None:
+    """Their item() gives back the same type, so writing one recursed until
+    Python gave up, and so did checking a manifest naming one."""
+    import copy
+
+    import numpy as np
+
+    from quport.distributed import _json_safe_value, reassemble_distributed_program
+
+    assert _json_safe_value(np.longdouble(0.5)) == 0.5
+    assert _json_safe_value(np.clongdouble(1 + 2j)) == {
+        "type": "complex",
+        "real": 1.0,
+        "imag": 2.0,
+    }
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = _mapped_with_tagged(arch, np.longdouble(0.5))
+    program = split_into_qpus(mapped, arch)
+    reassemble_distributed_program(
+        mapped, program.local_circuits, copy.deepcopy(program.remote_ops), arch
+    )
+
+
+@pytest.mark.parametrize("held", ["bare", "in-a-deque"])
+def test_a_manifest_naming_a_circuit_for_an_array_is_refused(held: str) -> None:
+    """A circuit against an array fell through to the written forms, which
+    compared the same pair again, until Python gave up."""
+    import collections
+    import dataclasses
+
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    actual: Any = np.array([1.0, 2.0])
+    named: Any = body
+    if held == "in-a-deque":
+        actual, named = collections.deque([actual]), collections.deque([named])
+    mapped = _mapped_with_tagged(arch, actual)
+    program = split_into_qpus(mapped, arch)
+    foreign = [dataclasses.replace(op, params=(named,)) for op in program.remote_ops]
+
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(mapped, program.local_circuits, foreign, arch)
+
+
+def test_an_array_holding_one_array_is_written_as_its_element() -> None:
+    """Its item() is an array, the same type as itself, so it was written as
+    its text and checked by its type alone, and a manifest naming another
+    value passed."""
+    import dataclasses
+    import json
+
+    import numpy as np
+
+    from quport.distributed import _json_safe_value, reassemble_distributed_program
+
+    param = np.empty(1, dtype=object)
+    param[0] = np.array([0.5])
+    assert _json_safe_value(param) == 0.5
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = _mapped_with_tagged(arch, param)
+    program = split_into_qpus(mapped, arch)
+    other = json.loads('{"type": "ndarray", "repr": "[array([0.7])]"}')
+    foreign = [dataclasses.replace(op, params=(other,)) for op in program.remote_ops]
+
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(mapped, program.local_circuits, foreign, arch)
+
+
+def test_set_items_match_in_any_order() -> None:
+    """Items were matched in the order each side sorted them, and the two
+    sides sorted a circuit differently, so a genuine set holding a hashable
+    circuit was refused, read back or copied; a manifest whose set an older
+    version wrote in another order was refused too."""
+    import copy
+    import json
+
+    from quport.distributed import RemoteOp, _params_match
+
+    class HashableCircuit(QuantumCircuit):
+        def __hash__(self) -> int:
+            return id(self)
+
+    first, second = HashableCircuit(1), HashableCircuit(1)
+    first.h(0)
+    second.x(0)
+    for param in (frozenset({first, "zzz"}), frozenset({first, second})):
+        written = RemoteOp("g", 0, 3, 0, 1, (param,), (), 0).to_dict()["params"]
+        assert _params_match(json.loads(json.dumps(written)), [param])
+        assert _params_match([copy.deepcopy(param)], [param])
+
+    param = {1, "a", None, (1, 2), 2.5}
+    (written,) = RemoteOp("g", 0, 3, 0, 1, (param,), (), 0).to_dict()["params"]
+    reordered = {"type": "set", "items": list(reversed(written["items"]))}
+    assert _params_match([reordered], [param])
+    assert not _params_match(
+        [{"type": "set", "items": [1, "a", None, [1, 2]]}], [param]
+    )
+
+
+def test_a_live_extended_precision_parameter_is_compared_unrounded() -> None:
+    import json
+    from collections import deque
+
+    import numpy as np
+
+    from quport.distributed import _json_safe_value, _params_match
+
+    tenth = np.longdouble(1) / np.longdouble(10)
+    assert _params_match([tenth.copy()], [tenth])
+    assert not _params_match([np.nextafter(tenth, np.longdouble(1))], [tenth])
+    assert _params_match([np.longdouble("nan")], [np.longdouble("nan")])
+    for container in (deque, frozenset):
+        value = container([tenth])
+        other = container([np.nextafter(tenth, np.longdouble(1))])
+        written = json.loads(json.dumps(_json_safe_value(value)))
+        assert _params_match([written], [value])
+        assert not _params_match([other], [value])
+
+
+def test_nested_live_arrays_keep_their_shape_and_complex_components() -> None:
+    from collections import deque
+
+    import numpy as np
+
+    from quport.distributed import _params_match
+
+    assert not _params_match([deque([np.array(3)])], [deque([np.array([3])])])
+    first = np.array([complex(float("nan"), 4), 1])
+    second = np.array([complex(float("nan"), 5), 1])
+    assert _params_match([first], [first.copy()])
+    assert not _params_match([first], [second])
+
+
+def test_a_large_set_of_alike_items_is_matched() -> None:
+    """Every item of a set of NaNs matches every other, and pairing them up
+    recursed once per item, past Python's limit, from a thousand items on."""
+    import copy
+    import json
+
+    from quport.distributed import RemoteOp, _params_match
+
+    param = frozenset(float("nan") for _ in range(1500))
+    written = RemoteOp("g", 0, 3, 0, 1, (param,), (), 0).to_dict()["params"]
+
+    assert _params_match(json.loads(json.dumps(written)), [param])
+    assert _params_match([copy.deepcopy(param)], [param])
+
+
+def test_extended_precision_complex_numbers_compare_part_by_part() -> None:
+    """A NaN in either part made the whole numbers NaN, which were taken as
+    equal, so the other part went unchecked."""
+    import numpy as np
+
+    from quport.distributed import _params_match
+
+    assert not _params_match([np.clongdouble("nan+1j")], [np.clongdouble("nan+2j")])
+    assert not _params_match([np.clongdouble("1+nanj")], [np.clongdouble("5+nanj")])
+    assert not _params_match([np.longdouble("nan")], [np.clongdouble("3+nanj")])
+    assert _params_match([np.clongdouble("nan+2j")], [np.clongdouble("nan+2j")])
+
+
+def test_a_set_item_without_a_hash_is_still_compared() -> None:
+    """Counting items by key raised TypeError for a value whose type defines
+    equality and so has no hash; such items are paired one by one."""
+    from quport.distributed import _params_match
+
+    class Loose(float):
+        def __eq__(self, other: object) -> bool:
+            return float(self) == other
+
+    named = [{"type": "frozenset", "items": [Loose(1.5), 2]}]
+
+    assert _params_match(named, [frozenset({1.5, 2})])
+    assert not _params_match(named, [frozenset({2.5, 2})])
+
+
+def test_a_set_item_keys_as_the_base_value_it_is_written_as() -> None:
+    """Counting keyed an item by its own hash, so a ``str`` subclass hashed
+    apart from its value refused its genuine manifest, read back or copied."""
+    import copy
+    import json
+
+    from quport.distributed import RemoteOp, _params_match
+
+    class Tag(str):
+        def __hash__(self) -> int:
+            return hash(("tag", str.__str__(self)))
+
+        def __eq__(self, other: object) -> bool:
+            return str.__eq__(self, other)
+
+    class IdStr(str):
+        def __hash__(self) -> int:
+            return id(self)
+
+        def __eq__(self, other: object) -> bool:
+            return str.__eq__(self, other)
+
+    for param in (frozenset({Tag("x"), "y"}), frozenset({IdStr("x"), 2})):
+        written = RemoteOp("g", 0, 3, 0, 1, (param,), (), 0).to_dict()["params"]
+        assert _params_match(json.loads(json.dumps(written)), [param])
+        assert _params_match([copy.deepcopy(param)], [param])
+
+
+def test_a_string_compares_as_its_written_value_by_every_route() -> None:
+    """A str subclass with its own equality was compared by it in a tuple,
+    or in a set holding a nested set, but by its written value in a plain
+    set; and a str-subclass key hashed apart from its value refused its own
+    mapping, read back from JSON."""
+    import json
+    from collections.abc import Iterator, Mapping
+
+    from quport.distributed import RemoteOp, _params_match
+
+    class Caseless(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.lower() == other.lower()
+
+        def __hash__(self) -> int:
+            return hash(self.lower())
+
+    class Tag(str):
+        def __hash__(self) -> int:
+            return hash(("tag", str.__str__(self)))
+
+        def __eq__(self, other: object) -> bool:
+            return str.__eq__(self, other)
+
+    class FrozenMap(Mapping[Any, Any]):
+        def __init__(self, items: dict[Any, Any]) -> None:
+            self._items = items
+
+        def __getitem__(self, key: Any) -> Any:
+            return self._items[key]
+
+        def __iter__(self) -> Iterator[Any]:
+            return iter(self._items)
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __hash__(self) -> int:
+            return 0
+
+    def read_back(param: Any) -> Any:
+        written = RemoteOp("g", 0, 3, 0, 1, (param,), (), 0).to_dict()["params"]
+        return json.loads(json.dumps(written))
+
+    for param in (
+        (Caseless("x"), "y"),
+        frozenset({Caseless("x"), "y"}),
+        frozenset({Caseless("x"), frozenset({1})}),
+    ):
+        foreign = json.loads(json.dumps(read_back(param)).replace('"x"', '"X"'))
+        assert _params_match(read_back(param), [param])
+        assert not _params_match(foreign, [param])
+    for param in (FrozenMap({Tag("a"): 1}), frozenset({FrozenMap({Tag("a"): 1})})):
+        assert _params_match(read_back(param), [param])
+
+
+def test_a_mapping_whose_keys_collide_as_written_still_matches() -> None:
+    """Two keys one string as written -- kept apart by a subclass's own hash
+    -- made the counting key sort their values, which raised TypeError, and
+    made the pairwise route refuse what the counting route accepted."""
+    import copy
+    import json
+    from collections.abc import Iterator, Mapping
+
+    from quport.distributed import _json_safe_value, _params_match
+
+    class Tag(str):
+        def __hash__(self) -> int:
+            return hash(("tag", str.__str__(self)))
+
+        def __eq__(self, other: object) -> bool:
+            return type(other) is type(self) and str.__eq__(self, other)
+
+    class FrozenMap(Mapping[Any, Any]):
+        def __init__(self, items: dict[Any, Any]) -> None:
+            self._items = items
+
+        def __getitem__(self, key: Any) -> Any:
+            return self._items[key]
+
+        def __iter__(self) -> Iterator[Any]:
+            return iter(self._items)
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __hash__(self) -> int:
+            return 0
+
+    mapping = FrozenMap({"a": 1, Tag("a"): "x"})
+    for param in (
+        mapping,
+        (mapping, 7),
+        frozenset({mapping, 7}),
+        frozenset({mapping, frozenset({1})}),
+    ):
+        assert _params_match([copy.deepcopy(param)], [param])
+        written = json.loads(json.dumps(_json_safe_value(param)))
+        assert _params_match([written], [param])
+    for other in (0.5, "a", frozenset({7})):
+        assert not _params_match([mapping], [other])
+    assert _json_safe_value(mapping) == {
+        "type": "mapping",
+        "entries": [["a", 1], ["a", "x"]],
+    }
+
+
+def test_a_refused_write_creates_no_directory(tmp_path: Path) -> None:
+    from qiskit.circuit import Clbit
+
+    from quport.distributed import write_distributed_program
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    bits = [Clbit() for _ in range(2)]
+    mapped = QuantumCircuit(
+        QuantumRegister(arch.n_phys, "q"),
+        ClassicalRegister(bits=bits, name="c"),
+        ClassicalRegister(bits=bits[:1], name="first"),
+    )
+    mapped.measure(0, bits[0])
+    target = tmp_path / "bundle"
+
+    with pytest.raises(ValueError, match="registers share bits"):
+        write_distributed_program(split_into_qpus(mapped, arch), target)
+    assert not target.exists()

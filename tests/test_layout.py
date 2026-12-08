@@ -62,6 +62,52 @@ def test_topk_comm_selection_ranks_by_external_weight() -> None:
     assert comm == {1, 2}
 
 
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+@pytest.mark.parametrize("second_small_edge", [0.0, 1.0])
+def test_comm_selection_preserves_small_external_weights(
+    chooser: Chooser, second_small_edge: float
+) -> None:
+    assignments = [0, 0, 1, 1, 1]
+    weights = {(0, 2): 1e16, (1, 2): 1e16, (1, 3): 1.0, (1, 4): second_small_edge}
+
+    assert chooser(5, assignments, weights, 2, 1) == {1, 2}
+    assert chooser(5, assignments, dict(reversed(weights.items())), 2, 1) == {1, 2}
+
+
+def test_diverse_comm_selection_keeps_traffic_after_cancelling_overlap() -> None:
+    assignments = [0, 0, 0, 1, 2]
+    weights = {(0, 3): 2.0**54, (1, 3): 2.0**53, (2, 3): 2.0**53, (2, 4): 1.0}
+
+    comm = choose_comm_logicals_diverse(
+        5, assignments, weights, 3, 2, diversity_penalty=1.0
+    )
+
+    assert comm == {0, 2, 3, 4}
+
+
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+def test_comm_selection_only_visits_occupied_qpus(chooser: Chooser) -> None:
+    n_qpus = 10**400
+    assignments = [n_qpus - 1, 0, n_qpus - 1]
+
+    assert chooser(3, assignments, {(1, 2): 1.0}, n_qpus, 1) == {1, 2}
+
+
+def test_diverse_comm_selection_orders_scores_with_overflowing_penalties() -> None:
+    assignments = [0, 0, 0, 1, 1, 1]
+    weights = {(0, 3): 1.5e308, (1, 4): 1.15e308, (2, 5): 1e308}
+
+    result = choose_comm_logicals_diverse(
+        6, assignments, weights, 2, 2, diversity_penalty=2.0
+    )
+
+    assert result == {0, 2, 3, 5}
+
+
 def test_diverse_comm_selection_prefers_remote_qpu_coverage() -> None:
     comm = choose_comm_logicals_diverse(
         5,
@@ -283,8 +329,22 @@ def test_compute_layout_hints_returns_consistent_layout_hints() -> None:
     qc.cx(1, 2)
     arch = _arch(n_qpus=2, compute=2, comm=1)
 
-    hints = compute_layout_hints(qc, arch, [0, 0, 1], comm_mode="topk")
+    assignments = [0, 0, 1]
+    hints = compute_layout_hints(qc, arch, assignments, comm_mode="topk")
+    assignments[:] = [1, 1, 0]
 
     assert hints.qpu_of_logical == [0, 0, 1]
     assert hints.comm_logicals == {0, 2}
     assert hints.initial_layout == [2, 0, 5]
+
+
+def test_build_initial_layout_requires_a_comm_selection() -> None:
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.layout import build_initial_layout
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    with pytest.raises(ValueError, match="comm_logicals must be a set"):
+        build_initial_layout(arch, 2, [0, 1], None)  # type: ignore[arg-type]

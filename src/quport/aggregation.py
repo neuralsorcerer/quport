@@ -54,6 +54,7 @@ which is where port hold times and link capacity turn into a makespan.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -62,7 +63,11 @@ from typing import Any, Literal
 from qiskit import QuantumCircuit
 
 from quport.architecture import MultiQPUArchitecture
-from quport.entanglement import diagonal_positions, is_directive
+from quport.entanglement import (
+    _definition_diagonal_positions,
+    diagonal_positions,
+    is_directive,
+)
 
 __all__ = [
     "AggregationPlan",
@@ -142,7 +147,8 @@ class AggregationPlan:
     Attributes
     ----------
     blocks:
-        Blocks sorted by ``(start_index, remote_qpu, root_phys)``.
+        Blocks sorted by ``start_index``, then ``remote_qpu``, then the root's
+        position among the operands of the block's first gate.
     remote_gates:
         Cross-QPU operations found in the circuit, whether or not they could be
         served (``unschedulable_gates`` counts the ones that could not).
@@ -204,6 +210,136 @@ class AggregationPlan:
             "peak_cat_copies": list(self.peak_cat_copies),
             "blocks": [block.to_dict() for block in self.blocks],
         }
+
+
+def _require_plan_for(
+    plan: AggregationPlan, mapped: QuantumCircuit, arch: MultiQPUArchitecture
+) -> None:
+    """Check that the supplied blocks can place their operations on one QPU.
+
+    Gates with no blocks may remain unserved. Cat-copy semantics are checked
+    separately.
+    """
+    if len(mapped.qubits) > arch.n_phys:
+        raise ValueError("mapped circuit has more qubits than the architecture")
+    if not isinstance(plan.blocks, Sequence) or isinstance(
+        plan.blocks, (str, bytes, bytearray)
+    ):
+        raise ValueError("plan.blocks must be a sequence of RemoteBlock")
+
+    width = len(mapped.qubits)
+    n_qpus = arch.cfg.n_qpus
+    qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
+    phys_to_qpu = [arch.qpu_of_phys(index) for index in range(width)]
+    placements: dict[int, dict[int, int]] = {}
+    epr_pairs = 0
+    for ordinal, block in enumerate(plan.blocks):
+        where = f"plan block {ordinal}"
+        if not isinstance(block, RemoteBlock):
+            raise ValueError(f"{where} must be a RemoteBlock")
+        if block.protocol not in ("cat", "teleport"):
+            raise ValueError(f"{where} has unknown protocol {block.protocol!r}")
+        expected_pairs = _EPR_PER_PROTOCOL[block.protocol]
+        if type(block.epr_pairs) is not int or block.epr_pairs != expected_pairs:
+            raise ValueError(f"{where} must consume {expected_pairs} EPR pairs")
+        epr_pairs += expected_pairs
+
+        indices = block.gate_indices
+        if (
+            not isinstance(indices, tuple)
+            or not indices
+            or any(type(index) is not int for index in indices)
+            or any(b <= a for a, b in zip(indices, indices[1:]))
+            or indices[0] < 0
+            or indices[-1] >= len(mapped.data)
+        ):
+            raise ValueError(
+                f"{where} must name a non-empty, increasing run of the circuit's "
+                f"{len(mapped.data)} instructions"
+            )
+        if block.protocol == "teleport" and len(indices) != 1:
+            raise ValueError(f"{where} must teleport its operand for one instruction")
+
+        root = block.root_phys
+        if type(root) is not int or not 0 <= root < width:
+            raise ValueError(f"{where} roots a qubit the circuit does not have")
+        if type(block.root_qpu) is not int or block.root_qpu != phys_to_qpu[root]:
+            raise ValueError(f"{where} places its root on the wrong QPU")
+        host = block.remote_qpu
+        if type(host) is not int or not 0 <= host < n_qpus or host == block.root_qpu:
+            raise ValueError(f"{where} names an invalid remote QPU")
+        for index in indices:
+            instruction = mapped.data[index]
+            operands = [qindex[qubit] for qubit in instruction.qubits]
+            if (
+                is_directive(instruction.operation)
+                or root not in operands
+                or not any(phys_to_qpu[operand] == host for operand in operands)
+            ):
+                raise ValueError(
+                    f"{where} serves instruction {index}, which is not a gate "
+                    f"between its root and QPU {host}"
+                )
+            placement = placements.setdefault(index, {})
+            if root in placement:
+                raise ValueError(
+                    f"{where} serves operand {root} of instruction {index} twice"
+                )
+            placement[root] = host
+
+    for index, placement in placements.items():
+        qpus = {
+            placement.get(operand, phys_to_qpu[operand])
+            for operand in (qindex[qubit] for qubit in mapped.data[index].qubits)
+        }
+        if len(qpus) != 1:
+            raise ValueError(
+                f"plan blocks do not gather instruction {index} on one QPU"
+            )
+    if type(plan.epr_pairs) is not int or plan.epr_pairs != epr_pairs:
+        raise ValueError(
+            f"plan.epr_pairs must equal the {epr_pairs} pairs its blocks consume"
+        )
+
+
+def _require_cat_copy_semantics(plan: AggregationPlan, mapped: QuantumCircuit) -> None:
+    """Check that every live cat copy keeps tracking its root's basis label."""
+    starts: dict[int, list[int]] = {}
+    ends: dict[int, list[int]] = {}
+    for block in plan.blocks:
+        if block.protocol == "cat":
+            starts.setdefault(block.start_index, []).append(block.root_phys)
+            ends.setdefault(block.end_index, []).append(block.root_phys)
+    if not starts:
+        return
+
+    qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
+    live: Counter[int] = Counter()
+    for index, instruction in enumerate(mapped.data):
+        live.update(starts.get(index, ()))
+        operation = instruction.operation
+        if live and not is_directive(operation):
+            roots = {
+                position: qindex[qubit]
+                for position, qubit in enumerate(instruction.qubits)
+                if qindex[qubit] in live
+            }
+            if roots:
+                diagonal = diagonal_positions(operation)
+                if roots.keys() - diagonal:
+                    # A supplied plan can use a diagonal custom gate that the
+                    # automatic aggregator conservatively skipped.
+                    diagonal |= _definition_diagonal_positions(operation)
+                if missing := roots.keys() - diagonal:
+                    root = roots[min(missing)]
+                    raise ValueError(
+                        f"plan keeps a cat copy of root {root} live at instruction "
+                        f"{index} ({operation.name}), which is not diagonal on it"
+                    )
+        for root in ends.get(index, ()):
+            live[root] -= 1
+            if live[root] == 0:
+                del live[root]
 
 
 class _OpenBlock:
@@ -308,7 +444,8 @@ def aggregate_remote_operations(
     A block is closed as soon as its root qubit is touched non-diagonally,
     because at that instant the cat copy stops tracking the root. Barriers do
     not close blocks, and gates that are local to one QPU only close blocks
-    whose root they disturb.
+    whose root they disturb. A block closes immediately after its last gate
+    allowed by ``max_block_gates`` so it cannot occupy a port it will never use.
     """
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
@@ -365,7 +502,7 @@ def aggregate_remote_operations(
         )
         close(victim)
 
-    def open_block(root_phys: int, root_qpu: int, remote_qpu: int) -> _OpenBlock:
+    def open_block(root_phys: int, root_qpu: int, remote_qpu: int) -> None:
         block = _OpenBlock(root_phys, root_qpu, remote_qpu)
         key = (root_phys, remote_qpu)
         open_blocks[key] = block
@@ -374,14 +511,6 @@ def aggregate_remote_operations(
         live = len(qpu_index[remote_qpu])
         if live > live_peak[remote_qpu]:
             live_peak[remote_qpu] = live
-        return block
-
-    def can_extend(key: tuple[int, int]) -> bool:
-        """Return True when an open block at ``key`` may take one more gate."""
-        block = open_blocks.get(key)
-        if block is None:
-            return False
-        return gate_cap is None or len(block.gate_indices) < gate_cap
 
     def ensure_free_ports(qpu: int, count: int = 1) -> bool:
         """Free ``count`` comm ports on ``qpu``, evicting cat copies as needed.
@@ -431,7 +560,8 @@ def aggregate_remote_operations(
         destination = qpus[1 - position]
         if ports[destination] <= 0 or ports[source] <= 0:
             return (4, root)
-        if can_extend((root, destination)):
+        key = (root, destination)
+        if key in open_blocks:
             # Reusing a live copy needs neither a new EPR pair nor a new port.
             return (0, root)
         free = (len(qpu_index[destination]) < ports[destination]) + (
@@ -460,8 +590,11 @@ def aggregate_remote_operations(
         qpus = [phys_to_qpu[qubit] for qubit in qubits]
 
         if arity > 2:
-            for qubit in qubits:
-                close_root(qubit)
+            # Only the operands it acts on non-diagonally lose their copies; a
+            # teleport round trip carries a root's cat copies along.
+            for position, qubit in enumerate(qubits):
+                if position not in diagonal:
+                    close_root(qubit)
             host = qpus[0]
             # Every operand off the host is teleported, including two that share
             # a QPU: one EPR pair moves one qubit, so gathering only one of them
@@ -528,24 +661,36 @@ def aggregate_remote_operations(
 
         baseline += 1
         key = (root_phys, remote_qpu)
-        if can_extend(key):
-            # Extending an existing cat copy needs no new EPR pair and no new port.
-            open_blocks[key].gate_indices.append(index)
-            continue
-
-        # A block at its gate cap is retired so the next gate starts a fresh one.
-        close(key)
-        # The copy pins a port on the remote QPU for the whole block; the root's
-        # QPU needs one only while the entangler runs, but it needs one *now*.
-        ensure_free_ports(remote_qpu)
-        ensure_free_ports(root_qpu)
-        open_block(root_phys, root_qpu, remote_qpu).gate_indices.append(index)
+        if key not in open_blocks:
+            # The copy pins a port on the remote QPU for the whole block; the
+            # root's QPU needs one only while the entangler runs.
+            ensure_free_ports(remote_qpu)
+            ensure_free_ports(root_qpu)
+            open_block(root_phys, root_qpu, remote_qpu)
+        block = open_blocks[key]
+        block.gate_indices.append(index)
+        if gate_cap is not None and len(block.gate_indices) == gate_cap:
+            close(key)
 
     for key in sorted(open_blocks):
         close(key)
 
+    def operand_position(block: RemoteBlock) -> int:
+        """Where the block's root stands among its first gate's operands."""
+        operands = [qindex[qubit] for qubit in mapped.data[block.start_index].qubits]
+        return operands.index(block.root_phys)
+
+    # Blocks that open at one gate -- the teleports gathering a wide gate's
+    # operands -- go in operand order, not by physical index: the schedule
+    # serves them in plan order, and renumbering qubits inside a QPU must not
+    # change which one takes a shared link first.
     finished.sort(
-        key=lambda block: (block.start_index, block.remote_qpu, block.root_phys)
+        key=lambda block: (
+            block.start_index,
+            block.remote_qpu,
+            operand_position(block),
+            block.root_phys,
+        )
     )
     epr_pairs = sum(block.epr_pairs for block in finished)
 

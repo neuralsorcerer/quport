@@ -9,11 +9,17 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+import math
+import os
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Literal
 
+from quport._artifacts import open_text_output
 from quport._validation import (
     validate_finite_result,
     validate_nonnegative_finite_float,
@@ -64,6 +70,23 @@ def validate_epr_success_prob(
     return probability
 
 
+def _sum_latency_terms(*terms: float, label: str) -> float:
+    """Add nonnegative costs without rounding away smaller terms."""
+    try:
+        total = math.fsum(terms)
+    except OverflowError:
+        raise ValueError(f"{label} must be finite") from None
+    return validate_finite_result(total, label=label)
+
+
+def _round_latency(value: Fraction, *, label: str) -> float:
+    """Round a latency formula after its exact arithmetic is complete."""
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"{label} must be finite") from None
+
+
 def _normalize_basis_gates(value: object) -> tuple[str, ...]:
     """Validate and normalize transpiler basis gate names.
 
@@ -78,6 +101,20 @@ def _normalize_basis_gates(value: object) -> tuple[str, ...]:
     if not normalized:
         raise ValueError("basis_gates must contain at least one gate name")
     return normalized
+
+
+#: The configuration fields that hold an integer (or ``None`` for the grid).
+_INTEGER_FIELDS = (
+    "n_qpus",
+    "compute_qubits_per_qpu",
+    "comm_qubits_per_qpu",
+    "inter_degree",
+    "link_capacity",
+    "switch_parallel_links",
+    "grid_rows",
+    "grid_cols",
+    "optimization_level",
+)
 
 
 @dataclass(frozen=True)
@@ -117,6 +154,20 @@ class MultiQPUConfig:
     routing_method: str = "sabre"
 
     def __post_init__(self) -> None:
+        # Integer fields are checked where they are read, by validators and
+        # partitioners that require a plain ``int``. Store any other integral
+        # value -- a NumPy integer, an ``int`` subclass -- as one, so a config
+        # every validator accepts is accepted everywhere, as it is after a
+        # round trip through a file. Booleans are left for those checks to
+        # refuse.
+        for name in _INTEGER_FIELDS:
+            value = getattr(self, name)
+            if (
+                isinstance(value, Integral)
+                and not isinstance(value, bool)
+                and type(value) is not int
+            ):
+                object.__setattr__(self, name, int(value))
         if not isinstance(self.async_classical, bool):
             raise ValueError("async_classical must be a boolean")
         async_overlap = validate_nonnegative_finite_float(
@@ -124,6 +175,7 @@ class MultiQPUConfig:
         )
         if async_overlap > 1.0:
             raise ValueError("async_overlap must be in [0, 1]")
+        object.__setattr__(self, "async_overlap", async_overlap)
 
         object.__setattr__(
             self, "basis_gates", _normalize_basis_gates(self.basis_gates)
@@ -135,8 +187,18 @@ class MultiQPUConfig:
         if optimization_level > 3:
             raise ValueError("optimization_level must be between 0 and 3")
 
-        _validate_nonempty_string(self.layout_method, label="layout_method")
-        _validate_nonempty_string(self.routing_method, label="routing_method")
+        # Stored stripped, as basis gate names are: Qiskit looks plugins up by
+        # exact name, so a stray space would only fail once transpile runs.
+        object.__setattr__(
+            self,
+            "layout_method",
+            _validate_nonempty_string(self.layout_method, label="layout_method"),
+        )
+        object.__setattr__(
+            self,
+            "routing_method",
+            _validate_nonempty_string(self.routing_method, label="routing_method"),
+        )
 
     def total_physical_qubits(self) -> int:
         return self.n_qpus * (self.compute_qubits_per_qpu + self.comm_qubits_per_qpu)
@@ -187,23 +249,54 @@ class LatencyModel:
         elementary generation cost is charged per hop and scaled by the expected
         attempt count ``1 / epr_success_prob``.
         """
-        hops_value = validate_nonnegative_integral(hops, label="hops")
+        count = validate_nonnegative_integral(hops, label="hops")
         epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
         success = validate_epr_success_prob(self.epr_success_prob)
-        return validate_finite_result(
-            hops_value * epr_gen / success, label="expected EPR time"
+        if success == 1.0 and count <= 2**53:
+            return validate_finite_result(count * epr_gen, label="expected EPR time")
+        # Keep the integer count and hop product exact until the final
+        # expectation is rounded.
+        return _round_latency(
+            count * Fraction(epr_gen) / Fraction(success), label="expected EPR time"
         )
 
     def estimate_latency(
         self, n_1q: int, n_2q: int, swaps: int, remote_2q: int, depth: int | None = None
     ) -> float:
-        n_1q_value = validate_nonnegative_integral(n_1q, label="n_1q")
-        n_2q_value = validate_nonnegative_integral(n_2q, label="n_2q")
-        swaps_value = validate_nonnegative_integral(swaps, label="swaps")
-        remote_2q_value = validate_nonnegative_integral(remote_2q, label="remote_2q")
+        total, _, _, _ = self._latency_breakdown(
+            n_1q,
+            n_2q,
+            swaps,
+            remote_2q,
+            0 if depth is None else depth,
+            total_label="estimated latency",
+        )
+        return total
+
+    def _latency_breakdown(
+        self,
+        n_1q: int,
+        n_2q: int,
+        swaps: int,
+        remote_2q: int,
+        depth: int,
+        *,
+        total_label: str,
+    ) -> tuple[float, float, float, float]:
+        """Compute the total and its components before rounding each result."""
+        n_1q, n_2q, swaps, remote_2q, depth = (
+            validate_nonnegative_integral(value, label=label)
+            for value, label in (
+                (n_1q, "n_1q"),
+                (n_2q, "n_2q"),
+                (swaps, "swaps"),
+                (remote_2q, "remote_2q"),
+                (depth, "depth"),
+            )
+        )
 
         oneq = validate_nonnegative_finite_float(self.oneq, label="oneq")
-        twoq = validate_nonnegative_finite_float(self.twoq, label="twoq")
+        twoq = Fraction(validate_nonnegative_finite_float(self.twoq, label="twoq"))
         swap = validate_nonnegative_finite_float(self.swap, label="swap")
         epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
         classical_rtt = validate_nonnegative_finite_float(
@@ -213,13 +306,20 @@ class LatencyModel:
             self.remote_gate_overhead, label="remote_gate_overhead"
         )
 
-        base = oneq * n_1q_value + twoq * n_2q_value + swap * swaps_value
-        remote = remote_2q_value * (epr_gen + classical_rtt + remote_gate_overhead)
-        # Optionally include depth as a soft penalty
-        if depth is not None:
-            depth_value = validate_nonnegative_integral(depth, label="depth")
-            base += 0.1 * depth_value * twoq
-        return validate_finite_result(base + remote, label="estimated latency")
+        local = n_1q * Fraction(oneq) + n_2q * twoq + swaps * Fraction(swap)
+        remote = remote_2q * (
+            Fraction(epr_gen) + Fraction(classical_rtt) + Fraction(remote_gate_overhead)
+        )
+        depth_penalty = depth * twoq / 10
+        rounded_local = _round_latency(local, label="local cost")
+        rounded_remote = _round_latency(remote, label="remote cost")
+        rounded_depth = _round_latency(depth_penalty, label="depth penalty")
+        return (
+            _round_latency(local + remote + depth_penalty, label=total_label),
+            rounded_local,
+            rounded_remote,
+            rounded_depth,
+        )
 
 
 def _validate_config_data(data: Any, path: str) -> dict[str, Any]:
@@ -243,7 +343,7 @@ def _validate_config_data(data: Any, path: str) -> dict[str, Any]:
     return out
 
 
-def _is_yaml_path(path: str) -> bool:
+def _is_yaml_path(path: str | os.PathLike[str]) -> bool:
     """Return whether ``path`` names a YAML file rather than a JSON one.
 
     The suffix is matched without regard to case: ``config.YAML`` is an ordinary
@@ -251,42 +351,128 @@ def _is_yaml_path(path: str) -> bool:
     sniffing it as JSON would report a decode error about a file that is valid.
     Loading and saving share this so a round trip cannot pick two formats.
     """
-    return path.lower().endswith((".yaml", ".yml"))
+    return os.fspath(path).lower().endswith((".yaml", ".yml"))
 
 
-def load_config(path: str) -> MultiQPUConfig:
+def _reject_duplicate_fields(keys: Iterable[str], path: str) -> None:
+    seen: set[str] = set()
+    for key in keys:
+        if key in seen:
+            raise ValueError(f"Config file {path!r} repeats field {key!r}")
+        seen.add(key)
+
+
+def _check_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
+    """Check each source mapping before PyYAML resolves the merges."""
+    pending = [root]
+    checked: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, yaml.MappingNode) or id(node) in checked:
+            continue
+        checked.add(id(node))
+        _reject_duplicate_fields(
+            (key.value for key, _ in node.value if key.tag == "tag:yaml.org,2002:str"),
+            path,
+        )
+        for key, source in node.value:
+            if key.tag == "tag:yaml.org,2002:merge":
+                if isinstance(source, yaml.SequenceNode):
+                    pending.extend(source.value)
+                else:
+                    pending.append(source)
+
+
+def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
     """Load MultiQPUConfig from JSON or YAML.
+
+    Config fields must be unique within each mapping. A YAML merge may
+    supply defaults that a higher priority mapping or an explicit field overrides.
 
     Files are decoded as ``utf-8-sig`` so a leading byte-order mark is dropped
     rather than parsed. Editors on Windows write one by default, and the JSON
     parser rejects it outright; PyYAML already strips it, so reading both this
     way keeps a config usable in whichever format it was saved.
     """
-    if _is_yaml_path(path):
-        yaml = _load_yaml_module()
-        with open(path, encoding="utf-8-sig") as handle:
-            data = yaml.safe_load(handle)
-    else:
-        with open(path, encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    return MultiQPUConfig(**_validate_config_data(data, path))
+    filename = os.fspath(path)
+    yaml = _load_yaml_module() if _is_yaml_path(filename) else None
+
+    def json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        _reject_duplicate_fields((key for key, _ in pairs), filename)
+        return dict(pairs)
+
+    with open(path, encoding="utf-8-sig") as handle:
+        if yaml is not None:
+            loader = yaml.SafeLoader(handle)
+            try:
+                node = loader.get_single_node()
+                _check_yaml_config_fields(yaml, node, filename)
+                data = None if node is None else loader.construct_document(node)
+            finally:
+                loader.dispose()
+        else:
+            data = json.load(handle, object_pairs_hook=json_object)
+    return MultiQPUConfig(**_validate_config_data(data, filename))
 
 
-def dump_config(cfg: MultiQPUConfig, path: str) -> None:
+def _plain_value(value: object) -> object:
+    """Return ``value`` as the built-in type both encoders accept.
+
+    A config may hold any number its validators accept -- a NumPy float, a
+    ``Fraction``, a ``Decimal``, which they read through ``float()`` -- and the
+    JSON encoder or PyYAML's safe dumper then refuses it; such values are
+    written as the numbers they are. Sequences (the basis gates) become lists
+    of the same.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real | Decimal):
+        return float(value)
+    if isinstance(value, str):
+        # String enums and other subclasses can define a display name that
+        # differs from the value used by the topology validators.
+        return str.__str__(value)
+    if isinstance(value, Sequence):
+        return [_plain_value(item) for item in value]
+    return value
+
+
+def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     """Save MultiQPUConfig to JSON or YAML.
 
     Output is plain UTF-8 with no byte-order mark, which both parsers read back.
     The directory the path names is created, as ``write_remote_ops_json`` does,
     so writing a config into a fresh results directory does not fail.
     """
-    data: dict[str, Any] = asdict(cfg)
-    parent = Path(path).parent
-    if parent != Path(""):
-        parent.mkdir(parents=True, exist_ok=True)
+    # Read the values directly so they can be normalized without first
+    # deep-copying objects that support float() but cannot be copied.
+    values = {field.name: getattr(cfg, field.name) for field in fields(cfg)}
+    try:
+        values["switch_reconfig_delay"] = validate_nonnegative_finite_float(
+            values["switch_reconfig_delay"], label="switch_reconfig_delay"
+        )
+    except ValueError:
+        # Keep settings for topologies that ignore this field. A valid delay,
+        # including a float-convertible value such as bytes, is saved as a number.
+        pass
+    data = {key: _plain_value(value) for key, value in values.items()}
+    # Serialize before opening the target: a value the encoder rejects must
+    # not leave the file that was there truncated or empty.
     if _is_yaml_path(path):
         yaml = _load_yaml_module()
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, sort_keys=False)
+        text = yaml.safe_dump(data, sort_keys=False)
     else:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        # JSON has no infinity or NaN; a field only some topologies read can
+        # hold one, and writing it as Python's extension would make a file
+        # strict parsers refuse.
+        for key, value in data.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(
+                    f"{key} is {value}, which JSON cannot represent; write the "
+                    "config as YAML or give the field a finite value"
+                )
+        text = json.dumps(data, indent=2, allow_nan=False)
+    with open_text_output(Path(path)) as output:
+        output.write(text)

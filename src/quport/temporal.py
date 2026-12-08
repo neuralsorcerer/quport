@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import random
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -188,14 +188,16 @@ class TemporalResult:
         neighbourhood includes the whole-circuit interval, so the search also
         re-places qubits for the entire circuit, and part of the improvement
         over ``static_cost`` can be better static placement rather than
-        migration. To separate the two, run the same search with a single
-        window -- migration is then impossible by construction -- and compare
-        against that, which is what ``stationary_cost`` records.
+        migration. ``stationary_cost`` separates the two.
     stationary_cost:
-        Cost of the best placement the same search reaches with migration
-        forbidden. The temporal phase starts from it, so
-        ``cost.total <= stationary_cost <= static_cost`` always, and the
-        difference between the first two is what migration actually bought.
+        Cost of the best migration-free placement the search reached: the
+        single-window result, or any window assignment in a visited plan
+        held for the whole circuit. The temporal phase starts from the
+        single-window result and uses the best stationary placement if it
+        cannot improve on its cost, so
+        ``cost.total <= stationary_cost <= static_cost`` always, a plan that
+        moves qubits is strictly cheaper than every placement it contains, and
+        the difference between the first two is what migration actually bought.
     passes:
         Improvement passes performed before the search stalled, over both
         phases.
@@ -233,8 +235,7 @@ class TemporalResult:
     def migration_reduction(self) -> float:
         """Fraction of the best stationary cost that migration saved.
 
-        This is the honest headline: it holds the placement search constant and
-        varies only whether qubits may move.
+        The comparison uses the cheapest stationary placement the search found.
         """
         if self.stationary_cost <= 0:
             return 0.0
@@ -313,6 +314,8 @@ def _window_lookup(windows: Sequence[TemporalWindow]) -> tuple[list[int], int]:
     """Validate window contiguity and return ``(starts, last_stop)`` for bisect."""
     if not windows:
         raise ValueError("windows must not be empty")
+    if not all(isinstance(window, TemporalWindow) for window in windows):
+        raise ValueError("windows must contain TemporalWindow instances")
     if windows[0].start != 0:
         # Instructions before the first window would have no assignment to be
         # costed against, and a lookup for one would silently fall through to
@@ -321,8 +324,6 @@ def _window_lookup(windows: Sequence[TemporalWindow]) -> tuple[list[int], int]:
     starts: list[int] = []
     expected = windows[0].start
     for index, window in enumerate(windows):
-        if not isinstance(window, TemporalWindow):
-            raise ValueError("windows must contain TemporalWindow instances")
         if window.start != expected:
             raise ValueError(
                 f"windows must be contiguous: window {index} starts at "
@@ -378,16 +379,21 @@ def _cost(
     packet_ebits = 0
     for packet in decomposition.packets:
         root = packet.root
-        epoch_root = -1
+        previous_window = -1
         charged: set[int] = set()
         for gate_index, partner in zip(packet.gate_indices, packet.gate_partners):
             window = window_of(gate_index)
             root_qpu = assignments[window][root]
-            if root_qpu != epoch_root:
-                # The root moved: pay for its copies afresh. Conservative, since
-                # teleportation would carry the entanglement along.
-                epoch_root = root_qpu
+            # The root moved since the packet's last gate -- even if it has
+            # come back since -- so its copies are paid for afresh.
+            # Conservative, since teleportation would carry the entanglement
+            # along.
+            if previous_window < 0 or any(
+                assignments[w][root] != assignments[w - 1][root]
+                for w in range(previous_window + 1, window + 1)
+            ):
                 charged = set()
+            previous_window = window
             partner_qpu = assignments[window][partner]
             if partner_qpu != root_qpu and partner_qpu not in charged:
                 charged.add(partner_qpu)
@@ -490,6 +496,8 @@ def optimize_temporal_partition(
 
     Seeded with ``part`` held across every window -- which costs exactly the
     static e-bit count -- then improved by first-improvement local search.
+    When every qubit fits on one QPU, the optimizer can reach zero cost by
+    keeping the circuit there throughout.
 
     The neighbourhood
     -----------------
@@ -510,8 +518,8 @@ def optimize_temporal_partition(
     capacity is normally sized to the circuit, leaving no free slot for a plain
     move to use.
 
-    Only a qubit some window in the run actually touches is considered: moving
-    an idle qubit changes no packet cost and can only add migrations.
+    A candidate move targets a qubit touched by at least one window in the
+    interval. A swap can exchange that qubit with an idle one.
 
     Because the whole-circuit interval is included, the search also improves the
     *static* placement it was seeded with, and a result can beat ``static_cost``
@@ -527,8 +535,8 @@ def optimize_temporal_partition(
     capacity:
         Qubits per QPU, enforced in every window.
     max_passes:
-        Improvement sweeps before giving up. The search also stops early as soon
-        as a sweep finds nothing.
+        Maximum sweeps in each search phase. A sweep without improvement ends
+        its phase early.
     seed:
         Orders the candidates within a sweep. Results are deterministic given a
         seed; a different one explores a different local optimum.
@@ -554,6 +562,11 @@ def optimize_temporal_partition(
     passes_allowed = _validate_nonnegative_int(max_passes, label="max_passes")
 
     n_qubits = decomposition.n_qubits
+    if seed is not None:
+        # random.Random accepts True as 1 and refuses a NumPy integer.
+        if type(seed) is bool or not isinstance(seed, Integral):
+            raise ValueError("seed must be an integer or None")
+        seed = int(seed)
     seed_partition = static_temporal_partition(part, windows)
     starts, last_stop = _validate_temporal_partition(
         seed_partition, n_qubits=n_qubits, n_qpus=n_qpus_value
@@ -567,7 +580,19 @@ def optimize_temporal_partition(
                 f"part places more than {capacity_value} qubits on QPU {qpu}"
             )
 
-    static_cost = ebit_cost(decomposition, list(part), n_qpus_value)
+    seed_assignment = seed_partition.assignments[0]
+    static_cost = ebit_cost(decomposition, seed_assignment, n_qpus_value)
+    if passes_allowed and static_cost and n_qubits <= capacity_value:
+        # Co-location makes all gates local and avoids migrations. The local
+        # move and swap neighborhoods may be unable to reach it from the seed.
+        colocated = (seed_assignment[0],) * n_qubits
+        return TemporalResult(
+            partition=static_temporal_partition(colocated, seed_partition.windows),
+            cost=TemporalCost(0, 0, 0, 0),
+            static_cost=static_cost,
+            stationary_cost=0,
+            passes=0,
+        )
     touched = _qubits_per_window(decomposition, starts, last_stop, len(windows))
 
     # Phase one: improve the placement without any migration, by searching a
@@ -579,7 +604,7 @@ def optimize_temporal_partition(
     # a saving at all.
     stationary_assignment, stationary_cost, stationary_passes = _descend(
         decomposition=decomposition,
-        assignments=[list(seed_partition.assignments[0])],
+        assignments=[list(seed_assignment)],
         starts=[0],
         last_stop=last_stop,
         touched=[set().union(*touched) if touched else set()],
@@ -591,6 +616,20 @@ def optimize_temporal_partition(
         seed=seed,
     )
     base = stationary_assignment[0]
+    held_assignment = tuple(base)
+    held_cost = stationary_cost
+    seen = {held_assignment}
+
+    def record_stationary(placed: list[list[int]], span: range) -> None:
+        nonlocal held_assignment, held_cost
+        for window in span:
+            assignment = tuple(placed[window])
+            if assignment in seen:
+                continue
+            seen.add(assignment)
+            candidate = _cost(decomposition, [assignment], [0], last_stop, migration)
+            if candidate.total < held_cost.total:
+                held_assignment, held_cost = assignment, candidate
 
     if len(windows) == 1:
         assignments = [list(base)]
@@ -612,8 +651,15 @@ def optimize_temporal_partition(
             migration=migration,
             max_passes=passes_allowed,
             seed=seed,
+            on_improvement=record_stationary,
         )
         passes += stationary_passes
+
+    # Stationary placements from intermediate plans also establish what the
+    # search could save through placement alone.
+    if held_cost.total <= best.total:
+        assignments = [list(held_assignment) for _ in windows]
+        best = held_cost
 
     partition = TemporalPartition(
         windows=tuple(windows),
@@ -623,7 +669,7 @@ def optimize_temporal_partition(
         partition=partition,
         cost=best,
         static_cost=static_cost,
-        stationary_cost=stationary_cost.total,
+        stationary_cost=held_cost.total,
         passes=passes,
     )
 
@@ -641,6 +687,7 @@ def _descend(
     migration: int,
     max_passes: int,
     seed: int | None,
+    on_improvement: Callable[[list[list[int]], range], None] | None = None,
 ) -> tuple[list[list[int]], TemporalCost, int]:
     """First-improvement descent over interval moves and interval swaps.
 
@@ -692,6 +739,8 @@ def _descend(
                             if origin != target:
                                 loads[w][origin] -= 1
                                 loads[w][target] += 1
+                        if on_improvement is not None:
+                            on_improvement(assignments, span)
                         improved = True
                         break
                     for offset, w in enumerate(span):
@@ -715,6 +764,8 @@ def _descend(
                         # A swap puts each qubit in the slot the other left, so
                         # every QPU's load is unchanged in every window.
                         best = candidate
+                        if on_improvement is not None:
+                            on_improvement(assignments, span)
                         improved = True
                         break
                     for w in span:
