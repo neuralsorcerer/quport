@@ -1471,6 +1471,105 @@ def test_inlining_keeps_tiny_numeric_phase_with_a_symbolic_phase(
     assert Operator(bound).data[1, 0].imag == pytest.approx(phase, rel=0, abs=1e-18)
 
 
+@pytest.mark.parametrize(
+    "placement", ["scope", "siblings", "nested", "wrap", "partial_rounding"]
+)
+def test_compilation_preserves_phase_after_numeric_gate_cancellation(
+    placement: str,
+) -> None:
+    from math import nextafter, ulp
+
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    def phased_gate(name: str, phase: float) -> QuantumCircuit:
+        body = QuantumCircuit(1, name=name, global_phase=phase)
+        body.x(0)
+        body.x(0)
+        return body
+
+    offset = 1e-15 if placement == "partial_rounding" else 1e-17
+    small = phased_gate("small_phase", offset).to_gate()
+    negated = phased_gate("negative_phase", -1.0).to_gate()
+    circuit = QuantumCircuit(1)
+    if placement in ("scope", "partial_rounding"):
+        circuit.global_phase = 1.0
+        circuit.append(small, [0])
+    elif placement == "siblings":
+        circuit.append(phased_gate("positive_phase", 1.0).to_gate(), [0])
+        circuit.append(small, [0])
+    elif placement == "nested":
+        wrapper = QuantumCircuit(1, name="nested_phase", global_phase=1.0)
+        wrapper.append(small, [0])
+        circuit.append(wrapper.to_gate(), [0])
+    else:
+        circuit.global_phase = nextafter(1.0, 2.0)
+        offset = ulp(1.0)
+    circuit.append(negated, [0])
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    compiled = compile_distributed(circuit, cfg, seed=0)
+    baseline = transpile_baseline(circuit, cfg, seed=0)
+    for output in (
+        compiled.basis_circuit,
+        compiled.local_routed[0],
+        baseline.mapped_circuit,
+    ):
+        assert Operator(output).data[0, 0].imag == pytest.approx(
+            offset, rel=0, abs=1e-20
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_inlining_preserves_small_numeric_and_symbolic_sibling_phases(
+    reverse: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    offset = 1e-15
+    symbolic = QuantumCircuit(1, name="symbolic_phase", global_phase=angle)
+    numeric = QuantumCircuit(1, name="numeric_phase", global_phase=offset)
+    symbolic.x(0)
+    numeric.x(0)
+    circuit = QuantumCircuit(1)
+    gates = (numeric, symbolic) if reverse else (symbolic, numeric)
+    for gate in gates:
+        circuit.append(gate.to_gate(), [0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[0, 0].imag == pytest.approx(offset, rel=0, abs=1e-18)
+
+
+def test_inlining_keeps_offset_with_explicit_symbolic_definition_phase() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = Parameter("angle")
+    offset = 1e-15
+    phased = QuantumCircuit(1, name="explicit_symbolic", global_phase=offset)
+    phased.append(GlobalPhaseGate(angle), [])
+    phased.x(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(phased.to_gate(), [0])
+
+    translated = _translate_to_basis(circuit, ("x", "cx"), seed=0)
+    bound = translated.assign_parameters({angle: 0})
+    assert Operator(bound).data[1, 0].imag == pytest.approx(offset, rel=0, abs=1e-18)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,

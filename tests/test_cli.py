@@ -150,6 +150,31 @@ def test_input_qasm_loader_keeps_negative_numeric_phase_below_modulo_precision(
 
 
 @pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((1.0, 1e-17, -1.0), 1e-17),
+        ((1e-17, 1.0, -1.0), 1e-17),
+        ((-1.0, 1e-17, 1.0), 1e-17),
+        ((1.0, -1e-17, -1.0), -1e-17),
+        ((1.0, -0.9999999999999999), 2**-53),
+        ((1.0, 5e-324, -1.0), 5e-324),
+    ],
+)
+def test_input_qasm_loader_preserves_numeric_phase_cancellation(
+    tmp_path: Path, values: tuple[float, ...], expected: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "cancelling_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; qubit q; " + " ".join(f"gphase({value});" for value in values),
+        encoding="utf-8",
+    )
+    assert Operator(_load_qasm_circuit(str(path))).data[0, 0].imag == expected
+
+
+@pytest.mark.parametrize(
     ("phase", "theta", "expected"),
     [
         ("pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
@@ -416,6 +441,65 @@ def _late_phase_bundle(
         ]
     )
     return source, config, output
+
+
+@pytest.mark.parametrize("command", ["split", "compile-dist"])
+@pytest.mark.parametrize("scope", ["program", "definition", "loop"])
+def test_qasm_bundles_keep_cancelling_numeric_phase(
+    tmp_path: Path, command: str, scope: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from fractions import Fraction
+
+    from qiskit.circuit import ForLoopOp, IfElseOp
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    phases = "gphase(1.0); gphase(1e-17); inv @ gphase(1.0);"
+    statements = {
+        "program": f"qubit q; {phases} x q;",
+        "definition": f"gate phased a {{ {phases} x a; }} qubit q; phased q;",
+        "loop": (
+            f"qubit q; bit flag; for int i in [0:1] {{ {phases} "
+            "if (flag) { break; } gphase(-0.25); x q; }"
+        ),
+    }
+    _, _, output = _late_phase_bundle(
+        tmp_path,
+        command,
+        'OPENQASM 3.0; include "stdgates.inc"; ' + statements[scope],
+        n_qpus=1,
+        optimization_level=3,
+    )
+    (program,) = output.glob("qpu*.qasm")
+    circuit = _load_qasm_circuit(str(program))
+    if scope != "loop":
+        (amplitude,) = [
+            value for value in Operator(circuit).data[:, 0] if abs(value) > 0.5
+        ]
+        assert amplitude == pytest.approx(1 + 1e-17j, rel=0, abs=1e-20)
+        return
+
+    loop = next(
+        item.operation for item in circuit.data if isinstance(item.operation, ForLoopOp)
+    )
+    block = loop.blocks[0]
+    if loop.params[1] in block.parameters:
+        block = block.assign_parameters({loop.params[1]: 0})
+    boundary = next(
+        i for i, item in enumerate(block.data) if isinstance(item.operation, IfElseOp)
+    )
+    entry = Fraction(float(block.global_phase))
+    late = 0.0
+    for index, item in enumerate(block.data):
+        if isinstance(item.operation, GlobalPhaseGate):
+            angle = float(item.operation.params[0])
+            if index < boundary:
+                entry += Fraction(angle)
+            else:
+                late += angle
+    assert entry == Fraction(1e-17)
+    assert late == -0.25
 
 
 def _assert_late_loop_phase(

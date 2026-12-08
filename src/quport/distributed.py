@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import math
@@ -60,6 +61,7 @@ from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
+from quport._phase import split_numeric_phase
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_namesake
 
@@ -850,6 +852,27 @@ def _has_qasm3_phase(circuit: QuantumCircuit) -> bool:
     return isinstance(phase, ParameterExpression) or bool(phase)
 
 
+def _qasm_phase_text(phase: object) -> str:
+    """Spell scoped binary64 phase coefficients so OpenQASM can read them back."""
+    if not isinstance(phase, ParameterExpression) or not hasattr(phase, "_symbol_expr"):
+        return str(phase)
+
+    # Legacy Qiskit prints through SymPy, which abbreviates binary64 atoms to
+    # about 15 digits. Retain its grammar and use round-trip float literals.
+    from sympy import sympify
+    from sympy.printing.str import StrPrinter
+
+    class PhasePrinter(StrPrinter):
+        def _print_Float(self, number: Any) -> str:
+            if number._prec == 53:
+                return repr(float(number))
+            rendered: str = super()._print_Float(number)
+            return rendered
+
+    rendered: str = PhasePrinter({"full_prec": False}).doprint(sympify(phase.sympify()))
+    return rendered
+
+
 def _is_qasm_scalar_gate(operation: Any) -> bool:
     """Check whether OpenQASM exports a gate's zero-wire action as phases."""
     return isinstance(operation, Gate) and not operation.num_qubits
@@ -1097,7 +1120,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
             expression: ast.Expression = ast.StringifyAndPray(
-                self._rebind_scoped_parameters(phase)
+                _qasm_phase_text(self._rebind_scoped_parameters(phase))
             )
             return expression
 
@@ -1715,6 +1738,45 @@ def _routed_marker(
     return entry
 
 
+def _merge_local_phases(
+    circuit: QuantumCircuit, phases: Sequence[float | ParameterExpression]
+) -> None:
+    """Combine routed phases without losing a phase from another program."""
+    if not phases:
+        return
+    if len(phases) == 1:
+        circuit.global_phase = phases[0]
+        return
+
+    numeric = []
+    scalars: list[float | ParameterExpression] = []
+    for phase in phases:
+        if isinstance(phase, ParameterExpression):
+            scalars.append(phase)
+        else:
+            numeric.append(phase)
+    if any(not math.isfinite(value) for value in numeric):
+        for phase in phases:
+            circuit.global_phase += phase
+        return
+
+    rounded = 0.0
+    total = Fraction()
+    for value in numeric:
+        rounded = (rounded + value) % math.tau
+        total += Fraction(value)
+    principal, corrections = split_numeric_phase(total)
+    if not scalars and principal == rounded:
+        circuit.global_phase = principal
+    elif principal:
+        scalars.append(principal)
+
+    # Independent factors avoid symbolic simplification. Applying a recovered
+    # offset last also avoids rounding it away in an intermediate gate product.
+    for phase in (*scalars, *corrections):
+        circuit.append(GlobalPhaseGate(phase), [])
+
+
 def reassemble_distributed_program(
     mapped: QuantumCircuit,
     local_routed: Mapping[int, QuantumCircuit],
@@ -1770,6 +1832,7 @@ def reassemble_distributed_program(
         its manifest position identifies it. Loose bits and renamed classical
         registers from OpenQASM are matched in declaration order. Symbolic
         inputs read from OpenQASM recover their source parameter identities.
+        Each program's global phase is included in the merged circuit.
     remote_ops:
         The manifest matching ``local_routed``. Pass
         :attr:`~quport.compiler.DistributedCompileResult.routed_remote_ops` for
@@ -1808,6 +1871,7 @@ def reassemble_distributed_program(
     reject_classical_storage(mapped, what="reassemble_distributed_program")
     mapped_at = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     clbit_declarations = _qasm_clbit_declarations(mapped)
+    phase_names = cache(partial(_qasm_phase_input_names, mapped))
     remote_at: dict[int, list[int]] = {}
     indices_without_phases: list[int] = []
     for index, instruction in enumerate(mapped.data):
@@ -1892,7 +1956,13 @@ def reassemble_distributed_program(
         marker_qpus_by_ordinal.append(marker_qpus)
         permutations.append(permutation)
         _check_manifest_describes(
-            entry, op, mapped, index, wires=wires, declarations=clbit_declarations
+            entry,
+            op,
+            mapped,
+            index,
+            wires=wires,
+            declarations=clbit_declarations,
+            phase_names=phase_names,
         )
         manifest_positions = _manifest_marker_positions(
             entry, op, list(dict.fromkeys(marker_qpus))
@@ -1948,6 +2018,7 @@ def reassemble_distributed_program(
     # how a consumer of the emitted files, whose barriers carry no labels,
     # finds it.
     marker_position: dict[tuple[int, int], int] = {}
+    phases: list[float | ParameterExpression] = []
 
     def carried_clbits(instruction: Any) -> list[Any]:
         """Map an instruction's classical arguments onto the merged circuit."""
@@ -1970,7 +2041,8 @@ def reassemble_distributed_program(
                 circuit, original_program.local_circuits[qpu]
             )
         # Use the rebound phase so symbolic inputs match the merged gates.
-        out.global_phase += circuit.global_phase
+        if _has_qasm3_phase(circuit):
+            phases.append(circuit.global_phase)
         instructions = list(circuit.data)
         positions = {qubit: index for index, qubit in enumerate(circuit.qubits)}
         block = arch.block_of_qpu(qpu)
@@ -2226,6 +2298,7 @@ def reassemble_distributed_program(
             local_routed, arch, declared=routing_permutation
         )
         _append_layout_restoration(out, final)
+    _merge_local_phases(out, phases)
     return out
 
 
@@ -2439,6 +2512,9 @@ def _control_record(
     classical_accesses_only: bool = False,
     phase_aware: bool = True,
     written_control: Mapping[str, Any] | None = None,
+    trim_padding: bool = False,
+    phase_names: Callable[[], Mapping[Parameter, str]] | None = None,
+    phase_indices: tuple[Parameter | None, ...] = (),
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
     from qiskit.qasm3.exceptions import QASM3ExporterError
@@ -2491,6 +2567,10 @@ def _control_record(
         ]
     elif isinstance(operation, ForLoopOp):
         values, index, body = operation.params
+        phase_indices = (
+            *phase_indices,
+            index if isinstance(index, Parameter) else None,
+        )
         if isinstance(index, expr.Var):
             control["loop_index"] = _loop_index_record(index)
             indices = (*indices, index)
@@ -2502,7 +2582,10 @@ def _control_record(
     nested = []
     phase_segments: list[dict[str, Any]] = []
     blocks = operation.blocks
-    padding = _qasm3_padding_offsets(blocks) if written_control is not None else set()
+    exact_phases = phase_aware and (
+        written_control is None or written_control.get("phase_encoding") == 2
+    )
+    padding = _qasm3_padding_offsets(blocks) if trim_padding else set()
     written_children: dict[tuple[int, int], Mapping[str, Any]] = {}
     if written_control is not None:
         entries = written_control.get("nested")
@@ -2531,10 +2614,14 @@ def _control_record(
         entry_phase: float | str = 0.0
         residuals: list[float] = []
         after_exits: list[list[float | str]] = []
+        entry_terms: list[float | ParameterExpression] = []
+        exit_terms: list[list[float | ParameterExpression]] = []
         if phase_aware:
             entry_phase = _sum_control_phase(
                 entry_phase, _control_phase_value(block.global_phase), residuals
             )
+            if exact_phases:
+                entry_terms.append(block.global_phase)
         offset = 0
         for raw_offset, instruction in enumerate(block.data):
             if phase_aware and _is_qasm_scalar_gate(instruction.operation):
@@ -2546,13 +2633,18 @@ def _control_record(
                 else:
                     # Loading can fold these statements into the scope phase.
                     # Keep subsequent statement offsets independent of that.
-                    for angle in map(_control_phase_value, addends):
+                    for term in addends:
+                        angle = _control_phase_value(term)
                         if after_exits:
                             # Ordered phases still have separate instructions
                             # after loading. Preserve their signed magnitudes.
                             if angle != 0.0:
                                 after_exits[-1].append(angle)
+                                if exact_phases:
+                                    exit_terms[-1].append(term)
                         else:
+                            if exact_phases:
+                                entry_terms.append(term)
                             entry_phase = _sum_control_phase(
                                 entry_phase,
                                 angle,
@@ -2571,7 +2663,7 @@ def _control_record(
             if (
                 not instruction_qubits
                 and isinstance(instruction.operation, Barrier)
-                and (written_control is None or written_child is not None)
+                and (not trim_padding or written_child is not None)
             ):
                 # OpenQASM spells a bare barrier with every wire in its
                 # scope. Older manifests only omitted the original bare form.
@@ -2582,8 +2674,11 @@ def _control_record(
                 indices,
                 include_structure=include_structure,
                 written_control=written_child,
+                trim_padding=trim_padding,
                 classical_accesses_only=classical_accesses_only,
                 phase_aware=phase_aware,
+                phase_names=phase_names,
+                phase_indices=phase_indices,
                 classical_args=(
                     None
                     if classical_args is None
@@ -2601,19 +2696,51 @@ def _control_record(
                 )
             if phase_aware and _may_exit_control_scope(instruction.operation):
                 after_exits.append([])
+                if exact_phases:
+                    exit_terms.append([])
             offset += 1
         if phase_aware:
-            phase_segments.append(
-                {
-                    "entry": entry_phase,
-                    "entry_residuals": residuals,
-                    "after_exits": after_exits,
+            if exact_phases and not isinstance(entry_phase, str):
+                numeric = [_control_phase_value(term) for term in entry_terms]
+                if all(
+                    isinstance(term, float) and math.isfinite(term) for term in numeric
+                ):
+                    entry_phase, corrections = split_numeric_phase(
+                        sum((Fraction(term) for term in numeric), Fraction())
+                    )
+                    residuals = list(corrections)
+            declared = _written_phase_segment(written_control, block_index)
+            if not exact_phases and declared is not None:
+                residuals = _legacy_phase_residuals(entry_phase, residuals, declared)
+            segment: dict[str, Any] = {
+                "entry": entry_phase,
+                "entry_residuals": residuals,
+                "after_exits": after_exits,
+            }
+            if exact_phases and phase_names is not None:
+                wanted = None if declared is None else declared.get("expressions", {})
+                if wanted is not None and not isinstance(wanted, Mapping):
+                    wanted = {}
+                expressions = {
+                    str(interval): expression
+                    for interval, terms in enumerate((entry_terms, *exit_terms))
+                    if (wanted is None or str(interval) in wanted)
+                    and (
+                        expression := _affine_phase(
+                            terms, phase_names, phase_indices, portable=declared is None
+                        )
+                    )
+                    is not None
                 }
-            )
+                if expressions:
+                    segment["expressions"] = expressions
+            phase_segments.append(segment)
     if nested:
         control["nested"] = nested
     if phase_aware:
         control["phase_segments"] = phase_segments
+        if exact_phases:
+            control["phase_encoding"] = 2
     return control or None
 
 
@@ -2623,6 +2750,182 @@ def _control_phase_value(angle: float | ParameterExpression) -> float | str:
         return float(angle)
     except TypeError:
         return "symbolic"
+
+
+def _written_phase_segment(
+    control: Mapping[str, Any] | None, block: int
+) -> Mapping[str, Any] | None:
+    if control is None:
+        return None
+    segments = control.get("phase_segments")
+    if isinstance(segments, (list, tuple)) and block < len(segments):
+        segment = segments[block]
+        if isinstance(segment, Mapping):
+            return segment
+    return None
+
+
+def _legacy_phase_residuals(
+    phase: float | str, residuals: list[float], written: Mapping[str, Any]
+) -> list[float]:
+    """Recognize corrections hidden in an older manifest's rounded entry phase."""
+    recorded = written.get("entry_residuals")
+    if (
+        not isinstance(phase, float)
+        or not math.isfinite(phase)
+        or phase == 0.0
+        or phase != written.get("entry")
+        or not isinstance(recorded, (list, tuple))
+        or not all(isinstance(term, float) for term in recorded)
+        or len(recorded) >= len(residuals)
+    ):
+        return residuals
+    position = 0
+    extra = Fraction()
+    for term in residuals:
+        if position < len(recorded) and term == recorded[position]:
+            position += 1
+        else:
+            extra += Fraction(term)
+    if position == len(recorded) and float(Fraction(phase) + extra) == phase:
+        return list(recorded)
+    return residuals
+
+
+def _affine_qasm_coefficients(node: ast.expr) -> dict[str, Fraction] | None:
+    if isinstance(node, ast.Name):
+        return {node.id: Fraction(1)}
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    ):
+        return {"": Fraction(node.value)}
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _affine_qasm_coefficients(node.operand)
+        if operand is None or isinstance(node.op, ast.UAdd):
+            return operand
+        return {name: -value for name, value in operand.items()}
+    if not isinstance(node, ast.BinOp):
+        return None
+    left = _affine_qasm_coefficients(node.left)
+    right = _affine_qasm_coefficients(node.right)
+    if left is None or right is None:
+        return None
+    if isinstance(node.op, (ast.Add, ast.Sub)):
+        sign = -1 if isinstance(node.op, ast.Sub) else 1
+        return {
+            name: left.get(name, Fraction()) + sign * right.get(name, Fraction())
+            for name in left.keys() | right.keys()
+        }
+    if isinstance(node.op, ast.Mult):
+        if left.keys() <= {""}:
+            return {
+                name: left.get("", Fraction()) * value for name, value in right.items()
+            }
+        if right.keys() <= {""}:
+            return {
+                name: right.get("", Fraction()) * value for name, value in left.items()
+            }
+    if isinstance(node.op, ast.Div) and right.keys() <= {""} and right.get(""):
+        denominator = right[""]
+        return {name: value / denominator for name, value in left.items()}
+    return None
+
+
+def _affine_phase(
+    terms: Sequence[float | ParameterExpression],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+    *,
+    portable: bool,
+) -> list[list[str | int]] | None:
+    """Record affine phase coefficients in terms of QASM input/binder identities."""
+    if not any(isinstance(_control_phase_value(term), str) for term in terms):
+        return None
+    tau_exact = Fraction(math.tau)
+    coefficients: dict[str, Fraction] = {}
+    try:
+        for term in terms:
+            numeric = _control_phase_value(term)
+            if isinstance(numeric, float):
+                value = Fraction(numeric)
+                wrapped = value % tau_exact
+                if (
+                    portable
+                    and Fraction(float(wrapped)) != wrapped
+                    and numeric % math.tau != math.tau
+                ):
+                    # Folding a separate numeric term into a symbolic phase can
+                    # round during Qiskit's unsigned normalization.
+                    return None
+                parts = {"": value}
+            else:
+                assert isinstance(term, ParameterExpression)
+                bindings: dict[Parameter, Parameter] = {}
+                for parameter in term.parameters:
+                    depth = next(
+                        (
+                            d
+                            for d, index in enumerate(reversed(indices))
+                            if index == parameter
+                        ),
+                        None,
+                    )
+                    if depth is None:
+                        name = phase_names()[parameter]
+                        if not name.isascii():
+                            # Legacy exporters can keep a name another Qiskit
+                            # version will escape after reload.
+                            return None
+                        label = (
+                            "input_"
+                            + name.encode("utf-8", errors="surrogatepass").hex()
+                        )
+                    else:
+                        label = f"loop_{depth}"
+                    bindings[parameter] = Parameter(label, uuid=parameter.uuid)
+                expression = ast.parse(
+                    _qasm_phase_text(term.subs(bindings)), mode="eval"
+                )
+                parsed = _affine_qasm_coefficients(expression.body)
+                if parsed is None:
+                    return None
+                if (
+                    portable
+                    and any(
+                        isinstance(node, ast.Constant) and isinstance(node.value, float)
+                        for node in ast.walk(expression)
+                    )
+                    and any(
+                        Fraction(float(value)) != value for value in parsed.values()
+                    )
+                ):
+                    # Qiskit releases can differ on when they distribute a
+                    # floating coefficient through a symbolic quotient.
+                    return None
+                parts = parsed
+            for name, value in parts.items():
+                before = coefficients.get(name, Fraction())
+                combined = before + value
+                if (
+                    portable
+                    and before
+                    and value
+                    and Fraction(float(combined)) != combined
+                ):
+                    # The importer may group these terms into a rounded coefficient.
+                    return None
+                coefficients[name] = combined
+    except (ArithmeticError, KeyError, SyntaxError, TypeError, ValueError):
+        return None
+    if "" in coefficients:
+        coefficients[""] %= tau_exact
+    return [
+        [name, value.numerator, value.denominator]
+        for name, value in sorted(coefficients.items())
+        if value
+    ]
 
 
 def _sum_control_phase(
@@ -2837,6 +3140,17 @@ def _qasm_free_parameters(circuit: QuantumCircuit) -> list[Parameter]:
     return _qasm_parameter_scopes(circuit)[0] if circuit.parameters else []
 
 
+def _qasm_phase_input_names(circuit: QuantumCircuit) -> dict[Parameter, str]:
+    safe, originals = _qasm_safe_inputs(circuit)
+    exported = _qasm_export_view(safe)
+    return {
+        originals.get(parameter, parameter): name
+        for name, parameter in _qasm_parameter_names(
+            list(exported.parameters), repair_inputs=False
+        ).items()
+    }
+
+
 def _rebind_qasm_parameters(
     circuit: QuantumCircuit, source: QuantumCircuit
 ) -> QuantumCircuit:
@@ -2955,6 +3269,7 @@ def _check_manifest_describes(
     *,
     wires: list[tuple[int, int]] | None,
     declarations: dict[Clbit, int] | None,
+    phase_names: Callable[[], Mapping[Parameter, str]],
 ) -> None:
     """Check that a manifest entry names the gate, parameters and bits it runs.
 
@@ -3061,6 +3376,10 @@ def _check_manifest_describes(
             classical_slots=classical_slots,
             classical_accesses_only=classical_accesses_only,
             phase_aware=phase_aware,
+            phase_names=phase_names,
+            written_control=(
+                declared_control if isinstance(declared_control, Mapping) else None
+            ),
         )
         # Classical control is a typed JSON record. In particular, the
         # boolean true is not the wire index 1.
@@ -3084,7 +3403,9 @@ def _check_manifest_describes(
                 classical_slots=classical_slots,
                 classical_accesses_only=classical_accesses_only,
                 phase_aware=phase_aware,
+                phase_names=phase_names,
                 written_control=declared_control,
+                trim_padding=True,
             )
             expected = json.dumps(
                 _json_safe_value(unpadded), sort_keys=True, allow_nan=False
@@ -3921,16 +4242,21 @@ def split_into_qpus(
     qindex = {q: i for i, q in enumerate(mapped.qubits)}
     cindex = {c: i for i, c in enumerate(mapped.clbits)}
     declarations = _qasm_clbit_declarations(mapped)
+    phase_names = cache(partial(_qasm_phase_input_names, mapped))
 
     def describe_control(
         instruction: CircuitInstruction, wires: list[tuple[int, int]] | None
     ) -> dict[str, Any] | None:
         operation = instruction.operation
         if declarations is None or not isinstance(operation, ControlFlowOp):
-            return _control_record(operation, cindex, wires=wires)
+            return _control_record(
+                operation, cindex, wires=wires, phase_names=phase_names
+            )
         accesses = _declared_classical_accesses(instruction, declarations)
         if not instruction.clbits and not accesses:
-            return _control_record(operation, cindex, wires=wires)
+            return _control_record(
+                operation, cindex, wires=wires, phase_names=phase_names
+            )
         classical_args = [declarations[bit] for bit in instruction.clbits]
         classical_slots = {bit: slot for slot, bit in enumerate(classical_args)}
         control = _control_record(
@@ -3940,6 +4266,7 @@ def split_into_qpus(
             classical_args=classical_args,
             classical_slots=classical_slots,
             classical_accesses_only=True,
+            phase_names=phase_names,
         )
         assert control is not None
         control["classical_accesses"] = accesses

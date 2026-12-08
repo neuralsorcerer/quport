@@ -11,9 +11,11 @@ import os
 import random
 import stat
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import partial
+from math import isfinite, tau
 from pathlib import Path
 from traceback import walk_tb
 from typing import Any, TypeAlias, TypeVar, cast, get_args
@@ -41,6 +43,7 @@ from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
 from quport._artifacts import is_windows_null, open_text_output
+from quport._phase import split_numeric_phase
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
@@ -92,6 +95,7 @@ _MAPPING_STRATEGIES = tuple(
 )
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
 _BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
+_FULL_TURN = Fraction(tau)
 
 
 def _names_a_directory(name: str) -> bool:
@@ -319,7 +323,10 @@ def _translate_to_basis(
 
 
 def _normalize_basis_input(
-    circuit: QuantumCircuit, *, in_control_flow: bool = False
+    circuit: QuantumCircuit,
+    *,
+    in_control_flow: bool = False,
+    phase_terms: list[float] | None = None,
 ) -> QuantumCircuit:
     """Inline standard namesakes and give global barriers explicit operands.
 
@@ -333,10 +340,22 @@ def _normalize_basis_input(
     so it names every wire of its containing circuit. A scope containing no
     quantum wires needs no barrier expansion. Inlining defined custom gates in
     control blocks also covers Qiskit releases that leave those gates intact.
+    When an unconditional scope would lose definition phases during unrolling,
+    collect their numeric terms before native translation folds them.
     """
-    if not _needs_basis_normalization(circuit, in_control_flow=in_control_flow):
+    owns_phase_terms = (
+        phase_terms is None and not in_control_flow and _loses_definition_phase(circuit)
+    )
+    if owns_phase_terms:
+        phase_terms = []
+    if phase_terms is None and not _needs_basis_normalization(
+        circuit, in_control_flow=in_control_flow
+    ):
         return circuit
     out = circuit.copy_empty_like()
+    if phase_terms is not None and isinstance(out.global_phase, (int, float)):
+        phase_terms.append(out.global_phase)
+        out.global_phase = 0.0
     for instruction in circuit.data:
         _append_expanded(
             out,
@@ -344,8 +363,69 @@ def _normalize_basis_input(
             list(instruction.qubits),
             list(instruction.clbits),
             in_control_flow=in_control_flow,
+            phase_terms=phase_terms,
         )
+    if owns_phase_terms and phase_terms is not None:
+        # Native translation can add phases of its own. Keep the exact
+        # authored sum separate from that calculation.
+        phase, corrections = split_numeric_phase(
+            sum(map(Fraction, phase_terms), Fraction())
+        )
+        for term in (phase, *corrections):
+            if term:
+                out.append(GlobalPhaseGate(term), [])
     return out
+
+
+def _scope_phase_terms(
+    circuit: QuantumCircuit, active: frozenset[int] = frozenset()
+) -> Iterator[float | ParameterExpression]:
+    """Read phases that native unrolling can add to this unconditional scope."""
+    phase = circuit.global_phase
+    if isinstance(phase, ParameterExpression) or phase:
+        yield phase
+    inside_definition = bool(active)
+    active = active | {id(circuit)}
+    for instruction in circuit.data:
+        operation = instruction.operation
+        if type(operation) is Gate:
+            definition = _user_definition(operation)
+            if definition is not None and id(definition) not in active:
+                yield from _scope_phase_terms(definition, active)
+        elif (
+            inside_definition
+            and type(operation) is GlobalPhaseGate
+            and isinstance(operation.params[0], ParameterExpression)
+        ):
+            # Transit factors numeric scalar gates, but a symbolic scalar in
+            # a gate definition is still folded by native basis translation.
+            yield operation.params[0]
+
+
+def _loses_definition_phase(circuit: QuantumCircuit) -> bool:
+    """Check whether native numeric folding loses a definition phase."""
+    accumulated: float | ParameterExpression = 0.0
+    exact: Fraction | None = Fraction()
+    loses_phase = False
+    for term in _scope_phase_terms(circuit):
+        if isinstance(term, (int, float)):
+            if not isfinite(term):
+                return False
+            if exact is not None:
+                exact += Fraction(term)
+        else:
+            if exact is not None and accumulated != float(exact % _FULL_TURN):
+                loses_phase = True
+            exact = None
+        combined = accumulated + term
+        loses_phase = loses_phase or (
+            _loses_numeric_phase(term, accumulated)
+            or _loses_numeric_phase(accumulated, term)
+        )
+        accumulated = combined % tau if isinstance(combined, (int, float)) else combined
+    return loses_phase or (
+        exact is not None and accumulated != float(exact % _FULL_TURN)
+    )
 
 
 def _needs_basis_normalization(
@@ -375,6 +455,7 @@ def _needs_operation_expansion(
     *,
     in_control_flow: bool = False,
     global_phase: float | ParameterExpression = 0.0,
+    collect_definition_phases: bool = False,
 ) -> bool:
     """Whether an operation is a namesake or has a definition requiring normalization.
 
@@ -419,6 +500,15 @@ def _needs_operation_expansion(
     definition = _user_definition(operation)
     if definition is None:
         return False
+    if (
+        collect_definition_phases
+        and type(operation) is Gate
+        and any(
+            isinstance(phase, (int, float)) and phase
+            for phase in _scope_phase_terms(definition)
+        )
+    ):
+        return True
     if type(operation) in (Gate, ControlledGate):
         phase = definition.global_phase
         if (
@@ -454,6 +544,7 @@ def _append_expanded(
     clbits: list[Any],
     *,
     in_control_flow: bool,
+    phase_terms: list[float] | None,
 ) -> None:
     """Append an operation after normalizing its definition and global barriers."""
     if isinstance(operation, Barrier) and not qubits and out.num_qubits:
@@ -476,10 +567,15 @@ def _append_expanded(
         if _needs_operation_expansion(operation):
             operation = _without_namesakes(operation)
     elif _needs_operation_expansion(
-        operation, in_control_flow=in_control_flow, global_phase=out.global_phase
+        operation,
+        in_control_flow=in_control_flow,
+        global_phase=out.global_phase,
+        collect_definition_phases=phase_terms is not None,
     ):
         definition = _normalize_basis_input(
-            _definition_to_expand(operation), in_control_flow=in_control_flow
+            _definition_to_expand(operation),
+            in_control_flow=in_control_flow,
+            phase_terms=phase_terms if type(operation) is Gate else None,
         )
         phase = definition.global_phase
         current = out.global_phase
@@ -500,14 +596,9 @@ def _append_expanded(
 
 
 def _loses_numeric_phase(
-    value: float | ParameterExpression, symbolic: float | ParameterExpression
+    value: float | ParameterExpression, other: float | ParameterExpression
 ) -> bool:
-    return (
-        isinstance(symbolic, ParameterExpression)
-        and isinstance(value, (int, float))
-        and bool(value)
-        and symbolic + value == symbolic
-    )
+    return isinstance(value, (int, float)) and bool(value) and other + value == other
 
 
 def _definition_to_expand(operation: Any) -> QuantumCircuit:

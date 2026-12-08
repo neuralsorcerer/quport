@@ -227,10 +227,13 @@ nested scopes. Qiskit releases that cannot combine a typed inner index with a
 captured typed outer index produce a diagnostic when both bindings are needed.
 The QASM loader also keeps small additive offsets to symbolic global phases
 and tiny numeric phases that Qiskit can round away, including when the
-importer adds a dummy parameter reference. Bare inverse and power modifiers
-on scalar phases follow OpenQASM phase semantics. A fractional power of an
-unbound phase requires its value before import can determine the principal
-phase.
+importer adds a dummy parameter reference. Consecutive numeric phase
+statements retain corrections when wrapping or adding their binary64 angles
+would otherwise erase part of the sum. OpenQASM export writes symbolic phase
+coefficients with enough digits to recover their binary64 values. Bare
+inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
+A fractional power of an unbound phase requires its value before import can
+determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
 scalar instructions during compilation. This covers top-level phases, phases
 in unconditional plain gate definitions, and phases in branches and loop
@@ -375,6 +378,9 @@ Field meanings:
   A typed remote loop requires its binding metadata.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
+  With `phase_encoding` set to `2`, it also records exact numeric entry
+  phases and verifies supported affine expressions by coefficient and
+  parameter binding.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,

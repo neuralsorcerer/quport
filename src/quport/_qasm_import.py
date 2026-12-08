@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from fractions import Fraction
 from functools import cache
 from math import isfinite, pi, remainder, tau
 
@@ -35,6 +36,8 @@ from qiskit_qasm3_import.converter import ConvertVisitor
 from qiskit_qasm3_import.data import Scope, Symbol
 from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.state import LocalScope, State
+
+from quport._phase import split_numeric_phase
 
 _COMPARISONS = {
     "==": expr.equal,
@@ -255,8 +258,27 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         if node.modifiers:
             addends = self._modify_scalar_phase(node, addends, context)
-        residuals = []
+        residuals: list[float] = []
+        numeric_repair = False
         for addend in addends:
+            if (
+                not ordered
+                and len(addends) == 1
+                and isinstance(phase, (int, float))
+                and isinstance(addend, (int, float))
+                and isfinite(phase)
+                and isfinite(addend)
+            ):
+                # Stock import wraps each numeric operand separately, then
+                # rounds its sum into one global phase. Either step can erase
+                # an offset that matters once later statements cancel the head.
+                stock = (phase + addend % tau) % tau
+                phase, corrections = split_numeric_phase(
+                    Fraction(phase) + Fraction(addend)
+                )
+                residuals.extend(corrections)
+                numeric_repair = phase != stock
+                continue
             if isinstance(addend, (int, float)) and addend % tau == tau:
                 # Wrapping a tiny negative angle to an unsigned phase can
                 # round it to one full turn, which Qiskit then discards.
@@ -295,7 +317,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 # attaches the dummy parameter.
                 residuals.append(wrapped)
                 phase = 0.0
-        if not residuals and not node.modifiers:
+        if not residuals and not numeric_repair and not node.modifiers:
             return super().visit_QuantumPhase(node, context)
 
         circuit.global_phase = phase
