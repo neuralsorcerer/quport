@@ -6823,6 +6823,9 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "cosine_sum_product",
         "nested_function",
         "rational_offset",
+        "subtract_sum",
+        "subtract_difference",
+        "quotient_of_sum",
     ],
 )
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
@@ -6852,6 +6855,12 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             {"a": 1e-200, "b": 1e200, "c": -1e-200},
         ),
         "rational_offset": ((a + b + 1) / 3, {"a": 1e16, "b": -1e16}),
+        "subtract_sum": (a - (b + c), {"a": 0.125, "b": 1e16, "c": -1e16}),
+        "subtract_difference": (
+            a - (b - c),
+            {"a": 1e16, "b": 1e16, "c": 1e-200},
+        ),
+        "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
     }
     angle, values = cases[case]
     source = QuantumCircuit(1)
@@ -6861,6 +6870,30 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
     loaded = _load_qasm_circuit(path)
     expected = source.assign_parameters(values).data[0].operation.params[0]
     actual = loaded.assign_parameters(values).data[0].operation.params[0]
+    assert actual == expected
+
+
+def test_qasm3_text_preserves_grouped_subtraction_in_a_gate_definition(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c = map(Parameter, "abc")
+    body = QuantumCircuit(1, name="phased", global_phase=a - (b + c))
+    body.x(0)
+    source = QuantumCircuit(1)
+    source.append(body.to_gate(), [0])
+    path = tmp_path / "definition.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    values = {"a": 0.125, "b": 1e16, "c": -1e16}
+    expected = Operator(source.assign_parameters(values)).data[1, 0]
+    loaded = _load_qasm_circuit(path)
+    actual = Operator(loaded.assign_parameters(values)).data[1, 0]
     assert actual == expected
 
 

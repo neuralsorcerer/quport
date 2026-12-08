@@ -277,13 +277,37 @@ def _constant_duration_value(
             if divisor is None:
                 return None
             return Fraction(magnitude) / divisor, magnitude / divisor, "s"
-        if type(value) in {int, float}:
+        if type(value) is int:
             return Fraction(value), value, None
+        if isinstance(value, float):
+            # Older Qiskit versions preserve binary64 subclasses such as
+            # numpy.float64 in their expression values.
+            number = float.__float__(value)
+            return Fraction(number), number, None
         return None
-    if isinstance(node, expr.Cast) and types.cast_kind(
-        node.operand.type, node.type
-    ) in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
-        return _constant_duration_value(node.operand)
+    if isinstance(node, expr.Cast):
+        kind = types.cast_kind(node.operand.type, node.type)
+        if kind is types.CastKind.NONE:
+            return None
+        operand = _constant_duration_value(node.operand)
+        if (
+            operand is None
+            and isinstance(node.operand, expr.Value)
+            and node.operand.type.kind is types.Bool
+            and node.operand.value is False
+        ):
+            operand = Fraction(0), 0, None
+        scalar_types = (types.Bool, types.Uint, types.Float)
+        if (
+            operand == (0, 0, None)
+            and node.operand.type.kind in scalar_types
+            and node.type.kind in scalar_types
+        ):
+            # Even a narrowing scalar cast preserves a known zero.
+            return Fraction(0), (0.0 if node.type.kind is types.Float else 0), None
+        if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
+            return operand
+        return None
     if isinstance(node, expr.Unary) and node.op.name == "NEGATE":
         operand = _constant_duration_value(node.operand)
         if operand is not None:
@@ -1520,7 +1544,8 @@ def audit_topology_schedule_plan(
     - layer and round timestamps match the cumulative work at each boundary,
       rounded to floats for the trace; historical float-clock traces are
       replayed with their original rounding;
-    - a layer lasts ``max(local_duration, sum of its round durations)``;
+    - a layer lasts ``max(local_duration, sum of its round durations)``. Its
+      local duration is zero or one of the modeled local gate durations;
     - each round's ``qpu_ports_used`` and ``link_utilization`` are exactly what
       routing its ``qpu_pairs`` over shortest paths consumes, and neither exceeds
       ``comm_qubits_per_qpu`` or ``link_capacity``; on a switch-like fabric a
@@ -1598,6 +1623,7 @@ def audit_topology_schedule_plan(
     historical_costs_match = True
     older_costs_match = True
     costs_by_hops: dict[int, tuple[int, int, float, float]] = {}
+    local_durations = tuple(sorted({0.0, lat.oneq, lat.twoq, lat.swap}))
 
     for index, layer in enumerate(plan.layers):
         where = f"layer {index}"
@@ -1619,6 +1645,11 @@ def audit_topology_schedule_plan(
         )
         if invalid:
             return tuple(problems + invalid)
+        if mapped is None and layer.local_duration not in local_durations:
+            problems.append(
+                f"{where}: local duration {layer.local_duration} is outside the "
+                f"modeled local durations {local_durations}"
+            )
         layer_pairs: Counter[QpuEdge] = Counter()
         traced_pairs.append(layer_pairs)
         if layer.layer_index != index:

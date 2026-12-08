@@ -193,16 +193,17 @@ time it fixes. An inconsistent schedule is reported and not written.
 `--emit-qasm PATH` additionally writes the executable protocol circuit as
 OpenQASM 3, with explicit EPR pairs, mid-circuit measurement, and `if`
 feedforward. `--verify` simulates the unitary form of that circuit and confirms
-it reproduces the mapped circuit, exiting non-zero if it does not; it reports a
-clear error when the architecture has too few comm ports for the plan to be
-runnable, or when the circuit is too wide to simulate.
+it reproduces the mapped circuit. Both options require a schedulable plan,
+including enough communication ports and a route for each remote operation.
+Use `--out` by itself to save the report for an unschedulable plan.
+Verification also reports a failure if the circuit is too wide to simulate.
 
 With `--out` and `--emit-qasm` writing files, QuPort prepares both before
 publishing. If the QASM publication fails, it attempts to restore the prior
-readable plan or remove the newly created plan. For a readable companion
-written in place through a link, it also attempts to restore the QASM when
-it can verify the partial write. If a saved backup cannot be restored safely,
-the error identifies its location.
+readable plan or remove the newly created plan. For either readable file
+written in place through a link, QuPort attempts to restore the previous
+contents when it can verify the partial write. If a saved backup cannot be
+restored safely, the error identifies its location.
 
 See [Entanglement model](entanglement.md) for what these numbers mean.
 

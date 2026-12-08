@@ -22,7 +22,7 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 # validated once at the public partitioner boundary instead.
 from quport._validation import _sum_finite_floats, is_boolean
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
-from quport.interaction import cut_weight, degree
+from quport.interaction import cut_weight
 from quport.network import (
     UNREACHABLE_DISTANCE,
     QpuEdge,
@@ -425,29 +425,18 @@ def _balanced_greedy_partition_from_normalized(
         return [], [0] * n_qpus
 
     edges = tuple((i, j, weight) for (i, j), weight in normalized_weights.items())
-    nbrs = _build_weighted_adjacency(n, edges)
-    degrees: Sequence[int | float]
-    score_nbrs: Sequence[Sequence[tuple[int, int | float]]] = nbrs
-    exact_scores = _weight_sums_can_lose_small_terms(
-        normalized_weights, max_terms=max(map(len, nbrs))
-    )
-    if exact_scores:
-        weight_scale, weighted_edges = _distance_weight_units(edges)
-        exact_nbrs = _build_weighted_adjacency(n, weighted_edges)
-        degrees = [sum(weight for _, weight in neighbors) for neighbors in exact_nbrs]
-        score_nbrs = exact_nbrs
-        # Scale affinity and the balance penalty to the same integer units.
-        alpha_numerator, alpha_denominator = alpha_balance.as_integer_ratio()
-        affinity_multiplier = capacity * alpha_denominator
-        load_penalty = alpha_numerator * weight_scale
-    else:
-        degrees = degree(normalized_weights, n)
+    weight_scale, weighted_edges = _distance_weight_units(edges)
+    neighbors = _build_weighted_adjacency(n, weighted_edges)
+    degrees = [sum(weight for _, weight in row) for row in neighbors]
     order = list(range(n))
     order.sort(key=degrees.__getitem__, reverse=True)
 
     part = [-1] * n
     loads = [0] * n_qpus
-    inv_capacity = 1 / capacity
+    # Keep the exact affinity and the load fraction on one integer scale.
+    alpha_numerator, alpha_denominator = alpha_balance.as_integer_ratio()
+    affinity_multiplier = capacity * alpha_denominator
+    load_penalty = alpha_numerator * weight_scale
 
     for v in order:
         best_q = None
@@ -457,16 +446,12 @@ def _balanced_greedy_partition_from_normalized(
             if loads[q] >= capacity:
                 continue
 
-            intra: int | float = 0 if exact_scores else 0.0
-            for u, w in score_nbrs[v]:
+            intra = 0
+            for u, w in neighbors[v]:
                 if part[u] == q:
                     intra += w
 
-            if exact_scores:
-                score = intra * affinity_multiplier - loads[q] * load_penalty
-            else:
-                load_frac = loads[q] * inv_capacity
-                score = intra - alpha_balance * load_frac
+            score = intra * affinity_multiplier - loads[q] * load_penalty
 
             if best_score is None or score > best_score:
                 best_score = score
@@ -481,13 +466,13 @@ def _balanced_greedy_partition_from_normalized(
         part[v] = best_q
         loads[best_q] += 1
 
-    return refine_local_moves(
+    return _refine_local_moves_with_units(
         part=part,
         loads=loads,
-        nbrs=nbrs,
+        exact_nbrs=neighbors,
         capacity=capacity,
         max_passes=8,
-        seed=seed,
+        rng=_seeded_rng(seed),
     )
 
 
@@ -542,14 +527,28 @@ def refine_local_moves(
 ) -> tuple[list[int], list[int]]:
     """Greedy refinement: try moving a vertex to another QPU if it reduces cut."""
     rng = _seeded_rng(seed)
-    n = len(part)
-    n_qpus = len(loads)
     exact_nbrs = []
     for neighbors in nbrs:
         _, units = _binary_weight_units(float(weight) for _, weight in neighbors)
         exact_nbrs.append(
             tuple((u, unit) for (u, _), unit in zip(neighbors, units, strict=True))
         )
+    return _refine_local_moves_with_units(
+        part, loads, exact_nbrs, capacity, max_passes, rng
+    )
+
+
+def _refine_local_moves_with_units(
+    part: list[int],
+    loads: list[int],
+    exact_nbrs: Sequence[Sequence[tuple[int, int]]],
+    capacity: int,
+    max_passes: int,
+    rng: random.Random,
+) -> tuple[list[int], list[int]]:
+    """Refine a placement using integer edge weights for each vertex's moves."""
+    n = len(part)
+    n_qpus = len(loads)
 
     order = list(range(n))
     for _pass in range(max_passes):
@@ -748,18 +747,13 @@ def _exact_routed_congestion(
     )
 
 
-def _weight_sums_can_lose_small_terms(
-    weights: Mapping[tuple[int, int], float], *, max_terms: int = 1
-) -> bool:
-    """Detect risk of losing small terms or overflowing a sum of edge weights."""
+def _weight_sums_can_lose_small_terms(weights: Mapping[tuple[int, int], float]) -> bool:
+    """Detect a weight range wide enough to lose demand before squaring loads."""
     largest = max(weights.values(), default=0.0)
     if not largest:
         return False
     smallest = min(weight for weight in weights.values() if weight > 0)
-    ceiling = math.frexp(largest)[1] + (max_terms - 1).bit_length()
-    return ceiling - math.frexp(smallest)[1] >= float_info.mant_dig - 1 or (
-        max_terms > 1 and ceiling >= float_info.max_exp
-    )
+    return math.frexp(largest)[1] - math.frexp(smallest)[1] >= float_info.mant_dig - 1
 
 
 def _search_score(

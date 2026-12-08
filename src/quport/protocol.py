@@ -781,7 +781,15 @@ def _lower_matrix_evolution(
         if definition is not None:
             # The stable synthesis can contain full-width Pauli rotations.
             # Expand those rotations so simulation does not form their matrices.
-            return definition.decompose(gates_to_decompose=PauliEvolutionGate).to_gate()
+            definition = definition.decompose(gates_to_decompose=PauliEvolutionGate)
+            if any(
+                isinstance(item.operation, AnnotatedOperation)
+                for item in definition.data
+            ):
+                # Symmetry sectors contain controlled subcircuits. Lower the
+                # controls before Statevector turns a whole sector into a matrix.
+                definition = _synthesize_verification_controls(definition)
+            return definition.to_gate()
     return None
 
 
@@ -916,11 +924,22 @@ def _base_for_annotation_synthesis(
         return None
 
 
-def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
-    """Lower eligible wide annotations without building a full controlled matrix."""
+def _synthesize_verification_controls(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Lower controlled circuits into gates Statevector can apply individually."""
     from qiskit.transpiler import PassManager, TranspilerError
     from qiskit.transpiler.passes import HighLevelSynthesis
 
+    synthesis = HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
+    try:
+        return PassManager(synthesis).run(circuit)
+    except TranspilerError as exc:
+        raise ValueError(
+            "cannot synthesize an annotated gate for verification"
+        ) from exc
+
+
+def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
+    """Lower eligible wide annotations without building a full controlled matrix."""
     base = operation
     modifiers: list[Any] = []
     while isinstance(base, AnnotatedOperation):
@@ -1004,15 +1023,7 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         AnnotatedOperation(base, controls) if controls else base, lowered.qubits
     )
     if controls:
-        synthesis = HighLevelSynthesis(
-            basis_gates=["u", "cx"], qubits_initially_zero=False
-        )
-        try:
-            lowered = PassManager(synthesis).run(lowered)
-        except TranspilerError as exc:
-            raise ValueError(
-                "cannot synthesize a wide annotated gate for verification"
-            ) from exc
+        lowered = _synthesize_verification_controls(lowered)
     else:
         lowered = _lower_for_statevector(lowered)
     try:

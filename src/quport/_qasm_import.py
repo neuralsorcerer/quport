@@ -307,6 +307,14 @@ def _phase_positions(
     return ordered, groups, bindings
 
 
+def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
+    if isinstance(node.index, list) and len(node.index) == 1:
+        (index,) = node.index
+        if isinstance(index, ast.Expression):
+            return index
+    return None
+
+
 def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
     """Find loop names inside the predicate syntax the converter can resolve."""
     if isinstance(node, ast.Identifier):
@@ -323,6 +331,10 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
     ):
         yield from _predicate_identifiers(node.lhs)
         yield from _predicate_identifiers(node.rhs)
+    elif isinstance(node, ast.IndexExpression):
+        if (index := _single_index_operand(node)) is not None:
+            yield from _predicate_identifiers(node.collection)
+            yield from _predicate_identifiers(index)
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
@@ -335,6 +347,8 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
         return bool(node.op.name in ("!", "~"))
     if isinstance(node, ast.BinaryExpression):
         return node.op.name in _PREDICATE_BINARY_OPERATORS
+    if isinstance(node, ast.IndexExpression):
+        return _single_index_operand(node) is not None
     return False
 
 
@@ -1168,6 +1182,14 @@ class _CompatibilityConverter(ConvertVisitor):
         )
 
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+        if isinstance(node, ast.IndexExpression):
+            if (index := _single_index_operand(node)) is not None:
+                target = self._resolve_operand(node.collection, context)
+                if isinstance(target, (ClassicalRegister, expr.Expr)):
+                    offset = self._resolve_operand(index, context)
+                    # Leave literal register indices as direct bits.
+                    if isinstance(offset, (ClassicalRegister, expr.Expr)):
+                        return expr.index(target, offset)
         if isinstance(node, ast.UnaryExpression):
             if node.op.name == "!":
                 return expr.logic_not(self._resolve_predicate(node.expression, context))

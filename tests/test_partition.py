@@ -487,6 +487,27 @@ def test_balanced_greedy_keeps_small_terms_when_choosing_a_qpu() -> None:
     assert exact_cut == int(large) + 1
 
 
+def test_balanced_greedy_keeps_a_one_ulp_affinity_difference_at_unit_scale() -> None:
+    weights = {
+        (0, 2): 2.0,
+        (0, 3): 2.0,
+        (0, 5): 3.0,
+        (1, 2): 1.0,
+        (1, 4): 3.0,
+        (1, 5): 3.0,
+        (2, 4): 2.0,
+        (2, 5): 1.0 + ulp(1.0),
+        (3, 4): 3.0,
+    }
+
+    # Before qubit 2 is placed, each QPU has two qubits. Their affinities
+    # are 3 and 3 + ulp(1), which both round to 3 when summed as floats.
+    result = balanced_greedy_partition(6, weights, 2, 3, seed=0)
+
+    assert result.part == [1, 0, 1, 0, 0, 1]
+    assert result.cut == 8.0
+
+
 def test_weighted_distance_avoids_false_overflow_at_a_multihop_boundary() -> None:
     from quport.partition import _objective_tpccap
 

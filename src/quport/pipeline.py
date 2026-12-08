@@ -540,7 +540,7 @@ def _needs_operation_expansion(
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
             or _single_site_exponential_angles(operation) is not None
-            or _pauli_component_angles(operation) is not None
+            or _pauli_exponential_plan(operation) is not None
             or _qdrift_scale(operation) is not None
         ):
             return True
@@ -727,9 +727,12 @@ def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | 
         reduced = _range_reduce_pauli_formula(formula, scale)
         if reduced is not None:
             return reduced
-    components = _pauli_component_angles(operation)
-    if components is not None:
-        return _pauli_component_exponential(operation.num_qubits, *components)
+    plan = _pauli_exponential_plan(operation)
+    if isinstance(plan, _PauliSymmetrySectors):
+        return _pauli_symmetry_exponential(operation.num_qubits, plan)
+    if plan is not None:
+        scalar, product = plan
+        return _pauli_component_exponential(operation.num_qubits, scalar, *product)
     return None
 
 
@@ -900,10 +903,26 @@ def _single_site_exponential(
     return body
 
 
-def _pauli_component_angles(
+_PauliWord: TypeAlias = tuple[str, tuple[int, ...]]
+_PauliProduct: TypeAlias = tuple[
+    tuple[Pauli, ...], tuple[Fraction, ...], list[list[int]]
+]
+
+
+@dataclass(frozen=True)
+class _PauliSymmetrySectors:
+    wire: int
+    axis: str
+    scalar: Fraction
+    relative_scalar: Fraction
+    positive: _PauliProduct
+    negative: _PauliProduct
+
+
+def _pauli_exponential_plan(
     evolution: PauliEvolutionGate,
-) -> tuple[Fraction, tuple[Pauli, ...], tuple[Fraction, ...], list[list[int]]] | None:
-    """Find commuting groups of pairwise anticommuting terms in a generator."""
+) -> tuple[Fraction, _PauliProduct] | _PauliSymmetrySectors | None:
+    """Find an exact product, optionally conditioned on a conserved Pauli."""
     if (
         type(evolution) is not PauliEvolutionGate
         or type(evolution.synthesis) is not MatrixExponential
@@ -917,7 +936,7 @@ def _pauli_component_angles(
     duration = Fraction(time)
     scalar = Fraction()
     largest = Fraction()
-    terms: dict[tuple[str, tuple[int, ...]], Fraction] = {}
+    terms: dict[_PauliWord, Fraction] = {}
     for group in groups:
         for label, indices, coeff in group.to_sparse_list():
             try:
@@ -937,16 +956,30 @@ def _pauli_component_angles(
                 terms[word] = terms.get(word, Fraction()) + angle
             else:
                 return None
-    active = [(word, angle) for word, angle in terms.items() if angle]
-    total_peak = max((abs(angle) for _, angle in active), default=Fraction())
+    active = {word: angle for word, angle in terms.items() if angle}
+    total_peak = max(map(abs, active.values()), default=Fraction())
     if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE:
         return None
+    width = evolution.num_qubits
+    product = _pauli_product(width, active)
+    if product is not None:
+        return scalar, product
+    return _pauli_symmetry_sectors(width, scalar, active)
+
+
+def _pauli_product(
+    width: int, angles: Mapping[_PauliWord, Fraction]
+) -> _PauliProduct | None:
+    """Group Pauli words into mutually commuting anticommuting components."""
+    active = sorted(
+        ((word, angle) for word, angle in angles.items() if angle),
+        key=lambda term: abs(term[1]),
+        reverse=True,
+    )
     if not active:
-        return scalar, (), (), []
-    active.sort(key=lambda term: abs(term[1]), reverse=True)
+        return (), (), []
     paulis = SparsePauliOp.from_sparse_list(
-        [(label, list(indices), 1.0) for (label, indices), _ in active],
-        evolution.num_qubits,
+        [(label, list(indices), 1.0) for (label, indices), _ in active], width
     ).paulis
     components: list[list[int]] = []
     membership: list[int] = []
@@ -969,7 +1002,94 @@ def _pauli_component_angles(
             components.append([])
         components[group].append(index)
         membership.append(group)
-    return scalar, tuple(paulis), tuple(angle for _, angle in active), components
+    return tuple(paulis), tuple(angle for _, angle in active), components
+
+
+def _pauli_symmetry_sectors(
+    width: int, scalar: Fraction, angles: Mapping[_PauliWord, Fraction]
+) -> _PauliSymmetrySectors | None:
+    axes: dict[int, set[str]] = {}
+    for label, indices in angles:
+        for axis, index in zip(label, indices, strict=True):
+            axes.setdefault(index, set()).add(axis)
+    for wire, on_wire in sorted(axes.items()):
+        if len(on_wire) != 1:
+            continue
+        # Each term has identity or the same Pauli on this wire. In a sector
+        # that Pauli can be replaced by its eigenvalue before coalescing terms.
+        plus_scalar, plus_angles = _pauli_sector_angles(angles, wire, 1)
+        positive = _pauli_product(width - 1, plus_angles)
+        if positive is None:
+            continue
+        minus_scalar, minus_angles = _pauli_sector_angles(angles, wire, -1)
+        negative = _pauli_product(width - 1, minus_angles)
+        if negative is not None:
+            return _PauliSymmetrySectors(
+                wire,
+                next(iter(on_wire)),
+                scalar + plus_scalar,
+                minus_scalar - plus_scalar,
+                positive,
+                negative,
+            )
+    return None
+
+
+def _pauli_sector_angles(
+    angles: Mapping[_PauliWord, Fraction], wire: int, eigenvalue: int
+) -> tuple[Fraction, dict[_PauliWord, Fraction]]:
+    scalar = Fraction()
+    terms: dict[_PauliWord, Fraction] = {}
+    for (label, indices), angle in angles.items():
+        if wire in indices:
+            position = indices.index(wire)
+            label = label[:position] + label[position + 1 :]
+            angle *= eigenvalue
+        if label:
+            reduced = tuple(
+                index - (index > wire) for index in indices if index != wire
+            )
+            word = (label, reduced)
+            terms[word] = terms.get(word, Fraction()) + angle
+        else:
+            scalar += angle
+    return scalar, terms
+
+
+def _pauli_symmetry_exponential(
+    width: int, sectors: _PauliSymmetrySectors
+) -> QuantumCircuit:
+    """Implement the two symmetry blocks in the eigenbasis of the shared Pauli."""
+    circuit = QuantumCircuit(width)
+    wire = sectors.wire
+    if sectors.axis == "Y":
+        circuit.sdg(wire)
+    if sectors.axis != "Z":
+        circuit.h(wire)
+    # Lower the two sector scalars together. Reducing their exact difference
+    # before converting to float preserves a small relative phase.
+    with _decimal_exponential_angles(sectors.scalar, (sectors.relative_scalar,)) as (
+        phase,
+        (delta,),
+        turn,
+    ):
+        relative = float((-delta).remainder_near(turn))
+    if phase:
+        circuit.append(GlobalPhaseGate(phase), [])
+    if relative:
+        circuit.p(relative, wire)
+    qubits = [wire, *(index for index in range(width) if index != wire)]
+    for state, product in enumerate((sectors.positive, sectors.negative)):
+        body = _pauli_component_exponential(width - 1, Fraction(), *product)
+        if body.data:
+            circuit.append(
+                AnnotatedOperation(body.to_gate(), ControlModifier(1, state)), qubits
+            )
+    if sectors.axis != "Z":
+        circuit.h(wire)
+    if sectors.axis == "Y":
+        circuit.s(wire)
+    return circuit
 
 
 def _pauli_component_exponential(

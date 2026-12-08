@@ -13,10 +13,11 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import BinaryIO, TextIO
+from typing import BinaryIO, Literal, TextIO
 
 _PublicationObserver = Callable[[Path, os.stat_result], None]
 _PublicationReceipt = tuple[Path, os.stat_result | None]
+_PartialRecovery = Literal[True] | list[_PublicationReceipt] | None
 
 
 def is_windows_null(path: str | os.PathLike[str]) -> bool:
@@ -43,7 +44,7 @@ def stage_output(
     *,
     stage_linked_files: bool = False,
     _published: _PublicationObserver | None = None,
-    _recover_partial: bool = False,
+    _recover_partial: _PartialRecovery = None,
 ) -> Iterator[Path]:
     """Yield an output path, then publish a completed regular-file write.
 
@@ -107,7 +108,7 @@ def _stage_regular_output(
     existing: os.stat_result | None,
     published: _PublicationObserver | None,
     *,
-    recover_partial: bool = False,
+    recover_partial: _PartialRecovery = None,
 ) -> Iterator[Path]:
     """Stage for an absent or regular entry observed before rendering."""
     parent = path.parent.resolve(strict=True)
@@ -216,7 +217,7 @@ def _stage_in_place(
     *,
     symlink: os.stat_result | None = None,
     published: _PublicationObserver | None = None,
-    recover_partial: bool = False,
+    recover_partial: _PartialRecovery = None,
 ) -> Iterator[Path]:
     """Prepare output before updating a file whose entry must stay in place."""
     follow_link = symlink is not None
@@ -289,15 +290,17 @@ def _update_existing_file(
     *,
     follow_link: bool = False,
     published: _PublicationObserver | None = None,
-    recover_partial: bool = False,
+    recover_partial: _PartialRecovery = None,
 ) -> None:
     """Write staged bytes to the same file that passed the access check."""
-    receipt: list[_PublicationReceipt] | None = [] if recover_partial else None
     written = None
     attempted = False
-    copy_failure: BaseException | None = None
+    write_failure: BaseException | None = None
     with ExitStack() as recovery:
-        if receipt is not None:
+        # A caller with a backup can collect a failed write in its own receipt.
+        receipt = recover_partial if isinstance(recover_partial, list) else None
+        if recover_partial is True:
+            receipt = []
             recovery.enter_context(_restore_on_error(path, receipt, lambda: False))
         try:
             with (
@@ -306,16 +309,20 @@ def _update_existing_file(
                     path, existing, follow_link=follow_link
                 ) as output,
             ):
-                output.truncate(0)
-                attempted = True
+                descriptor = output.fileno()
+                before = os.fstat(descriptor) if receipt is not None else None
+                truncated = False
                 try:
+                    attempted = True
+                    output.truncate(0)
+                    truncated = True
                     shutil.copyfileobj(ready, output)
                     if published is not None or receipt is not None:
                         output.flush()
-                        written = os.fstat(output.fileno())
+                        written = os.fstat(descriptor)
                 except BaseException as failure:
                     if receipt is not None:
-                        copy_failure = failure
+                        write_failure = failure
                         # The handle can still hold buffered bytes when a
                         # stream fails. Record the partial write before close.
                         try:
@@ -323,11 +330,19 @@ def _update_existing_file(
                         except OSError:
                             pass
                         try:
-                            descriptor = output.fileno()
                             observed = os.fstat(descriptor)
+                            if (
+                                not truncated
+                                and before is not None
+                                and _same_output_entry(before, observed)
+                                and before.st_ctime_ns == observed.st_ctime_ns
+                            ):
+                                attempted = False
                             # A different file length can mean another writer
                             # truncated or extended this same inode.
-                            if observed.st_size == os.lseek(descriptor, 0, os.SEEK_CUR):
+                            elif observed.st_size == os.lseek(
+                                descriptor, 0, os.SEEK_CUR
+                            ):
                                 written = observed
                         except OSError:
                             pass
@@ -340,11 +355,11 @@ def _update_existing_file(
             # Closing a buffered stream can also fail while unwinding an
             # earlier write error. Report the original write failure.
             if (
-                copy_failure is not None
-                and failure is not copy_failure
+                write_failure is not None
+                and failure is not write_failure
                 and isinstance(failure, OSError)
             ):
-                raise copy_failure from None
+                raise write_failure from None
             raise
         if published is not None and written is not None:
             published(path, _observed_write(source, path, written) or written)
@@ -428,7 +443,9 @@ def stage_output_with_rollback(
     def record(location: Path, observed: os.stat_result) -> None:
         receipt.append((location, observed))
 
-    with stage_output(path, stage_linked_files=True, _published=record) as staged:
+    with stage_output(
+        path, stage_linked_files=True, _published=record, _recover_partial=receipt
+    ) as staged:
         recovery.enter_context(_restore_on_error(path, receipt, companion_published))
         yield staged
 

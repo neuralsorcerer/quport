@@ -269,7 +269,9 @@ including noncommuting terms and single-qubit projectors. The compiler computes
 the rotation norm before rounding the reduced angles to binary64. A group of
 pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
 with the same angle reduction. When such groups commute with one another,
-the compiler multiplies their exact evolutions.
+the compiler multiplies their exact evolutions. If all terms commute with a
+single-qubit Pauli and both of its eigenspaces admit these products, the compiler
+also synthesizes their evolutions separately and preserves their relative phase.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -485,8 +487,9 @@ outputs without re-deriving file names.
 ## Scheduling API
 
 Zero-duration delays add no modeled work or DAG layers. This includes
-constant duration expressions with compatible units whose value is zero,
-and a stretch subtracted from itself or multiplied by a constant zero.
+constant duration expressions with compatible units whose value is zero, including
+casts that preserve a known scalar zero. It also includes a stretch subtracted
+from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
 
@@ -575,7 +578,8 @@ whether the summary, trace, and resource budgets agree.
 - Adjacent layer and round intervals share a published boundary in newly
   generated traces. The audit checks cumulative timing and also recognizes
   earlier traces that rounded each round's `start_time + duration` separately.
-- A layer lasts `max(local_duration, sum of its round durations)`.
+- A layer lasts `max(local_duration, sum of its round durations)`. Its local
+  duration is zero or one of the modeled local gate durations.
 - Each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
   `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`.
 - Each round lasts as long as its slowest placed operation.

@@ -335,10 +335,18 @@ def _load_qasm_circuit(
         try:
             circuit = qasm3.loads(source)
         except (QASM3ImporterError, CircuitError, TypeError, ValueError) as exc:
-            # Qiskit can fail on a zero-qubit modifier before it wraps the
-            # error as an OpenQASM importer diagnostic.
-            if not isinstance(exc, QASM3ImporterError) and (
-                "gphase" not in source or "@" not in source
+            # Qiskit can pass a real-time loop offset to a register's Python
+            # indexing API before it wraps the error as an importer diagnostic.
+            typed_index_error = (
+                isinstance(exc, TypeError)
+                and "uint" in source
+                and str(exc) == "index must be int, slice or list"
+            )
+            # A zero-qubit modifier can also fail before the importer wraps it.
+            if not (
+                isinstance(exc, QASM3ImporterError)
+                or typed_index_error
+                or ("gphase" in source and "@" in source)
             ):
                 raise
             if (compatible := parse_compatible(required_comparisons=True)) is not None:
@@ -1315,6 +1323,12 @@ def ebits(
     table.add_row("makespan (topology-aware)", f"{res.schedule.makespan:.2f}")
     table.add_row("unschedulable gates", str(sched.unschedulable_gates))
     console.print(table)
+
+    if sched.unschedulable_gates and (emit_qasm or verify):
+        action = "emit QASM" if emit_qasm else "verify this plan"
+        raise typer.BadParameter(
+            f"Cannot {action}. Some remote gates are unschedulable."
+        )
 
     arch = MultiQPUArchitecture(cfg)
     if out:

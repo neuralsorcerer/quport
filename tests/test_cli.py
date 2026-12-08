@@ -1427,6 +1427,154 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
 
 
 @pytest.mark.parametrize(
+    "form",
+    ["if", "while", "switch", "comparison", "logical", "cast-array", "register-index"],
+)
+def test_persisted_qasm_bundle_preserves_runtime_classical_index(
+    tmp_path: Path, form: str
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ClassicalRegister, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(
+        QuantumRegister(arch.n_phys, "q"),
+        ClassicalRegister(2, "flags"),
+        ClassicalRegister(1, "selector"),
+    )
+    flags, selector = original.cregs
+    original.measure(0, flags[0])
+    original.measure(1, flags[1])
+    original.measure(2, selector[0])
+
+    def predicate(circuit: QuantumCircuit) -> expr.Expr:
+        register, position = circuit.cregs
+        target = (
+            expr.cast(register, types.Uint(2)) if form == "cast-array" else register
+        )
+        offset = (
+            position
+            if form == "register-index"
+            else expr.cast(position[0], types.Uint(1))
+        )
+        indexed = expr.index(target, offset)
+        if form == "comparison":
+            return expr.equal(indexed, True)
+        if form == "logical":
+            return expr.logic_and(indexed, position[0])
+        return indexed
+
+    if form == "switch":
+        with original.switch(predicate(original)) as case:
+            with case(1):
+                original.cx(0, 3)
+    elif form == "while":
+        with original.while_loop(predicate(original)):
+            original.cx(0, 3)
+            original.break_loop()
+    else:
+        with original.if_test(predicate(original)):
+            original.cx(0, 3)
+
+    source = qasm3_text(original)
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    operation = mapped.data[-1].operation
+    selector_field = "target" if form == "switch" else "condition"
+    assert getattr(operation, selector_field) == predicate(mapped)
+    assert qasm3_text(mapped) == source
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == [0, 1, 2]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    if form == "if":
+        modified = deepcopy(record["control"])
+        modified["condition"]["index"]["operand"]["index"] = 0
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, local, [replace(manifest, control=modified)], arch
+            )
+
+
+def test_qasm_loader_preserves_a_loop_index_read_through_a_register(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+
+    path = tmp_path / "indexed-loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit q;\nbit[2] flags;\n'
+        "for uint[1] offset in {0, 1} { if (flags[offset]) { x q; } }\n",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter, match="cannot represent unsigned loop variables"
+        ):
+            _load_qasm_circuit(str(path))
+        return
+
+    loaded = _load_qasm_circuit(str(path))
+    _, offset, body = loaded.data[0].operation.params
+    assert isinstance(offset, expr.Var) and offset.type == types.Uint(1)
+    assert body.data[0].operation.condition == expr.index(loaded.cregs[0], offset)
+
+
+def test_qasm_loader_preserves_an_unhandled_index_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    path = tmp_path / "indexed-qubit.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\n'
+        "for uint[1] offset in {0, 1} { x q[offset]; }\n",
+        encoding="utf-8",
+    )
+
+    original = TypeError("index must be int, slice or list")
+
+    def raise_index_error(*args: object) -> QuantumCircuit:
+        raise original
+
+    monkeypatch.setattr(qasm3, "loads", raise_index_error)
+    with pytest.raises(typer.BadParameter, match=str(original)) as failure:
+        _load_qasm_circuit(str(path))
+    assert failure.value.__cause__ is original
+
+
+@pytest.mark.parametrize(
     "change", ["extra-use", "intervening-gate", "late-declaration", "fixed-width"]
 )
 def test_qasm_loader_does_not_fold_an_unproven_switch_temporary(
@@ -3086,6 +3234,65 @@ def test_emit_qasm_creates_the_directory_it_names(tmp_path: Path) -> None:
     assert out.is_file() and out.stat().st_size > 0
 
 
+@pytest.mark.parametrize("comm_ports", [0, 1])
+def test_ebits_only_reports_an_unschedulable_plan(
+    tmp_path: Path, comm_ports: int
+) -> None:
+    from itertools import combinations
+
+    width = 2 * (1 + comm_ports)
+    source = tmp_path / "input.qasm"
+    source.write_text(
+        f'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[{width}];\n'
+        + "".join(f"cx q[{a}],q[{b}];\n" for a, b in combinations(range(width), 2)),
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 1,
+                "comm_qubits_per_qpu": comm_ports,
+                "inter_topology": "degree_d",
+                "inter_degree": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "program.qasm"
+    args = [
+        "ebits",
+        "--input-qasm",
+        str(source),
+        "--config",
+        str(config),
+        "--strategy",
+        "balanced",
+        "--out",
+        str(plan),
+    ]
+    _run(args)
+    saved_plan = plan.read_bytes()
+    report = json.loads(saved_plan)
+    assert report["schedule"]["unschedulable_gates"] > 0
+    # With ports but no path, aggregation still finds candidate blocks.
+    assert bool(report["aggregation"]["blocks"]) == bool(comm_ports)
+
+    program.write_bytes(b"previous program")
+    for options, action in (
+        (["--emit-qasm", str(program)], "emit QASM"),
+        (["--verify"], "verify this plan"),
+    ):
+        failed = CliRunner().invoke(app, args + options)
+        assert failed.exit_code != 0, failed.output
+        assert f"Cannot {action}." in failed.output
+        assert "unschedulable." in failed.output
+        assert plan.read_bytes() == saved_plan
+        assert program.read_bytes() == b"previous program"
+
+
 def test_a_bare_output_filename_still_writes_to_the_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4659,6 +4866,143 @@ def test_ebits_does_not_restore_over_a_changed_plan(
     assert program.read_bytes() == b"previous program"
     (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
     assert backup.read_bytes() == b"previous plan"
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize("concurrent_edit", [False, True])
+def test_ebits_recovers_from_a_partial_linked_plan_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_kind: str,
+    concurrent_edit: bool,
+) -> None:
+    import shutil
+
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    target = tmp_path / "previous.json"
+    target.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    try:
+        if link_kind == "symlink":
+            plan.symlink_to(target.name)
+        else:
+            plan.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    identity = target.stat()
+    copy = shutil.copyfileobj
+    sent_partial = False
+    other_plan = b"another writer's plan"
+
+    def fail_in_the_middle(source, output, length=0):
+        nonlocal sent_partial
+        if not sent_partial and os.path.samestat(identity, os.fstat(output.fileno())):
+            sent_partial = True
+            output.write(source.read(9))
+            output.flush()
+            if concurrent_edit:
+                target.write_bytes(other_plan)
+            raise OSError("plan write ended partway")
+        return copy(source, output, length)
+
+    monkeypatch.setattr(shutil, "copyfileobj", fail_in_the_middle)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert sent_partial and "plan write ended partway" in result.output
+    assert plan.samefile(target) and os.path.samestat(identity, target.stat())
+    if link_kind == "symlink":
+        assert plan.is_symlink()
+    assert program.read_bytes() == b"previous program"
+    if concurrent_edit:
+        assert "the partial output could not be verified" in " ".join(
+            result.output.split()
+        )
+        assert target.read_bytes() == other_plan
+        (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
+        assert backup.read_bytes() == b"previous plan"
+    else:
+        assert target.read_bytes() == b"previous plan"
+        assert set(tmp_path.iterdir()) == {plan, program, target}
+
+
+@pytest.mark.parametrize("output_kind", ["plan", "companion"])
+@pytest.mark.parametrize("take_effect", [False, True], ids=["before", "after"])
+def test_ebits_recovers_after_interrupted_linked_truncate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_kind: str, take_effect: bool
+) -> None:
+    from contextlib import contextmanager
+
+    from quport import _artifacts
+
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    output = plan if output_kind == "plan" else program
+    alias = tmp_path / f"alias{output.suffix}"
+    try:
+        alias.hardlink_to(output)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support hard links: {exc}")
+
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    open_existing = _artifacts._open_existing_output
+    interrupted = False
+
+    @contextmanager
+    def fail_truncate(path, existing, *, follow_link=False):
+        with open_existing(path, existing, follow_link=follow_link) as stream:
+            if path == output and not interrupted:
+                truncate = stream.truncate
+
+                def interrupt(size):
+                    nonlocal interrupted
+                    interrupted = True
+                    if take_effect:
+                        truncate(size)
+                    raise OSError("output truncate interrupted")
+
+                monkeypatch.setattr(stream, "truncate", interrupt)
+            yield stream
+
+    monkeypatch.setattr(_artifacts, "_open_existing_output", fail_truncate)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert interrupted and "output truncate interrupted" in result.output
+    assert "Could not restore" not in " ".join(result.output.split())
+    assert alias.samefile(output)
+    assert set(tmp_path.iterdir()) == before.keys()
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])

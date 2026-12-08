@@ -202,8 +202,9 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() 
     assert not verify_distributed_program(mapped, {0: missing_phase}, [], arch)
 
 
+@pytest.mark.parametrize("sector_split", [False, True])
 def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, sector_split: bool
 ) -> None:
     from qiskit.circuit import AnnotatedOperation, PowerModifier
     from qiskit.circuit.library import PauliEvolutionGate
@@ -212,8 +213,9 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
 
     arch = _arch(n_qpus=1, compute=12, comm=0)
     mapped = QuantumCircuit(12)
+    words = ["IZX", "ZZX", "IIZ"] if sector_split else ["IXX", "IZI"]
     evolution = PauliEvolutionGate(
-        SparsePauliOp(["I" * 10 + "XX", "I" * 10 + "ZI"]),
+        SparsePauliOp(["I" * 9 + word for word in words]),
         time=1e16,
         synthesis=MatrixExponential(),
     )
@@ -223,6 +225,7 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
         raise AssertionError("verification formed a full-width evolution matrix")
 
     monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
     assert verify_telegate_equivalence(mapped, arch)
 
     mapped.data[0] = mapped.data[0].replace(

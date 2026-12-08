@@ -928,19 +928,93 @@ def _qasm_phase_real_literal(match: re.Match[str]) -> str:
     return digits
 
 
-def _phase_replay_operand(operand: object, stack: list[ast.expr]) -> ast.expr | None:
-    if operand is None:
-        return stack.pop() if stack else None
-    if isinstance(operand, Parameter) and operand.name.isidentifier():
-        return ast.Name(id=operand.name, ctx=ast.Load())
-    if isinstance(operand, int) and not isinstance(operand, bool):
-        return ast.Constant(value=operand)
-    if isinstance(operand, float) and math.isfinite(operand):
-        return ast.Constant(value=operand)
-    return None
+def _phase_replay_expression(
+    phase: ParameterExpression, *, legacy: bool
+) -> ast.expr | None:
+    remaining = _MAX_PHASE_REPLAY_STEPS
+    parameters = phase.parameters if legacy else ()
+    scoped_names = {parameter.uuid: parameter.name for parameter in parameters}
+    if len(scoped_names) != len(parameters):
+        return None
+
+    def operand(value: object, stack: list[ast.expr]) -> ast.expr | None:
+        if value is None:
+            return stack.pop() if stack else None
+        if isinstance(value, Parameter):
+            name = scoped_names.get(value.uuid) if legacy else value.name
+            return (
+                ast.Name(id=name, ctx=ast.Load())
+                if name and name.isidentifier()
+                else None
+            )
+        if legacy and isinstance(value, ParameterExpression):
+            return decode(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return ast.Constant(value=value)
+        if isinstance(value, float) and math.isfinite(value):
+            return ast.Constant(value=value)
+        return None
+
+    def decode(expression: ParameterExpression) -> ast.expr | None:
+        nonlocal remaining
+        # QPY records operations in stack order. Legacy records can also
+        # reference a nested expression as an operand.
+        replay = getattr(expression, "_qpy_replay", ())
+        if not isinstance(replay, (list, tuple)) or len(replay) > remaining:
+            return None
+        remaining -= len(replay)
+        stack: list[ast.expr] = []
+        for instruction in replay:
+            opcode = getattr(instruction, "op", "")
+            name = getattr(opcode, "name", None) or str(opcode).rpartition(".")[2]
+            if legacy and name == "SUBSTITUTE":
+                # Exporter scope aliases preserve UUIDs. Look those names up
+                # on the final expression and decline arbitrary substitutions.
+                binds = getattr(instruction, "binds", None)
+                if not isinstance(binds, Mapping) or any(
+                    not isinstance(before, Parameter)
+                    or not isinstance(after, Parameter)
+                    or before.uuid != after.uuid
+                    for before, after in binds.items()
+                ):
+                    return None
+                continue
+            if legacy and name not in {"ADD", "SUB", "RSUB", "DIV"}:
+                return None
+            rhs = getattr(instruction, "rhs", ...)
+            lhs = getattr(instruction, "lhs", ...)
+            if function := _PHASE_REPLAY_UNARY.get(name):
+                if rhs is not None:
+                    return None
+                argument = operand(lhs, stack)
+                if argument is None:
+                    return None
+                stack.append(
+                    ast.Call(
+                        func=ast.Name(id=function, ctx=ast.Load()),
+                        args=[argument],
+                        keywords=[],
+                    )
+                )
+                continue
+            operator = _PHASE_REPLAY_BINARY.get(name)
+            if operator is None:
+                return None
+            right = operand(rhs, stack)
+            left = operand(lhs, stack)
+            if left is None or right is None:
+                return None
+            if name.startswith("R"):
+                left, right = right, left
+            stack.append(ast.BinOp(left=left, op=operator(), right=right))
+        return stack[0] if len(stack) == 1 else None
+
+    return decode(phase)
 
 
-def _qasm_phase_arithmetic_text(phase: ParameterExpression, source: str) -> str:
+def _qasm_phase_arithmetic_text(
+    phase: ParameterExpression, source: str, *, legacy: bool = False
+) -> str:
     """Keep the operand grouping that Qiskit's arithmetic display can omit."""
     if not any(operator in source for operator in "+-*/"):
         return source
@@ -953,45 +1027,32 @@ def _qasm_phase_arithmetic_text(phase: ParameterExpression, source: str) -> str:
     ]
     if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
         return source
-
-    # QPY records the original operations in postfix order. A missing
-    # operand refers to the top of the expression stack.
-    replay = getattr(phase, "_qpy_replay", ())
-    if not isinstance(replay, (list, tuple)) or len(replay) > _MAX_PHASE_REPLAY_STEPS:
+    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Div}:
         return source
-    stack: list[ast.expr] = []
-    for instruction in replay:
-        name = str(getattr(instruction, "op", "")).rpartition(".")[2]
-        rhs = getattr(instruction, "rhs", ...)
-        lhs = getattr(instruction, "lhs", ...)
-        if function := _PHASE_REPLAY_UNARY.get(name):
-            if rhs is not None:
-                return source
-            argument = _phase_replay_operand(lhs, stack)
-            if argument is None:
-                return source
-            stack.append(
-                ast.Call(
-                    func=ast.Name(id=function, ctx=ast.Load()),
-                    args=[argument],
-                    keywords=[],
+    expression = _phase_replay_expression(phase, legacy=legacy)
+    if expression is None:
+        return source
+    if legacy:
+        # Integer division has different semantics in OpenQASM. Replay only
+        # a single final quotient with a genuinely symbolic numerator.
+        if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Div):
+            denominator = expression.right
+            if (
+                not isinstance(denominator, ast.Constant)
+                or type(denominator.value) is not int
+                or not 0 < denominator.value < 2**63
+                or not any(
+                    isinstance(node, ast.Name) for node in ast.walk(expression.left)
                 )
-            )
-            continue
-        operator = _PHASE_REPLAY_BINARY.get(name)
-        if operator is None:
+            ):
+                return source
+            numerator = expression.left
+        else:
+            numerator = expression
+        if any(isinstance(node, ast.Div) for node in ast.walk(numerator)):
             return source
-        right = _phase_replay_operand(rhs, stack)
-        left = _phase_replay_operand(lhs, stack)
-        if left is None or right is None:
-            return source
-        if name.startswith("R"):
-            left, right = right, left
-        stack.append(ast.BinOp(left=left, op=operator(), right=right))
-    if len(stack) != 1:
-        return source
     try:
-        rebuilt = ast.unparse(stack[0])
+        rebuilt = ast.unparse(expression)
         parsed = ast.parse(rebuilt, mode="eval").body
     except (SyntaxError, RecursionError):
         return source
@@ -1056,7 +1117,9 @@ def _qasm_phase_text(phase: object, *, wire: bool = False) -> str:
             return rendered
 
     rendered: str = PhasePrinter({"full_prec": False}).doprint(sympify(phase.sympify()))
-    return rendered
+    return (
+        _qasm_phase_arithmetic_text(phase, rendered, legacy=True) if wire else rendered
+    )
 
 
 def _is_qasm_scalar_gate(operation: Any) -> bool:

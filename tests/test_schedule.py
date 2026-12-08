@@ -490,6 +490,10 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
         "bound_parameter",
         "difference",
         "product",
+        "numpy_scalar",
+        "cast_to_float",
+        "narrowed_zero",
+        "boolean_zero",
         "dimensionless_ratio",
     ],
 )
@@ -517,6 +521,19 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     elif form == "product":
         magnitude = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
         delay = Delay(expr.mul(magnitude, expr.sub(1.0, 1.0)))
+    elif form == "numpy_scalar":
+        import numpy as np
+
+        duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        delay = Delay(expr.mul(duration, np.float64(0.0)))
+    elif form in {"cast_to_float", "narrowed_zero", "boolean_zero"}:
+        duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        if form == "boolean_zero":
+            scalar = expr.cast(False, types.Uint(2))
+        else:
+            target = types.Float() if form == "cast_to_float" else types.Uint(1)
+            scalar = expr.cast(expr.lift(0, types.Uint(64)), target)
+        delay = Delay(expr.mul(duration, scalar))
     elif form == "dimensionless_ratio":
         ratio_duration = Duration.ns(3) if unit == "dt" else Duration.dt(3)
         value = expr.lift(ratio_duration)
@@ -686,11 +703,19 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
 
 @pytest.mark.parametrize(
     "form",
-    ["stretch", "symbolic", "mixed", "subtick", "rounded_zero", "rounded_residue"],
+    [
+        "stretch",
+        "symbolic",
+        "mixed",
+        "subtick",
+        "lossy_nonzero_cast",
+        "rounded_zero",
+        "rounded_residue",
+    ],
 )
 def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     from qiskit.circuit import Delay, Duration, Parameter
-    from qiskit.circuit.classical import expr
+    from qiskit.circuit.classical import expr, types
 
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
@@ -705,6 +730,9 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
         delay = Delay(expr.add(Duration.dt(0), Duration.s(0)))
     elif form == "subtick":
         delay = Delay(expr.mul(Duration.dt(1), 0.25))
+    elif form == "lossy_nonzero_cast":
+        scalar = expr.cast(expr.lift(3, types.Uint(64)), types.Uint(1))
+        delay = Delay(expr.mul(Duration.dt(1), scalar))
     else:
         large, small = Duration.s(2.0**60), Duration.s(1)
         lost = expr.sub(expr.add(large, small), large)
@@ -2407,6 +2435,46 @@ def test_audit_checks_layer_pairs_and_local_work_against_the_circuit() -> None:
     problems = audit_topology_schedule_plan(plan, arch, model, other)
     assert any("the circuit uses [(0, 2)]" in problem for problem in problems)
     assert any("the circuit's local gates take 2.0" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("duration", [0.0, 1.0, 2.0, 10.0, 30.0])
+def test_topology_audit_checks_modeled_local_costs_without_a_circuit(
+    duration: float,
+) -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=1.0, twoq=10.0, swap=30.0)
+    mapped = QuantumCircuit(2)
+    mapped.x(0)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    (layer,) = plan.layers
+    claimed = replace(
+        plan,
+        summary=replace(plan.summary, makespan=duration),
+        layers=(
+            replace(
+                layer, local_duration=duration, duration=duration, end_time=duration
+            ),
+        ),
+    )
+
+    problems = audit_topology_schedule_plan(claimed, arch, model)
+    if duration == 2.0:
+        assert len(problems) == 1
+        assert "outside the modeled local durations" in problems[0]
+    else:
+        assert problems == ()
+
+    if duration == 1.0:
+        assert audit_topology_schedule_plan(claimed, arch, model, mapped) == ()
+    else:
+        assert any(
+            "the circuit's local gates take 1.0" in problem
+            for problem in audit_topology_schedule_plan(claimed, arch, model, mapped)
+        )
 
 
 def test_topology_audit_detects_a_shift_late_on_the_timeline() -> None:
