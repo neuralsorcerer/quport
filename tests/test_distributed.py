@@ -4,6 +4,7 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from math import pi
 from pathlib import Path
 from typing import Any, cast
 
@@ -2358,7 +2359,7 @@ def test_persisted_ordinary_loop_keeps_its_range_through_qasm(
         operation, params=tuple(payload["params"]), control=payload["control"]
     )
     assert payload["params"][1] == (
-        {"kind": "loop_parameter"} if uses_parameter else None
+        {"kind": "loop_parameter", "used": True} if uses_parameter else None
     )
 
     path = tmp_path / "ordinary.qasm"
@@ -2390,6 +2391,145 @@ def test_persisted_ordinary_loop_keeps_its_range_through_qasm(
         )
         == original
     )
+
+
+@pytest.mark.parametrize("uses_parameter", [False, True])
+def test_persisted_loop_with_rational_phase_keeps_index_usage(
+    uses_parameter: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    index, drive, theta = (Parameter(name) for name in ("index", "drive", "theta"))
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(1, 3), index):
+        mapped.append(GlobalPhaseGate((index if uses_parameter else theta) / drive), [])
+        mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    legacy_index = {"kind": "loop_parameter"}
+    active = legacy_index | {"used": True}
+    expected = active if uses_parameter else None
+    assert saved["params"][1] == saved["control"]["loop_index"] == expected
+    persisted = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    path = tmp_path / "phase.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    assert (
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [persisted], arch
+        )
+        == reloaded
+    )
+    (reloaded_operation,) = split_into_qpus(reloaded, arch).remote_ops
+    reloaded_record = reloaded_operation.to_dict()
+    assert (
+        reloaded_record["params"][1]
+        == reloaded_record["control"]["loop_index"]
+        == expected
+    )
+
+    def with_index_record(record: object) -> RemoteOp:
+        return replace(
+            persisted,
+            params=(saved["params"][0], record, saved["params"][2]),
+            control=saved["control"] | {"loop_index": record},
+        )
+
+    if uses_parameter:
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                reloaded, program.local_circuits, [with_index_record(None)], arch
+            )
+    else:
+        # Older writers could label the importer's tracked dummy as active.
+        legacy = with_index_record(legacy_index)
+        assert (
+            reassemble_distributed_program(
+                reloaded, program.local_circuits, [legacy], arch
+            )
+            == reloaded
+        )
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                reloaded,
+                program.local_circuits,
+                [replace(legacy, control=persisted.control)],
+                arch,
+            )
+
+
+@pytest.mark.parametrize("denominator", ["", "/drive"])
+def test_persisted_loop_rejects_index_removal_with_opaque_phase(
+    denominator: str, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    path = tmp_path / "phase.qasm"
+    qasm = (
+        "OPENQASM 3.0;\n"
+        'include "stdgates.inc";\n'
+        "input float[64] theta;\n"
+        "input float[64] drive;\n"
+        f"qubit[{arch.n_phys}] q;\n"
+        "for int index in [1:2] {\n"
+        f"  gphase(index + theta**9{denominator});\n"
+        "  cx q[0], q[3];\n"
+        "}\n"
+    )
+    path.write_text(qasm, encoding="utf-8")
+    original = _load_qasm_circuit(path)
+    program = split_into_qpus(original, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    assert saved["params"][1] == {"kind": "loop_parameter", "used": True}
+    assert not any(
+        key.endswith("expressions") for key in saved["control"]["phase_segments"][0]
+    )
+    persisted = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    legacy_index = {"kind": "loop_parameter"}
+    legacy = replace(
+        persisted,
+        params=(saved["params"][0], legacy_index, saved["params"][2]),
+        control=saved["control"] | {"loop_index": legacy_index},
+    )
+    assert (
+        reassemble_distributed_program(original, program.local_circuits, [legacy], arch)
+        == original
+    )
+
+    path.write_text(qasm.replace("index + theta", "theta"), encoding="utf-8")
+    modified = _load_qasm_circuit(path)
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(
+            modified, program.local_circuits, [persisted], arch
+        )
+    if not denominator:
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                modified, program.local_circuits, [legacy], arch
+            )
 
 
 @pytest.mark.parametrize("routed", [False, True])
@@ -2999,6 +3139,70 @@ def test_persisted_remote_numeric_phase_keeps_exact_entry_sum(
         )
 
 
+@pytest.mark.parametrize("combined", [False, True])
+def test_persisted_remote_raw_phase_rejects_a_different_turn_count(
+    tmp_path: Path, combined: bool
+) -> None:
+    import json
+    import math
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    phase = math.tau if combined else math.ldexp(math.tau, 50)
+    angles = (math.pi, math.pi) if combined else (phase,)
+    with source.if_test((source.clbits[0], True)):
+        for angle in angles:
+            source.append(GlobalPhaseGate(angle), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert segment["entry"] == 0.0
+    assert segment["raw_entry"] == list(phase.as_integer_ratio())
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    assert merged.data[0].operation.blocks[0].data[0].operation.params == [phase]
+
+    different = original.replace(f"gphase({angles[0]});", "gphase(0.0);")
+    assert different != original
+    path.write_text(different, encoding="utf-8")
+    changed = _load_qasm_circuit(str(path))
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            changed, program.local_circuits, [manifest], arch
+        )
+
+    old_control = control | {
+        "phase_segments": [
+            {key: value for key, value in segment.items() if key != "raw_entry"}
+        ]
+    }
+    for legacy in (
+        old_control,
+        {k: v for k, v in old_control.items() if k != "phase_encoding"},
+    ):
+        old_manifest = replace(manifest, control=legacy)
+        reassemble_distributed_program(
+            changed, program.local_circuits, [old_manifest], arch
+        )
+
+
 @pytest.mark.parametrize(
     ("terms", "legacy_entry"),
     [
@@ -3079,8 +3283,9 @@ def test_legacy_remote_phase_replays_original_rounding(
         reassemble_distributed_program(reloaded, local, [manifest], arch)
 
 
+@pytest.mark.parametrize("offset", [0, 1])
 def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
-    tmp_path: Path,
+    tmp_path: Path, offset: int
 ) -> None:
     import json
     from dataclasses import replace
@@ -3096,7 +3301,7 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     source = QuantumCircuit(arch.n_phys, 1)
     theta, index = Parameter("pi"), Parameter("q")
     with source.for_loop(range(3), index):
-        source.append(GlobalPhaseGate(theta + index / 2), [])
+        source.append(GlobalPhaseGate(theta + (index + offset) / 2), [])
         source.append(GlobalPhaseGate(0.125), [])
         with source.if_test((source.clbits[0], True)):
             source.break_loop()
@@ -3110,6 +3315,7 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
     expressions = control["phase_segments"][0]["expressions"]
     assert list(expressions) == ["0", "1"]
     assert ["loop_0", 1, 2] in expressions["0"]
+    assert ["", 4 * offset + 1, 8] in expressions["0"]
     assert ["loop_0", -1, 1] in expressions["1"]
     manifest = replace(operation, params=tuple(saved["params"]), control=control)
     path = tmp_path / "mapped.qasm"
@@ -3134,6 +3340,47 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
             reassemble_distributed_program(
                 _load_qasm_circuit(str(path)), local, [manifest], arch
             )
+
+
+@pytest.mark.parametrize("denominator", [2, 3])
+def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
+    tmp_path: Path, denominator: int
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta = Parameter("theta")
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate((theta + 1) / denominator), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (remote,) = program.remote_ops
+    saved = json.loads(json.dumps(remote.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    assert segment["expressions"] == {
+        "0": [["", 1, denominator], ["input_7468657461", 1, denominator]]
+    }
+    manifest = replace(remote, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    body = merged.assign_parameters({"theta": 2}).data[0].operation.blocks[0]
+    assert body.global_phase == 3 / denominator
 
 
 def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
@@ -3178,7 +3425,6 @@ def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
 
     path = tmp_path / "mapped.qasm"
     original = qasm3_text(source)
-    assert "**" not in original
     path.write_text(original, encoding="utf-8")
     local = program.local_circuits
     reassemble_distributed_program(
@@ -3214,6 +3460,84 @@ def test_persisted_remote_polynomial_phases_keep_inputs_and_lexical_indices(
 
     # Older v2 manifests contained only placement checks for these phases.
     segment.pop("polynomial_expressions")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+
+def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, drive, index = map(Parameter, ("theta", "drive", "index"))
+    with source.for_loop(range(3), index):
+        source.append(GlobalPhaseGate(theta / (drive + index)), [])
+        with source.if_test((source.clbits[0], True)):
+            source.break_loop()
+        source.append(GlobalPhaseGate(index / (2 * drive * (drive + 1))), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    segment = control["phase_segments"][0]
+    phases = segment["rational_expressions"]
+    drive_label = "input_" + "drive".encode().hex()
+    theta_label = "input_" + "theta".encode().hex()
+    ordered_denominator = [[[drive_label], 1, 1], [[drive_label, drive_label], 1, 1]]
+    assert phases == {
+        "0": [[[theta_label], [[[drive_label], 1, 1], [["loop_0"], 1, 1]], 1, 1]],
+        "1": [[["loop_0"], ordered_denominator, 1, 2]],
+    }
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    local = program.local_circuits
+    path.write_text(original, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    entry_phase, ordered_phase = [
+        line.strip() for line in original.splitlines() if "gphase(" in line
+    ]
+    equivalent = original.replace(
+        entry_phase, "gphase((-2 * theta) / (-2 * index - 2 * drive));"
+    ).replace(ordered_phase, "gphase(index / 2 / drive / (1 + drive));")
+    path.write_text(equivalent, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(str(path)), local, [manifest], arch
+    )
+
+    for previous, changed in (
+        (entry_phase, "gphase(theta / (drive + index + 1));"),
+        (ordered_phase, "gphase(index / (2 * drive));"),
+        # This expression agrees where both are defined, but fails at drive=0.
+        (entry_phase, "gphase(drive * theta / (drive * drive + drive * index));"),
+    ):
+        path.write_text(original.replace(previous, changed), encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(str(path)), local, [manifest], arch
+            )
+
+    # Bundles made before denominator metadata retain their existing checks.
+    segment.pop("rational_expressions")
     reassemble_distributed_program(
         _load_qasm_circuit(str(path)), local, [manifest], arch
     )
@@ -5468,6 +5792,123 @@ def test_basis_and_routing_keep_generated_gate_phase_after_loop_exit(
         assert Operator(bound) == Operator(expected)
 
 
+@pytest.mark.parametrize("quotient", [False, True])
+def test_reloaded_remote_block_preserves_canceling_symbolic_statements(
+    quotient: bool, tmp_path: Path
+) -> None:
+    import json
+    from dataclasses import replace
+
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, drive = Parameter("theta"), Parameter("drive")
+    phase = theta / drive if quotient else theta
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(phase), [])
+        source.append(GlobalPhaseGate(-phase), [])
+        source.cx(0, 3)
+
+    program = split_into_qpus(source, arch)
+    (remote,) = program.remote_ops
+    saved = json.loads(json.dumps(remote.to_dict()))
+    manifest = replace(remote, params=tuple(saved["params"]), control=saved["control"])
+    path = tmp_path / "canceling.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(path))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [manifest], arch
+    )
+    (control,) = merged.data
+    (body,) = control.operation.blocks
+    first, second, gate = body.data
+    assert type(first.operation) is type(second.operation) is GlobalPhaseGate
+    assert gate.operation.name == "cx"
+    binding = {parameter: 0.5 for parameter in merged.parameters}
+    phases = [float(item.operation.params[0].bind(binding)) for item in (first, second)]
+    assert sum(phases) == 0
+    if quotient:
+        with pytest.raises(ZeroDivisionError):
+            merged.assign_parameters({"theta": 0.5, "drive": 0.0})
+
+
+def test_basis_translation_sums_numeric_phases_at_entry() -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    angle = 1e-17
+    circuit = QuantumCircuit(1)
+    for term in (1.0, angle, -1.0):
+        circuit.append(GlobalPhaseGate(term), [])
+    circuit.x(0)
+
+    translated = _translate_to_basis(circuit, ["x"], seed=0)
+    assert Operator(translated).data[0, 1] == complex(1.0, angle)
+
+
+def test_basis_and_routing_sum_numeric_phases_within_each_loop_exit_segment(
+    tmp_path: Path,
+) -> None:
+    from importlib.util import find_spec
+
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import CouplingMap
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+    from quport.pipeline import _translate_to_basis
+
+    angle = 1e-17
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.break_loop()
+        for term in (1.0, angle, -1.0):
+            circuit.append(GlobalPhaseGate(term), [])
+        circuit.x(0)
+        with circuit.if_test((circuit.clbits[0], False)):
+            circuit.continue_loop()
+        for term in (2.0, -angle, -2.0):
+            circuit.append(GlobalPhaseGate(term), [])
+        circuit.x(0)
+
+    basis = ["cx", "x"]
+    translated = _translate_to_basis(circuit, basis, seed=0)
+    routed = _route_keeping_order(
+        translated,
+        basis_gates=basis,
+        coupling_map=CouplingMap.from_full(1),
+        initial_layout=[0],
+        optimization_level=3,
+        seed_transpiler=0,
+    )
+    outputs = [translated, routed]
+    if find_spec("qiskit_qasm3_import") is not None:
+        path = tmp_path / "phases.qasm"
+        path.write_text(qasm3_text(routed), encoding="utf-8")
+        outputs.append(_load_qasm_circuit(str(path)))
+    for output in outputs:
+        (loop,) = output.data
+        (body,) = loop.operation.blocks
+        first_exit, *middle, last_exit, late_phase, late_x = body.data
+        assert first_exit.operation.name == last_exit.operation.name == "if_else"
+        assert late_x.operation.name == "x"
+        assert late_phase.operation.params == [-angle]
+        executed = body.copy_empty_like()
+        for item in middle:
+            executed.append(item)
+        assert Operator(executed).data[0, 1] == complex(1.0, angle)
+
+
 @pytest.mark.parametrize("change", ["reverse", "drop", "duplicate"])
 def test_transpilation_rejects_changed_loop_exits_around_a_phase(change: str) -> None:
     from qiskit.circuit.library import GlobalPhaseGate
@@ -5771,6 +6212,144 @@ def test_qasm3_retains_full_precision_of_symbolic_phase_coefficients() -> None:
     assert float(second_phase) == second / 2
 
 
+@pytest.mark.parametrize("exponent", [-3, -2, -1, 1, 2])
+def test_qasm3_text_reloads_integral_phase_powers_with_distinct_names(
+    tmp_path: Path, exponent: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    # θ and ϑ normalize to the same Python identifier. OpenQASM also
+    # allows "class" as an identifier.
+    theta, variant, offset = map(Parameter, ("θ", "ϑ", "class"))
+    phase = (theta - variant) ** exponent + offset
+    circuit = QuantumCircuit(1, global_phase=phase)
+    circuit.x(0)
+
+    path = tmp_path / "power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    assert {parameter.name for parameter in loaded.parameters} == {"θ", "ϑ", "class"}
+    for values in (
+        {"θ": 1.5, "ϑ": 0.5, "class": 0.125},
+        {"θ": 1.0, "ϑ": 3.0, "class": 0.25},
+    ):
+        np.testing.assert_allclose(
+            Operator(loaded.assign_parameters(values)).data,
+            Operator(circuit.assign_parameters(values)).data,
+            rtol=0.0,
+            atol=1e-15,
+        )
+    if exponent < 0:
+        with pytest.raises(ZeroDivisionError):
+            loaded.assign_parameters({"θ": 1, "ϑ": 1, "class": 0})
+
+
+@pytest.mark.parametrize(
+    ("exponent", "value"),
+    [
+        (2, -2.8551032227445335e-16),
+        (3, -488607.4667404198),
+        (-2, 1e155),
+        (-2, 1e-154),
+        (0.5, 2.0),
+        (0, 0.7),
+    ],
+)
+def test_qasm3_text_keeps_phase_power_evaluation(
+    tmp_path: Path, exponent: float, value: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=theta**exponent)
+    path = tmp_path / "power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    assert (
+        loaded.assign_parameters({"theta": value}).global_phase
+        == circuit.assign_parameters({theta: value}).global_phase
+    )
+
+
+def test_qasm3_text_keeps_rational_phase_power(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    circuit = QuantumCircuit(1, global_phase=theta ** (theta / theta / 2))
+    path = tmp_path / "rational-power.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+
+    loaded = _load_qasm_circuit(str(path))
+    assert loaded.assign_parameters({"theta": 2.25}).global_phase == 1.5
+
+
+def test_qasm3_text_reloads_reciprocal_loop_index_phase(tmp_path: Path) -> None:
+    import math
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(1)
+    index = Parameter("i")
+    with circuit.for_loop([2, -2], index):
+        circuit.append(GlobalPhaseGate(index**-3), [])
+        circuit.x(0)
+
+    path = tmp_path / "loop.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    values, loaded_index, body = loaded.data[0].operation.params
+    assert tuple(values) == (2, -2)
+    assert float(body.assign_parameters({loaded_index: 2}).global_phase) == 0.125
+    assert float(
+        body.assign_parameters({loaded_index: -2}).global_phase
+    ) == pytest.approx(math.tau - 0.125)
+
+
+def test_qasm3_text_reloads_phase_powers_in_custom_gate(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    theta = Parameter("theta")
+    definition = QuantumCircuit(1, name="phased_power", global_phase=theta**2)
+    definition.x(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(definition.to_gate(), [0])
+
+    path = tmp_path / "custom.qasm"
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    loaded = _load_qasm_circuit(str(path))
+    values = {"theta": -2.8551032227445335e-16}
+    np.testing.assert_array_equal(
+        Operator(loaded.assign_parameters(values)).data,
+        Operator(circuit.assign_parameters(values)).data,
+    )
+
+
 def test_qasm3_text_keeps_distinct_phases_in_same_name_gate_definitions() -> None:
     pytest.importorskip("qiskit_qasm3_import")
     import numpy as np
@@ -6025,16 +6604,14 @@ def test_bundle_reloads_remote_indices_after_root_phases_fold(tmp_path: Path) ->
 
 
 def test_reassembly_combines_explicit_and_header_phases_before_rounding() -> None:
-    import math
-
     from qiskit.circuit.library import GlobalPhaseGate
     from qiskit.quantum_info import Operator
 
     from quport.distributed import reassemble_distributed_program
 
     arch = _wide_gate_arch(2, 1)
-    mapped = QuantumCircuit(arch.n_phys, global_phase=math.tau - 1)
-    mapped.append(GlobalPhaseGate(1.0), [])
+    mapped = QuantumCircuit(arch.n_phys, global_phase=1.0)
+    mapped.append(GlobalPhaseGate(-1.0), [])
     mapped.append(GlobalPhaseGate(1e-17), [])
     mapped.cx(0, arch.block_of_qpu(1).compute[0])
 
@@ -6046,6 +6623,114 @@ def test_reassembly_combines_explicit_and_header_phases_before_rounding() -> Non
     assert merged.global_phase == 0
     assert [item.operation.name for item in merged.data] == ["cx", "global_phase"]
     assert merged.data[-1].operation.params == [1e-17]
+    assert Operator(merged).data[0, 0] == pytest.approx(1 + 1e-17j, rel=0, abs=1e-30)
+
+
+@pytest.mark.parametrize(
+    ("header", "scalars", "tolerance"),
+    [
+        (0.0, (1e16,), 1e-15),
+        (0.25, (-1e18,), 1e-15),
+        (0.0, (1e308, 1e308), 1e-15),
+        (0.0, (-0.1,), 1e-30),
+        (pi, (pi,), 1e-30),
+        (0.0, (2**53 + 1,), 1e-30),
+    ],
+)
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_keeps_raw_angles_without_wrapping(
+    tmp_path: Path,
+    header: float,
+    scalars: tuple[float, ...],
+    tolerance: float,
+    reload_programs: bool,
+) -> None:
+    import numpy as np
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys, global_phase=header)
+    for angle in scalars:
+        mapped.append(GlobalPhaseGate(angle), [])
+    mapped.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    source = mapped
+    local = program.local_circuits
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        path = tmp_path / "mapped.qasm"
+        path.write_text(qasm3_text(mapped), encoding="utf-8")
+        source = _load_qasm_circuit(str(path))
+        files = write_distributed_program(program, tmp_path / "bundle")
+        local = {qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"])) for qpu in local}
+        np.testing.assert_allclose(
+            Operator(source).data, Operator(mapped).data, atol=tolerance, rtol=0
+        )
+
+    merged = reassemble_distributed_program(source, local, program.remote_ops, arch)
+    np.testing.assert_allclose(
+        Operator(merged).data, Operator(mapped).data, atol=tolerance, rtol=0
+    )
+
+
+def test_reassembly_leaves_a_scalar_outside_binary64_range_intact() -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    phase = 10**309
+    mapped.append(GlobalPhaseGate(phase), [])
+    program = split_into_qpus(mapped, arch)
+
+    merged = reassemble_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+
+    assert merged.data == mapped.data
+
+
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_keeps_small_raw_angle_after_large_terms_cancel(
+    tmp_path: Path, symbolic: bool, reload_programs: bool
+) -> None:
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    theta = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=theta if symbolic else 0.0)
+    for angle in (1e308, 1e-17, 1e308, -1e308, -1e308):
+        mapped.append(GlobalPhaseGate(angle), [])
+    program = split_into_qpus(mapped, arch)
+    local = program.local_circuits
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        files = write_distributed_program(program, tmp_path)
+        local = {qpu: _load_qasm_circuit(str(files[f"qpu_{qpu}"])) for qpu in local}
+
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+    if symbolic:
+        assert list(merged.parameters) == [theta]
+        merged = merged.assign_parameters({theta: 0.0})
+
     assert Operator(merged).data[0, 0] == pytest.approx(1 + 1e-17j, rel=0, abs=1e-30)
 
 

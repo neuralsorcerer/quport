@@ -230,19 +230,22 @@ and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
 statements retain corrections when wrapping or adding their binary64 angles
 would otherwise erase part of the sum. When a scope has symbolic and numeric
-phase statements, QuPort can accumulate their numeric terms separately.
+phase statements, QuPort can accumulate their numeric terms separately. Large
+finite scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
-recover their binary64 values. Bare
-inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
+recover their binary64 values. Exports containing powers in scalar `gphase`
+arguments can be read with the QuPort loader. Bare inverse and power modifiers
+on scalar phases follow OpenQASM phase semantics.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
 scalar instructions during compilation. This covers top-level phases, phases
 in unconditional plain gate definitions, and phases in branches and loop
 bodies. Phases after a possible `break` or `continue` stay on the side of the
-exit where they originally execute. This includes phases introduced by gate
-decomposition. Compilation reports an error if routing changes the order of
-the exits or moves a protected gate across one.
+exit where they originally execute. Compilation sums explicit numeric offsets
+within each such segment and preserves phases introduced by gate decomposition.
+Compilation reports an error if routing changes the order of the exits or moves
+a protected gate across one.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -361,8 +364,8 @@ Field meanings:
 - `control` names the control operation and records conditions, switch
   selectors, and loop iteration values, including inside nested blocks.
   Typed indices record their width and lexical binding. Ordinary loop bindings
-  record whether the body uses the index, independent of the parameter name
-  Qiskit may regenerate.
+  record an unused index as `null` and a used index as a `loop_parameter`
+  object with `used: true`, independent of the name Qiskit may regenerate.
   A loop's `index_set` is either a list or a compact range with `start`, `last`,
   and `step`.
   Reassembly checks these records and gets the executable operation from the
@@ -381,9 +384,13 @@ Field meanings:
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   With `phase_encoding` set to `2`, it also records exact numeric entry
-  phases and verifies portable affine and bounded polynomial expressions by
-  coefficient and parameter binding. During OpenQASM loading, QuPort can
-  recover an earlier rounded phase entry for comparison with an older manifest.
+  phases, including the unwrapped sum for entries with large scalar angles.
+  It verifies portable affine, bounded polynomial, and bounded rational
+  expressions by coefficient and parameter binding. Rational records retain
+  denominator constraints present in the circuit expression after Qiskit
+  import. Other symbolic expressions are checked for presence and position.
+  During OpenQASM loading, QuPort can recover an earlier rounded phase entry
+  for comparison with an older manifest.
 
 `to_dict()` writes `operands` and `markers` as lists of `{"qpu", "phys"}` and
 `{"qpu", "marker"}` objects. Both are empty for an operation built without them,

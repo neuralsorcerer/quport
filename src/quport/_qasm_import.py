@@ -8,10 +8,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from fractions import Fraction
 from functools import cache, partial
 from math import isfinite, pi, remainder, tau
+from sys import float_info
 
 import openqasm3
 from openqasm3 import ast
@@ -35,9 +36,10 @@ from qiskit_qasm3_import import types as import_types
 from qiskit_qasm3_import.converter import ConvertVisitor
 from qiskit_qasm3_import.data import Scope, Symbol
 from qiskit_qasm3_import.exceptions import raise_from_node
+from qiskit_qasm3_import.expression import ValueResolver
 from qiskit_qasm3_import.state import LocalScope, State
 
-from quport._phase import split_numeric_phase
+from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
 
 _COMPARISONS = {
     "==": expr.equal,
@@ -48,6 +50,48 @@ _COMPARISONS = {
     ">=": expr.greater_equal,
 }
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
+_PHASE_VALUE_TYPES = (
+    import_types.Int,
+    import_types.Uint,
+    import_types.Float,
+    import_types.Angle,
+)
+
+
+class _ScalarPhasePowerResolver(ValueResolver):
+    """Resolve OpenQASM power operators in scalar phase arguments."""
+
+    def visit_BinaryExpression(
+        self, node: ast.BinaryExpression
+    ) -> tuple[float | int | ParameterExpression, import_types.Type]:
+        if node.op.name != "**":
+            value, value_type = super().visit_BinaryExpression(node)
+            return value, value_type
+        base, base_type = self.visit(node.lhs)
+        exponent, exponent_type = self.visit(node.rhs)
+        if not isinstance(base_type, _PHASE_VALUE_TYPES) or not isinstance(
+            exponent_type, _PHASE_VALUE_TYPES
+        ):
+            raise_from_node(node, "a scalar phase power requires real numeric operands")
+        if (
+            isinstance(base, int)
+            and isinstance(exponent, int)
+            and exponent > 0
+            and (base.bit_length() - 1) * exponent >= float_info.max_exp
+        ):
+            raise_from_node(node, "a scalar phase power exceeds the supported range")
+        try:
+            value = base**exponent
+        except (OverflowError, TypeError, ValueError, ZeroDivisionError) as exc:
+            raise_from_node(node, f"invalid scalar phase power: {exc}")
+        if not isinstance(value, (int, float, ParameterExpression)):
+            raise_from_node(node, "a scalar phase power must have a real result")
+        const = base_type.const and exponent_type.const
+        return value, (
+            import_types.Int(const=const)
+            if isinstance(value, int)
+            else import_types.Float(const=const)
+        )
 
 
 def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
@@ -55,6 +99,34 @@ def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
         modifier.modifier in (ast.GateModifierName.inv, ast.GateModifierName.pow)
         for modifier in node.modifiers
     )
+
+
+def _has_turn_constant(node: ast.Expression) -> bool:
+    if isinstance(node, ast.Identifier):
+        return node.name in {"pi", "π", "tau", "τ"}
+    if isinstance(node, ast.UnaryExpression):
+        return _has_turn_constant(node.expression)
+    if isinstance(node, ast.BinaryExpression):
+        return _has_turn_constant(node.lhs) or _has_turn_constant(node.rhs)
+    return False
+
+
+def _has_raw_phase(
+    node: ast.QuantumPhase, addends: Iterable[float | ParameterExpression]
+) -> bool:
+    # An authored expression such as 2*pi + eps means a full turn plus eps.
+    # A large decimal literal can instead represent a raw phase gate angle.
+    argument = node.argument
+    signed_literal = (
+        not node.modifiers
+        and isinstance(argument, ast.UnaryExpression)
+        and isinstance(argument.expression, (ast.IntegerLiteral, ast.FloatLiteral))
+    )
+    return any(
+        isinstance(term, (int, float))
+        and (abs(term) >= tau or (term < 0 and signed_literal))
+        for term in addends
+    ) and not _has_turn_constant(argument)
 
 
 def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
@@ -271,7 +343,7 @@ class _CompatibilityConverter(ConvertVisitor):
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
-        angle = self._resolve_angle(node.argument, context)
+        angle = self._resolve_scalar_phase_angle(node.argument, context)
         ordered = id(node) in self._ordered_phases
         if (
             not self._exact_numeric
@@ -298,43 +370,69 @@ class _CompatibilityConverter(ConvertVisitor):
             pending.append((node, angle, addends))
             if id(node) == group:
                 del self._pending_phases[group]
-                if not self._set_mixed_entry_phase(context, pending):
+                grouped_addends = (term for _, _, items in pending for term in items)
+                raw = any(_has_raw_phase(item, terms) for item, _, terms in pending)
+                raw_group = all(
+                    not _has_turn_constant(item.argument) for item, _, _ in pending
+                )
+                if not self._set_exact_entry_phase(
+                    context, grouped_addends, raw=raw, raw_group=raw_group
+                ):
                     for statement, resolved, terms in pending:
                         self._apply_scalar_phase(statement, context, resolved, terms)
-        else:
+        elif (
+            not self._exact_numeric
+            or ordered
+            or not _has_raw_phase(node, addends)
+            or not self._set_exact_entry_phase(context, addends, raw=True)
+        ):
             self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
         return context
 
-    def _set_mixed_entry_phase(
+    def _set_exact_entry_phase(
         self,
         context: State,
-        pending: list[
-            tuple[
-                ast.QuantumPhase,
-                float | ParameterExpression,
-                tuple[float | ParameterExpression, ...],
-            ]
-        ],
+        addends: Iterable[float | ParameterExpression],
+        *,
+        raw: bool,
+        raw_group: bool = False,
     ) -> bool:
-        """Keep constant terms out of symbolic arithmetic until they have summed."""
+        """Keep raw, mixed, and canceling terms out of the rounded header."""
         circuit = context.circuit
-        terms = [
-            circuit.global_phase,
-            *(term for _, _, items in pending for term in items),
-        ]
+        terms = [circuit.global_phase, *addends]
         symbolic = [term for term in terms if isinstance(term, ParameterExpression)]
-        numeric = [term for term in terms if isinstance(term, (int, float)) and term]
-        if not symbolic or not numeric or not all(map(isfinite, numeric)):
+        numeric = []
+        for term in terms:
+            if isinstance(term, (int, float)) and term:
+                angle = finite_phase_angle(term)
+                if angle is None:
+                    return False
+                numeric.append(angle)
+        symbolic_phase = sum(symbolic, 0.0)
+        separate_symbolic: list[ParameterExpression] = []
+        if len(symbolic) > 1:
+            try:
+                float(symbolic_phase)
+            except TypeError:
+                pass
+            else:
+                # Keep each binding and any individual term's domain when
+                # folding the statements would turn them into a constant.
+                separate_symbolic = symbolic
+                symbolic_phase = 0.0
+        total = sum(map(Fraction, numeric), Fraction())
+        raw = raw or (raw_group and abs(total) >= tau)
+        if not separate_symbolic and not (numeric and (raw or symbolic)):
             return False
-
-        phase, corrections = split_numeric_phase(
-            sum(map(Fraction, numeric), Fraction())
-        )
-        circuit.global_phase = sum(symbolic, 0.0)
-        self._append_entry_phases(
-            context, [term for term in (phase, *corrections) if term]
-        )
-        if context.scope is Scope.LOCAL:
+        if raw:
+            # A rounded full turn cannot accurately range-reduce a raw angle.
+            corrections = split_raw_phase(total)
+        else:
+            phase, residuals = split_numeric_phase(total)
+            corrections = (phase, *residuals) if phase else residuals
+        circuit.global_phase = symbolic_phase
+        self._append_entry_phases(context, (*separate_symbolic, *corrections))
+        if context.scope is Scope.LOCAL and numeric:
             self.numeric_phase_repaired = True
         self.phase_repaired = True
         return True
@@ -423,7 +521,9 @@ class _CompatibilityConverter(ConvertVisitor):
         self.phase_repaired = True
 
     @staticmethod
-    def _append_entry_phases(context: State, residuals: list[float]) -> None:
+    def _append_entry_phases(
+        context: State, residuals: Iterable[float | ParameterExpression]
+    ) -> None:
         circuit = context.circuit
         if context.scope is Scope.LOCAL:
             # QuantumCircuit.append targets the active builder. Updating data
@@ -471,6 +571,21 @@ class _CompatibilityConverter(ConvertVisitor):
             addends = (exponent * (pi if angle == -pi else angle),)
         return addends
 
+    def _resolve_scalar_phase_angle(
+        self, node: ast.Expression, context: State
+    ) -> float | ParameterExpression:
+        try:
+            angle: float | ParameterExpression = self._resolve_angle(node, context)
+        except ConversionError:
+            resolved, value_type = _ScalarPhasePowerResolver(
+                context, strict=False
+            ).resolve(node)
+            if not isinstance(value_type, _PHASE_VALUE_TYPES):
+                raise_from_node(node, "required an angle-like value")
+            angle = resolved
+            self.phase_repaired = True
+        return angle
+
     def _phase_addends(
         self,
         node: ast.Expression,
@@ -484,8 +599,8 @@ class _CompatibilityConverter(ConvertVisitor):
             and node.op.name in {"+", "-"}
         ):
             # Keep the original evaluation of any purely numeric subexpression.
-            left = self._resolve_angle(node.lhs, context)
-            right = self._resolve_angle(node.rhs, context)
+            left = self._resolve_scalar_phase_angle(node.lhs, context)
+            right = self._resolve_scalar_phase_angle(node.rhs, context)
             yield from self._phase_addends(node.lhs, left, context, sign)
             right_sign = sign if node.op.name == "+" else -sign
             yield from self._phase_addends(node.rhs, right, context, right_sign)

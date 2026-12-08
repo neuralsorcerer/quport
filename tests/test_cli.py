@@ -22,6 +22,43 @@ from typer.testing import CliRunner
 from quport.cli import _load_or_random_circuit, _load_qasm_circuit, _qasm_version, app
 
 
+@pytest.mark.parametrize(
+    ("angle", "expected"),
+    [("1 / 2 ** 3", 0.0), ("2.0 ** -3", 0.125), ("1 / (2 ** -3)", 8.0)],
+)
+def test_loads_numeric_scalar_phase_powers(
+    tmp_path: Path, angle: str, expected: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "scalar.qasm"
+    path.write_text(f"OPENQASM 3.0;\ngphase({angle});\n", encoding="utf-8")
+    assert Operator(_load_qasm_circuit(str(path))).data[0, 0] == pytest.approx(
+        exp(1j * expected), abs=1e-15
+    )
+
+
+@pytest.mark.parametrize(
+    "gate", ["rx(theta ** 2) q[0];", "ctrl @ gphase(theta ** 2) q[0];"]
+)
+def test_scalar_phase_power_loading_leaves_other_gate_arguments_to_qiskit(
+    tmp_path: Path, gate: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "gate.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "input float[64] theta;\nqubit[1] q;\ngphase(theta ** 2);\n"
+        f"{gate}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="unsupported binary operation"):
+        _load_qasm_circuit(str(path))
+
+
 def _write_small_config(path: Path) -> None:
     path.write_text(
         json.dumps(

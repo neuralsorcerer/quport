@@ -61,7 +61,7 @@ from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import open_text_output
-from quport._phase import split_numeric_phase
+from quport._phase import finite_phase_angle, split_numeric_phase, split_raw_phase
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_namesake
 
@@ -807,9 +807,10 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
 
     List each nested barrier's qubits explicitly to keep it inside its scope.
     Use portable names for declarations and emit phases in the program,
-    control-flow blocks, and exported gate definitions. Write numeric gate
-    angles with their original precision. Export zero-qubit scalar gates as
-    phases, and preserve argument bindings in instantiated custom definitions.
+    control-flow blocks, and exported gate definitions. Preserve symbolic
+    phase powers for reload by QuPort and write numeric gate angles with their
+    original precision. Export zero-qubit scalar gates as phases, and preserve
+    argument bindings in instantiated custom definitions.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -856,56 +857,38 @@ _MAX_PHASE_POLYNOMIAL_DEGREE = 8
 _MAX_PHASE_POLYNOMIAL_TERMS = 64
 _AFFINE_PHASE_FIELD = "expressions"
 _POLYNOMIAL_PHASE_FIELD = "polynomial_expressions"
+_RATIONAL_PHASE_FIELD = "rational_expressions"
+_PHASE_EXPRESSION_FIELDS = (
+    _AFFINE_PHASE_FIELD,
+    _POLYNOMIAL_PHASE_FIELD,
+    _RATIONAL_PHASE_FIELD,
+)
 _PhaseMonomial: TypeAlias = tuple[str, ...]
-_PhasePolynomial: TypeAlias = dict[_PhaseMonomial, Fraction]
+_PhaseDenominator: TypeAlias = tuple[tuple[_PhaseMonomial, int, int], ...]
 
 
-def _phase_exponent(node: ast.expr) -> int | None:
-    if (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, int)
-        and not isinstance(node.value, bool)
-        and 2 <= node.value <= _MAX_PHASE_POLYNOMIAL_DEGREE
-    ):
-        return node.value
-    return None
+@dataclass(frozen=True, order=True)
+class _PhaseFactors:
+    symbols: _PhaseMonomial = ()
+    denominator: _PhaseDenominator = ()
+
+    @property
+    def degree(self) -> int:
+        return len(self.symbols) + max(
+            (len(names) for names, _, _ in self.denominator), default=0
+        )
 
 
-def _phase_power_products(source: str) -> str:
-    # Python normalizes some Unicode names that OpenQASM keeps distinct.
-    if "**" not in source or not source.isascii():
-        return source
-
-    class ExpandPowers(ast.NodeTransformer):
-        changed = False
-
-        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
-            self.generic_visit(node)
-            if not isinstance(node.op, ast.Pow):
-                return node
-            exponent = _phase_exponent(node.right)
-            # Bound the emitted size of nested power expansions.
-            if exponent is None or len(ast.unparse(node.left)) * exponent > 4096:
-                return node
-            self.changed = True
-            product = node.left
-            for _ in range(exponent - 1):
-                product = ast.BinOp(product, ast.Mult(), node.left)
-            return product
-
-    try:
-        tree = ast.parse(source, mode="eval")
-        rewrite = ExpandPowers()
-        updated = rewrite.visit(tree)
-        return ast.unparse(updated) if rewrite.changed else source
-    except (SyntaxError, RecursionError):
-        return source
+_CONSTANT_PHASE_FACTORS = _PhaseFactors()
+_PhasePolynomial: TypeAlias = dict[_PhaseFactors, Fraction]
 
 
-def _qasm_phase_text(phase: object) -> str:
-    """Spell scalar phase expressions so OpenQASM can read them back."""
+def _qasm_phase_text(
+    phase: object, *, wire: bool = False, gate_scope: bool = False
+) -> str:
+    """Print exact scalar phase coefficients or their OpenQASM spelling."""
     if not isinstance(phase, ParameterExpression) or not hasattr(phase, "_symbol_expr"):
-        return _phase_power_products(str(phase))
+        return str(phase)
 
     # Legacy Qiskit prints through SymPy, which abbreviates binary64 atoms to
     # about 15 digits. Retain its grammar and use round-trip float literals.
@@ -913,6 +896,37 @@ def _qasm_phase_text(phase: object) -> str:
     from sympy.printing.str import StrPrinter
 
     class PhasePrinter(StrPrinter):
+        def _print_Add(self, expression: Any, order: str | None = None) -> str:
+            if wire and not gate_scope and len(expression.args) == 2:
+                offset, term = expression.as_coeff_Add()
+                coefficient, symbol = term.as_coeff_Mul()
+                if (
+                    offset.is_Rational
+                    and offset.q & (offset.q - 1)
+                    and coefficient.is_Rational
+                    and coefficient.q == offset.q
+                    and symbol.is_Symbol
+                ):
+                    # Keep an inexact offset in a symbolic division when
+                    # both affine terms originally had the same denominator.
+                    numerator = coefficient.p * symbol + offset.p
+                    return f"({self._print(numerator)})/{offset.q}"
+            rendered: str = super()._print_Add(expression, order)
+            return rendered
+
+        def _print_Rational(self, number: Any) -> str:
+            # OpenQASM applies integer division to a standalone literal
+            # fraction such as 1/2, including inside symbolic sums.
+            if wire:
+                return repr(float(Fraction(int(number.p), int(number.q))))
+            rendered: str = super()._print_Rational(number)
+            return rendered
+
+        def _print_Pow(self, expression: Any, rational: bool = True) -> str:
+            # Keep rational powers in the same syntax as floating powers.
+            rendered: str = super()._print_Pow(expression, rational=rational)
+            return rendered
+
         def _print_Float(self, number: Any) -> str:
             if number._prec == 53:
                 return repr(float(number))
@@ -920,9 +934,7 @@ def _qasm_phase_text(phase: object) -> str:
             return rendered
 
     rendered: str = PhasePrinter({"full_prec": False}).doprint(sympify(phase.sympify()))
-    # Older Qiskit can print a repeated product as a power, but the optional
-    # importer cannot resolve '**' in an angle. Spell small powers as products.
-    return _phase_power_products(rendered)
+    return rendered
 
 
 def _is_qasm_scalar_gate(operation: Any) -> bool:
@@ -1172,7 +1184,11 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
             expression: ast.Expression = ast.StringifyAndPray(
-                _qasm_phase_text(self._rebind_scoped_parameters(phase))
+                _qasm_phase_text(
+                    self._rebind_scoped_parameters(phase),
+                    wire=True,
+                    gate_scope=bool(self.symbols.parameter_aliases),
+                )
             )
             return expression
 
@@ -1815,16 +1831,20 @@ def _merge_local_phases(
             circuit.append(GlobalPhaseGate(phase), [])
         return
 
-    rounded = 0.0
-    total = Fraction()
-    for value in numeric:
-        rounded = (rounded + value) % math.tau
-        total += Fraction(value)
-    principal, corrections = split_numeric_phase(total)
-    if not scalar_phases and not scalars and principal == rounded:
-        circuit.global_phase = principal
-    elif principal:
-        scalars.append(principal)
+    total = sum(map(Fraction, numeric), Fraction())
+    if scalar_phases:
+        # A gate's angle need not have Qiskit's header normalization. A binary
+        # approximation to a full turn cannot accurately reduce a raw angle.
+        corrections = split_raw_phase(total)
+    else:
+        rounded = 0.0
+        for value in numeric:
+            rounded = (rounded + value) % math.tau
+        principal, corrections = split_numeric_phase(total)
+        if not scalars and principal == rounded:
+            circuit.global_phase = principal
+        elif principal:
+            scalars.append(principal)
 
     # Independent factors avoid symbolic simplification. Applying a recovered
     # offset last also avoids rounding it away in an intermediate gate product.
@@ -2293,10 +2313,9 @@ def reassemble_distributed_program(
                 if (
                     type(operation) is GlobalPhaseGate
                     and operation.label is None
-                    and isinstance(value := operation.params[0], (int, float))
-                    and math.isfinite(value)
+                    and (angle := finite_phase_angle(operation.params[0])) is not None
                 ):
-                    scalar_phases.append(value)
+                    scalar_phases.append(angle)
                 elif not is_directive(operation):
                     out.append(
                         operation,
@@ -2433,28 +2452,65 @@ def _loop_values(
     return {"start": values.start, "last": last, "step": values.step}
 
 
+def _has_symbolic_phase_denominator(phase: ParameterExpression) -> bool:
+    parameters = phase.parameters
+    names = {parameter.name for parameter in parameters}
+    bindings = {}
+    for position, parameter in enumerate(parameters):
+        name = _fresh_register_name(f"_quport_phase_{position}", names)
+        names.add(name)
+        bindings[parameter] = Parameter(name)
+    try:
+        expression = ast.parse(str(phase.subs(bindings)), mode="eval")
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    return any(
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and any(isinstance(term, ast.Name) for term in ast.walk(node.right))
+        for node in ast.walk(expression)
+    )
+
+
 def _legacy_loop_index_record(
-    index: Parameter | None, body: QuantumCircuit
-) -> dict[str, str] | None:
+    index: Parameter | None, body: QuantumCircuit, *, declared: object = None
+) -> dict[str, str | bool] | None:
     if index is None or index not in body.parameters:
         return None
+    record: dict[str, str | bool] = {"kind": "loop_parameter"}
+    legacy = isinstance(declared, Mapping) and declared == record
     phase = body.global_phase
-    if (
-        isinstance(phase, ParameterExpression)
-        and index in phase.parameters
-        and phase.gradient(index) == 0
-    ):
+    if isinstance(phase, ParameterExpression) and index in phase.parameters:
         # The OpenQASM importer adds index - index to the body phase when
-        # the loop has no use for its index.
-        without_phase = body.copy()
-        without_phase.global_phase = 0
-        if index not in without_phase.parameters:
-            return None
-    return {"kind": "loop_parameter"}
+        # the loop has no use for its index. Renaming it leaves the phase
+        # unchanged even when differentiating a rational phase gives a
+        # symbolic zero and Qiskit retains the index in its parameter table.
+        alias = Parameter(
+            _fresh_register_name(
+                "_quport_loop_index", (parameter.name for parameter in phase.parameters)
+            )
+        )
+        if str(phase) == str(phase.subs({index: alias})):
+            without_phase = body.copy()
+            without_phase.global_phase = 0
+            if index not in without_phase.parameters:
+                # A variable denominator can keep a symbolic zero in the
+                # derivative the old writer used to decide index usage.
+                if legacy and _has_symbolic_phase_denominator(phase):
+                    return record
+                return None
+    if not legacy:
+        # New records verify semantic use even for phases whose coefficients
+        # cannot be written in the manifest.
+        record["used"] = True
+    return record
 
 
 def _remote_parameters(
-    operation: object, *, include_structure: bool = True
+    operation: object,
+    *,
+    include_structure: bool = True,
+    declared_loop_index: object = None,
 ) -> tuple[Any, ...]:
     params = tuple(getattr(operation, "params", ()))
     if not isinstance(operation, ForLoopOp):
@@ -2464,7 +2520,11 @@ def _remote_parameters(
     if isinstance(index, expr.Var):
         return _loop_values(values), _loop_index_record(index), body
     if include_structure:
-        return _loop_values(values), _legacy_loop_index_record(index, body), body
+        return (
+            _loop_values(values),
+            _legacy_loop_index_record(index, body, declared=declared_loop_index),
+            body,
+        )
     return params
 
 
@@ -2639,7 +2699,15 @@ def _control_record(
             control["loop_index"] = _loop_index_record(index)
             indices = (*indices, index)
         elif include_structure:
-            control["loop_index"] = _legacy_loop_index_record(index, body)
+            control["loop_index"] = _legacy_loop_index_record(
+                index,
+                body,
+                declared=(
+                    written_control.get("loop_index")
+                    if written_control is not None
+                    else None
+                ),
+            )
         if include_structure or isinstance(index, expr.Var):
             control["index_set"] = _loop_values(values)
 
@@ -2764,16 +2832,32 @@ def _control_record(
                     exit_terms.append([])
             offset += 1
         if phase_aware:
+            declared = _written_phase_segment(written_control, block_index)
+            raw_entry = None
             if exact_phases and not isinstance(entry_phase, str):
                 numeric = [_control_phase_value(term) for term in entry_terms]
                 if all(
                     isinstance(term, float) and math.isfinite(term) for term in numeric
                 ):
-                    entry_phase, corrections = split_numeric_phase(
-                        sum((Fraction(term) for term in numeric), Fraction())
-                    )
+                    total = sum(map(Fraction, numeric), Fraction())
+                    entry_phase, corrections = split_numeric_phase(total)
                     residuals = list(corrections)
-            declared = _written_phase_segment(written_control, block_index)
+                    needs_raw = (
+                        "raw_entry" in declared
+                        if declared is not None
+                        else abs(total) >= math.tau
+                        or any(
+                            isinstance(term, float) and abs(term) >= math.tau
+                            for term in numeric
+                        )
+                        or (
+                            total < 0
+                            and Fraction(entry_phase) + sum(map(Fraction, corrections))
+                            != total
+                        )
+                    )
+                    if needs_raw:
+                        raw_entry = [total.numerator, total.denominator]
             if declared is not None:
                 # Symbolic entries without coefficient records also predate
                 # the numeric corrections emitted by the newer QASM importer.
@@ -2783,7 +2867,7 @@ def _control_record(
                     and not any(
                         isinstance(expressions := declared.get(field), Mapping)
                         and "0" in expressions
-                        for field in (_AFFINE_PHASE_FIELD, _POLYNOMIAL_PHASE_FIELD)
+                        for field in _PHASE_EXPRESSION_FIELDS
                     )
                 )
                 if not exact_phases or symbolic_fallback:
@@ -2800,6 +2884,8 @@ def _control_record(
                 "entry_residuals": residuals,
                 "after_exits": after_exits,
             }
+            if raw_entry is not None:
+                segment["raw_entry"] = raw_entry
             if exact_phases and phase_names is not None:
                 _record_phase_expressions(
                     segment,
@@ -2973,57 +3059,89 @@ def _record_phase_expressions(
 ) -> None:
     expressions: dict[str, list[list[str | int]]] = {}
     polynomials: dict[str, list[tuple[_PhaseMonomial, int, int]]] = {}
+    rationals: dict[str, list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]]] = {}
     wanted: set[str] = set()
+    wanted_rationals: set[str] = set()
     if declared is not None:
-        for field in (_AFFINE_PHASE_FIELD, _POLYNOMIAL_PHASE_FIELD):
+        for field in _PHASE_EXPRESSION_FIELDS:
             items = declared.get(field)
             if isinstance(items, Mapping):
                 wanted.update(items)
+                if field == _RATIONAL_PHASE_FIELD:
+                    wanted_rationals.update(items)
     for interval, terms in enumerate(intervals):
         key = str(interval)
         if declared is not None and key not in wanted:
             continue
-        coefficients = _symbolic_phase_polynomial(
-            terms, phase_names, indices, portable=declared is None
+        coefficients = _symbolic_phase_coefficients(
+            terms,
+            phase_names,
+            indices,
+            portable=declared is None,
+            allow_reciprocals=declared is None or key in wanted_rationals,
         )
         if coefficients is None:
             continue
-        if any(len(monomial) > 1 for monomial in coefficients):
+        if any(factors.denominator for factors in coefficients):
+            rationals[key] = [
+                (
+                    factors.symbols,
+                    factors.denominator,
+                    value.numerator,
+                    value.denominator,
+                )
+                for factors, value in sorted(coefficients.items())
+            ]
+        elif any(factors.degree > 1 for factors in coefficients):
             polynomials[key] = [
-                (monomial, value.numerator, value.denominator)
-                for monomial, value in sorted(coefficients.items())
+                (factors.symbols, value.numerator, value.denominator)
+                for factors, value in sorted(coefficients.items())
             ]
         else:
             # Retain the affine manifest representation for readable older bundles.
             expressions[key] = [
-                [monomial[0] if monomial else "", value.numerator, value.denominator]
-                for monomial, value in sorted(coefficients.items())
+                [
+                    factors.symbols[0] if factors.symbols else "",
+                    value.numerator,
+                    value.denominator,
+                ]
+                for factors, value in sorted(coefficients.items())
             ]
     if expressions:
         segment[_AFFINE_PHASE_FIELD] = expressions
     if polynomials:
         segment[_POLYNOMIAL_PHASE_FIELD] = polynomials
+    if rationals:
+        segment[_RATIONAL_PHASE_FIELD] = rationals
 
 
-def _polynomial_qasm_coefficients(node: ast.expr) -> _PhasePolynomial | None:
+def _qasm_phase_coefficients(
+    node: ast.expr, *, allow_reciprocals: bool
+) -> _PhasePolynomial | None:
     if isinstance(node, ast.Name):
-        return {(node.id,): Fraction(1)}
+        return {_PhaseFactors((node.id,)): Fraction(1)}
     if (
         isinstance(node, ast.Constant)
         and isinstance(node.value, (int, float))
         and not isinstance(node.value, bool)
     ):
-        return {(): Fraction(node.value)}
+        return {_CONSTANT_PHASE_FACTORS: Fraction(node.value)}
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = _polynomial_qasm_coefficients(node.operand)
+        operand = _qasm_phase_coefficients(
+            node.operand, allow_reciprocals=allow_reciprocals
+        )
         if operand is None or isinstance(node.op, ast.UAdd):
             return operand
         return {name: -value for name, value in operand.items()}
     if not isinstance(node, ast.BinOp):
         return None
-    left = _polynomial_qasm_coefficients(node.left)
-    right = _polynomial_qasm_coefficients(node.right)
-    if left is None or right is None:
+    left = _qasm_phase_coefficients(node.left, allow_reciprocals=allow_reciprocals)
+    if left is None:
+        return None
+    if isinstance(node.op, ast.Pow):
+        return _power_phase_coefficients(left, node.right, allow_reciprocals)
+    right = _qasm_phase_coefficients(node.right, allow_reciprocals=allow_reciprocals)
+    if right is None:
         return None
     if isinstance(node.op, (ast.Add, ast.Sub)):
         sign = -1 if isinstance(node.op, ast.Sub) else 1
@@ -3032,45 +3150,133 @@ def _polynomial_qasm_coefficients(node: ast.expr) -> _PhasePolynomial | None:
             for name in left.keys() | right.keys()
         }
         if len(result) <= _MAX_PHASE_POLYNOMIAL_TERMS or all(
-            len(name) <= 1 for name in result
+            factors.degree <= 1 and not factors.denominator for factors in result
         ):
             return result
     if isinstance(node.op, ast.Mult):
-        if left.keys() <= {()}:
-            return {
-                name: left.get((), Fraction()) * value for name, value in right.items()
-            }
-        if right.keys() <= {()}:
-            return {
-                name: right.get((), Fraction()) * value for name, value in left.items()
-            }
-        if (
-            len(left) * len(right) > _MAX_PHASE_POLYNOMIAL_TERMS
-            or max(map(len, left)) + max(map(len, right)) > _MAX_PHASE_POLYNOMIAL_DEGREE
-        ):
-            return None
-        products: _PhasePolynomial = {}
-        for left_monomial, left_value in left.items():
-            for right_monomial, right_value in right.items():
-                monomial = tuple(sorted((*left_monomial, *right_monomial)))
-                products[monomial] = (
-                    products.get(monomial, Fraction()) + left_value * right_value
-                )
-        return products
-    if isinstance(node.op, ast.Div) and right.keys() <= {()} and right.get(()):
-        denominator = right[()]
-        return {name: value / denominator for name, value in left.items()}
+        return _multiply_phase_coefficients(left, right)
+    if isinstance(node.op, ast.Div):
+        scalar = right.get(_CONSTANT_PHASE_FACTORS)
+        if right.keys() <= {_CONSTANT_PHASE_FACTORS} and scalar:
+            return {factors: value / scalar for factors, value in left.items()}
+        if allow_reciprocals:
+            reciprocal = _reciprocal_phase_coefficients(right)
+            if reciprocal is not None:
+                return _multiply_phase_coefficients(left, reciprocal)
     return None
 
 
-def _symbolic_phase_polynomial(
+def _multiply_phase_coefficients(
+    left: _PhasePolynomial, right: _PhasePolynomial
+) -> _PhasePolynomial | None:
+    if left.keys() <= {_CONSTANT_PHASE_FACTORS}:
+        left, right = right, left
+    if right.keys() <= {_CONSTANT_PHASE_FACTORS}:
+        scalar = right.get(_CONSTANT_PHASE_FACTORS, Fraction())
+        return {factors: scalar * value for factors, value in left.items()}
+    if (
+        len(left) * len(right) > _MAX_PHASE_POLYNOMIAL_TERMS
+        or max(factors.degree for factors in left)
+        + max(factors.degree for factors in right)
+        > _MAX_PHASE_POLYNOMIAL_DEGREE
+    ):
+        return None
+    products: _PhasePolynomial = {}
+    for first, left_value in left.items():
+        for second, right_value in right.items():
+            denominator = first.denominator or second.denominator
+            coefficient = left_value * right_value
+            if first.denominator and second.denominator:
+                # The importer may rewrite consecutive divisions into one.
+                # Expand the product while keeping it apart from the numerator.
+                divisor = _multiply_phase_coefficients(
+                    {
+                        _PhaseFactors(names): Fraction(numerator, divisor_denominator)
+                        for names, numerator, divisor_denominator in first.denominator
+                    },
+                    {
+                        _PhaseFactors(names): Fraction(numerator, divisor_denominator)
+                        for names, numerator, divisor_denominator in second.denominator
+                    },
+                )
+                if divisor is None:
+                    return None
+                normalized = _normalize_phase_divisor(divisor)
+                if normalized is None:
+                    return None
+                denominator, scale = normalized
+                coefficient /= scale
+            factors = _PhaseFactors(
+                tuple(sorted(first.symbols + second.symbols)), denominator
+            )
+            products[factors] = products.get(factors, Fraction()) + coefficient
+    return products
+
+
+def _normalize_phase_divisor(
+    divisor: _PhasePolynomial,
+) -> tuple[_PhaseDenominator, Fraction] | None:
+    # A divisor containing another quotient needs its own domain analysis.
+    if any(factors.denominator for factors in divisor):
+        return None
+    terms = sorted(
+        (factors.symbols, value) for factors, value in divisor.items() if value
+    )
+    if not terms or len(terms) > _MAX_PHASE_POLYNOMIAL_TERMS:
+        return None
+    first, scalar = terms[0]
+    if len(terms) == 1 and not first:
+        return (), scalar
+    scaled_terms = [(names, value / scalar) for names, value in terms]
+    normalized = tuple(
+        (names, value.numerator, value.denominator) for names, value in scaled_terms
+    )
+    return normalized, scalar
+
+
+def _reciprocal_phase_coefficients(
+    divisor: _PhasePolynomial,
+) -> _PhasePolynomial | None:
+    normalized = _normalize_phase_divisor(divisor)
+    if normalized is None:
+        return None
+    denominator, scalar = normalized
+    return {_PhaseFactors(denominator=denominator): 1 / scalar}
+
+
+def _power_phase_coefficients(
+    base: _PhasePolynomial, exponent: ast.expr, allow_reciprocals: bool
+) -> _PhasePolynomial | None:
+    negative = isinstance(exponent, ast.UnaryOp) and isinstance(exponent.op, ast.USub)
+    if isinstance(exponent, ast.UnaryOp) and isinstance(
+        exponent.op, (ast.UAdd, ast.USub)
+    ):
+        exponent = exponent.operand
+    if (
+        not isinstance(exponent, ast.Constant)
+        or type(exponent.value) is not int
+        or not 1 <= exponent.value <= _MAX_PHASE_POLYNOMIAL_DEGREE
+        or (negative and not allow_reciprocals)
+    ):
+        return None
+    result = base
+    for _ in range(exponent.value - 1):
+        product = _multiply_phase_coefficients(result, base)
+        if product is None:
+            return None
+        result = product
+    return _reciprocal_phase_coefficients(result) if negative else result
+
+
+def _symbolic_phase_coefficients(
     terms: Sequence[float | ParameterExpression],
     phase_names: Callable[[], Mapping[Parameter, str]],
     indices: tuple[Parameter | None, ...],
     *,
     portable: bool,
+    allow_reciprocals: bool,
 ) -> _PhasePolynomial | None:
-    """Record portable polynomial phase terms over scoped QASM parameters."""
+    """Record portable phase coefficients over scoped QASM parameters."""
     if not any(isinstance(_control_phase_value(term), str) for term in terms):
         return None
     tau_exact = Fraction(math.tau)
@@ -3090,7 +3296,7 @@ def _symbolic_phase_polynomial(
                     # Folding a separate numeric term into a symbolic phase can
                     # round during Qiskit's unsigned normalization.
                     return None
-                parts = {(): value}
+                parts = {_CONSTANT_PHASE_FACTORS: value}
             else:
                 assert isinstance(term, ParameterExpression)
                 bindings: dict[Parameter, Parameter] = {}
@@ -3116,28 +3322,47 @@ def _symbolic_phase_polynomial(
                     else:
                         label = f"loop_{depth}"
                     bindings[parameter] = Parameter(label, uuid=parameter.uuid)
-                expression = ast.parse(
-                    _qasm_phase_text(term.subs(bindings)), mode="eval"
+                rebound = term.subs(bindings)
+                exact = _qasm_phase_text(rebound)
+                expression = ast.parse(exact, mode="eval")
+                parsed = _qasm_phase_coefficients(
+                    expression.body, allow_reciprocals=allow_reciprocals
                 )
-                parsed = _polynomial_qasm_coefficients(expression.body)
                 if parsed is None:
                     return None
+                if (
+                    portable
+                    and (emitted := _qasm_phase_text(rebound, wire=True)) != exact
+                ):
+                    expression = ast.parse(emitted, mode="eval")
+                    if (
+                        _qasm_phase_coefficients(
+                            expression.body, allow_reciprocals=allow_reciprocals
+                        )
+                        != parsed
+                    ):
+                        # Without a symbolic quotient an inexact rational
+                        # must be rounded to a real literal in the file.
+                        return None
                 if (
                     portable
                     and any(
                         isinstance(node, ast.Constant) and isinstance(node.value, float)
                         for node in ast.walk(expression)
                     )
-                    and any(
-                        Fraction(float(value)) != value for value in parsed.values()
+                    and (
+                        any(factors.denominator for factors in parsed)
+                        or any(
+                            Fraction(float(value)) != value for value in parsed.values()
+                        )
                     )
                 ):
                     # Qiskit releases can differ on when they distribute a
                     # floating coefficient through a symbolic quotient.
                     return None
                 parts = parsed
-            for monomial, value in parts.items():
-                before = coefficients.get(monomial, Fraction())
+            for factors, value in parts.items():
+                before = coefficients.get(factors, Fraction())
                 combined = before + value
                 if (
                     portable
@@ -3147,9 +3372,9 @@ def _symbolic_phase_polynomial(
                 ):
                     # The importer may group these terms into a rounded coefficient.
                     return None
-                coefficients[monomial] = combined
+                coefficients[factors] = combined
             if len(coefficients) > _MAX_PHASE_POLYNOMIAL_TERMS and any(
-                len(name) > 1 for name in coefficients
+                factors.degree > 1 or factors.denominator for factors in coefficients
             ):
                 return None
     except (
@@ -3161,9 +3386,15 @@ def _symbolic_phase_polynomial(
         ValueError,
     ):
         return None
-    if () in coefficients:
-        coefficients[()] %= tau_exact
-    return {name: value for name, value in coefficients.items() if value}
+    if _CONSTANT_PHASE_FACTORS in coefficients:
+        coefficients[_CONSTANT_PHASE_FACTORS] %= tau_exact
+    nonzero = {factors: value for factors, value in coefficients.items() if value}
+    # Qiskit may erase canceled symbolic terms while summing an entry phase.
+    # Use placement-only metadata when a divisor would disappear with them.
+    divisors = {factors.denominator for factors in coefficients if factors.denominator}
+    if divisors != {factors.denominator for factors in nonzero if factors.denominator}:
+        return None
+    return nonzero
 
 
 def _sum_control_phase(
@@ -3525,7 +3756,13 @@ def _check_manifest_describes(
     # every control node. Older records only named selectors and typed loops.
     include_structure = isinstance(op.control, Mapping) and "operation" in op.control
     phase_aware = isinstance(op.control, Mapping) and "phase_segments" in op.control
-    params = _remote_parameters(source.operation, include_structure=include_structure)
+    params = _remote_parameters(
+        source.operation,
+        include_structure=include_structure,
+        declared_loop_index=(
+            op.control.get("loop_index") if isinstance(op.control, Mapping) else None
+        ),
+    )
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
@@ -5173,6 +5410,36 @@ def _transpile_preserving_residual_phases(
             operation = replace_blocks(operation, label_block)
         return operation
 
+    def combine_segment_phases(
+        phases: list[CircuitInstruction],
+    ) -> list[CircuitInstruction]:
+        # Numeric offsets commute in a segment that cannot exit. Sum them
+        # before execution can round away a small term between cancelling angles.
+        numeric: dict[int, Fraction] = {}
+        for index, item in enumerate(phases):
+            operation = item.operation
+            if (
+                operation.label is None
+                and (angle := finite_phase_angle(operation.params[0])) is not None
+            ):
+                numeric[index] = Fraction(angle)
+        if len(numeric) < 2:
+            return phases
+        first = next(iter(numeric))
+        combined = [
+            CircuitInstruction(GlobalPhaseGate(angle))
+            for angle in split_raw_phase(sum(numeric.values(), Fraction()))
+        ]
+        return [
+            *phases[:first],
+            *combined,
+            *(
+                item
+                for index, item in enumerate(phases[first:], first)
+                if index not in numeric
+            ),
+        ]
+
     def prepare(body: QuantumCircuit, path: scope_path) -> QuantumCircuit:
         entry: list[CircuitInstruction] = []
         instructions: list[CircuitInstruction] = []
@@ -5231,6 +5498,7 @@ def _transpile_preserving_residual_phases(
         late_phases = bool(gate_segments) or any(after_exit.values())
         if not changed and not entry and not late_phases:
             return body
+        entry = combine_segment_phases(entry)
         boundaries: dict[exit_signature, ExitBoundary] = {}
         if late_phases:
             # A scalar phase commutes within a segment that cannot exit.
@@ -5243,7 +5511,7 @@ def _transpile_preserving_residual_phases(
                 updated = label_jumps(operation)
                 signature = tuple(escaping_jumps(updated))
                 boundaries[signature] = ExitBoundary(
-                    operation.name, operation.label, phases
+                    operation.name, operation.label, combine_segment_phases(phases)
                 )
                 instructions[index] = instruction.replace(operation=updated)
         if boundaries or (entry and path):
