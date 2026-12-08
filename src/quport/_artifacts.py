@@ -378,16 +378,26 @@ def _has_written_bytes(
     source: Path, path: Path, observed: os.stat_result, *, partial: bool
 ) -> bool:
     with source.open("rb") as ready, _open_observed_input(path, observed) as current:
+        opened = os.fstat(current.fileno())
+        # On Windows Python 3.12+, stat reports creation time in st_ctime
+        # while fstat reports change time. Compare those clocks separately.
+        if not _same_output_entry(observed, opened) or (
+            os.name != "nt" and observed.st_ctime_ns != opened.st_ctime_ns
+        ):
+            return False
         while True:
             chunk = current.read(64 * 1024)
             if chunk != ready.read(len(chunk)):
                 return False
             if not chunk:
                 final = os.fstat(current.fileno())
+                named = path.stat()
                 return (
                     (partial or not ready.read(1))
-                    and _same_output_entry(observed, final)
-                    and observed.st_ctime_ns == final.st_ctime_ns
+                    and _same_output_entry(opened, final)
+                    and opened.st_ctime_ns == final.st_ctime_ns
+                    and _same_output_entry(observed, named)
+                    and observed.st_ctime_ns == named.st_ctime_ns
                 )
 
 

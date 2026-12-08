@@ -4717,6 +4717,51 @@ def test_ebits_keeps_write_only_linked_companions_usable(tmp_path: Path) -> None
     assert set(tmp_path.iterdir()) == {plan, target, alias}
 
 
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("handle_changed", [False, True])
+def test_written_bytes_compare_path_and_handle_change_times_separately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    partial: bool,
+    handle_changed: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from quport import _artifacts
+
+    source = tmp_path / "prepared.qasm"
+    target = tmp_path / "actual.qasm"
+    source.write_bytes(b"OPENQASM 3.0;")
+    target.write_bytes(b"OPENQASM " if partial else source.read_bytes())
+    observed = target.stat()
+
+    def handle_stat(descriptor: int):
+        info = os.fstat(descriptor)
+        changed = handle_changed and bool(os.lseek(descriptor, 0, os.SEEK_CUR))
+        return SimpleNamespace(
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+            st_mode=info.st_mode,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=observed.st_ctime_ns + (2 if changed else 1),
+        )
+
+    # Windows CPython 3.12+ leaves the creation time in the path stat's
+    # st_ctime but exposes change time on the open handle.
+    monkeypatch.setattr(
+        _artifacts,
+        "os",
+        SimpleNamespace(**(vars(os) | {"name": "nt", "fstat": handle_stat})),
+    )
+
+    assert (
+        _artifacts._has_written_bytes(source, target, observed, partial=partial)
+        is not handle_changed
+    )
+
+
 def test_ebits_keeps_both_files_if_companion_error_follows_its_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
