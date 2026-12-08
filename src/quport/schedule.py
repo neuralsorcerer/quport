@@ -2387,7 +2387,7 @@ def _local_work(
 
     Returns per-qubit work, per-QPU work and gate counts, cross-QPU
     ``(index, qubits)`` pairs, the longest dependency chain counting only
-    local work, and the number of instructions the scheduler considers.
+    local work, and the number of local timed or remote operations.
     Remote gates propagate readiness without adding time. A live cat copy
     has a timeline separate from the root from the block's opening through
     its release.
@@ -2422,7 +2422,6 @@ def _local_work(
         operation = instruction.operation
         if _is_zero_delay(operation):
             continue
-        steps += 1
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
             targets = qubits if qubits else range(mapped.num_qubits)
@@ -2445,6 +2444,10 @@ def _local_work(
             duration = swap
         else:
             duration = twoq
+        # The legacy tolerance covers additions of elapsed time. Directives,
+        # zero-wire operations and zero-cost local gates leave no rounding to
+        # account for even when they propagate a dependency.
+        steps += int(is_remote or duration > 0)
 
         for root, copy in copy_starts.get(index, ()):
             ready[copy] = ready[root]

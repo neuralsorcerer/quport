@@ -555,11 +555,15 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     assert padded.count_ops()["delay"] == 2
 
 
-def test_entanglement_audit_ignores_zero_delays_in_legacy_clock_tolerance() -> None:
+@pytest.mark.parametrize("padding", ["delay", "phase", "barrier", "zero_cost_gate"])
+def test_entanglement_audit_ignores_untimed_operations_in_legacy_clock_tolerance(
+    padding: str,
+) -> None:
     from dataclasses import replace
 
     from qiskit.circuit import Duration
     from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import GlobalPhaseGate
 
     from quport.schedule import (
         audit_entanglement_schedule,
@@ -567,15 +571,22 @@ def test_entanglement_audit_ignores_zero_delays_in_legacy_clock_tolerance() -> N
     )
 
     arch = MultiQPUArchitecture(
-        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
     )
-    model = LatencyModel(oneq=1.0)
-    reference = QuantumCircuit(1)
+    model = LatencyModel(oneq=1.0, swap=0.0)
+    reference = QuantumCircuit(2)
     reference.x(0)
     reference.x(0)
     padded = reference.copy()
     for _ in range(4):
-        padded.delay(expr.sub(Duration.dt(2), Duration.dt(2)), 0)
+        if padding == "delay":
+            padded.delay(expr.sub(Duration.dt(2), Duration.dt(2)), 0)
+        elif padding == "phase":
+            padded.append(GlobalPhaseGate(0.125), [])
+        elif padding == "barrier":
+            padded.barrier(0)
+        else:
+            padded.swap(0, 1)
 
     schedule = estimate_entanglement_schedule(reference, arch, model)
     assert estimate_entanglement_schedule(padded, arch, model) == schedule
