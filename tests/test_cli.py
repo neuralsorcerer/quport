@@ -277,6 +277,7 @@ def test_input_qasm_loader_keeps_cancelling_offsets_beside_symbolic_phases(
         ("pow(0.5) @ inv @ gphase(pi);", 0.0, pi / 2),
         ("inv @ pow(0.5) @ gphase(pi);", 0.0, -pi / 2),
         ("pow(1000000000000000) @ gphase(theta + 1e-15);", 0.0, 1.0),
+        ("ctrl(0) @ inv @ gphase(theta);", 0.125, -0.125),
     ],
 )
 def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
@@ -295,6 +296,16 @@ def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
     assert Operator(circuit).data[0, 0] == pytest.approx(
         exp(expected * 1j), rel=0, abs=5e-16
     )
+
+
+def test_input_qasm_requires_qubits_for_a_nonzero_phase_control(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "controlled_phase.qasm"
+    path.write_text("OPENQASM 3.0; qubit q; ctrl @ gphase(pi);", encoding="utf-8")
+    with pytest.raises(
+        typer.BadParameter, match="a controlled phase requires qubit operands"
+    ):
+        _load_qasm_circuit(str(path))
 
 
 def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
@@ -1011,7 +1022,20 @@ def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
     assert body.data[1].operation.blocks[0].data[1].operation.name == "break_loop"
 
 
-@pytest.mark.parametrize("form", ["widen", "narrow", "truth", "negation"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "widen",
+        "narrow",
+        "truth",
+        "negation",
+        "bool",
+        "bool-and",
+        "bool-equal",
+        "bool-equal-bit",
+        "bool-wrap",
+    ],
+)
 def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
     tmp_path: Path, form: str
 ) -> None:
@@ -1024,19 +1048,29 @@ def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
     if not _supports_uint_loop_variables():
         pytest.skip("this Qiskit release cannot construct a typed loop")
 
-    def condition(index: expr.Var) -> expr.Expr:
+    def condition(index: expr.Var, circuit: QuantumCircuit) -> expr.Expr:
         if form == "widen":
             return expr.less(expr.cast(index, types.Uint(9)), 256)
         if form == "narrow":
             return expr.greater(6, expr.cast(index, types.Uint(3)))
         if form == "truth":
             return expr.Cast(index, types.Bool(), implicit=True)
+        if form == "bool":
+            return expr.cast(index, types.Bool())
+        if form == "bool-and":
+            return expr.logic_and(expr.cast(index, types.Bool()), True)
+        if form == "bool-equal":
+            return expr.equal(expr.cast(index, types.Bool()), True)
+        if form == "bool-equal-bit":
+            return expr.equal(expr.cast(index, types.Bool()), circuit.clbits[0])
+        if form == "bool-wrap":
+            return expr.cast(expr.less(index, 2), types.Bool())
         return expr.logic_not(index)
 
-    original = QuantumCircuit(1)
+    original = QuantumCircuit(1, 1)
     index = expr.Var.new("i", types.Uint(8))
     with original.for_loop(range(13), index):
-        with original.if_test(condition(index)):
+        with original.if_test(condition(index, original)):
             original.x(0)
     path = tmp_path / "unsigned-cast.qasm"
     path.write_text(qasm3_text(original), encoding="utf-8")
@@ -1045,7 +1079,7 @@ def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
     values, bound, body = loaded.data[0].operation.params
     assert values == range(13)
     assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
-    assert body.data[0].operation.condition == condition(bound)
+    assert body.data[0].operation.condition == condition(bound, loaded)
 
 
 def test_input_qasm_loader_keeps_legacy_condition_for_shadowed_loop_index(
@@ -2837,7 +2871,9 @@ def test_an_opaque_standard_gate_reads_as_qiskits_gate(tmp_path: Path) -> None:
     ("declaration", "statement", "expected"),
     [
         ("opaque ecr a, b;", "ecr q[0], q[1];", "ecr"),
+        ("opaque ecr()a, b,;", "ecr q[0], q[1];", "ecr"),
         ("opaque rzx(theta) a, b;", "rzx(0.3) q[0], q[1];", "rzx"),
+        ("opaque rzx(theta,) a, // operands\n b;", "rzx(0.3) q[0], q[1];", "rzx"),
     ],
 )
 def test_an_opaque_standard_gate_outside_the_legacy_table_reads_as_qiskits(

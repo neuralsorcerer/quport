@@ -20,6 +20,7 @@ from typing import Any, Callable, TypeVar, cast
 
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
+from qiskit.circuit import CircuitError
 from qiskit.exceptions import MissingOptionalLibraryError
 from qiskit.qasm3.exceptions import QASM3ExporterError, QASM3ImporterError
 from qiskit.transpiler.exceptions import TranspilerError
@@ -150,11 +151,15 @@ def _qasm_version(source: str) -> int | None:
 
 
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
+_QASM2_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+# Keep opaque declarations within their name lists, even if a terminator is missing.
+_QASM2_NAMES = rf"{_QASM2_NAME}(?:\s*,\s*{_QASM2_NAME})*(?:\s*,)?"
 _QASM2_DECLARATION_RE = re.compile(
     r'\binclude\s+"(?P<include>[^"]+)"\s*;|"[^"]*"|'
-    r"\b(?P<kind>gate|qreg|creg)\s+(?P<defined>[A-Za-z_][A-Za-z0-9_]*)|"
-    r"\bopaque\s+(?P<opaque>[A-Za-z_][A-Za-z0-9_]*)\s*"
-    r"(?:\((?P<params>[^)]*)\))?\s*(?P<qubits>[^;]*);"
+    rf"\b(?P<kind>gate|qreg|creg)\s+(?P<defined>{_QASM2_NAME})|"
+    rf"\bopaque\s+(?P<opaque>{_QASM2_NAME})(?![A-Za-z0-9_])\s*"
+    rf"(?:\((?:\s*(?P<params>{_QASM2_NAMES}))?\s*\)\s*)?"
+    rf"(?P<qubits>{_QASM2_NAMES})\s*;"
 )
 
 
@@ -321,9 +326,9 @@ def _load_qasm_circuit(
 
         try:
             circuit = qasm3.loads(source)
-        except (QASM3ImporterError, TypeError, ValueError) as exc:
-            # Qiskit's matrix implementation can fail on a zero-qubit power
-            # before it wraps the error as an OpenQASM importer diagnostic.
+        except (QASM3ImporterError, CircuitError, TypeError, ValueError) as exc:
+            # Qiskit can fail on a zero-qubit modifier before it wraps the
+            # error as an OpenQASM importer diagnostic.
             if not isinstance(exc, QASM3ImporterError) and (
                 "gphase" not in source or "@" not in source
             ):

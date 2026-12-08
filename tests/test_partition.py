@@ -439,6 +439,29 @@ def test_one_hop_weighted_distance_keeps_small_cut_contributions(
     assert result.cut == diagnostics.weighted_cut_distance == large + 2.0
 
 
+def test_balanced_greedy_keeps_small_terms_when_ordering_weighted_degrees() -> None:
+    large = 2.0**53
+    weights = {
+        (0, 1): large,
+        (0, 3): 2.0,
+        (2, 3): 3.0,
+        (2, 5): large,
+        (3, 5): large,
+    }
+
+    # Qubits 2 and 3 have degrees large + 3 and large + 5, respectively.
+    # Both round to large + 4, but qubit 3 should fill the only slot next
+    # to qubit 5 first. A single-qubit move cannot repair the full placement.
+    result = balanced_greedy_partition(6, weights, 3, 2, seed=0)
+
+    exact_cut = sum(
+        Fraction(weight)
+        for (u, v), weight in weights.items()
+        if result.part[u] != result.part[v]
+    )
+    assert exact_cut == int(large) + 5
+
+
 def test_weighted_distance_avoids_false_overflow_at_a_multihop_boundary() -> None:
     from quport.partition import _objective_tpccap
 
@@ -1909,7 +1932,7 @@ def test_annealing_can_weight_traffic_when_trial_link_load_overflows() -> None:
 
 @pytest.mark.parametrize(
     ("weight_exponent", "coefficient_exponent"),
-    [(540, -1020), (-1020, 1023), (0, 1023)],
+    [(0, 0), (540, -1020), (-1020, 1023), (0, 1023)],
 )
 def test_annealing_compares_rescaled_congestion_without_rounding_ecmp_loads(
     weight_exponent: int, coefficient_exponent: int
@@ -2537,7 +2560,8 @@ def test_ebit_congestion_diagnostics_come_from_epr_demand() -> None:
 
 
 @pytest.mark.parametrize(
-    ("coefficient", "precision"), [(ulp(0.0), "exact"), (2.0**1023, "auto")]
+    ("coefficient", "precision"),
+    [(1.0, "auto"), (ulp(0.0), "exact"), (2.0**1023, "auto")],
 )
 def test_exact_ebit_congestion_keeps_ecmp_placements_tied(
     coefficient: float, precision: str

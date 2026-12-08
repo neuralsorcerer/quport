@@ -3532,7 +3532,10 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
         entry_phase,
         "gphase((-2 * theta) / (-2 * index - 2 * drive)"
         " + (1 / (drive + index) - 1 / (drive + index)));",
-    ).replace(ordered_phase, "gphase(index / 2 / drive / (1 + drive));")
+    ).replace(
+        ordered_phase,
+        "gphase(index / 2 / drive / (1 + drive) + (1 / drive - 1 / drive));",
+    )
     path.write_text(equivalent, encoding="utf-8")
     reassemble_distributed_program(
         _load_qasm_circuit(str(path)), local, [manifest], arch
@@ -3551,6 +3554,10 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
             entry_phase,
             "gphase(theta / (drive + index)); gphase(1 / theta); gphase(-1 / theta);",
         ),
+        (
+            entry_phase,
+            "gphase(theta / (drive + index)); ctrl(1 - 1) @ gphase(theta / theta - 1);",
+        ),
         (ordered_phase, "gphase(index / (2 * drive * (drive + 1)) * (theta / theta));"),
     ):
         path.write_text(original.replace(previous, changed), encoding="utf-8")
@@ -3566,6 +3573,78 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
     reassemble_distributed_program(
         _load_qasm_circuit(str(path)), local, [manifest], arch
     )
+
+
+@pytest.mark.parametrize("add_offset", [False, True])
+def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
+    tmp_path: Path, add_offset: bool
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    theta, drive = map(Parameter, ("theta", "drive"))
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(theta / (1 + drive)), [])
+        if add_offset:
+            source.append(GlobalPhaseGate(0.125), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    control = saved["control"]
+    (segment,) = control["phase_segments"]
+    phases = segment["rational_expressions"]
+    theta_label = "input_" + theta.name.encode().hex()
+    drive_label = "input_" + drive.name.encode().hex()
+    # A writer that retains symbolic factors records the unreduced fraction.
+    # Other Qiskit releases cancel (1 + drive) when loading the same file.
+    denominator = [
+        [[], 1, 1],
+        [[drive_label], 2, 1],
+        [[drive_label, drive_label], 1, 1],
+    ]
+    phases["0"] = [
+        *([[[], [], 1, 8]] if add_offset else []),
+        [[drive_label, theta_label], denominator, 1, 1],
+        [[theta_label], denominator, 1, 1],
+    ]
+    manifest = replace(operation, params=tuple(saved["params"]), control=control)
+
+    original = qasm3_text(source)
+    old_phase = next(
+        line.strip() for line in original.splitlines() if "gphase(" in line
+    )
+    phase = "theta * (1 + drive) / ((1 + drive) * (1 + drive))"
+    path = tmp_path / "mapped.qasm"
+    unchanged = original.replace(old_phase, f"gphase({phase});")
+    path.write_text(unchanged, encoding="utf-8")
+    reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+
+    altered = [
+        original.replace(old_phase, f"gphase(2 * ({phase}));"),
+        original.replace(old_phase, f"gphase(({phase}) * (theta / theta));"),
+    ]
+    if add_offset:
+        altered.append(unchanged.replace("gphase(0.125);", "gphase(0.25);"))
+    for changed in altered:
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+            )
 
 
 @pytest.mark.parametrize("numeric_terms", [(), (-0.1,), (0.1, 0.2), (-0.1, -1e-17)])
@@ -4736,6 +4815,40 @@ def test_reassembly_rejects_a_gate_outside_its_programs_block() -> None:
 
     with pytest.raises(ValueError, match="QPU 1 acts on physical qubits .* outside"):
         reassemble_distributed_program(mapped, programs, program.remote_ops, arch)
+
+
+@pytest.mark.parametrize("replace_with_read", [False, True])
+def test_reassembly_rejects_a_missing_terminal_measurement_from_qasm(
+    tmp_path: Path, replace_with_read: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.x(0)
+    mapped.measure(0, 0)
+    mapped.measure(0, 0)
+    mapped.x(arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in program.local_circuits}
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+    assert merged.count_ops()["measure"] == 2
+
+    source = files["qpu_0"].read_text(encoding="utf-8")
+    before, statement, after = source.rpartition("c[0] = measure q[0];")
+    assert statement
+    replacement = "if (c[0]) { x q[0]; }" if replace_with_read else ""
+    files["qpu_0"].write_text(before + replacement + after, encoding="utf-8")
+    local[0] = qasm3.load(files["qpu_0"])
+    with pytest.raises(ValueError, match="QPU 0 is missing a mapped measurement"):
+        reassemble_distributed_program(mapped, local, program.remote_ops, arch)
 
 
 def test_reassembly_rejects_a_routing_layout_that_leaves_its_block() -> None:

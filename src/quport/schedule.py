@@ -2388,20 +2388,21 @@ def estimate_entanglement_schedule(
     )
 
 
-def _local_work(
+def _gate_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
     plan: AggregationPlan,
+    host_of: dict[int, int],
+    failed: set[int],
 ) -> tuple[list[int], list[int], list[int], list[tuple[int, list[int]]], int, int]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
-    Returns per-qubit work, per-QPU work and gate counts, cross-QPU
-    ``(index, qubits)`` pairs, the longest dependency chain counting only
-    local work, and the number of local timed operations.
-    Remote gates propagate readiness without adding time. A live cat copy
-    has a timeline separate from the root from the block's opening through
-    its release.
+    Returns per-qubit and per-QPU local work, local gate counts, cross-QPU
+    ``(index, qubits)`` pairs, the longest gate dependency chain, and the number
+    of timed operations. The chain includes gate execution and penalties.
+    It follows each live cat copy separately from its root and omits protocol
+    setup and return times.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
@@ -2445,9 +2446,12 @@ def _local_work(
             continue
         qpus = {phys_to_qpu[qubit] for qubit in qubits}
         is_remote = len(qpus) > 1
+        penalized = is_remote and (index not in host_of or index in failed)
         if is_remote:
             remote.append((index, qubits))
-        if is_remote or not qubits:
+        if penalized:
+            duration = _PENALTY_TICKS
+        elif not qubits:
             duration = 0
         elif len(qubits) == 1:
             duration = oneq
@@ -2455,8 +2459,8 @@ def _local_work(
             duration = swap
         else:
             duration = twoq
-        # Propagating readiness without adding local work cannot round the
-        # local-work floor, even for a remote gate with a nonzero protocol cost.
+        # Simply propagating a dependency contributes no elapsed time or
+        # rounding allowance.
         steps += int(duration > 0)
 
         for root, copy in copy_starts.get(index, ()):
@@ -2468,6 +2472,9 @@ def _local_work(
             if substitutions is not None
             else qubits
         )
+        if penalized and substitutions is not None:
+            # Failure advances both the physical operands and their copies.
+            operands.extend(substitutions)
         wires = _classical_wires(instruction)
         after = max((classical_ready.get(wire, 0) for wire in wires), default=0)
         after_qubits = max((ready[qubit] for qubit in operands), default=0)
@@ -2486,6 +2493,23 @@ def _local_work(
             ready[root] = max(ready[root], ready[copy])
             open_copies[root].remove(copy)
     return load, work, counts, remote, max(ready, default=0), steps
+
+
+def _remote_gate_hosts(
+    plan: AggregationPlan, sp: QpuShortestPaths, link_capacity: int
+) -> tuple[dict[int, int], set[int]]:
+    """Find each remote gate's host and any gates with an infeasible block."""
+    host_of: dict[int, int] = {}
+    failed: set[int] = set()
+    for block in plan.blocks:
+        for index in block.gate_indices:
+            host_of.setdefault(index, block.remote_qpu)
+        if (
+            link_capacity == 0
+            or sp.dist[block.root_qpu][block.remote_qpu] >= UNREACHABLE_DISTANCE
+        ):
+            failed.update(block.gate_indices)
+    return host_of, failed
 
 
 def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
@@ -2533,8 +2557,8 @@ def audit_entanglement_schedule(
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
-      local work is a lower bound on the makespan. The bound follows the
-      separately tracked cat copies and treats remote gate time as zero;
+      gate execution and penalties lower-bound the makespan. The bound follows
+      separately tracked cat copies and excludes protocol setup and returns;
     - ``remote_gates`` is the number of operations in the circuit that span more
       than one QPU, counted as :func:`quport.distributed.split_into_qpus` counts
       them, and no more gates can be unschedulable than there are remote ones;
@@ -2629,12 +2653,15 @@ def audit_entanglement_schedule(
             problems.append(str(error))
             return tuple(problems)
 
-    load, local_work, work_counts, remote, dependency_floor, steps = _local_work(
-        mapped, arch, lat, plan
+    sp = arch.qpu_shortest_paths()
+    host_of, failed = _remote_gate_hosts(plan, sp, link_cap)
+    load, local_work, work_counts, remote, dependency_floor, steps = _gate_work(
+        mapped, arch, lat, plan, host_of, failed
     )
+    local_steps = sum(work_counts)
     load_floor = max(load, default=0)
     floor = _audit_time(load_floor)
-    if _below_makespan_floor(makespan, floor, steps):
+    if _below_makespan_floor(makespan, floor, local_steps):
         problems.append(
             f"makespan is {makespan}, below the {floor} of work serialised on the "
             f"busiest single qubit"
@@ -2642,14 +2669,14 @@ def audit_entanglement_schedule(
     dependency_time = _audit_time(dependency_floor)
     if not math.isfinite(dependency_time):
         problems.append(
-            "work along a local dependency chain exceeds finite makespan range"
+            "work along a gate dependency chain exceeds finite makespan range"
         )
     elif dependency_floor > load_floor and _below_makespan_floor(
         makespan, dependency_time, steps
     ):
         problems.append(
             f"makespan is {makespan}, below the {dependency_time} of work "
-            "along a local dependency chain"
+            "along a gate dependency chain"
         )
 
     if summary.unschedulable_gates > summary.remote_gates:
@@ -2690,13 +2717,15 @@ def audit_entanglement_schedule(
         _plan_derived_problems(
             summary,
             mapped,
-            arch,
+            sp,
             clock,
             lat,
             plan,
             link_cap,
             (load, local_work, work_counts, remote),
-            rounding_steps=steps,
+            host_of=host_of,
+            failed=failed,
+            rounding_steps=local_steps,
         )
     )
 
@@ -2780,13 +2809,15 @@ def _entanglement_field_problems(
 def _plan_derived_problems(
     summary: EntanglementScheduleSummary,
     mapped: QuantumCircuit,
-    arch: MultiQPUArchitecture,
+    sp: QpuShortestPaths,
     clock: _EntanglementClock,
     lat: _ValidatedLatencyValues,
     plan: AggregationPlan,
     link_cap: int,
     serialised: tuple[list[int], list[int], list[int], list[tuple[int, list[int]]]],
     *,
+    host_of: dict[int, int],
+    failed: set[int],
     rounding_steps: int,
 ) -> list[str]:
     """Check what the plan fixes whatever the timing: traffic, gate time, holds.
@@ -2804,20 +2835,11 @@ def _plan_derived_problems(
     round trip when its state is physically absent during a teleport.
     """
     load, local_work, work_counts, remote = serialised
-    n_qpus = arch.cfg.n_qpus
-    sp = arch.qpu_shortest_paths()
+    n_qpus = len(local_work)
     classical = clock.classical
     overhead = clock.ticks(lat.remote_gate_overhead)
     twoq, swap = clock.ticks(lat.twoq), clock.ticks(lat.swap)
     penalty = _PENALTY_TICKS * clock.scale
-    failed: set[int] = set()
-    host_of: dict[int, int] = {}
-    for block in plan.blocks:
-        for gate_index in block.gate_indices:
-            host_of.setdefault(gate_index, block.remote_qpu)
-        hops = sp.dist[block.root_qpu][block.remote_qpu]
-        if hops >= UNREACHABLE_DISTANCE or link_cap == 0:
-            failed.update(block.gate_indices)
 
     def gate_duration(gate_index: int) -> int:
         operation = mapped.data[gate_index].operation

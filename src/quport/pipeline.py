@@ -15,8 +15,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from math import atan2, cos, isfinite, sin, tau
+from math import atan2, cos, frexp, isfinite, ldexp, sin, tau
 from pathlib import Path
+from sys import float_info
 from traceback import walk_tb
 from typing import Any, TypeAlias, TypeVar, cast, get_args
 
@@ -39,8 +40,13 @@ from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate, UnitaryGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
-from qiskit.quantum_info import SparsePauliOp
-from qiskit.synthesis import LieTrotter, MatrixExponential, QDrift, SuzukiTrotter
+from qiskit.synthesis import (
+    LieTrotter,
+    MatrixExponential,
+    ProductFormula,
+    QDrift,
+    SuzukiTrotter,
+)
 from qiskit.transpiler import CouplingMap, Layout, PassManager, TranspileLayout
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import HighLevelSynthesis
@@ -489,7 +495,7 @@ def _needs_operation_expansion(
         if (
             type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
             or getattr(synthesis, "atomic_evolution", None) is not None
-            or _single_pauli_principal_angle(operation) is not None
+            or _pauli_formula_scale(operation) is not None
         ):
             return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -643,15 +649,12 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
     if isinstance(operation, PauliEvolutionGate):
         # Match Qiskit's high-level synthesis. The definition property can
         # still hold a circuit built before the public time or synthesis changed.
-        principal = _single_pauli_principal_angle(operation)
-        if principal is None:
-            evolution = operation.copy()
-        else:
-            evolution = PauliEvolutionGate(
-                SparsePauliOp(operation.operator.paulis[0]),
-                time=principal,
-                synthesis=operation.synthesis,
-            )
+        evolution = operation.copy()
+        scale = _pauli_formula_scale(evolution)
+        if scale is not None:
+            reduced = _range_reduce_pauli_formula(evolution, scale)
+            if reduced is not None:
+                return reduced
         definition = evolution.synthesis.synthesize(evolution)
     else:
         definition = getattr(operation, "definition", None)
@@ -663,32 +666,66 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
     return definition
 
 
-def _single_pauli_principal_angle(operation: PauliEvolutionGate) -> float | None:
-    """Reduce a single Pauli's evolution angle before generating a circuit phase."""
-    operator = operation.operator
+def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
+    """Find a binary downscale if a built-in Trotter step can have large atoms."""
     synthesis = operation.synthesis
     if (
         type(operation) is not PauliEvolutionGate
-        or type(synthesis) is not LieTrotter
-        or synthesis.reps != 1
+        or type(synthesis) not in (LieTrotter, SuzukiTrotter)
+        or synthesis.reps < 1
         or getattr(synthesis, "atomic_evolution", None) is not None
-        or not isinstance(operator, SparsePauliOp)
-        or len(operator) != 1
     ):
         return None
     time = finite_phase_angle(operation.time)
     if time is None:
         return None
+    operator = operation.operator
+    groups = operator if isinstance(operator, list) else [operator]
     try:
-        coefficient = complex(operator.coeffs[0])
+        peak = max(
+            (abs(complex(coeff).real) for group in groups for coeff in group.coeffs),
+            default=0.0,
+        )
     except (TypeError, ValueError, OverflowError):
         return None
-    angle = time * coefficient.real
-    if coefficient.imag or not isfinite(angle) or abs(angle) < tau:
+    if not isfinite(peak) or abs(time) / synthesis.reps * peak < tau:
         return None
-    # A Pauli squares to identity, so exp(-i angle P) is 2π-periodic in
-    # angle. Binary64 tau is too imprecise for large-angle range reduction.
-    return atan2(sin(angle), cos(angle))
+    # Bound the coefficient × time × 2 intermediate in Qiskit's expansion.
+    exponent = frexp(time)[1] + frexp(peak)[1] + 1
+    return max(0, exponent - float_info.max_exp)
+
+
+def _range_reduce_pauli_formula(
+    evolution: PauliEvolutionGate, scale: int
+) -> QuantumCircuit | None:
+    """Keep the vendor's atom sequence and range-reduce each exponent."""
+    synthesis = evolution.synthesis
+    scaled_evolution = evolution
+    if scale:
+        scaled_evolution = evolution.copy()
+        scaled_evolution.time = ldexp(float(evolution.time), -scale)
+    rotations: list[tuple[str, list[int], float]] = []
+    for pauli, qubits, value in synthesis.expand(scaled_evolution):
+        scaled_angle = finite_phase_angle(value)
+        if scaled_angle is None:
+            return None
+        try:
+            # Qiskit's rotation angle is twice the exponent's angle.
+            angle = ldexp(scaled_angle, scale - 1)
+        except OverflowError:
+            return None
+        # A Pauli atom has eigenvalues ±1, or also 0 if it has projector
+        # factors. Use libm's argument reduction for its 2π-periodic exponent.
+        if abs(angle) >= tau:
+            angle = atan2(sin(angle), cos(angle))
+        rotations.append((pauli, qubits, 2 * angle))
+
+    class ExpandedFormula(ProductFormula):
+        def expand(self, _: PauliEvolutionGate) -> list[tuple[str, list[int], float]]:
+            return rotations
+
+    options = synthesis.settings | {"order": synthesis.order}
+    return ExpandedFormula(**options).synthesize(evolution)
 
 
 def _without_namesakes(operation: Any) -> Any:
@@ -1032,7 +1069,7 @@ def map_and_transpile(
     -------
     MapResult
     """
-    latency = latency or LatencyModel()
+    latency = LatencyModel() if latency is None else latency
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
@@ -1182,7 +1219,7 @@ def transpile_baseline(
     inter-QPU penalty an unpartitioned placement pays -- so ``cfg.layout_method``
     does not apply: Qiskit skips its layout stage when given an initial layout.
     """
-    latency = latency or LatencyModel()
+    latency = LatencyModel() if latency is None else latency
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
@@ -1271,7 +1308,7 @@ def benchmark_random_circuits(
         baseline=0, balanced=1, tpccap=2, tpccap_sa=3, cluster=4, ebit=5
     and the column `strategy` stores the string name for readability.
     """
-    latency = latency or LatencyModel()
+    latency = LatencyModel() if latency is None else latency
     rows: list[BenchmarkRow] = []
     if out_csv is not None:
         out_csv = _validate_out_csv(out_csv)

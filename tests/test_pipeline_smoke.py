@@ -30,6 +30,33 @@ def test_map_and_transpile_smoke() -> None:
     assert res.metrics.depth > 0
 
 
+def test_public_compilation_and_benchmarks_use_a_falsey_latency_model() -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import benchmark_random_circuits, transpile_baseline
+
+    class ZeroLocalLatency(LatencyModel):
+        def __bool__(self) -> bool:
+            return False
+
+    model = ZeroLocalLatency(oneq=0.0, twoq=0.0, swap=0.0)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    circuit = QuantumCircuit(1)
+    circuit.x(0)
+
+    assert map_and_transpile(circuit, cfg, latency=model, seed=0).cost.local == 0.0
+    assert transpile_baseline(circuit, cfg, latency=model, seed=0).cost.local == 0.0
+    result = compile_distributed(circuit, cfg, latency=model, seed=0)
+    assert result.schedule.makespan == 0.0
+    assert result.entanglement_schedule.makespan == 0.0
+    (row,) = benchmark_random_circuits(
+        cfg, 2, 4, 1, latency=model, strategies=("baseline",)
+    )
+    assert row["size"] > 0
+    assert row["cost_local"] == 0.0
+
+
 def test_baseline_partition_reports_qpu_assignments() -> None:
     from quport.pipeline import transpile_baseline
 
@@ -1923,6 +1950,108 @@ def test_basis_translation_preserves_a_large_single_pauli_evolution(
         - 1j * math.sin(angle) * Pauli(label).to_matrix()
     )
     np.testing.assert_allclose(Operator(mapped).data, expected, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("formula", ["repeated", "Lie", "Suzuki", "grouped Suzuki"])
+@pytest.mark.parametrize("basis", [("u", "cx"), ("rz", "sx", "x", "cx")])
+def test_basis_translation_keeps_a_large_pauli_product_formula(
+    formula: str, basis: tuple[str, ...]
+) -> None:
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import LieTrotter, SuzukiTrotter
+
+    from quport.pipeline import _translate_to_basis
+
+    if formula == "grouped Suzuki":
+        hamiltonian = [
+            SparsePauliOp.from_list([("ZIZ", 1.0), ("III", -0.25)]),
+            SparsePauliOp.from_list([("XXX", 0.5)]),
+        ]
+        synthesis = SuzukiTrotter(
+            order=4,
+            reps=2,
+            cx_structure="fountain",
+            wrap=True,
+            insert_barriers=True,
+            preserve_order=False,
+        )
+    else:
+        hamiltonian = (
+            SparsePauliOp("Z")
+            if formula == "repeated"
+            else SparsePauliOp.from_list([("Z", 1.0), ("X", 0.25), ("I", -0.5)])
+        )
+        synthesis = (
+            SuzukiTrotter(order=2, reps=2)
+            if formula == "Suzuki"
+            else LieTrotter(reps=2)
+        )
+    evolution = PauliEvolutionGate(hamiltonian, time=1e16, synthesis=synthesis)
+    width = evolution.num_qubits
+    circuit = QuantumCircuit(width, 1)
+    if formula == "Suzuki":
+        with circuit.for_loop(range(2)):
+            with circuit.if_test((circuit.clbits[0], True)):
+                circuit.break_loop()
+            circuit.append(evolution, circuit.qubits)
+    else:
+        circuit.append(evolution, circuit.qubits)
+
+    mapped = _translate_to_basis(circuit, basis, seed=0)
+    if formula == "Suzuki":
+        body = mapped.data[0].operation.blocks[0]
+        assert body.global_phase == 0.0
+        assert body.data[0].operation.name == "if_else"
+        mapped = body.copy_empty_like()
+        for item in body.data[1:]:
+            mapped.append(item)
+    rotations = synthesis.expand(evolution)
+    if synthesis.insert_barriers:
+        assert mapped.count_ops()["barrier"] == len(rotations) - 1
+
+    identity = np.eye(2**width)
+    expected = identity
+    for pauli, indices, angle in rotations:
+        label = ["I"] * width
+        for letter, index in zip(pauli, indices, strict=True):
+            label[width - 1 - index] = letter
+        matrix = Pauli("".join(label)).to_matrix()
+        expected = (cos(angle / 2) * identity - 1j * sin(angle / 2) * matrix) @ expected
+    # The fourth-order formula accumulates roundoff through repeated basis changes.
+    np.testing.assert_allclose(Operator(mapped).data, expected, rtol=0, atol=1e-13)
+
+
+def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
+    from cmath import exp
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import LieTrotter
+
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1)
+    hamiltonian = SparsePauliOp.from_list([("Z", 2.0), ("X", -0.5)])
+    circuit.append(
+        PauliEvolutionGate(hamiltonian, time=1e308, synthesis=LieTrotter(reps=2)), [0]
+    )
+
+    mapped = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    z_phase = exp(-1e308j)
+    x_angle = -2.5e307
+    cosine, sine = cos(x_angle), sin(x_angle)
+    x_matrix = np.array([[cosine, -1j * sine], [-1j * sine, cosine]])
+    step = x_matrix @ np.diag([z_phase, z_phase.conjugate()])
+    np.testing.assert_allclose(Operator(mapped).data, step @ step, rtol=0, atol=1e-14)
 
 
 def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:

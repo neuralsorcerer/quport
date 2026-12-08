@@ -1854,6 +1854,10 @@ def _merge_local_phases(
         circuit.append(GlobalPhaseGate(phase), [])
 
 
+class _MissingLocalMeasurement(ValueError):
+    """A per-QPU program lost a direct measurement from the mapped circuit."""
+
+
 def reassemble_distributed_program(
     mapped: QuantumCircuit,
     local_routed: Mapping[int, QuantumCircuit],
@@ -2097,6 +2101,7 @@ def reassemble_distributed_program(
     marker_position: dict[tuple[int, int], int] = {}
     phases: list[float | ParameterExpression] = []
     scalar_phases: list[float] = []
+    local_measurements: Counter[tuple[int, int]] = Counter()
 
     def carried_clbits(instruction: Any) -> list[Any]:
         """Map an instruction's classical arguments onto the merged circuit."""
@@ -2164,6 +2169,8 @@ def reassemble_distributed_program(
                 clbit_index(clbit)
                 for clbit in _classical_accesses(instruction, include_idle=False)
             ]
+            if isinstance(operation, Measure):
+                local_measurements[qpu, clbit_indices[0]] += 1
             classical_at[qpu].append(clbit_indices)
             for clbit in clbit_indices:
                 per_clbit.setdefault(clbit, deque()).append(index)
@@ -2194,6 +2201,7 @@ def reassemble_distributed_program(
     }
     ordinal_at = {index: ordinal for ordinal, index in enumerate(source_indices)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
+    source_measurements: Counter[tuple[int, int]] = Counter()
     for position, instruction in enumerate(mapped.data):
         accesses = [
             clbit_at[bit]
@@ -2209,6 +2217,8 @@ def reassemble_distributed_program(
                 else _QPU_WITHOUT_QUBITS
             )
             owner = ("local", qpu)
+            if isinstance(instruction.operation, Measure):
+                source_measurements[qpu, accesses[0]] += 1
             accesses = _routed_classical_accesses(
                 instruction.operation,
                 accesses,
@@ -2383,6 +2393,16 @@ def reassemble_distributed_program(
             local_routed, arch, declared=routing_permutation
         )
         _append_layout_restoration(out, final)
+
+    # A single owner run permits its classical access count to change when
+    # routing expands a custom instruction. It still needs the source's
+    # direct measurements, even if no later operation consumes their results.
+    for qpu, bit in source_measurements - local_measurements:
+        raise _MissingLocalMeasurement(
+            f"program for QPU {qpu} is missing a mapped measurement "
+            f"into classical bit {bit}"
+        )
+
     _merge_local_phases(out, phases, scalar_phases)
     return out
 
@@ -2967,8 +2987,17 @@ class _RoundedQasmPhaseEntry:
 
 @dataclass(frozen=True)
 class _QasmPhaseDivisorSource:
-    divisors: frozenset[_PhaseDenominator] | None
+    coefficients: _PhasePolynomial | None
     parameters: Mapping[str, Parameter]
+
+    @property
+    def divisors(self) -> frozenset[_PhaseDenominator] | None:
+        # A zero coefficient can still carry a constraint from the source.
+        if self.coefficients is None:
+            return None
+        return frozenset(
+            factors.denominator for factors in self.coefficients if factors.denominator
+        )
 
 
 @dataclass(frozen=True)
@@ -3010,16 +3039,7 @@ def _qasm_phase_divisor_source(
         )
     except (ArithmeticError, RecursionError, TypeError, ValueError):
         coefficients = None
-    # Zero-valued coefficients also carry domain constraints. The caller
-    # must not mistake an unsupported proof for an empty set of divisors.
-    divisors = (
-        None
-        if coefficients is None
-        else frozenset(
-            factors.denominator for factors in coefficients if factors.denominator
-        )
-    )
-    return _QasmPhaseDivisorSource(divisors, parameters)
+    return _QasmPhaseDivisorSource(coefficients, parameters)
 
 
 def _remember_qasm_phase_divisor_sources(
@@ -3091,26 +3111,230 @@ def _qasm_phase_divisors_match(
 ) -> bool:
     actual = {factors.denominator for factors in coefficients if factors.denominator}
     for source in evidence.sources:
-        if source.divisors is None:
+        divisors = source.divisors
+        if divisors is None:
             return False
-        for denominator in source.divisors:
-            divisor = {}
-            for names, numerator, scale in denominator:
-                labels = [
-                    _phase_parameter_label(
-                        source.parameters[name], phase_names, indices
-                    )
-                    for name in names
-                ]
-                if any(label is None for label in labels):
-                    return False
-                symbols = tuple(sorted(label for label in labels if label is not None))
-                divisor[_PhaseFactors(symbols)] = Fraction(numerator, scale)
-            # Scoped labels can change which coefficient normalizes a divisor.
-            normalized = _normalize_phase_divisor(divisor)
-            if normalized is None or normalized[0] not in actual:
+        for denominator in divisors:
+            normalized = _scoped_phase_divisor(
+                denominator, source.parameters, phase_names, indices
+            )
+            if normalized is None or not _phase_divisor_covered(normalized[0], actual):
                 return False
     return True
+
+
+def _scoped_phase_monomial(
+    names: _PhaseMonomial,
+    parameters: Mapping[str, Parameter],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> _PhaseMonomial | None:
+    labels = []
+    for name in names:
+        label = _phase_parameter_label(parameters[name], phase_names, indices)
+        if label is None:
+            return None
+        labels.append(label)
+    return tuple(sorted(labels))
+
+
+def _scoped_phase_divisor(
+    denominator: _PhaseDenominator,
+    parameters: Mapping[str, Parameter],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> tuple[_PhaseDenominator, Fraction] | None:
+    if not denominator:
+        return (), Fraction(1)
+    divisor = {}
+    for names, numerator, scale in denominator:
+        symbols = _scoped_phase_monomial(names, parameters, phase_names, indices)
+        if symbols is None:
+            return None
+        divisor[_PhaseFactors(symbols)] = Fraction(numerator, scale)
+    # Scoped labels can change which coefficient normalizes a divisor.
+    return _normalize_phase_divisor(divisor)
+
+
+def _phase_divisor_polynomial(denominator: _PhaseDenominator) -> _PhasePolynomial:
+    return (
+        {
+            _PhaseFactors(names): Fraction(numerator, scale)
+            for names, numerator, scale in denominator
+        }
+        if denominator
+        else {_CONSTANT_PHASE_FACTORS: Fraction(1)}
+    )
+
+
+def _phase_polynomial_divides(
+    divisor: _PhasePolynomial, dividend: _PhasePolynomial
+) -> bool:
+    """Prove exact polynomial division using a bounded graded monomial order."""
+
+    def leading_term(polynomial: _PhasePolynomial) -> _PhaseFactors:
+        return max(
+            polynomial, key=lambda factors: (len(factors.symbols), factors.symbols)
+        )
+
+    leading = leading_term(divisor)
+    divisor_powers = Counter(leading.symbols)
+    remaining = {factors: value for factors, value in dividend.items() if value}
+    for _ in range(_MAX_PHASE_POLYNOMIAL_TERMS):
+        if not remaining:
+            return True
+        term = leading_term(remaining)
+        powers = Counter(term.symbols)
+        if not divisor_powers <= powers:
+            return False
+        quotient = tuple((powers - divisor_powers).elements())
+        coefficient = remaining[term] / divisor[leading]
+        for factors, value in divisor.items():
+            shifted = _PhaseFactors(tuple(sorted(factors.symbols + quotient)))
+            updated = remaining.get(shifted, Fraction()) - coefficient * value
+            if updated:
+                remaining[shifted] = updated
+            else:
+                remaining.pop(shifted, None)
+        if len(remaining) > _MAX_PHASE_POLYNOMIAL_TERMS:
+            return False
+    return not remaining
+
+
+def _phase_divisor_covered(
+    denominator: _PhaseDenominator, actual: set[_PhaseDenominator]
+) -> bool:
+    """Prove that a source divisor can only vanish at an existing pole."""
+    if denominator in actual:
+        return True
+    source = _phase_divisor_polynomial(denominator)
+    names = {symbol for term, _, _ in denominator for symbol in term}
+    product = {_CONSTANT_PHASE_FACTORS: Fraction(1)}
+    for support in sorted(actual):
+        if not any(symbol in names for term, _, _ in support for symbol in term):
+            continue
+        factor = _phase_divisor_polynomial(support)
+        if _phase_polynomial_divides(source, factor):
+            return True
+        combined = _multiply_phase_coefficients(product, factor)
+        if combined is not None:
+            product = combined
+    # Divisibility into a power proves zero-set inclusion while allowing
+    # the same pole to occur with different multiplicities.
+    candidate = product
+    for _ in range(max(len(term) for term, _, _ in denominator)):
+        if _phase_polynomial_divides(source, candidate):
+            return True
+        expanded = _multiply_phase_coefficients(candidate, product)
+        if expanded is None or expanded == candidate:
+            break
+        candidate = expanded
+    return False
+
+
+def _qasm_source_phase_coefficients(
+    evidence: _QasmPhaseDivisorInterval,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> _PhasePolynomial | None:
+    coefficients: _PhasePolynomial = {}
+    for source in evidence.sources:
+        if source.coefficients is None:
+            return None
+        for factors, value in source.coefficients.items():
+            symbols = _scoped_phase_monomial(
+                factors.symbols, source.parameters, phase_names, indices
+            )
+            divisor = _scoped_phase_divisor(
+                factors.denominator, source.parameters, phase_names, indices
+            )
+            if symbols is None or divisor is None:
+                return None
+            denominator, scale = divisor
+            scoped = _PhaseFactors(symbols, denominator)
+            coefficients[scoped] = coefficients.get(scoped, Fraction()) + value / scale
+        if len(coefficients) > _MAX_PHASE_POLYNOMIAL_TERMS:
+            return None
+    if _CONSTANT_PHASE_FACTORS in coefficients:
+        coefficients[_CONSTANT_PHASE_FACTORS] %= Fraction(math.tau)
+    return {factors: value for factors, value in coefficients.items() if value}
+
+
+def _qasm_rational_equivalent(
+    source: _PhasePolynomial, loaded: _PhasePolynomial
+) -> bool:
+    """Compare rational values by clearing denominators without removing poles."""
+    source_divisors = {factors.denominator for factors in source if factors.denominator}
+    loaded_divisors = {factors.denominator for factors in loaded if factors.denominator}
+    if not (
+        all(
+            _phase_divisor_covered(divisor, source_divisors)
+            for divisor in loaded_divisors
+        )
+        and all(
+            _phase_divisor_covered(divisor, loaded_divisors)
+            for divisor in source_divisors
+        )
+    ):
+        return False
+    all_divisors = {
+        divisor: _phase_divisor_polynomial(divisor)
+        for divisor in sorted(source_divisors | loaded_divisors)
+    }
+    difference: _PhasePolynomial = {}
+    for factors in sorted(source.keys() | loaded.keys()):
+        coefficient = source.get(factors, Fraction()) - loaded.get(factors, Fraction())
+        if not coefficient:
+            continue
+        numerator = {_PhaseFactors(factors.symbols): coefficient}
+        for divisor, polynomial in all_divisors.items():
+            if divisor != factors.denominator:
+                product = _multiply_phase_coefficients(numerator, polynomial)
+                if product is None:
+                    return False
+                numerator = product
+        for term, value in numerator.items():
+            difference[term] = difference.get(term, Fraction()) + value
+        if len(difference) > _MAX_PHASE_POLYNOMIAL_TERMS:
+            return False
+    return not any(difference.values())
+
+
+def _qasm_rational_record(
+    coefficients: _PhasePolynomial,
+) -> list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]]:
+    return [
+        (factors.symbols, factors.denominator, value.numerator, value.denominator)
+        for factors, value in sorted(coefficients.items())
+    ]
+
+
+def _matching_qasm_source_rational_record(
+    evidence: _QasmPhaseDivisorInterval,
+    coefficients: _PhasePolynomial,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+    declared: object,
+) -> list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]] | None:
+    source = _qasm_source_phase_coefficients(evidence, phase_names, indices)
+    if source is None:
+        return None
+    # The source evidence can omit separate numeric or polynomial statements.
+    # Try their loaded coefficients along with the original quotient terms.
+    mixed = {factors: value for factors, value in source.items() if factors.denominator}
+    mixed.update(
+        (factors, value)
+        for factors, value in coefficients.items()
+        if not factors.denominator
+    )
+    written = _json_safe_value(declared)
+    for candidate in (source, mixed):
+        record = _qasm_rational_record(candidate)
+        if _json_safe_value(record) == written and _qasm_rational_equivalent(
+            candidate, coefficients
+        ):
+            return record
+    return None
 
 
 def _qasm_phase_entry(circuit: QuantumCircuit) -> _RoundedQasmPhaseEntry | None:
@@ -3202,7 +3426,7 @@ def _record_phase_expressions(
     polynomials: dict[str, list[tuple[_PhaseMonomial, int, int]]] = {}
     rationals: dict[str, list[tuple[_PhaseMonomial, _PhaseDenominator, int, int]]] = {}
     wanted: set[str] = set()
-    wanted_rationals: set[str] = set()
+    written_rationals: Mapping[str, Any] = {}
     divisor_sources: Mapping[int, _QasmPhaseDivisorInterval] = getattr(
         block, "_quport_qasm_divisor_sources", {}
     )
@@ -3212,7 +3436,7 @@ def _record_phase_expressions(
             if isinstance(items, Mapping):
                 wanted.update(items)
                 if field == _RATIONAL_PHASE_FIELD:
-                    wanted_rationals.update(items)
+                    written_rationals = items
     for interval, terms in enumerate(intervals):
         key = str(interval)
         if declared is not None and key not in wanted:
@@ -3222,29 +3446,32 @@ def _record_phase_expressions(
             phase_names,
             indices,
             portable=declared is None,
-            allow_reciprocals=declared is None or key in wanted_rationals,
+            allow_reciprocals=declared is None or key in written_rationals,
         )
         if coefficients is None:
             continue
-        if (
-            declared is not None
-            and (evidence := divisor_sources.get(interval)) is not None
-            and evidence.terms == _phase_term_fingerprint(terms)
-            and not _qasm_phase_divisors_match(
-                evidence, coefficients, phase_names, indices
-            )
+        evidence = divisor_sources.get(interval) if declared is not None else None
+        if evidence is not None and evidence.terms != _phase_term_fingerprint(terms):
+            evidence = None
+        if evidence is not None and not _qasm_phase_divisors_match(
+            evidence, coefficients, phase_names, indices
         ):
             continue
         if any(factors.denominator for factors in coefficients):
-            rationals[key] = [
-                (
-                    factors.symbols,
-                    factors.denominator,
-                    value.numerator,
-                    value.denominator,
+            record = _qasm_rational_record(coefficients)
+            if (
+                evidence is not None
+                and key in written_rationals
+                and _json_safe_value(record) != _json_safe_value(written_rationals[key])
+            ):
+                # Importers can cancel repeated factors without changing a
+                # phase's values or the parameter bindings where it is defined.
+                source_record = _matching_qasm_source_rational_record(
+                    evidence, coefficients, phase_names, indices, written_rationals[key]
                 )
-                for factors, value in sorted(coefficients.items())
-            ]
+                if source_record is not None:
+                    record = source_record
+            rationals[key] = record
         elif any(factors.degree > 1 for factors in coefficients):
             polynomials[key] = [
                 (factors.symbols, value.numerator, value.denominator)

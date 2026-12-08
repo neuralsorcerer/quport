@@ -957,7 +957,51 @@ def test_audit_checks_local_dependency_chains_between_qpus(dependency: str) -> N
 
     forged = replace(summary, makespan=expected - 1.0)
     problems = audit_entanglement_schedule(forged, mapped, arch, model)
-    assert any("along a local dependency chain" in problem for problem in problems)
+    assert any("along a gate dependency chain" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(("comm_ports", "link_capacity"), [(2, 1), (0, 1), (2, 0)])
+def test_audit_checks_classical_dependencies_between_remote_gates(
+    comm_ports: int, link_capacity: int
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import UNSCHEDULABLE_PENALTY, audit_entanglement_schedule
+
+    arch = _arch(
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=comm_ports,
+        link_capacity=link_capacity,
+    )
+    model = LatencyModel(
+        oneq=0.0, twoq=10.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    left, next_left = arch.block_of_qpu(0).compute
+    right, next_right = arch.block_of_qpu(1).compute
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    with mapped.for_loop(range(1)):
+        mapped.cx(left, right)
+        mapped.measure(right, 0)
+    mapped.store(mapped.clbits[1], mapped.clbits[0])
+    with mapped.if_test((mapped.clbits[1], 1)):
+        mapped.cx(next_left, next_right)
+
+    schedulable = comm_ports > 0 and link_capacity > 0
+    duration = model.twoq if schedulable else UNSCHEDULABLE_PENALTY
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 2 * duration
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # The two gates use disjoint quantum operands, and with two ports the
+    # host's total time alone allows the gates to appear simultaneous.
+    forged = replace(
+        summary,
+        makespan=duration,
+        port_busy_time=(2 * model.twoq, 0.0) if schedulable else (0.0, 0.0),
+    )
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert len(problems) == 1
+    assert "along a gate dependency chain" in problems[0]
 
 
 def test_audit_follows_dependencies_through_a_remote_cat_gate() -> None:
@@ -981,7 +1025,7 @@ def test_audit_follows_dependencies_through_a_remote_cat_gate() -> None:
     forged = replace(summary, makespan=110.0)
     assert audit_entanglement_schedule(summary, serial, arch, model) == ()
     problems = audit_entanglement_schedule(forged, serial, arch, model)
-    assert any("along a local dependency chain" in problem for problem in problems)
+    assert any("along a gate dependency chain" in problem for problem in problems)
 
     large = replace(model, oneq=1e308)
     with pytest.raises(ValueError, match="makespan must be finite"):
@@ -1693,7 +1737,7 @@ def test_audit_follows_work_through_a_barrier_on_an_open_cat_root() -> None:
     assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
     forged = replace(summary, makespan=100.0)
     problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
-    assert any("local dependency chain" in problem for problem in problems)
+    assert any("gate dependency chain" in problem for problem in problems)
 
 
 def test_audit_keeps_a_huge_link_capacity_finite_on_a_short_timeline() -> None:
@@ -1778,7 +1822,7 @@ def test_audit_excludes_free_remote_work_from_makespan_tolerance(
 
     forged = replace(summary, makespan=4.0 - 5 * ulp(4.0))
     problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
-    assert any("local dependency chain" in problem for problem in problems)
+    assert any("gate dependency chain" in problem for problem in problems)
 
     forged = replace(summary, makespan=2.0 - 5 * ulp(2.0))
     problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)

@@ -162,10 +162,7 @@ class _ScalarPhaseResolver(ValueResolver):
 
 
 def _is_scalar_phase(node: ast.QuantumPhase) -> bool:
-    return not node.qubits and all(
-        modifier.modifier in (ast.GateModifierName.inv, ast.GateModifierName.pow)
-        for modifier in node.modifiers
-    )
+    return not node.qubits
 
 
 class _PhaseQuotientUsage(QASMVisitor):
@@ -264,35 +261,22 @@ def _phase_positions(program: ast.Program) -> tuple[set[int], dict[int, int]]:
     return ordered, groups
 
 
-def _unsigned_atom(node: ast.Expression) -> ast.Identifier | ast.IntegerLiteral | None:
-    while (
-        isinstance(node, ast.Cast)
-        and isinstance(node.type, ast.UintType)
-        and node.type.size is not None
+def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
+    """Find loop names inside the predicate syntax the converter can resolve."""
+    if isinstance(node, ast.Identifier):
+        yield node.name
+    elif isinstance(node, ast.Cast) and (
+        isinstance(node.type, ast.BoolType)
+        or (isinstance(node.type, ast.UintType) and node.type.size is not None)
     ):
-        node = node.argument
-    return node if isinstance(node, (ast.Identifier, ast.IntegerLiteral)) else None
-
-
-def _comparison_operands(
-    node: ast.Expression,
-) -> tuple[ast.Expression, ast.Expression] | None:
-    if isinstance(node, ast.BinaryExpression) and node.op.name in _COMPARISONS:
-        lhs = _unsigned_atom(node.lhs)
-        rhs = _unsigned_atom(node.rhs)
-        if lhs is not None and rhs is not None:
-            return lhs, rhs
-    return None
-
-
-def _predicate_leaves(node: ast.Expression) -> Iterator[ast.Expression]:
-    if isinstance(node, ast.BinaryExpression) and node.op.name in _LOGICAL_BINARIES:
-        yield from _predicate_leaves(node.lhs)
-        yield from _predicate_leaves(node.rhs)
+        yield from _predicate_identifiers(node.argument)
     elif isinstance(node, ast.UnaryExpression) and node.op.name == "!":
-        yield from _predicate_leaves(node.expression)
-    else:
-        yield node
+        yield from _predicate_identifiers(node.expression)
+    elif isinstance(node, ast.BinaryExpression) and (
+        node.op.name in _COMPARISONS or node.op.name in _LOGICAL_BINARIES
+    ):
+        yield from _predicate_identifiers(node.lhs)
+        yield from _predicate_identifiers(node.rhs)
 
 
 class _UintLoopUsage(QASMVisitor):
@@ -337,17 +321,16 @@ class _UintLoopUsage(QASMVisitor):
         self.generic_visit(node)
 
     def _select(self, condition: ast.Expression) -> None:
-        for leaf in _predicate_leaves(condition):
-            for operand in _comparison_operands(leaf) or (_unsigned_atom(leaf),):
-                if isinstance(operand, ast.Identifier):
-                    binder = self._binders.get(operand.name)
-                    if binder is not None:
-                        self.conditions.add(id(condition))
-                        self.conditional.add(id(binder))
-                        for loop in reversed(self._loops):
-                            if loop is binder:
-                                break
-                            self.capturing.add(id(loop))
+        for name in _predicate_identifiers(condition):
+            binder = self._binders.get(name)
+            if binder is None:
+                continue
+            self.conditions.add(id(condition))
+            self.conditional.add(id(binder))
+            for loop in reversed(self._loops):
+                if loop is binder:
+                    break
+                self.capturing.add(id(loop))
 
 
 def _fits_uint(value: int, width: int) -> bool:
@@ -748,6 +731,20 @@ class _CompatibilityConverter(ConvertVisitor):
             if modifier.modifier is ast.GateModifierName.inv:
                 addends = tuple(-addend for addend in addends)
                 continue
+            if modifier.modifier in (
+                ast.GateModifierName.ctrl,
+                ast.GateModifierName.negctrl,
+            ):
+                controls = (
+                    1
+                    if modifier.argument is None
+                    else self._resolve_constant_int(modifier.argument, context)
+                )
+                if controls != 0:
+                    raise QASM3ImporterError(
+                        "a controlled phase requires qubit operands"
+                    )
+                continue
             if modifier.argument is None:
                 raise_from_node(modifier, "'pow' requires exactly one argument")
             exponent = self._resolve_angle(modifier.argument, context)
@@ -880,6 +877,14 @@ class _CompatibilityConverter(ConvertVisitor):
         return super()._resolve_condition(node, context)
 
     def _resolve_predicate(self, node: ast.Expression, context: State) -> expr.Expr:
+        value = self._resolve_operand(node, context)
+        if isinstance(value, (expr.Expr, Clbit, bool)):
+            return expr.lift(value)
+        raise_from_node(
+            node, "a logical operand must be a Boolean or unsigned loop index"
+        )
+
+    def _resolve_operand(self, node: ast.Expression, context: State) -> object:
         if isinstance(node, ast.UnaryExpression) and node.op.name == "!":
             return expr.logic_not(self._resolve_predicate(node.expression, context))
         if isinstance(node, ast.BinaryExpression):
@@ -890,14 +895,10 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
             if node.op.name in _COMPARISONS:
                 return self._resolve_comparison(node, context)
-        value = self._resolve_operand(node, context)
-        if isinstance(value, (expr.Expr, Clbit, bool)):
-            return expr.lift(value)
-        raise_from_node(
-            node, "a logical operand must be a Boolean or unsigned loop index"
-        )
-
-    def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+        if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
+            return expr.cast(
+                self._resolve_operand(node.argument, context), types.Bool()
+            )
         if (
             isinstance(node, ast.Cast)
             and isinstance(node.type, ast.UintType)

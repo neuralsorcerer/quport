@@ -247,8 +247,9 @@ within each such segment and preserves phases introduced by gate decomposition.
 Compilation reports an error if routing changes the order of the exits or moves
 a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
-For a single Pauli term with one Lie–Trotter step, basis translation also
-reduces large numeric evolution angles before decomposing the rotation.
+For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
+reduces large finite angles before decomposing each Pauli rotation. It keeps
+the synthesis algorithm's order and step count.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -391,8 +392,10 @@ Field meanings:
   It verifies portable affine, bounded polynomial, and bounded rational
   expressions by coefficient and parameter binding. When loading a bundle's
   OpenQASM, QuPort also checks denominator constraints in inline scalar phase
-  statements before Qiskit simplifies them. Other symbolic expressions are
-  checked for presence and position.
+  statements before Qiskit simplifies them. For bounded rational expressions,
+  reassembly can prove equivalence after factor cancellation when the values
+  and denominator constraints agree. Other symbolic expressions are checked
+  for presence and position.
   During OpenQASM loading, QuPort can recover an earlier rounded phase entry
   for comparison with an older manifest.
 
@@ -568,7 +571,8 @@ satisfy whatever the timing:
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
   dependencies through barriers, classical accesses, and planned cat copies,
-  treating remote gate time as zero.
+  counting remote gate execution and penalties while omitting protocol setup
+  and returns.
 - `remote_gates` is the circuit's own count of operations spanning more than one
   QPU, and no more gates can be unschedulable than there are remote ones;
 - every unschedulable gate is charged `UNSCHEDULABLE_PENALTY`, so a summary with
@@ -727,7 +731,10 @@ directly comparable with the mapped circuit, global phase included as far as
 Qiskit's local routing keeps it (at optimization levels 2 and 3 its two-qubit
 peephole pass can drop one). Classical bits
 and registers are carried across, so measurements and conditioned operations
-survive the round trip. Each remote operation runs as the mapped circuit has it,
+survive the round trip. Reassembly requires the per-QPU programs to retain the
+mapped circuit's direct measurements, including final writes with no later
+reader. The verifier returns `False` for a missing measurement. Each remote
+operation runs as the mapped circuit has it,
 and a manifest entry naming another gate, other parameters, other classical bits,
 or a marker position other than where its marker sits is refused with
 `ValueError` (a branch body or a matrix in a manifest read back from JSON, written

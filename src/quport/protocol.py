@@ -105,6 +105,7 @@ from quport.architecture import MultiQPUArchitecture
 from quport.distributed import (
     RemoteOp,
     _fresh_register_name,
+    _MissingLocalMeasurement,
     reassemble_distributed_program,
 )
 from quport.entanglement import is_directive, is_standard_gate
@@ -592,9 +593,12 @@ def verify_distributed_program(
     # The comparison below allows routing swaps after measurements in merged.
     _unitary_part(mapped, label="the mapped circuit")
     expected_writes = _single_measurement_writes(mapped)
-    merged = reassemble_distributed_program(
-        mapped, local_routed, remote_ops, arch, restore_layout=True
-    )
+    try:
+        merged = reassemble_distributed_program(
+            mapped, local_routed, remote_ops, arch, restore_layout=True
+        )
+    except _MissingLocalMeasurement:
+        return False
     _require_bound_parameters(merged)
     if _measurement_writes(merged) != expected_writes:
         # The programs record a different set of classical bits, or record one

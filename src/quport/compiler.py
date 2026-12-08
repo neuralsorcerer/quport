@@ -179,7 +179,7 @@ def compile_distributed(
     prices; :func:`quport.hypergraph.ebit_traffic_matrix` reports that demand
     directly.
     """
-    latency = latency or LatencyModel()
+    latency = LatencyModel() if latency is None else latency
     if seed is not None:
         seed = validate_nonnegative_integral(seed, label="seed")
 
