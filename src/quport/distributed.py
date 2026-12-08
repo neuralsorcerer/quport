@@ -2553,7 +2553,11 @@ def _control_record(
                             if angle != 0.0:
                                 after_exits[-1].append(angle)
                         else:
-                            entry_phase = _sum_control_phase(entry_phase, angle, residuals)
+                            entry_phase = _sum_control_phase(
+                                entry_phase,
+                                angle,
+                                residuals,
+                            )
                     continue
             written_child = written_children.get((block_index, offset))
             if (
