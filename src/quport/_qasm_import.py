@@ -68,6 +68,20 @@ _COMPARISONS = {
     ">=": expr.greater_equal,
 }
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
+_VALUE_BINARIES = {
+    "&": expr.bit_and,
+    "|": expr.bit_or,
+    "^": expr.bit_xor,
+    "<<": expr.shift_left,
+    ">>": expr.shift_right,
+    "+": expr.add,
+    "-": expr.sub,
+    "*": expr.mul,
+    "/": expr.div,
+}
+_PREDICATE_BINARY_OPERATORS = (
+    _COMPARISONS.keys() | _LOGICAL_BINARIES.keys() | _VALUE_BINARIES.keys()
+)
 _PHASE_VALUE_TYPES = (
     import_types.Int,
     import_types.Uint,
@@ -302,25 +316,25 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
         or (isinstance(node.type, ast.UintType) and node.type.size is not None)
     ):
         yield from _predicate_identifiers(node.argument)
-    elif isinstance(node, ast.UnaryExpression) and node.op.name == "!":
+    elif isinstance(node, ast.UnaryExpression) and node.op.name in ("!", "~"):
         yield from _predicate_identifiers(node.expression)
     elif isinstance(node, ast.BinaryExpression) and (
-        node.op.name in _COMPARISONS or node.op.name in _LOGICAL_BINARIES
+        node.op.name in _PREDICATE_BINARY_OPERATORS
     ):
         yield from _predicate_identifiers(node.lhs)
         yield from _predicate_identifiers(node.rhs)
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
-    """Recognize casts, logical operations, and comparisons we can resolve."""
+    """Recognize classical operators that can need a typed expression."""
     if isinstance(node, ast.Cast):
         return isinstance(node.type, ast.BoolType) or (
             isinstance(node.type, ast.UintType) and node.type.size is not None
         )
     if isinstance(node, ast.UnaryExpression):
-        return bool(node.op.name == "!")
+        return bool(node.op.name in ("!", "~"))
     if isinstance(node, ast.BinaryExpression):
-        return node.op.name in _LOGICAL_BINARIES or node.op.name in _COMPARISONS
+        return node.op.name in _PREDICATE_BINARY_OPERATORS
     return False
 
 
@@ -1121,16 +1135,38 @@ class _CompatibilityConverter(ConvertVisitor):
         )
 
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
-        if isinstance(node, ast.UnaryExpression) and node.op.name == "!":
-            return expr.logic_not(self._resolve_predicate(node.expression, context))
+        if isinstance(node, ast.UnaryExpression):
+            if node.op.name == "!":
+                return expr.logic_not(self._resolve_predicate(node.expression, context))
+            if node.op.name == "~":
+                return expr.bit_not(self._resolve_predicate(node.expression, context))
         if isinstance(node, ast.BinaryExpression):
-            if node.op.name in _LOGICAL_BINARIES:
-                return _LOGICAL_BINARIES[node.op.name](
+            operator = node.op.name
+            if operator in _LOGICAL_BINARIES:
+                return _LOGICAL_BINARIES[operator](
                     self._resolve_predicate(node.lhs, context),
                     self._resolve_predicate(node.rhs, context),
                 )
-            if node.op.name in _COMPARISONS:
+            if operator in _COMPARISONS:
                 return self._resolve_comparison(node, context)
+            if operator in _VALUE_BINARIES:
+                left = self._resolve_operand(node.lhs, context)
+                right = self._resolve_operand(node.rhs, context)
+                # Leave pure numeric constants to the ordinary importer.
+                if any(
+                    isinstance(value, (expr.Expr, Clbit, ClassicalRegister, bool))
+                    for value in (left, right)
+                ):
+                    if any(type(value) is int and value < 0 for value in (left, right)):
+                        raise_from_node(
+                            node, "a classical integer operand must be unsigned"
+                        )
+                    if operator in ("<<", ">>") and type(left) is int:
+                        # The left operand sets the shift result width.
+                        raise_from_node(
+                            node, "a shifted literal needs an unsigned width"
+                        )
+                    return _VALUE_BINARIES[operator](left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
             return expr.cast(
                 self._resolve_operand(node.argument, context), types.Bool()

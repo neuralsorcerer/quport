@@ -222,8 +222,9 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
-It accepts explicit Boolean casts and whole-register truth tests on classical
-bits and registers. It also reloads the switch form that Qiskit exports for bit
+It accepts explicit Boolean casts, whole-register truth tests, and typed
+bitwise operations, shifts, and unsigned arithmetic in classical predicates.
+It also reloads the switch form that Qiskit exports for bit
 and register selectors, including grouped labels and default branches, when the
 selector fits the signed temporary that Qiskit emits. Constant classical-register
 indices refer to the selected bit in both selector and access checks.
@@ -238,7 +239,9 @@ would otherwise erase part of the sum. When a scope has symbolic and numeric
 phase statements, QuPort can accumulate their numeric terms separately. Large
 finite scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
-recover their binary64 values. It annotates symbolic `gphase` statements with
+recover their binary64 values, uses real literals for oversized integer
+spellings of those values, and preserves grouping for supported products.
+It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
@@ -262,7 +265,9 @@ commuting Pauli terms, built-in matrix-exponential synthesis uses the equivalent
 product of range-reduced Pauli rotations. A large, bound matrix exponential
 whose nonidentity terms act on one qubit uses the closed-form Pauli exponential,
 including noncommuting terms and single-qubit projectors. The compiler computes
-the rotation norm before rounding the reduced angles to binary64.
+the rotation norm before rounding the reduced angles to binary64. A wider
+generator with pairwise anticommuting Pauli terms is conjugated to a single
+Pauli rotation with the same high-precision angle reduction.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -482,6 +487,10 @@ constant duration expressions with compatible units whose value is zero,
 and a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
+
+When the classical wires of a control block or store are known, scheduling
+tracks the bits it actually reads or writes. A constant register index uses
+the selected bit, and a dynamic index can depend on the entire register.
 
 ### `estimate_parallel_makespan`
 
@@ -744,7 +753,8 @@ Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
   placement it contains.
 
 With refinement enabled, a circuit that fits on one QPU can reach zero cost
-with a stationary placement on that QPU.
+with a stationary placement on that QPU. With `max_passes=0`, the optimizer
+reports the supplied placement's cost directly, including for sparse QPU labels.
 
 With one window, or the same assignment in every window, `temporal_ebit_cost`
 returns exactly `ebit_cost` for that assignment.

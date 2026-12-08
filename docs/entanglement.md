@@ -50,7 +50,8 @@ which an operation commutes with `Z`. It uses the following rules.
    For annotation subclasses, QuPort uses the actual matrix when it can build
    one for at most six qubits.
 2. Tables for Qiskit's standard gates identify diagonal operands for operations
-   such as `rzz`, `rzx`, `z`, and `p`.
+   such as `rzz`, `rzx`, `z`, and `p`. For native Pauli strings, `I` and `Z`
+   certify the corresponding operands when any cached definition agrees.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
    diagonal operands of the base gate.

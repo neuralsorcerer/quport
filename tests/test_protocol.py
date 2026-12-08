@@ -61,6 +61,45 @@ def test_expansion_of_a_single_block_has_the_expected_shape() -> None:
     assert "measure" not in counts
 
 
+@pytest.mark.parametrize("cached_definition", [False, True])
+def test_native_pauli_word_reuses_a_cat_copy(cached_definition: bool) -> None:
+    from qiskit.circuit.library import PauliGate
+
+    arch = _arch(compute=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    gate = PauliGate("XZ")
+    if cached_definition:
+        assert gate.definition is not None
+    circuit.append(gate, [0, 2])
+    circuit.cx(0, 2)
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.epr_pairs == 1
+    assert len(plan.blocks) == 1
+    assert plan.blocks[0].protocol == "cat"
+    assert plan.blocks[0].gate_indices == (0, 1)
+    assert verify_telegate_equivalence(circuit, arch, plan)
+
+
+def test_native_pauli_word_with_a_replaced_definition_refuses_a_cat_plan() -> None:
+    from qiskit.circuit.library import PauliGate
+
+    arch = _arch(compute=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.append(PauliGate("XZ"), [0, 2])
+    circuit.cx(0, 2)
+    plan = aggregate_remote_operations(circuit, arch)
+
+    gate = PauliGate("XZ")
+    replacement = QuantumCircuit(2)
+    replacement.x(0)
+    gate.definition = replacement
+    circuit.data[0] = circuit.data[0].replace(operation=gate)
+
+    with pytest.raises(ValueError, match="not diagonal"):
+        build_telegate_circuit(circuit, arch, plan)
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_expansion_reproduces_the_mapped_circuit(seed: int) -> None:
     """The emitted protocol must compute exactly what the mapped circuit does.

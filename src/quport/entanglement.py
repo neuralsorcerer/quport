@@ -68,7 +68,7 @@ from qiskit.circuit import (
     PowerModifier,
     QuantumCircuit,
 )
-from qiskit.circuit.library import UnitaryGate
+from qiskit.circuit.library import PauliGate, UnitaryGate
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -246,6 +246,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        the definition instruction by instruction can leave some diagonal
        operands unproven.
     4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
+       A native :class:`~qiskit.circuit.library.PauliGate` is diagonal at
+       each ``I`` or ``Z`` in its string, subject to any cached definition.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -310,6 +312,25 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
     if _num_qubits(operation) == 1 and isinstance(name, str) and named:
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
+
+    if type(operation) is PauliGate:
+        label = operation.params[0]
+        width = operation.num_qubits
+        if not isinstance(label, str) or len(label) != width:
+            return frozenset()
+        native_positions = frozenset(
+            position for position, axis in enumerate(reversed(label)) if axis in "IZ"
+        )
+        definition = operation._definition
+        if native_positions and definition is not None:
+            # Qiskit can use the native matrix or the circuit definition.
+            # A caller can replace a cached definition, so check both forms.
+            if definition.num_qubits != width:
+                return frozenset()
+            return native_positions & _circuit_diagonal_positions(
+                definition, ancestors | {id(operation)}
+            )
+        return native_positions
 
     if isinstance(operation, UnitaryGate):
         return _unitary_diagonal_positions(operation) or frozenset()
@@ -381,6 +402,8 @@ def _definition_diagonal_positions(
     it diagonally, since a product of operators that each commute with ``Z``
     commutes with it too.
     """
+    if type(operation) is PauliGate:
+        return _diagonal_positions(operation, ancestors)
     positions = _unitary_diagonal_positions(operation)
     if positions is not None:
         return positions
@@ -394,17 +417,22 @@ def _definition_diagonal_positions(
         return frozenset()
     if definition.num_qubits != num_qubits:
         return frozenset()
+    return _circuit_diagonal_positions(definition, ancestors | {id(operation)})
+
+
+def _circuit_diagonal_positions(
+    definition: QuantumCircuit, ancestors: frozenset[int]
+) -> frozenset[int]:
     index = {qubit: position for position, qubit in enumerate(definition.qubits)}
-    parents = ancestors | {id(operation)}
     disturbed: set[int] = set()
     for instruction in definition.data:
-        diagonal = _diagonal_positions(instruction.operation, parents)
+        diagonal = _diagonal_positions(instruction.operation, ancestors)
         disturbed.update(
             index[qubit]
             for position, qubit in enumerate(instruction.qubits)
             if position not in diagonal
         )
-    return frozenset(set(range(num_qubits)) - disturbed)
+    return frozenset(set(range(definition.num_qubits)) - disturbed)
 
 
 def acts_diagonally(operation: Operation | Any, position: int) -> bool:

@@ -197,8 +197,10 @@ runnable, or when the circuit is too wide to simulate.
 
 With `--out` and `--emit-qasm` writing files, QuPort prepares both before
 publishing. If the QASM publication fails, it attempts to restore the prior
-readable plan or remove the newly created plan. If a saved backup cannot be
-restored safely, the error identifies its location.
+readable plan or remove the newly created plan. For a readable companion
+written in place through a link, it also attempts to restore the QASM when
+it can verify the partial write. If a saved backup cannot be restored safely,
+the error identifies its location.
 
 See [Entanglement model](entanglement.md) for what these numbers mean.
 

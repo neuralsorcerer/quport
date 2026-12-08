@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 import numpy as np
-from qiskit.circuit import Gate
+from qiskit.circuit import Gate, QuantumCircuit
 from qiskit.circuit.library import (
     CCXGate,
     CCZGate,
@@ -25,6 +25,7 @@ from qiskit.circuit.library import (
     CXGate,
     CZGate,
     ECRGate,
+    PauliGate,
     RZXGate,
     RZZGate,
     SwapGate,
@@ -42,6 +43,19 @@ from quport.entanglement import (
     diagonal_positions,
     is_directive,
 )
+
+
+def test_wide_pauli_word_uses_the_native_little_endian_label() -> None:
+    gate = PauliGate("YX" + "IZ" * 16)
+    assert diagonal_positions(gate) == frozenset(range(32))
+
+
+def test_pauli_word_respects_a_replaced_definition() -> None:
+    gate = PauliGate("ZZ")
+    replacement = QuantumCircuit(2)
+    replacement.x(0)
+    gate.definition = replacement
+    assert diagonal_positions(gate) == frozenset({1})
 
 
 def _z_operator(position: int, num_qubits: int) -> np.ndarray:

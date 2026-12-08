@@ -943,7 +943,10 @@ for uint[7] i in {1, 3} { rx(i) q[1]; }
     assert isinstance(circuit.data[1].operation.params[1], Parameter)
 
 
-def test_input_qasm_loader_reports_nested_unsigned_loop_capture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("masked", [False, True])
+def test_input_qasm_loader_reports_nested_unsigned_loop_capture(
+    tmp_path: Path, masked: bool
+) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr
 
@@ -964,7 +967,7 @@ for uint[8] outer in [0:2] {
     }
   }
 }
-""",
+""".replace("outer < inner", "(outer & 3) < inner" if masked else "outer < inner"),
         encoding="utf-8",
     )
     if not _supports_uint_loop_variables():
@@ -980,7 +983,8 @@ for uint[8] outer in [0:2] {
         _, outer, outer_body = circuit.data[0].operation.params
         intermediate = outer_body.data[0].operation.blocks[0]
         _, inner, inner_body = intermediate.data[0].operation.params
-        assert inner_body.data[0].operation.condition == expr.less(outer, inner)
+        selector = expr.bit_and(outer, 3) if masked else outer
+        assert inner_body.data[0].operation.condition == expr.less(selector, inner)
 
 
 def test_input_qasm_loader_keeps_angle_only_loop_indices_legacy(tmp_path: Path) -> None:
@@ -1114,6 +1118,13 @@ def test_persisted_qasm_bundle_keeps_ordinary_compound_conditions(
         "register-order",
         "register-inequality",
         "bit-equality",
+        "register-mask",
+        "bitwise-bits",
+        "register-complement",
+        "register-shifts",
+        "shifted-typed-literal",
+        "register-arithmetic",
+        "mask-truth",
     ],
 )
 def test_input_qasm_loader_preserves_ordinary_classical_conditions(
@@ -1138,6 +1149,22 @@ def test_input_qasm_loader_preserves_ordinary_classical_conditions(
             return expr.not_equal(register, 2)
         if form == "bit-equality":
             return expr.equal(bit, circuit.clbits[1])
+        if form == "register-mask":
+            return expr.equal(expr.bit_and(register, 1), 1)
+        if form == "bitwise-bits":
+            return expr.bit_xor(bit, expr.bit_not(circuit.clbits[1]))
+        if form == "register-complement":
+            return expr.equal(expr.bit_not(expr.bit_or(1, register)), 2)
+        if form == "register-shifts":
+            return expr.less(expr.shift_right(expr.shift_left(register, 1), 1), 2)
+        if form == "shifted-typed-literal":
+            return expr.equal(expr.shift_left(expr.cast(1, types.Uint(3)), register), 4)
+        if form == "register-arithmetic":
+            summed = expr.add(register, 1)
+            scaled = expr.mul(expr.sub(summed, 1), 2)
+            return expr.equal(expr.div(scaled, 2), 1)
+        if form == "mask-truth":
+            return expr.Cast(expr.bit_and(register, 1), types.Bool(), implicit=True)
         return expr.equal(expr.cast(bit, types.Uint(3)), 1)
 
     original = QuantumCircuit(1, 2)
@@ -1154,7 +1181,23 @@ def test_input_qasm_loader_preserves_ordinary_classical_conditions(
     assert qasm3_text(loaded) == path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("form", ["bit", "register", "cast"])
+@pytest.mark.parametrize("operand", ["c & -1", "1 << c"])
+def test_qasm_condition_rejects_unproven_unsigned_operands(
+    tmp_path: Path, operand: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "condition.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        f"bit[2] c;\nqubit q;\nif (({operand}) == 1) {{ x q; }}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="unsupported binary operation"):
+        _load_qasm_circuit(str(path))
+
+
+@pytest.mark.parametrize("form", ["bit", "register", "cast", "mask"])
 def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
     tmp_path: Path, form: str
 ) -> None:
@@ -1184,6 +1227,7 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
         "bit": first,
         "register": register,
         "cast": expr.cast(first, types.Uint(3)),
+        "mask": expr.bit_and(register, 1),
     }[form]
     with original.switch(target) as case:
         with case(0, 1):
@@ -4526,6 +4570,151 @@ def test_ebits_does_not_restore_over_a_changed_plan(
     assert program.read_bytes() == b"previous program"
     (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
     assert backup.read_bytes() == b"previous plan"
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+@pytest.mark.parametrize(
+    ("concurrent_edit", "block_recovery", "close_error"),
+    [
+        (None, False, False),
+        (b"another writer's program", False, False),
+        (b"OPENQASM", False, False),
+        (None, True, False),
+        (None, False, True),
+    ],
+    ids=[
+        "restored",
+        "other-contents",
+        "shorter-prefix",
+        "recovery-io-error",
+        "secondary-close",
+    ],
+)
+def test_ebits_recovers_from_a_partial_linked_companion_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_kind: str,
+    concurrent_edit: bytes | None,
+    block_recovery: bool,
+    close_error: bool,
+) -> None:
+    import shutil
+    from contextlib import contextmanager
+
+    from quport import _artifacts
+
+    plan = tmp_path / "plan.json"
+    target = tmp_path / "previous.qasm"
+    alias = tmp_path / "protocol.qasm"
+    plan.write_bytes(b"previous plan")
+    target.write_bytes(b"previous program")
+    try:
+        if link_kind == "symlink":
+            alias.symlink_to(target.name)
+        else:
+            alias.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    identity = target.stat()
+    original_copy = shutil.copyfileobj
+    sent_partial = False
+
+    def fail_in_the_middle(source, output, length=0):
+        nonlocal sent_partial
+        if os.path.samestat(identity, os.fstat(output.fileno())):
+            if not sent_partial:
+                sent_partial = True
+                output.write(source.read(9))
+                output.flush()
+                if concurrent_edit is not None:
+                    target.write_bytes(concurrent_edit)
+                raise OSError("companion write ended partway")
+            if block_recovery:
+                raise OSError("recovery could not write to the companion")
+        return original_copy(source, output, length)
+
+    monkeypatch.setattr(shutil, "copyfileobj", fail_in_the_middle)
+    if close_error:
+        original_open = _artifacts._open_existing_output
+
+        @contextmanager
+        def also_fails_on_close(path, existing, *, follow_link=False):
+            with original_open(path, existing, follow_link=follow_link) as stream:
+                try:
+                    yield stream
+                except OSError as failure:
+                    if path == alias:
+                        raise OSError("companion close also failed") from failure
+                    raise
+
+        monkeypatch.setattr(_artifacts, "_open_existing_output", also_fails_on_close)
+    failed = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(alias),
+        ],
+    )
+
+    assert failed.exit_code == 1, failed.output
+    assert sent_partial
+    assert "companion write ended partway" in failed.output
+    assert "companion close also failed" not in failed.output
+    assert plan.read_bytes() == b"previous plan"
+    assert os.path.samestat(identity, target.stat()) and alias.samefile(target)
+    if concurrent_edit is not None:
+        assert target.read_bytes() == concurrent_edit
+    if block_recovery:
+        assert "recovery could not write to the companion" in " ".join(
+            failed.output.split()
+        )
+    if concurrent_edit is not None or block_recovery:
+        (backup,) = tmp_path.glob(".quport-rollback-*/protocol.qasm")
+        assert backup.read_bytes() == b"previous program"
+    else:
+        assert target.read_bytes() == b"previous program"
+        assert set(tmp_path.iterdir()) == {plan, target, alias}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX write-only file permissions")
+def test_ebits_keeps_write_only_linked_companions_usable(tmp_path: Path) -> None:
+    plan = tmp_path / "plan.json"
+    target = tmp_path / "previous.qasm"
+    alias = tmp_path / "protocol.qasm"
+    target.write_bytes(b"previous program")
+    alias.hardlink_to(target)
+    target.chmod(0o200)
+    try:
+        if os.access(target, os.R_OK):
+            pytest.skip("the effective user can read write-only files")
+        _run(
+            [
+                "ebits",
+                "--n-logical",
+                "2",
+                "--depth",
+                "1",
+                "--out",
+                str(plan),
+                "--emit-qasm",
+                str(alias),
+            ]
+        )
+    finally:
+        target.chmod(0o600)
+
+    assert alias.samefile(target)
+    assert target.read_text(encoding="utf-8").startswith("OPENQASM 3.0;")
+    assert json.loads(plan.read_text(encoding="utf-8"))["aggregation"]
+    assert set(tmp_path.iterdir()) == {plan, target, alias}
 
 
 def test_ebits_keeps_both_files_if_companion_error_follows_its_rename(

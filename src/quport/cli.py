@@ -1374,6 +1374,7 @@ def ebits(
                     Path(emit_qasm),
                     stage_linked_files=True,
                     _published=mark_companion_committed,
+                    _recover_partial=True,
                 )
             )
             staged_program.write_text(text, encoding="utf-8")

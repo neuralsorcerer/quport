@@ -14,21 +14,29 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from numbers import Integral, Real
-from typing import Any, SupportsFloat, SupportsIndex, cast
+from typing import Any, SupportsFloat, SupportsIndex, TypeAlias, cast
 
 from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.circuit import (
     Barrier,
+    BreakLoopOp,
     CircuitInstruction,
     Clbit,
+    ContinueLoopOp,
     ControlFlowOp,
     Delay,
     Duration,
+    ForLoopOp,
+    IfElseOp,
+    Instruction,
     ParameterExpression,
     Store,
+    SwitchCaseOp,
+    WhileLoopOp,
 )
 from qiskit.circuit.classical import expr, types
 
+from quport._classical import iter_expression_wires
 from quport._validation import is_boolean
 from quport.aggregation import (
     AggregationPlan,
@@ -371,6 +379,7 @@ def _dag_layer_work(
 
     replacements: dict[int, CircuitInstruction | None] = {}
     qubits = tuple(mapped.qubits)
+    clbits = set(mapped.clbits)
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         if _is_zero_delay(operation):
@@ -383,6 +392,17 @@ def _dag_layer_work(
                 operation=Barrier(len(qubits), label=operation.label),
                 qubits=qubits,
             )
+        else:
+            wires = _dag_timing_arguments(instruction, clbits)
+            if wires is not None:
+                # Layering only uses this node's wires and operation count.
+                # Keep the physical operands and omit idle classical arguments.
+                replacements[index] = instruction.replace(
+                    operation=Instruction(
+                        "classical_timing", len(instruction.qubits), len(wires), []
+                    ),
+                    clbits=wires,
+                )
     if replacements:
         normalized = mapped.copy_empty_like()
         for index, instruction in enumerate(mapped.data):
@@ -424,43 +444,100 @@ def _dag_layer_work(
         yield local_duration, remote_pairs
 
 
-def _classical_wires(instruction: Any) -> list[Any]:
-    """Every classical bit and variable ``instruction`` reads or writes.
+_ClassicalWire: TypeAlias = Clbit | expr.Var
+_KNOWN_CONTROL_FLOW = (ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
 
-    ``instruction.clbits`` names only the bits an operation takes as arguments.
-    A classical ``store`` names its target and source inside expressions, and
-    a control-flow block can test a variable, or use one in its body, without
-    naming it there either; Qiskit's DAG follows those as wires, and so must a
-    list scheduler, or feedforward through a copied bit starts before the
-    measurement it reads. A variable backed by a bit or register stands for
-    those bits.
-    """
-    wires: list[Any] = list(instruction.clbits)
+
+def _classical_reference_wires(reference: object) -> Iterator[_ClassicalWire]:
+    if isinstance(reference, Clbit):
+        yield reference
+    elif isinstance(reference, ClassicalRegister):
+        yield from reference
+    elif isinstance(reference, expr.Expr):
+        yield from iter_expression_wires(reference)
+
+
+def _control_references(operation: ControlFlowOp) -> tuple[object, object]:
+    condition = getattr(operation, "condition", None)
+    if isinstance(condition, tuple):
+        condition = condition[0]
+    return condition, getattr(operation, "target", None)
+
+
+def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, ...]:
+    """Every classical wire an operation reads or writes in its parent scope."""
     operation = instruction.operation
-    references: list[Any] = []
     if isinstance(operation, Store):
-        references.extend((operation.lvalue, operation.rvalue))
-    if isinstance(operation, ControlFlowOp):
-        condition = getattr(operation, "condition", None)
-        if isinstance(condition, tuple):
-            condition = condition[0]
-        references.extend((condition, getattr(operation, "target", None)))
-        for block in operation.blocks:
-            wires.extend(block.iter_captured_vars())
+        return tuple(
+            dict.fromkeys(
+                (
+                    *instruction.clbits,
+                    *iter_expression_wires(operation.lvalue),
+                    *iter_expression_wires(operation.rvalue),
+                )
+            )
+        )
+    if type(operation) in (BreakLoopOp, ContinueLoopOp):
+        return ()
+    if not isinstance(operation, ControlFlowOp):
+        return cast(tuple[Clbit, ...], instruction.clbits)
+
+    wires: list[_ClassicalWire] = []
+    if type(operation) not in _KNOWN_CONTROL_FLOW:
+        wires.extend(instruction.clbits)
+    for reference in _control_references(operation):
+        wires.extend(_classical_reference_wires(reference))
+    for block in operation.blocks:
+        # Standalone variables declared in the block are local; captured
+        # variables already carry their outer identity.
+        wires.extend(block.iter_captured_vars())
+        # Qiskit may carry idle formal bits for an entire register. The
+        # actual body accesses refer to the outer bits by position.
+        if len(block.clbits) != len(instruction.clbits):
+            wires.extend(instruction.clbits)
+        outer_bits = dict(zip(block.clbits, instruction.clbits))
+        for item in block.data:
+            for wire in _classical_wires(item):
+                if isinstance(wire, Clbit):
+                    wires.append(outer_bits.get(wire, wire))
+    return tuple(dict.fromkeys(wires))
+
+
+def _dag_timing_arguments(
+    instruction: CircuitInstruction, parent_bits: set[Clbit]
+) -> tuple[Clbit, ...] | None:
+    """Narrow the timing DAG's classical wires for analyzable bit accesses."""
+    operation = instruction.operation
+    references: tuple[object, ...]
+    if type(operation) is Store:
+        references = operation.lvalue, operation.rvalue
+    elif type(operation) in _KNOWN_CONTROL_FLOW:
+        if any(
+            block.num_captured_stretches or len(block.clbits) != len(instruction.clbits)
+            for block in operation.blocks
+        ):
+            return None
+        references = _control_references(operation)
+    else:
+        return None
+
+    explicit_or_register = set(instruction.clbits)
     for reference in references:
-        if isinstance(reference, Clbit):
-            wires.append(reference)
-        elif isinstance(reference, ClassicalRegister):
-            wires.extend(reference)
-        elif isinstance(reference, expr.Expr):
-            for var in expr.iter_vars(reference):
-                if isinstance(var.var, Clbit):
-                    wires.append(var.var)
-                elif isinstance(var.var, ClassicalRegister):
-                    wires.extend(var.var)
-                else:
-                    wires.append(var)
-    return list(dict.fromkeys(wires))
+        if isinstance(reference, expr.Expr):
+            for variable in expr.iter_vars(reference):
+                if isinstance(variable.var, ClassicalRegister):
+                    explicit_or_register.update(variable.var)
+    if not explicit_or_register:
+        return None
+
+    bits: list[Clbit] = []
+    for wire in _classical_wires(instruction):
+        if not isinstance(wire, Clbit) or wire not in parent_bits:
+            # Keep Qiskit's dependencies when a variable is captured or an
+            # operand cannot be located in the containing circuit.
+            return None
+        bits.append(wire)
+    return tuple(bits) if explicit_or_register.difference(bits) else None
 
 
 def estimate_parallel_makespan(

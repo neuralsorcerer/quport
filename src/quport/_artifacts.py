@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import BinaryIO, TextIO
 
 _PublicationObserver = Callable[[Path, os.stat_result], None]
+_PublicationReceipt = tuple[Path, os.stat_result | None]
 
 
 def is_windows_null(path: str | os.PathLike[str]) -> bool:
@@ -32,6 +33,7 @@ def stage_output(
     *,
     stage_linked_files: bool = False,
     _published: _PublicationObserver | None = None,
+    _recover_partial: bool = False,
 ) -> Iterator[Path]:
     """Yield an output path, then publish a completed regular-file write.
 
@@ -74,12 +76,18 @@ def stage_output(
         else:
             symlink = existing if stat.S_ISLNK(existing.st_mode) else None
             with _stage_in_place(
-                path, referent, symlink=symlink, published=_published
+                path,
+                referent,
+                symlink=symlink,
+                published=_published,
+                recover_partial=_recover_partial,
             ) as staged:
                 yield staged
         return
 
-    with _stage_regular_output(path, existing, _published) as staged:
+    with _stage_regular_output(
+        path, existing, _published, recover_partial=_recover_partial
+    ) as staged:
         yield staged
 
 
@@ -88,6 +96,8 @@ def _stage_regular_output(
     path: Path,
     existing: os.stat_result | None,
     published: _PublicationObserver | None,
+    *,
+    recover_partial: bool = False,
 ) -> Iterator[Path]:
     """Stage for an absent or regular entry observed before rendering."""
     if existing is not None:
@@ -101,7 +111,9 @@ def _stage_regular_output(
     except PermissionError:
         if existing is None:
             raise
-        with _stage_in_place(path, existing, published=published) as staged:
+        with _stage_in_place(
+            path, existing, published=published, recover_partial=recover_partial
+        ) as staged:
             yield staged
         return
 
@@ -123,7 +135,13 @@ def _stage_regular_output(
                 path, existing
             ):
                 raise
-            _update_existing_file(staged, path, existing, published=published)
+            _update_existing_file(
+                staged,
+                path,
+                existing,
+                published=published,
+                recover_partial=recover_partial,
+            )
         finally:
             if published is not None and prepared is not None:
                 try:
@@ -184,6 +202,7 @@ def _stage_in_place(
     *,
     symlink: os.stat_result | None = None,
     published: _PublicationObserver | None = None,
+    recover_partial: bool = False,
 ) -> Iterator[Path]:
     """Prepare output before updating a file whose entry must stay in place."""
     follow_link = symlink is not None
@@ -197,7 +216,12 @@ def _stage_in_place(
         ):
             raise OSError(f"output file changed while preparing it: {path}")
         _update_existing_file(
-            staged, path, existing, follow_link=follow_link, published=published
+            staged,
+            path,
+            existing,
+            follow_link=follow_link,
+            published=published,
+            recover_partial=recover_partial,
         )
 
 
@@ -251,38 +275,94 @@ def _update_existing_file(
     *,
     follow_link: bool = False,
     published: _PublicationObserver | None = None,
+    recover_partial: bool = False,
 ) -> None:
     """Write staged bytes to the same file that passed the access check."""
+    receipt: list[_PublicationReceipt] | None = [] if recover_partial else None
     written = None
-    with (
-        source.open("rb") as ready,
-        _open_existing_output(path, existing, follow_link=follow_link) as output,
-    ):
-        output.truncate(0)
-        shutil.copyfileobj(ready, output)
-        if published is not None:
-            output.flush()
-            written = os.fstat(output.fileno())
-    if published is not None and written is not None:
-        # Some filesystems finalize write timestamps only after closing the
-        # handle. Refresh that observation only if it still names our bytes.
+    attempted = False
+    copy_failure: BaseException | None = None
+    with ExitStack() as recovery:
+        if receipt is not None:
+            recovery.enter_context(_restore_on_error(path, receipt, lambda: False))
         try:
-            current = path.stat()
-            if (
-                os.path.samestat(written, current)
-                and written.st_size == current.st_size
-                and written.st_mode == current.st_mode
-                and written.st_nlink == current.st_nlink
-                and (written.st_mtime_ns, written.st_ctime_ns)
-                != (current.st_mtime_ns, current.st_ctime_ns)
-                and _has_written_bytes(source, path, current)
+            with (
+                source.open("rb") as ready,
+                _open_existing_output(
+                    path, existing, follow_link=follow_link
+                ) as output,
             ):
-                written = current
-        except OSError:
-            # Retain the earlier observation so a changed file is never
-            # mistaken for the output that can be restored.
-            pass
-        published(path, written)
+                output.truncate(0)
+                attempted = True
+                try:
+                    shutil.copyfileobj(ready, output)
+                    if published is not None or receipt is not None:
+                        output.flush()
+                        written = os.fstat(output.fileno())
+                except BaseException as failure:
+                    if receipt is not None:
+                        copy_failure = failure
+                        # The handle can still hold buffered bytes when a
+                        # stream fails. Record the partial write before close.
+                        try:
+                            output.flush()
+                        except OSError:
+                            pass
+                        try:
+                            descriptor = output.fileno()
+                            observed = os.fstat(descriptor)
+                            # A different file length can mean another writer
+                            # truncated or extended this same inode.
+                            if observed.st_size == os.lseek(descriptor, 0, os.SEEK_CUR):
+                                written = observed
+                        except OSError:
+                            pass
+                    raise
+        except BaseException as failure:
+            if receipt is not None and attempted:
+                receipt.append(
+                    (path, _observed_write(source, path, written, partial=True))
+                )
+            # Closing a buffered stream can also fail while unwinding an
+            # earlier write error. Report the original write failure.
+            if (
+                copy_failure is not None
+                and failure is not copy_failure
+                and isinstance(failure, OSError)
+            ):
+                raise copy_failure from None
+            raise
+        if published is not None and written is not None:
+            published(path, _observed_write(source, path, written) or written)
+
+
+def _observed_write(
+    source: Path, path: Path, written: os.stat_result | None, *, partial: bool = False
+) -> os.stat_result | None:
+    """Identify our write after close, including delayed Windows timestamps."""
+    if written is None:
+        return None
+    try:
+        current = path.stat()
+        if (
+            not os.path.samestat(written, current)
+            or written.st_size != current.st_size
+            or written.st_mode != current.st_mode
+            or written.st_nlink != current.st_nlink
+        ):
+            return None
+        same_times = (written.st_mtime_ns, written.st_ctime_ns) == (
+            current.st_mtime_ns,
+            current.st_ctime_ns,
+        )
+        if partial and not same_times and os.name != "nt":
+            return None
+        if partial or not same_times:
+            if not _has_written_bytes(source, path, current, partial=partial):
+                return None
+        return current
+    except OSError:
+        return None
 
 
 @contextmanager
@@ -294,14 +374,21 @@ def _open_observed_input(path: Path, observed: os.stat_result) -> Iterator[Binar
         yield source
 
 
-def _has_written_bytes(source: Path, path: Path, observed: os.stat_result) -> bool:
+def _has_written_bytes(
+    source: Path, path: Path, observed: os.stat_result, *, partial: bool
+) -> bool:
     with source.open("rb") as ready, _open_observed_input(path, observed) as current:
         while True:
-            chunk = ready.read(64 * 1024)
-            if chunk != current.read(64 * 1024):
+            chunk = current.read(64 * 1024)
+            if chunk != ready.read(len(chunk)):
                 return False
             if not chunk:
-                return True
+                final = os.fstat(current.fileno())
+                return (
+                    (partial or not ready.read(1))
+                    and _same_output_entry(observed, final)
+                    and observed.st_ctime_ns == final.st_ctime_ns
+                )
 
 
 @contextmanager
@@ -310,10 +397,9 @@ def stage_output_with_rollback(
 ) -> Iterator[Path]:
     """Restore this output if the later publication raises an error.
 
-    This does not make the two publications atomic or repair a partial write
-    to the later file when that file needs an in-place update.
+    The two file publications remain separate.
     """
-    receipt: list[tuple[Path, os.stat_result]] = []
+    receipt: list[_PublicationReceipt] = []
 
     def record(location: Path, observed: os.stat_result) -> None:
         receipt.append((location, observed))
@@ -326,7 +412,7 @@ def stage_output_with_rollback(
 @contextmanager
 def _restore_on_error(
     path: Path,
-    receipt: list[tuple[Path, os.stat_result]],
+    receipt: list[_PublicationReceipt],
     companion_published: Callable[[], bool],
 ) -> Iterator[None]:
     """Keep the prior bytes and only restore over this writer's publication."""
@@ -377,6 +463,8 @@ def _restore_on_error(
             if receipt and not companion_published():
                 location, written = receipt[0]
                 try:
+                    if written is None:
+                        raise OSError("the partial output could not be verified")
                     current = _stat_output_entry(destination)
                     if (
                         location.resolve() != destination

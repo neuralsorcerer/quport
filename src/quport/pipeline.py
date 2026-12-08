@@ -12,6 +12,7 @@ import random
 import stat
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
@@ -59,7 +60,7 @@ from qiskit.circuit.library import (
 )
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
-from qiskit.quantum_info import SparseObservable, SparsePauliOp
+from qiskit.quantum_info import Pauli, SparseObservable, SparsePauliOp
 from qiskit.synthesis import (
     LieTrotter,
     MatrixExponential,
@@ -539,6 +540,7 @@ def _needs_operation_expansion(
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
             or _single_site_exponential_angles(operation) is not None
+            or _anticommuting_exponential_angles(operation) is not None
             or _qdrift_scale(operation) is not None
         ):
             return True
@@ -711,6 +713,9 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
             reduced = _range_reduce_pauli_formula(formula, scale)
             if reduced is not None:
                 return reduced
+        planes = _anticommuting_exponential_angles(evolution)
+        if planes is not None:
+            return _anticommuting_exponential(evolution.num_qubits, *planes)
         definition = evolution.synthesis.synthesize(evolution)
     else:
         definition = getattr(operation, "definition", None)
@@ -852,10 +857,11 @@ def _decimal_full_turn(precision: int) -> Decimal:
         return 32 * arctangent(5) - 8 * arctangent(239)
 
 
-def _single_site_exponential(
-    width: int, target: int | None, scalar: Fraction, vector: tuple[Fraction, ...]
-) -> QuantumCircuit:
-    """Evaluate the closed-form exponential of a one-qubit Pauli generator."""
+@contextmanager
+def _decimal_exponential_angles(
+    scalar: Fraction, vector: tuple[Fraction, ...]
+) -> Iterator[tuple[float, tuple[Decimal, ...], Decimal]]:
+    """Supply the phase, coefficients and turn in a high-precision context."""
     # In a large-angle exponential, even the rounding of sqrt(x²+y²+z²)
     # before range reduction would change the answer. Retain extra decimal
     # digits beyond the integer part and round only the reduced angles.
@@ -863,16 +869,21 @@ def _single_site_exponential(
     digits = len(str(peak.numerator)) - len(str(peak.denominator))
     precision = ((max(64, digits + 48) + 31) // 32) * 32
     turn = _decimal_full_turn(precision)
-    body = QuantumCircuit(width)
     with localcontext(Context(prec=precision)):
         phase = -Decimal(scalar.numerator) / Decimal(scalar.denominator)
-        phase_value = float(phase.remainder_near(turn))
-        if phase_value:
-            body.append(GlobalPhaseGate(phase_value), [])
+        axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
+        yield float(phase.remainder_near(turn)), axes, turn
+
+
+def _single_site_exponential(
+    width: int, target: int | None, scalar: Fraction, vector: tuple[Fraction, ...]
+) -> QuantumCircuit:
+    """Evaluate the closed-form exponential of a one-qubit Pauli generator."""
+    body = QuantumCircuit(width)
+    with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
+        if phase:
+            body.append(GlobalPhaseGate(phase), [])
         if target is not None:
-            axes = tuple(
-                Decimal(value.numerator) / value.denominator for value in vector
-            )
             radius = sum((value**2 for value in axes), Decimal()).sqrt()
             angle = float(radius.remainder_near(turn))
             sine = sin(angle)
@@ -880,6 +891,102 @@ def _single_site_exponential(
             # The SU(2) entries use sin(angle) times the unit rotation axis.
             a, b = complex(cos(angle), -z), complex(-y, -x)
             body.unitary([[a, b], [-b.conjugate(), a.conjugate()]], [target])
+    return body
+
+
+def _anticommuting_exponential_angles(
+    evolution: PauliEvolutionGate,
+) -> tuple[Fraction, tuple[Pauli, ...], tuple[Fraction, ...]] | None:
+    """Find the identity and pairwise anticommuting terms of a large generator."""
+    if (
+        type(evolution) is not PauliEvolutionGate
+        or type(evolution.synthesis) is not MatrixExponential
+    ):
+        return None
+    time = finite_phase_angle(evolution.time)
+    if not time:
+        return None
+    generator = evolution.operator
+    groups = generator if isinstance(generator, list) else [generator]
+    duration = Fraction(time)
+    scalar = Fraction()
+    largest = Fraction()
+    terms: dict[tuple[str, tuple[int, ...]], Fraction] = {}
+    for group in groups:
+        for label, indices, coeff in group.to_sparse_list():
+            try:
+                coefficient = complex(coeff)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if coefficient.imag or not isfinite(coefficient.real):
+                return None
+            if not coefficient.real:
+                continue
+            angle = duration * Fraction(coefficient.real)
+            largest = max(largest, abs(angle))
+            if label in ("", "I"):
+                scalar += angle
+            elif set(label) <= {"X", "Y", "Z"}:
+                word = (label, tuple(indices))
+                terms[word] = terms.get(word, Fraction()) + angle
+            else:
+                return None
+    active = [(word, angle) for word, angle in terms.items() if angle]
+    # An n-qubit anticommuting family contains at most 2n + 1 words.
+    if len(active) > 2 * evolution.num_qubits + 1:
+        return None
+    total_peak = max((abs(angle) for _, angle in active), default=Fraction())
+    if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE:
+        return None
+    if not active:
+        return scalar, (), ()
+    active.sort(key=lambda term: abs(term[1]), reverse=True)
+    paulis = SparsePauliOp.from_sparse_list(
+        [(label, list(indices), 1.0) for (label, indices), _ in active],
+        evolution.num_qubits,
+    ).paulis
+    if any(
+        not all(paulis[:index].anticommutes(pauli))
+        for index, pauli in enumerate(paulis)
+    ):
+        return None
+    return scalar, tuple(paulis), tuple(angle for _, angle in active)
+
+
+def _anticommuting_exponential(
+    width: int,
+    scalar: Fraction,
+    paulis: tuple[Pauli, ...],
+    vector: tuple[Fraction, ...],
+) -> QuantumCircuit:
+    """Rotate an anticommuting combination to one Pauli without Trotter error."""
+    body = QuantumCircuit(width)
+    with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
+        if phase:
+            body.append(GlobalPhaseGate(phase), [])
+        if not paulis:
+            return body
+        pivot = paulis[0]
+        radius = axes[0]
+        square = radius**2
+        rotations: list[tuple[Pauli, float]] = []
+        for pauli, axis in zip(paulis[1:], axes[1:], strict=True):
+            previous = radius
+            square += axis**2
+            radius = square.sqrt()
+            # exp(-i θ Q/2) maps the pivot to cos(θ) P0 + sin(θ) Pj
+            # for Q = i Pj P0. Q commutes with every other word.
+            angle = atan2(float(axis / radius), float(previous / radius)) / 2
+            generator = pauli.dot(pivot)
+            generator.phase = (generator.phase - 1) % 4
+            rotations.append((generator, angle))
+        central_angle = float(radius.remainder_near(turn))
+
+    for generator, angle in rotations:
+        body.append(PauliEvolutionGate(generator, time=-angle), body.qubits)
+    body.append(PauliEvolutionGate(pivot, time=central_angle), body.qubits)
+    for generator, angle in reversed(rotations):
+        body.append(PauliEvolutionGate(generator, time=angle), body.qubits)
     return body
 
 

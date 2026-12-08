@@ -2295,6 +2295,133 @@ def test_dense_single_site_evolution_adds_extreme_opposite_terms_exactly() -> No
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
 
 
+def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    generator = SparsePauliOp.from_list([("XX", 1.0), ("ZI", 1.0), ("YX", 0.25)])
+    circuit = QuantumCircuit(2)
+    circuit.append(
+        PauliEvolutionGate(generator, time=1e16, synthesis=MatrixExponential()), [0, 1]
+    )
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    # MPFR reference for cos(t sqrt(33)/4) and sin(t sqrt(33)/4)/(sqrt(33)/4).
+    cosine = 0.9824637389339422
+    scaled_sine = 0.12982972845336013
+    paulis = (
+        Pauli("XX").to_matrix()
+        + Pauli("ZI").to_matrix()
+        + 0.25 * Pauli("YX").to_matrix()
+    )
+    expected = cosine * np.eye(4) - 1j * scaled_sine * paulis
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+def test_dense_anticommuting_family_preserves_a_controlled_inverse(
+    ctrl_state: int,
+) -> None:
+    from cmath import exp
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    # These five two-qubit Pauli words all anticommute and have norm 5.
+    words = [("IX", 2.0), ("IY", -2.0), ("XZ", 2.0), ("YZ", 2.0), ("ZZ", 3.0)]
+    time, identity_phase = -1e16, -0.125
+    generator = SparsePauliOp.from_list([*words, ("II", identity_phase)])
+    evolution = PauliEvolutionGate(generator, time=time, synthesis=MatrixExponential())
+    circuit = QuantumCircuit(3)
+    circuit.append(
+        AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        ),
+        circuit.qubits,
+    )
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    axis = sum(coeff * Pauli(label).to_matrix() for label, coeff in words) / 5
+    active = list(range(ctrl_state, 8, 2))
+    expected = np.eye(8, dtype=complex)
+    expected[np.ix_(active, active)] = exp(1j * time * identity_phase) * (
+        cos(5 * time) * np.eye(4) + 1j * sin(5 * time) * axis
+    )
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
+def test_dense_anticommuting_evolution_keeps_a_shared_spectator_and_subnormal_phase() -> (
+    None
+):
+    from cmath import exp
+    from math import cos, ldexp, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import GlobalPhaseGate, PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    time = ldexp(1.0, 1023)
+    phase = ldexp(1.0, -51)
+    generator = SparsePauliOp.from_list(
+        [("XZ", 3.0), ("ZZ", 4.0), ("II", ldexp(1.0, -1074))]
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(
+        PauliEvolutionGate(generator, time=time, synthesis=MatrixExponential()),
+        circuit.qubits,
+    )
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    angle = complex(cos(time), sin(time)) ** 5
+    axis = (3 * Pauli("XZ").to_matrix() + 4 * Pauli("ZZ").to_matrix()) / 5
+    expected = exp(-1j * phase) * (angle.real * np.eye(4) - 1j * angle.imag * axis)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
+    assert any(
+        type(item.operation) is GlobalPhaseGate and item.operation.params == [-phase]
+        for item in translated.data
+    )
+
+
+def test_dense_pauli_fallback_keeps_ordinary_and_mixed_support_native() -> None:
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _anticommuting_exponential_angles
+
+    ordinary = PauliEvolutionGate(
+        SparsePauliOp.from_list([("XX", 1.0), ("ZI", 1.0)]),
+        time=0.5,
+        synthesis=MatrixExponential(),
+    )
+    mixed = PauliEvolutionGate(
+        SparsePauliOp.from_list([("XX", 1.0), ("ZI", 1.0), ("IX", 1.0)]),
+        time=1e16,
+        synthesis=MatrixExponential(),
+    )
+    assert _anticommuting_exponential_angles(ordinary) is None
+    assert _anticommuting_exponential_angles(mixed) is None
+
+
 @pytest.mark.parametrize(
     "name", ["rz", "rxx", "ryy", "rzz", "rzx", "p", "u1", "cp", "cry"]
 )

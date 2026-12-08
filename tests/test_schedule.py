@@ -3186,6 +3186,156 @@ def test_list_estimators_follow_conditions_outside_classical_arguments(
     assert estimate_entanglement_schedule(qc, arch, model).makespan == 52.0
 
 
+@pytest.mark.parametrize(
+    ("body_access", "expected"),
+    [
+        ("none", 6.0),
+        ("switch", 6.0),
+        ("nested_read", 12.0),
+        ("store", 12.0),
+        ("else_measure", 12.0),
+        ("dynamic_index", 12.0),
+        ("captured_var", 12.0),
+    ],
+)
+def test_indexed_control_schedules_the_bits_it_accesses(
+    body_access: str, expected: float
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit.classical import expr, types
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    qc = QuantumCircuit(arch.n_phys, 2)
+    target = arch.block_of_qpu(1).compute[0]
+    bits = qc.cregs[0]
+    for _ in range(5):
+        qc.x(0)
+    qc.measure(0, bits[1])
+    flag = None
+    if body_access == "captured_var":
+        flag = qc.add_var("flag", False)
+        qc.store(flag, bits[1])
+    index = (
+        qc.add_var("index", expr.lift(0, types.Uint(1)))
+        if body_access == "dynamic_index"
+        else 0
+    )
+    selector = expr.index(bits, index)
+    if body_access == "switch":
+        with qc.switch(selector) as case:
+            with case(1):
+                qc.x(target)
+    else:
+        with qc.if_test(selector) as otherwise:
+            qc.x(target)
+            if body_access == "nested_read":
+                with qc.if_test((bits[1], 1)):
+                    qc.x(target)
+            elif body_access == "store":
+                qc.store(expr.index(bits, 1), True)
+            elif flag is not None:
+                with qc.if_test(flag):
+                    qc.x(target)
+        if body_access == "else_measure":
+            with otherwise:
+                qc.measure(target, bits[1])
+    assert set(qc.data[-1].clbits) == set(bits)
+    for _ in range(5):
+        qc.x(target)
+
+    assert estimate_parallel_makespan(qc, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == expected
+    topology = estimate_topology_schedule_plan(qc, arch, model)
+    assert topology.summary.makespan == expected
+    assert audit_topology_schedule_plan(topology, arch, model, qc) == ()
+    entanglement = estimate_entanglement_schedule(qc, arch, model)
+    assert entanglement.makespan == expected
+    assert audit_entanglement_schedule(entanglement, qc, arch, model) == ()
+    if expected == 12.0:
+        forged = replace(entanglement, makespan=6.0)
+        problems = audit_entanglement_schedule(forged, qc, arch, model)
+        assert any("gate dependency chain" in problem for problem in problems)
+
+
+def test_indexed_control_maps_body_bits_by_operand_position() -> None:
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    qc = QuantumCircuit(arch.n_phys, 2)
+    bits = qc.cregs[0]
+    target = arch.block_of_qpu(1).compute[0]
+    for _ in range(5):
+        qc.x(0)
+    qc.measure(0, bits[1])
+
+    body = QuantumCircuit(1, 2)
+    body.measure(0, body.clbits[0])
+    # The first body bit is bound to the outer circuit's second bit.
+    qc.append(IfElseOp(expr.index(bits, 0), body), [target], [bits[1], bits[0]])
+    for _ in range(5):
+        qc.x(target)
+
+    assert estimate_parallel_makespan(qc, arch, model).makespan == 12.0
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == 12.0
+    assert estimate_parallel_makespan_topology(qc, arch, model).makespan == 12.0
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == 12.0
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+def test_indexed_store_does_not_wait_for_an_unrelated_register_bit() -> None:
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    qc = QuantumCircuit(arch.n_phys, 3)
+    bits = qc.cregs[0]
+    target = arch.block_of_qpu(1).compute[0]
+    for _ in range(5):
+        qc.x(0)
+    qc.measure(0, bits[1])
+    qc.store(expr.index(bits, 0), True)
+    qc.store(bits[2], expr.index(bits, 0))
+    with qc.if_test((bits[2], 1)):
+        qc.x(target)
+    for _ in range(5):
+        qc.x(target)
+
+    assert estimate_parallel_makespan(qc, arch, model).makespan == 6.0
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == 8.0
+    assert estimate_parallel_makespan_topology(qc, arch, model).makespan == 8.0
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.makespan == 6.0
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
 def test_audit_range_checks_penalty_rounds_too() -> None:
     import dataclasses
 

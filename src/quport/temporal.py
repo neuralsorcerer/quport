@@ -536,7 +536,7 @@ def optimize_temporal_partition(
         Qubits per QPU, enforced in every window.
     max_passes:
         Maximum sweeps in each search phase. A sweep without improvement ends
-        its phase early.
+        its phase early. A zero budget reports the held seed directly.
     seed:
         Orders the candidates within a sweep. Results are deterministic given a
         seed; a different one explores a different local optimum.
@@ -572,17 +572,26 @@ def optimize_temporal_partition(
         seed_partition, n_qubits=n_qubits, n_qpus=n_qpus_value
     )
 
-    loads = [0] * n_qpus_value
-    for qpu in seed_partition.assignments[0]:
-        loads[qpu] += 1
-        if loads[qpu] > capacity_value:
+    seed_assignment = seed_partition.assignments[0]
+    occupied: dict[int, int] = {}
+    for qpu in seed_assignment:
+        occupied[qpu] = occupied.get(qpu, 0) + 1
+        if occupied[qpu] > capacity_value:
             raise ValueError(
                 f"part places more than {capacity_value} qubits on QPU {qpu}"
             )
 
-    seed_assignment = seed_partition.assignments[0]
     static_cost = ebit_cost(decomposition, seed_assignment, n_qpus_value)
-    if passes_allowed and static_cost and n_qubits <= capacity_value:
+    if not passes_allowed:
+        cost = _cost(decomposition, [seed_assignment], [0], last_stop, migration)
+        return TemporalResult(
+            partition=seed_partition,
+            cost=cost,
+            static_cost=static_cost,
+            stationary_cost=cost.total,
+            passes=0,
+        )
+    if static_cost and n_qubits <= capacity_value:
         # Co-location makes all gates local and avoids migrations. The local
         # move and swap neighborhoods may be unable to reach it from the seed.
         colocated = (seed_assignment[0],) * n_qubits
@@ -593,6 +602,9 @@ def optimize_temporal_partition(
             stationary_cost=0,
             passes=0,
         )
+    loads = [0] * n_qpus_value
+    for qpu, count in occupied.items():
+        loads[qpu] = count
     touched = _qubits_per_window(decomposition, starts, last_stop, len(windows))
 
     # Phase one: improve the placement without any migration, by searching a
@@ -608,7 +620,7 @@ def optimize_temporal_partition(
         starts=[0],
         last_stop=last_stop,
         touched=[set().union(*touched) if touched else set()],
-        loads=[list(loads)],
+        loads=[loads],
         n_qpus=n_qpus_value,
         capacity=capacity_value,
         migration=migration,

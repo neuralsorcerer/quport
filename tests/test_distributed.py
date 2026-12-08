@@ -3722,8 +3722,9 @@ def test_persisted_remote_affine_phases_keep_inputs_and_lexical_indices(
 
 
 @pytest.mark.parametrize("denominator", [2, 3])
+@pytest.mark.parametrize("add_drive", [False, True])
 def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
-    tmp_path: Path, denominator: int
+    tmp_path: Path, denominator: int, add_drive: bool
 ) -> None:
     import json
     from dataclasses import replace
@@ -3737,9 +3738,10 @@ def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
 
     arch = _wide_gate_arch(2, 2)
     source = QuantumCircuit(arch.n_phys, 1)
-    theta = Parameter("theta")
+    theta, drive = map(Parameter, ("theta", "drive"))
+    phase = (theta + (drive if add_drive else 0) + 1) / denominator
     with source.if_test((source.clbits[0], True)):
-        source.append(GlobalPhaseGate((theta + 1) / denominator), [])
+        source.append(GlobalPhaseGate(phase), [])
         source.cx(0, 3)
 
     program = split_into_qpus(source, arch)
@@ -3748,7 +3750,11 @@ def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
     control = saved["control"]
     (segment,) = control["phase_segments"]
     assert segment["expressions"] == {
-        "0": [["", 1, denominator], ["input_7468657461", 1, denominator]]
+        "0": [
+            ["", 1, denominator],
+            *([["input_6472697665", 1, denominator]] if add_drive else []),
+            ["input_7468657461", 1, denominator],
+        ]
     }
     manifest = replace(remote, params=tuple(saved["params"]), control=control)
 
@@ -3758,7 +3764,8 @@ def test_persisted_remote_affine_phase_keeps_exact_rational_offset(
     merged = reassemble_distributed_program(
         reloaded, program.local_circuits, [manifest], arch
     )
-    body = merged.assign_parameters({"theta": 2}).data[0].operation.blocks[0]
+    values = {"theta": 2, "drive": 0} if add_drive else {"theta": 2}
+    body = merged.assign_parameters(values).data[0].operation.blocks[0]
     assert body.data[0].operation.params == [3 / denominator]
 
 
@@ -6803,6 +6810,79 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         loaded.assign_parameters({"theta": value}).global_phase
         == circuit.assign_parameters({theta: value}).global_phase
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wide_offset",
+        "product_quotient",
+        "chained_product",
+        "sum_product",
+        "rational_offset",
+    ],
+)
+def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c, d = map(Parameter, "abcd")
+    cases = {
+        "wide_offset": (a + 1e20, {"a": 0.0}),
+        "product_quotient": (a * (b / c), {"a": 1e-200, "b": 1e200, "c": -1e-200}),
+        "chained_product": (a * (b * c), {"a": 1e16, "b": 0.1, "c": 0.1}),
+        "sum_product": (a + (b * c + d), {"a": 1e16, "b": 0.125, "c": 2, "d": -1e16}),
+        "rational_offset": ((a + b + 1) / 3, {"a": 1e16, "b": -1e16}),
+    }
+    angle, values = cases[case]
+    source = QuantumCircuit(1)
+    source.append(GlobalPhaseGate(angle), [])
+    path = tmp_path / "scalar.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    expected = source.assign_parameters(values).data[0].operation.params[0]
+    actual = loaded.assign_parameters(values).data[0].operation.params[0]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_qasm3_text_preserves_symbolic_arithmetic_for_direct_bind(
+    tmp_path: Path, product: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c = map(Parameter, "abc")
+    angle = a * (b * c) if product else a + (b + c)
+    values = (
+        {"a": 1e16, "b": 0.1, "c": 0.1}
+        if product
+        else {
+            "a": 1e16,
+            "b": -1e16,
+            "c": 0.125,
+        }
+    )
+    source = QuantumCircuit(1)
+    source.append(GlobalPhaseGate(angle), [])
+    path = tmp_path / "grouped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = _load_qasm_circuit(path).data[0].operation.params[0]
+    expected = angle.bind(
+        {parameter: values[parameter.name] for parameter in angle.parameters}
+    )
+    actual = loaded.bind(
+        {parameter: values[parameter.name] for parameter in loaded.parameters}
+    )
+    assert float(actual) == float(expected)
 
 
 def test_qasm3_text_keeps_rational_phase_power(tmp_path: Path) -> None:

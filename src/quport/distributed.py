@@ -891,12 +891,92 @@ _PhasePolynomial: TypeAlias = dict[_PhaseFactors, Fraction]
 _PhaseCoefficientRecord: TypeAlias = list[
     tuple[_PhaseMonomial, _PhaseDenominator, int, int]
 ]
+_QASM_PHASE_INTEGER_TOKEN = re.compile(r"(?<![\w.])[0-9]+(?![\w.])")
+_MAX_PHASE_REPLAY_STEPS = 128
+_PHASE_REPLAY_BINARY = {
+    "ADD": ast.Add,
+    "SUB": ast.Sub,
+    "MUL": ast.Mult,
+    "DIV": ast.Div,
+    "POW": ast.Pow,
+    "RSUB": ast.Sub,
+    "RDIV": ast.Div,
+    "RPOW": ast.Pow,
+}
+
+
+def _qasm_phase_real_literal(match: re.Match[str]) -> str:
+    digits = match[0]
+    if len(digits) > 19 or (len(digits) == 19 and digits >= "9223372036854775808"):
+        # The accelerated expression printer can spell binary64 values as
+        # integers wider than Qiskit's symbolic integer operand type.
+        return f"{digits}.0"
+    return digits
+
+
+def _phase_replay_operand(operand: object, stack: list[ast.expr]) -> ast.expr | None:
+    if operand is None:
+        return stack.pop() if stack else None
+    if isinstance(operand, Parameter) and operand.name.isidentifier():
+        return ast.Name(id=operand.name, ctx=ast.Load())
+    if isinstance(operand, int) and not isinstance(operand, bool):
+        return ast.Constant(value=operand)
+    if isinstance(operand, float) and math.isfinite(operand):
+        return ast.Constant(value=operand)
+    return None
+
+
+def _qasm_phase_arithmetic_text(phase: ParameterExpression, source: str) -> str:
+    """Keep the operand grouping that Qiskit's arithmetic display can omit."""
+    if not any(operator in source for operator in "+-*/"):
+        return source
+    try:
+        displayed = ast.parse(source, mode="eval").body
+    except (SyntaxError, RecursionError):
+        return source
+    operators = [
+        type(node.op) for node in ast.walk(displayed) if isinstance(node, ast.BinOp)
+    ]
+    if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
+        return source
+
+    # QPY records the original binary operations in postfix order. A missing
+    # operand refers to the top of the expression stack.
+    replay = getattr(phase, "_qpy_replay", ())
+    if not isinstance(replay, (list, tuple)) or len(replay) > _MAX_PHASE_REPLAY_STEPS:
+        return source
+    stack: list[ast.expr] = []
+    for instruction in replay:
+        name = str(getattr(instruction, "op", "")).rpartition(".")[2]
+        operator = _PHASE_REPLAY_BINARY.get(name)
+        if operator is None:
+            return source
+        right = _phase_replay_operand(getattr(instruction, "rhs", ...), stack)
+        left = _phase_replay_operand(getattr(instruction, "lhs", ...), stack)
+        if left is None or right is None:
+            return source
+        if name.startswith("R"):
+            left, right = right, left
+        stack.append(ast.BinOp(left=left, op=operator(), right=right))
+    if len(stack) != 1:
+        return source
+    try:
+        rebuilt = ast.unparse(stack[0])
+        parsed = ast.parse(rebuilt, mode="eval").body
+    except (SyntaxError, RecursionError):
+        return source
+    if ast.dump(parsed) == ast.dump(displayed):
+        return source
+    return rebuilt
 
 
 def _qasm_phase_text(phase: object, *, wire: bool = False) -> str:
     """Print exact scalar phase coefficients or their OpenQASM spelling."""
-    if not isinstance(phase, ParameterExpression) or not hasattr(phase, "_symbol_expr"):
+    if not isinstance(phase, ParameterExpression):
         return str(phase)
+    if not hasattr(phase, "_symbol_expr"):
+        source = _QASM_PHASE_INTEGER_TOKEN.sub(_qasm_phase_real_literal, str(phase))
+        return _qasm_phase_arithmetic_text(phase, source) if wire else source
 
     # Legacy Qiskit prints through SymPy, which abbreviates binary64 atoms to
     # about 15 digits. Retain its grammar and use round-trip float literals.
@@ -905,20 +985,24 @@ def _qasm_phase_text(phase: object, *, wire: bool = False) -> str:
 
     class PhasePrinter(StrPrinter):
         def _print_Add(self, expression: Any, order: str | None = None) -> str:
-            if wire and len(expression.args) == 2:
-                offset, term = expression.as_coeff_Add()
-                coefficient, symbol = term.as_coeff_Mul()
-                if (
-                    offset.is_Rational
-                    and offset.q & (offset.q - 1)
-                    and coefficient.is_Rational
-                    and coefficient.q == offset.q
-                    and symbol.is_Symbol
-                ):
-                    # Keep an inexact offset in a symbolic division when
-                    # both affine terms originally had the same denominator.
-                    numerator = coefficient.p * symbol + offset.p
-                    return f"({self._print(numerator)})/{offset.q}"
+            if wire:
+                offset, symbolic_terms = expression.as_coeff_Add()
+                if offset.is_Rational and offset.q & (offset.q - 1):
+                    for term in symbolic_terms.as_ordered_terms():
+                        coefficient, factor = term.as_coeff_Mul()
+                        if (
+                            coefficient.is_Rational
+                            and coefficient.q == offset.q
+                            and factor.free_symbols
+                        ):
+                            # Keep the offset in an exact symbolic division.
+                            # Leave other terms outside its numerator.
+                            numerator = coefficient.p * factor + offset.p
+                            fraction = f"({self._print(numerator)})/{offset.q}"
+                            remaining = symbolic_terms - term
+                            if remaining:
+                                return f"{self._print(remaining)} + {fraction}"
+                            return fraction
             rendered: str = super()._print_Add(expression, order)
             return rendered
 
