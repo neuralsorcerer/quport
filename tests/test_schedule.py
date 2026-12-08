@@ -555,6 +555,42 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     assert padded.count_ops()["delay"] == 2
 
 
+def test_entanglement_audit_ignores_zero_delays_in_legacy_clock_tolerance() -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=1.0)
+    reference = QuantumCircuit(1)
+    reference.x(0)
+    reference.x(0)
+    padded = reference.copy()
+    for _ in range(4):
+        padded.delay(expr.sub(Duration.dt(2), Duration.dt(2)), 0)
+
+    schedule = estimate_entanglement_schedule(reference, arch, model)
+    assert estimate_entanglement_schedule(padded, arch, model) == schedule
+    clock_ulp = ulp(schedule.makespan)
+    legacy = replace(schedule, makespan=schedule.makespan - clock_ulp)
+    assert audit_entanglement_schedule(legacy, reference, arch, model) == ()
+    assert audit_entanglement_schedule(legacy, padded, arch, model) == ()
+
+    forged = replace(schedule, makespan=schedule.makespan - 5 * clock_ulp)
+    problems = audit_entanglement_schedule(forged, reference, arch, model)
+    assert any("busiest single qubit" in problem for problem in problems)
+    assert any("penalties the plan serialises" in problem for problem in problems)
+    assert audit_entanglement_schedule(forged, padded, arch, model) == problems
+
+
 @pytest.mark.parametrize("unit", ["dt", "s"])
 def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> None:
     from qiskit.circuit import Delay, Duration

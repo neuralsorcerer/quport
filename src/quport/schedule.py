@@ -2382,14 +2382,15 @@ def _local_work(
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
     plan: AggregationPlan,
-) -> tuple[list[int], list[int], list[int], list[tuple[int, list[int]]], int]:
+) -> tuple[list[int], list[int], list[int], list[tuple[int, list[int]]], int, int]:
     """The work of the gates that stay on one QPU, and the gates that do not.
 
     Returns per-qubit work, per-QPU work and gate counts, cross-QPU
-    ``(index, qubits)`` pairs, and the longest dependency chain counting only
-    local work. Remote gates
-    propagate readiness without adding time. A live cat copy has a timeline
-    separate from the root from the block's opening through its release.
+    ``(index, qubits)`` pairs, the longest dependency chain counting only
+    local work, and the number of instructions the scheduler considers.
+    Remote gates propagate readiness without adding time. A live cat copy
+    has a timeline separate from the root from the block's opening through
+    its release.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
@@ -2402,6 +2403,7 @@ def _local_work(
     counts = [0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
+    steps = 0
     copy_starts: dict[int, list[tuple[int, int]]] = {}
     copy_ends: dict[int, list[tuple[int, int]]] = {}
     copy_operands: dict[int, dict[int, int]] = {}
@@ -2420,6 +2422,7 @@ def _local_work(
         operation = instruction.operation
         if _is_zero_delay(operation):
             continue
+        steps += 1
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
             targets = qubits if qubits else range(mapped.num_qubits)
@@ -2469,7 +2472,7 @@ def _local_work(
         for root, copy in copy_ends.get(index, ()):
             ready[root] = max(ready[root], ready[copy])
             open_copies[root].remove(copy)
-    return load, work, counts, remote, max(ready, default=0)
+    return load, work, counts, remote, max(ready, default=0), steps
 
 
 def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
@@ -2613,12 +2616,11 @@ def audit_entanglement_schedule(
             problems.append(str(error))
             return tuple(problems)
 
-    load, local_work, work_counts, remote, dependency_floor = _local_work(
+    load, local_work, work_counts, remote, dependency_floor, steps = _local_work(
         mapped, arch, lat, plan
     )
     load_floor = max(load, default=0)
     floor = _audit_time(load_floor)
-    steps = len(mapped.data)
     if _below_makespan_floor(makespan, floor, steps):
         problems.append(
             f"makespan is {makespan}, below the {floor} of work serialised on the "
@@ -2681,6 +2683,7 @@ def audit_entanglement_schedule(
             plan,
             link_cap,
             (load, local_work, work_counts, remote),
+            rounding_steps=steps,
         )
     )
 
@@ -2770,6 +2773,8 @@ def _plan_derived_problems(
     plan: AggregationPlan,
     link_cap: int,
     serialised: tuple[list[int], list[int], list[int], list[tuple[int, list[int]]]],
+    *,
+    rounding_steps: int,
 ) -> list[str]:
     """Check what the plan fixes whatever the timing: traffic, gate time, holds.
 
@@ -2950,7 +2955,7 @@ def _plan_derived_problems(
             if qubit not in cat_roots:
                 chain[qubit] += duration
     busiest = clock.audit_time(max(chain, default=0))
-    steps = len(mapped.data) + 8 * len(plan.blocks)
+    steps = rounding_steps + 8 * len(plan.blocks)
     if _below_makespan_floor(makespan, busiest, steps):
         problems.append(
             f"makespan is {makespan}, below the {busiest} of gates, entanglers, "
