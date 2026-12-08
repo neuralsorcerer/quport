@@ -6819,6 +6819,9 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "product_quotient",
         "chained_product",
         "sum_product",
+        "sine_product_quotient",
+        "cosine_sum_product",
+        "nested_function",
         "rational_offset",
     ],
 )
@@ -6836,6 +6839,18 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "product_quotient": (a * (b / c), {"a": 1e-200, "b": 1e200, "c": -1e-200}),
         "chained_product": (a * (b * c), {"a": 1e16, "b": 0.1, "c": 0.1}),
         "sum_product": (a + (b * c + d), {"a": 1e16, "b": 0.125, "c": 2, "d": -1e16}),
+        "sine_product_quotient": (
+            (a * (b / c)).sin(),
+            {"a": 1e-200, "b": 1e200, "c": -1e-200},
+        ),
+        "cosine_sum_product": (
+            (a + (b * c + d)).cos(),
+            {"a": 1e16, "b": 0.125, "c": 2, "d": -1e16},
+        ),
+        "nested_function": (
+            (a * (b / c)).sin().arctan(),
+            {"a": 1e-200, "b": 1e200, "c": -1e-200},
+        ),
         "rational_offset": ((a + b + 1) / 3, {"a": 1e16, "b": -1e16}),
     }
     angle, values = cases[case]

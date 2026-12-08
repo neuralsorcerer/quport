@@ -462,6 +462,31 @@ def test_balanced_greedy_keeps_small_terms_when_ordering_weighted_degrees() -> N
     assert exact_cut == int(large) + 5
 
 
+def test_balanced_greedy_keeps_small_terms_when_choosing_a_qpu() -> None:
+    large = 2.0**53
+    weights = {
+        (0, 3): large,
+        (0, 5): large,
+        (0, 7): 1.0,
+        (2, 5): large,
+        (3, 7): 2 * large,
+        (4, 5): large,
+        (7, 8): 1.0,
+    }
+
+    # When placing qubit 0, QPU 0 has score large + 1 - 1/6 and QPU 1
+    # has score large - 1/12. Both round to large. Taking the lighter QPU
+    # on a spurious tie spills a heavy edge once the partition fills up.
+    result = balanced_greedy_partition(9, weights, 3, 3, seed=0)
+
+    exact_cut = sum(
+        Fraction(weight)
+        for (u, v), weight in weights.items()
+        if result.part[u] != result.part[v]
+    )
+    assert exact_cut == int(large) + 1
+
+
 def test_weighted_distance_avoids_false_overflow_at_a_multihop_boundary() -> None:
     from quport.partition import _objective_tpccap
 

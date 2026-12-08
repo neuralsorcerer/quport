@@ -281,7 +281,8 @@ def split_windows(
     Windows are balanced by the number of communication-relevant gates they
     contain, not by raw index range: a window holding only local gates offers
     nothing to place differently. Fewer windows are returned than asked for when
-    the circuit does not have enough such gates to fill them.
+    the circuit does not have enough such gates to fill them. Each cut uses the
+    nearest cumulative gate count, with ties rounded to the even count.
 
     The last window is left open-ended -- its ``stop`` is one past the last
     relevant instruction -- so any trailing local gates fall inside it.
@@ -294,14 +295,19 @@ def split_windows(
     if not indices:
         return (TemporalWindow(start=0, stop=1),)
 
-    windows_wanted = min(count_value, len(indices))
-    per_window = len(indices) / windows_wanted
+    gate_count = len(indices)
+    windows_wanted = min(count_value, gate_count)
 
     windows: list[TemporalWindow] = []
     start = 0
     for slot in range(windows_wanted):
-        last = int(round((slot + 1) * per_window)) - 1
-        last = min(max(last, slot), len(indices) - 1)
+        end_count, remainder = divmod((slot + 1) * gate_count, windows_wanted)
+        twice_remainder = 2 * remainder
+        if twice_remainder > windows_wanted or (
+            twice_remainder == windows_wanted and end_count % 2
+        ):
+            end_count += 1
+        last = min(max(end_count - 1, slot), gate_count - 1)
         stop = indices[last] + 1
         if stop <= start:
             continue

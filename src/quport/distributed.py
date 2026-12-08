@@ -59,7 +59,7 @@ from qiskit.circuit.controlflow import (
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
-from quport._artifacts import open_text_output
+from quport._artifacts import open_text_output, verify_output_directory
 from quport._classical import iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
@@ -818,6 +818,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     original precision. Export zero-qubit scalar gates as phases, and preserve
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
+    Give wide switch selectors an unsigned temporary of their original width.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -903,6 +904,19 @@ _PHASE_REPLAY_BINARY = {
     "RDIV": ast.Div,
     "RPOW": ast.Pow,
 }
+_PHASE_REPLAY_UNARY = {
+    "ABS": "abs",
+    "ACOS": "arccos",
+    "ASIN": "arcsin",
+    "ATAN": "arctan",
+    "CONJ": "conjugate",
+    "COS": "cos",
+    "EXP": "exp",
+    "LOG": "log",
+    "SIGN": "sign",
+    "SIN": "sin",
+    "TAN": "tan",
+}
 
 
 def _qasm_phase_real_literal(match: re.Match[str]) -> str:
@@ -940,7 +954,7 @@ def _qasm_phase_arithmetic_text(phase: ParameterExpression, source: str) -> str:
     if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
         return source
 
-    # QPY records the original binary operations in postfix order. A missing
+    # QPY records the original operations in postfix order. A missing
     # operand refers to the top of the expression stack.
     replay = getattr(phase, "_qpy_replay", ())
     if not isinstance(replay, (list, tuple)) or len(replay) > _MAX_PHASE_REPLAY_STEPS:
@@ -948,11 +962,27 @@ def _qasm_phase_arithmetic_text(phase: ParameterExpression, source: str) -> str:
     stack: list[ast.expr] = []
     for instruction in replay:
         name = str(getattr(instruction, "op", "")).rpartition(".")[2]
+        rhs = getattr(instruction, "rhs", ...)
+        lhs = getattr(instruction, "lhs", ...)
+        if function := _PHASE_REPLAY_UNARY.get(name):
+            if rhs is not None:
+                return source
+            argument = _phase_replay_operand(lhs, stack)
+            if argument is None:
+                return source
+            stack.append(
+                ast.Call(
+                    func=ast.Name(id=function, ctx=ast.Load()),
+                    args=[argument],
+                    keywords=[],
+                )
+            )
+            continue
         operator = _PHASE_REPLAY_BINARY.get(name)
         if operator is None:
             return source
-        right = _phase_replay_operand(getattr(instruction, "rhs", ...), stack)
-        left = _phase_replay_operand(getattr(instruction, "lhs", ...), stack)
+        right = _phase_replay_operand(rhs, stack)
+        left = _phase_replay_operand(lhs, stack)
         if left is None or right is None:
             return source
         if name.startswith("R"):
@@ -1326,6 +1356,43 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 )
             return branch
 
+        def build_switch_statement(
+            self, instruction: CircuitInstruction
+        ) -> Iterable[ast.Statement]:
+            operation = instruction.operation
+            assert isinstance(operation, SwitchCaseOp)
+            target_type = expr.lift(operation.target).type
+            if not isinstance(target_type, types.Uint) or target_type.width < 32:
+                narrow: Iterable[ast.Statement] = super().build_switch_statement(
+                    instruction
+                )
+                return narrow
+
+            # Qiskit declares the parent temporary before exporting its cases,
+            # which may create additional temporaries in the same global list.
+            declarations = self._global_classical_forward_declarations
+            first = len(declarations)
+            statements = list(super().build_switch_statement(instruction))
+            declaration = declarations[first] if first < len(declarations) else None
+            if (
+                len(statements) != 2
+                or not isinstance(statements[0], ast.AssignmentStatement)
+                or not isinstance(statements[1], ast.SwitchStatement)
+                or not isinstance(declaration, ast.ClassicalDeclaration)
+                or not isinstance(declaration.type, ast.IntType)
+                or declaration.type.size is not None
+                or declaration.initializer is not None
+                or declaration.identifier is not statements[0].lvalue
+                or declaration.identifier is not statements[1].target
+            ):
+                raise QASM3ExporterError(
+                    "cannot preserve the width of this OpenQASM switch selector"
+                )
+            unsigned = ast.UintType(target_type.width)
+            declaration.type = unsigned
+            statements[0].rvalue = ast.Cast(unsigned, statements[0].rvalue)
+            return statements
+
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
             if not operation.num_qubits:
@@ -1490,10 +1557,14 @@ def _preflight_bundle_output(out_dir: _PathLike) -> None:
 
 def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     """Publish a bundle, restoring its previous entries if publication fails."""
-    directory = Path(out_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    requested_directory = Path(out_dir)
+    requested_directory.mkdir(parents=True, exist_ok=True)
+    directory = requested_directory.resolve(strict=True)
+    observed_directory = directory.stat()
+    verify_output_directory(requested_directory, observed_directory)
     # One directory entry coordinates all publishers, including other CLI
-    # processes. Keep it if restoration fails so the originals stay available.
+    # processes. Use the resolved path for recovery if a symlink is retargeted.
+    # Keep staging if restoration fails so the originals stay available.
     staging = directory / ".quport-write"
     try:
         staging.mkdir()
@@ -1513,14 +1584,17 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
         previous.mkdir()
         for name, content in files.items():
             (ready / name).write_text(content, encoding="utf-8")
+        verify_output_directory(requested_directory, observed_directory)
         # Move directory entries, including symlinks and hard links, without
         # changing their referents. Moving stale entries here also makes their
         # removal part of the same rollback as the replacements.
         for path in existing:
             path.replace(previous / path.name)
+        verify_output_directory(requested_directory, observed_directory)
         publishing = True
         for name in files:
             (ready / name).replace(directory / name)
+        verify_output_directory(requested_directory, observed_directory)
     except BaseException:
         remove_staging = False
         _restore_bundle_files(
@@ -2820,12 +2894,51 @@ def _canonical_selector_record(
     return result
 
 
-def _canonical_control_indices(
+def _canonical_switch_cases(cases: object, target: object) -> object:
+    """Remove valid explicit labels sharing the last default branch."""
+    if not isinstance(cases, (list, tuple)) or not cases:
+        return cases
+    default = cases[-1]
+    if (
+        not isinstance(default, (list, tuple))
+        or len(default) < 2
+        or default[-1] is not None
+        or not isinstance(target, Mapping)
+    ):
+        return cases
+
+    if target.get("type") == "Bool":
+        width = 1
+    elif target.get("type") == "Uint":
+        declared_width = target.get("width")
+        if type(declared_width) is not int or declared_width <= 0:
+            return cases
+        width = declared_width
+    else:
+        return cases
+
+    seen: set[int] = set()
+    for group in (*cases[:-1], default[:-1]):
+        if not isinstance(group, (list, tuple)) or not group:
+            return cases
+        for label in group:
+            if (
+                type(label) is not int
+                or label < 0
+                or label.bit_length() > width
+                or label in seen
+            ):
+                return cases
+            seen.add(label)
+    return [*cases[:-1], [None]]
+
+
+def _canonical_control_record(
     record: object,
     register_layouts: set[tuple[int, ...]],
     indexed_register_bits: set[int],
 ) -> object:
-    """Normalize selectors in control scopes while leaving gate payloads intact."""
+    """Normalize control-flow spellings that OpenQASM may render differently."""
     if not isinstance(record, Mapping):
         return record
     result = dict(record)
@@ -2834,13 +2947,15 @@ def _canonical_control_indices(
             result[selector] = _canonical_selector_record(
                 result[selector], register_layouts, indexed_register_bits
             )
+    if "cases" in result and "target" in result:
+        result["cases"] = _canonical_switch_cases(result["cases"], result["target"])
     nested = result.get("nested")
     if isinstance(nested, (tuple, list)):
         result["nested"] = [
             (
                 dict(child)
                 | {
-                    "control": _canonical_control_indices(
+                    "control": _canonical_control_record(
                         child["control"], register_layouts, indexed_register_bits
                     )
                 }
@@ -4682,7 +4797,7 @@ def _check_manifest_describes(
         register_layouts = {
             tuple(positions[bit] for bit in register) for register in mapped.cregs
         }
-        declared_control = _canonical_control_indices(
+        declared_control = _canonical_control_record(
             declared_control, register_layouts, indexed_register_bits
         )
 
@@ -4764,7 +4879,7 @@ def _check_manifest_describes(
             json.dumps(_json_safe_value(record), sort_keys=True, allow_nan=False)
             for record in (
                 declared_control,
-                _canonical_control_indices(control, register_layouts, set()),
+                _canonical_control_record(control, register_layouts, set()),
             )
         )
         if (
@@ -4790,7 +4905,7 @@ def _check_manifest_describes(
             )
             expected = json.dumps(
                 _json_safe_value(
-                    _canonical_control_indices(unpadded, register_layouts, set())
+                    _canonical_control_record(unpadded, register_layouts, set())
                 ),
                 sort_keys=True,
                 allow_nan=False,

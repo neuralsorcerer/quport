@@ -32,6 +32,8 @@ custom workflows, use the Python API documented in [API reference](api-reference
   `split` and `compile-dist` also protect inputs
   from replacement or cleanup when the input names or aliases a bundle artifact.
   Both commands prepare all artifacts before replacing any file in the bundle.
+  If the output directory's symlink points somewhere else during publication,
+  recovery uses the originally selected directory.
   `compile-dist` audits both schedules before replacement. Existing links at
   artifact names are replaced as directory entries, leaving their targets intact.
   Before compiling, both commands check for pending recovery and artifact paths

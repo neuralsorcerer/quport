@@ -540,7 +540,7 @@ def _needs_operation_expansion(
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
             or _single_site_exponential_angles(operation) is not None
-            or _anticommuting_exponential_angles(operation) is not None
+            or _pauli_component_angles(operation) is not None
             or _qdrift_scale(operation) is not None
         ):
             return True
@@ -699,24 +699,9 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         # Match Qiskit's high-level synthesis. The definition property can
         # still hold a circuit built before the public time or synthesis changed.
         evolution = operation.copy()
-        angles = _single_site_exponential_angles(evolution)
-        if angles is not None:
-            return _single_site_exponential(evolution.num_qubits, *angles)
-        scale = _pauli_formula_scale(evolution)
-        if scale is not None:
-            formula = evolution
-            if type(evolution.synthesis) is MatrixExponential:
-                formula = evolution.copy()
-                # This path has already verified pairwise commutation. The
-                # once-per-term product is the exact matrix exponential.
-                formula.synthesis = LieTrotter()
-            reduced = _range_reduce_pauli_formula(formula, scale)
-            if reduced is not None:
-                return reduced
-        planes = _anticommuting_exponential_angles(evolution)
-        if planes is not None:
-            return _anticommuting_exponential(evolution.num_qubits, *planes)
-        definition = evolution.synthesis.synthesize(evolution)
+        definition = _range_reduced_evolution(evolution)
+        if definition is None:
+            definition = evolution.synthesis.synthesize(evolution)
     else:
         definition = getattr(operation, "definition", None)
     if definition is None:
@@ -725,6 +710,27 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
             "no definition for basis translation. Supply a definition or rename it."
         )
     return definition
+
+
+def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | None:
+    """Return a stable large-angle expansion when one is supported."""
+    angles = _single_site_exponential_angles(operation)
+    if angles is not None:
+        return _single_site_exponential(operation.num_qubits, *angles)
+    scale = _pauli_formula_scale(operation)
+    if scale is not None:
+        formula = operation
+        if type(operation.synthesis) is MatrixExponential:
+            formula = operation.copy()
+            # Pairwise commutation makes the product the exact exponential.
+            formula.synthesis = LieTrotter()
+        reduced = _range_reduce_pauli_formula(formula, scale)
+        if reduced is not None:
+            return reduced
+    components = _pauli_component_angles(operation)
+    if components is not None:
+        return _pauli_component_exponential(operation.num_qubits, *components)
+    return None
 
 
 def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
@@ -894,10 +900,10 @@ def _single_site_exponential(
     return body
 
 
-def _anticommuting_exponential_angles(
+def _pauli_component_angles(
     evolution: PauliEvolutionGate,
-) -> tuple[Fraction, tuple[Pauli, ...], tuple[Fraction, ...]] | None:
-    """Find the identity and pairwise anticommuting terms of a large generator."""
+) -> tuple[Fraction, tuple[Pauli, ...], tuple[Fraction, ...], list[list[int]]] | None:
+    """Find commuting groups of pairwise anticommuting terms in a generator."""
     if (
         type(evolution) is not PauliEvolutionGate
         or type(evolution.synthesis) is not MatrixExponential
@@ -932,62 +938,86 @@ def _anticommuting_exponential_angles(
             else:
                 return None
     active = [(word, angle) for word, angle in terms.items() if angle]
-    # An n-qubit anticommuting family contains at most 2n + 1 words.
-    if len(active) > 2 * evolution.num_qubits + 1:
-        return None
     total_peak = max((abs(angle) for _, angle in active), default=Fraction())
     if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE:
         return None
     if not active:
-        return scalar, (), ()
+        return scalar, (), (), []
     active.sort(key=lambda term: abs(term[1]), reverse=True)
     paulis = SparsePauliOp.from_sparse_list(
         [(label, list(indices), 1.0) for (label, indices), _ in active],
         evolution.num_qubits,
     ).paulis
-    if any(
-        not all(paulis[:index].anticommutes(pauli))
-        for index, pauli in enumerate(paulis)
-    ):
-        return None
-    return scalar, tuple(paulis), tuple(angle for _, angle in active)
+    components: list[list[int]] = []
+    membership: list[int] = []
+    for index, pauli in enumerate(paulis):
+        neighbors = [
+            previous
+            for previous, anticommutes in enumerate(paulis[:index].anticommutes(pauli))
+            if anticommutes
+        ]
+        # Each part of the processed graph is a clique. A new word must join
+        # all of exactly one part, or start a singleton with no edges.
+        if neighbors:
+            group = membership[neighbors[0]]
+            if len(neighbors) != len(components[group]) or any(
+                membership[neighbor] != group for neighbor in neighbors
+            ):
+                return None
+        else:
+            group = len(components)
+            components.append([])
+        components[group].append(index)
+        membership.append(group)
+    return scalar, tuple(paulis), tuple(angle for _, angle in active), components
 
 
-def _anticommuting_exponential(
+def _pauli_component_exponential(
     width: int,
     scalar: Fraction,
     paulis: tuple[Pauli, ...],
     vector: tuple[Fraction, ...],
+    components: Sequence[Sequence[int]],
 ) -> QuantumCircuit:
-    """Rotate an anticommuting combination to one Pauli without Trotter error."""
+    """Compose exact evolutions of the mutually commuting component sums."""
     body = QuantumCircuit(width)
     with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
         if phase:
             body.append(GlobalPhaseGate(phase), [])
-        if not paulis:
-            return body
-        pivot = paulis[0]
-        radius = axes[0]
-        square = radius**2
-        rotations: list[tuple[Pauli, float]] = []
-        for pauli, axis in zip(paulis[1:], axes[1:], strict=True):
-            previous = radius
-            square += axis**2
-            radius = square.sqrt()
-            # exp(-i θ Q/2) maps the pivot to cos(θ) P0 + sin(θ) Pj
-            # for Q = i Pj P0. Q commutes with every other word.
-            angle = atan2(float(axis / radius), float(previous / radius)) / 2
-            generator = pauli.dot(pivot)
-            generator.phase = (generator.phase - 1) % 4
-            rotations.append((generator, angle))
-        central_angle = float(radius.remainder_near(turn))
+        for component in components:
+            _append_anticommuting_evolution(body, paulis, axes, turn, component)
+    return body
 
+
+def _append_anticommuting_evolution(
+    body: QuantumCircuit,
+    paulis: tuple[Pauli, ...],
+    axes: tuple[Decimal, ...],
+    turn: Decimal,
+    component: Sequence[int],
+) -> None:
+    """Conjugate a single Pauli rotation into an anticommuting exponential."""
+    pivot = paulis[component[0]]
+    radius = axes[component[0]]
+    square = radius**2
+    rotations: list[tuple[Pauli, float]] = []
+    for index in component[1:]:
+        axis = axes[index]
+        previous = radius
+        square += axis**2
+        radius = square.sqrt()
+        # exp(-i θ Q/2) maps the pivot to cos(θ) P0 + sin(θ) Pj
+        # for Q = i Pj P0. Q commutes with every other word.
+        angle = atan2(float(axis / radius), float(previous / radius)) / 2
+        generator = paulis[index].dot(pivot)
+        generator.phase = (generator.phase - 1) % 4
+        rotations.append((generator, angle))
+    central_angle = float(radius.remainder_near(turn))
     for generator, angle in rotations:
         body.append(PauliEvolutionGate(generator, time=-angle), body.qubits)
     body.append(PauliEvolutionGate(pivot, time=central_angle), body.qubits)
     for generator, angle in reversed(rotations):
         body.append(PauliEvolutionGate(generator, time=angle), body.qubits)
-    return body
 
 
 def _range_reduce_pauli_formula(

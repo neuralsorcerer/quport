@@ -224,9 +224,9 @@ as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
 It accepts explicit Boolean casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
-It also reloads the switch form that Qiskit exports for bit
-and register selectors, including grouped labels and default branches, when the
-selector fits the signed temporary that Qiskit emits. Constant classical-register
+It also reloads switches on bit and register selectors, including grouped
+labels and default branches. QuPort exports wide unsigned selectors through a
+temporary that has the selector's declared width. Constant classical-register
 indices refer to the selected bit in both selector and access checks.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
@@ -240,7 +240,8 @@ phase statements, QuPort can accumulate their numeric terms separately. Large
 finite scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
 recover their binary64 values, uses real literals for oversized integer
-spellings of those values, and preserves grouping for supported products.
+spellings of those values, and preserves grouping for supported arithmetic,
+including inside supported unary functions.
 It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. Other OpenQASM readers can parse the
@@ -265,9 +266,10 @@ commuting Pauli terms, built-in matrix-exponential synthesis uses the equivalent
 product of range-reduced Pauli rotations. A large, bound matrix exponential
 whose nonidentity terms act on one qubit uses the closed-form Pauli exponential,
 including noncommuting terms and single-qubit projectors. The compiler computes
-the rotation norm before rounding the reduced angles to binary64. A wider
-generator with pairwise anticommuting Pauli terms is conjugated to a single
-Pauli rotation with the same high-precision angle reduction.
+the rotation norm before rounding the reduced angles to binary64. A group of
+pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
+with the same angle reduction. When such groups commute with one another,
+the compiler multiplies their exact evolutions.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -604,9 +606,9 @@ satisfy whatever the timing:
 - `entanglement_time` is the total occupation of all links before rounding
   the link totals for `link_busy_time`. The audit verifies both against the
   plan's link traffic. Each transfer needs one channel for its full duration,
-  which gives another lower bound on the makespan. With one channel per link,
-  transfers on pairwise-conflicting routes must also run in separate time windows,
-  even when they conflict on different links.
+  which gives another lower bound on the makespan. The audit also checks groups
+  of pairwise-conflicting routes. Each pair shares a link that limits their
+  combined concurrent transfers, even when the pairs share different links.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -870,7 +872,9 @@ A cross-QPU gate with no serving blocks counts toward `unschedulable_gates`.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
-The minimum of `1e-12` allows for floating-point rounding.
+The minimum of `1e-12` allows for floating-point rounding. The verifiers use
+stable angle reduction for supported large matrix-exponential gates, including
+annotated controls, before simulating the resulting rotations.
 
 ### Schedule dataclasses
 

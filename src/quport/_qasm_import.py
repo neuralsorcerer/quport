@@ -407,20 +407,32 @@ class _ControlFlowUsage(QASMVisitor):
 
 
 @dataclass(frozen=True)
+class _SwitchSelector:
+    expression: ast.Expression
+    unsigned_width: int | None = None
+
+
+@dataclass(frozen=True)
 class _ExportedSwitches:
     ignored: set[int]
-    selectors: dict[int, ast.Expression]
+    selectors: dict[int, _SwitchSelector]
 
 
 def _exported_switches(program: ast.Program) -> _ExportedSwitches:
-    """Recognize the single-use selector temporaries emitted by Qiskit."""
+    """Recognize the single-use selector temporaries emitted by Qiskit and QuPort."""
     switch_type = getattr(ast, "SwitchStatement", None)
     declarations = {
         node.identifier.name: node
         for node in program.statements
         if isinstance(node, ast.ClassicalDeclaration)
-        and isinstance(node.type, ast.IntType)
-        and node.type.size is None
+        and (
+            (isinstance(node.type, ast.IntType) and node.type.size is None)
+            or (
+                isinstance(node.type, ast.UintType)
+                and isinstance(node.type.size, ast.IntegerLiteral)
+                and node.type.size.value >= 32
+            )
+        )
         and node.init_expression is None
         and not node.annotations
         and re.fullmatch(r"switch_dummy(?:_[0-9]+)?", node.identifier.name)
@@ -467,8 +479,22 @@ def _exported_switches(program: ast.Program) -> _ExportedSwitches:
             and (declared_at.end_line, declared_at.end_column)
             < (assigned_at.start_line, assigned_at.start_column)
         ):
+            selector = _SwitchSelector(assignment.rvalue)
+            if isinstance(declaration.type, ast.UintType):
+                cast, size = assignment.rvalue, declaration.type.size
+                if not (
+                    isinstance(size, ast.IntegerLiteral)
+                    and isinstance(cast, ast.Cast)
+                    and isinstance(cast.type, ast.UintType)
+                    and isinstance(cast.type.size, ast.IntegerLiteral)
+                    and cast.type.size.value == size.value
+                ):
+                    continue
+                # The converter verifies this outer cast is a width-preserving
+                # adapter before dropping it. Any inner casts remain intact.
+                selector = _SwitchSelector(cast.argument, size.value)
             result.ignored.update((id(declaration), id(assignment)))
-            result.selectors[id(switch)] = assignment.rvalue
+            result.selectors[id(switch)] = selector
     return result
 
 
@@ -1092,19 +1118,26 @@ class _CompatibilityConverter(ConvertVisitor):
         return converted
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
-        selector = self._switches.selectors.get(id(node))
-        if selector is None:
+        switch_selector = self._switches.selectors.get(id(node))
+        if switch_selector is None:
             converted: State = self.generic_visit(node, context)
             return converted
         if node.annotations:
             raise_from_node(node, "switch annotations are unsupported")
+        selector = switch_selector.expression
         target = self._resolve_operand(selector, context)
         if not isinstance(target, (Clbit, ClassicalRegister, expr.Expr)):
             raise_from_node(selector, "a switch selector must read classical bits")
         lifted = expr.lift(target)
         if any(variable.standalone for variable in expr.iter_vars(lifted)):
             raise_from_node(selector, "a switch selector must read classical bits")
-        if isinstance(lifted.type, types.Uint) and lifted.type.width >= 32:
+        width = switch_selector.unsigned_width
+        if width is not None:
+            if not isinstance(lifted.type, types.Uint) or lifted.type.width != width:
+                raise_from_node(
+                    selector, "a switch selector must match its unsigned width"
+                )
+        elif isinstance(lifted.type, types.Uint) and lifted.type.width >= 32:
             raise_from_node(selector, "a switch selector must fit its signed temporary")
 
         def import_branch(branch: ast.CompoundStatement) -> None:

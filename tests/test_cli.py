@@ -1197,13 +1197,26 @@ def test_qasm_condition_rejects_unproven_unsigned_operands(
         _load_qasm_circuit(str(path))
 
 
-@pytest.mark.parametrize("form", ["bit", "register", "cast", "mask"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "bit",
+        "register",
+        "cast",
+        "mask",
+        "wide-register",
+        "wide-cast",
+        "grouped-default",
+    ],
+)
 def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
     tmp_path: Path, form: str
 ) -> None:
+    from copy import deepcopy
     from dataclasses import replace
 
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ClassicalRegister, QuantumRegister
     from qiskit.circuit.classical import expr, types
 
     from quport.architecture import MultiQPUArchitecture
@@ -1218,8 +1231,14 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
     )
-    original = QuantumCircuit(arch.n_phys, 2)
-    first, second = original.clbits
+    wide = form.startswith("wide-")
+    if wide:
+        original = QuantumCircuit(
+            QuantumRegister(arch.n_phys, "q"), ClassicalRegister(33, "switch_dummy")
+        )
+    else:
+        original = QuantumCircuit(arch.n_phys, 2)
+    first, second = original.clbits[:2]
     register = original.cregs[0]
     original.measure(0, first)
     original.measure(2, second)
@@ -1228,15 +1247,28 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
         "register": register,
         "cast": expr.cast(first, types.Uint(3)),
         "mask": expr.bit_and(register, 1),
+        "wide-register": register,
+        "wide-cast": expr.cast(register, types.Uint(33)),
+        "grouped-default": register,
     }[form]
+    if wide:
+        original.measure(2, original.clbits[32])
+    labels = (0, 1, 1 << 32) if wide else (0, 1)
     with original.switch(target) as case:
-        with case(0, 1):
+        with case(*labels):
             original.cx(0, 3)
-        with case(case.DEFAULT):
-            with original.switch(second) as inner:
+        defaults = (2, case.DEFAULT) if form == "grouped-default" else (case.DEFAULT,)
+        with case(*defaults):
+            nested_target = expr.cast(second, types.Uint(32)) if wide else second
+            with original.switch(nested_target) as inner:
                 with inner(0):
                     original.h(3)
-                with inner(inner.DEFAULT):
+                inner_defaults = (
+                    (1, inner.DEFAULT)
+                    if form == "grouped-default"
+                    else (inner.DEFAULT,)
+                )
+                with inner(*inner_defaults):
                     with original.if_test(expr.cast(register, types.Bool())):
                         original.x(3)
     with original.switch(register) as local_case:
@@ -1244,6 +1276,13 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
             original.z(0)
 
     source = qasm3_text(original)
+    if wide:
+        assert re.findall(r"(?m)^uint\[(\d+)\] switch_dummy_\d+;", source) == [
+            "33",
+            "32",
+            "33",
+        ]
+        assert "case 0, 1, 4294967296 {" in source
     mapped_path = tmp_path / "mapped.qasm"
     mapped_path.write_text(source, encoding="utf-8")
     mapped = _load_qasm_circuit(str(mapped_path))
@@ -1261,6 +1300,31 @@ def test_persisted_qasm_bundle_preserves_emitted_switch_scopes(
     }
     merged = reassemble_distributed_program(mapped, local, [manifest], arch)
     assert qasm3_text(merged) == source
+
+    if form == "grouped-default":
+        # The archived JSON retains labels that Qiskit drops when it emits
+        # their shared default branch.
+        assert record["control"]["cases"] == [[0, 1], [2, None]]
+        (nested,) = [
+            item["control"]
+            for item in record["control"]["nested"]
+            if item["control"].get("operation") == "switch_case"
+        ]
+        assert nested["cases"] == [[0], [1, None]]
+        for cases in (
+            [[0, 2], [1, None]],
+            [[0, 1], [1, None]],
+            [[0, 1], [4, None]],
+            [[0, 1], [True, None]],
+            [[0, 1], [None, 2]],
+            [[0, 1], [2]],
+        ):
+            modified = deepcopy(record["control"])
+            modified["cases"] = cases
+            with pytest.raises(ValueError, match="different classical control"):
+                reassemble_distributed_program(
+                    mapped, local, [replace(manifest, control=modified)], arch
+                )
 
 
 @pytest.mark.parametrize("form", ["if", "switch", "indexed-equal", "direct-equal"])
@@ -1388,6 +1452,31 @@ def test_qasm_loader_does_not_fold_an_unproven_switch_temporary(
 
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
         _load_qasm_circuit(str(path))
+
+
+@pytest.mark.parametrize(
+    ("declaration", "assignment"),
+    [
+        ("int", "uint[33](c)"),
+        ("uint[32]", "uint[33](c)"),
+        ("uint[33]", "uint[32](c)"),
+        ("uint[32]", "uint[32](c)"),
+        ("uint[33]", "c"),
+    ],
+)
+def test_qasm_loader_does_not_discard_a_wide_switch_conversion(
+    declaration: str, assignment: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport._qasm_import import load_compatible_qasm3
+
+    source = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nbit[33] c;\nqubit q;\n'
+        f"{declaration} switch_dummy;\nswitch_dummy = {assignment};\n"
+        "switch (switch_dummy) { case 0 { x q; } }\n"
+    )
+
+    assert load_compatible_qasm3(source, required_comparisons=True) is None
 
 
 def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
@@ -4798,6 +4887,135 @@ def test_ebits_keeps_both_files_if_companion_error_follows_its_rename(
     assert json.loads(plan.read_text(encoding="utf-8"))["aggregation"]
     assert program.read_text(encoding="utf-8").startswith("OPENQASM 3.0;")
     assert set(tmp_path.iterdir()) == {plan, program}
+
+
+@pytest.mark.parametrize("previous_program", [False, True])
+def test_ebits_recovers_if_its_companion_directory_alias_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_program: bool
+) -> None:
+    plan = tmp_path / "plan.json"
+    plan.write_bytes(b"previous plan")
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support directory symlinks: {exc}")
+
+    program = directory / "protocol.qasm"
+    original = first / program.name
+    if previous_program:
+        original.write_bytes(b"previous program")
+
+    write_text = Path.write_text
+
+    def retarget_after_render(staged: Path, text: str, **kwargs) -> int:
+        count = write_text(staged, text, **kwargs)
+        if staged.name == program.name and staged.parent.name.startswith(
+            ".quport-file-"
+        ):
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+        return count
+
+    monkeypatch.setattr(Path, "write_text", retarget_after_render)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "output directory changed" in result.output
+    assert plan.read_bytes() == b"previous plan"
+    assert directory.resolve() == second.resolve()
+    assert not list(second.iterdir())
+    assert set(first.iterdir()) == ({original} if previous_program else set())
+    if previous_program:
+        assert original.read_bytes() == b"previous program"
+
+
+@pytest.mark.parametrize("phase", ["backup", "publish"])
+def test_split_rolls_back_the_original_bundle_when_its_directory_alias_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support directory symlinks: {exc}")
+
+    args = [
+        "split",
+        "--n-logical",
+        "2",
+        "--depth",
+        "2",
+        "--config",
+        str(_small_config(tmp_path)),
+        "--out-dir",
+        str(directory),
+    ]
+    _run(args)
+    previous_qasm = first / "qpu_0.qasm"
+    old_link = tmp_path / "saved-link.qasm"
+    old_link.hardlink_to(previous_qasm)
+    (first / "qpu_99_routed.qasm").write_bytes(b"stale program")
+    before = {file.name: file.read_bytes() for file in first.iterdir()}
+
+    (second / "qpu_0.qasm").write_bytes(b"unrelated program")
+    other_stage = second / ".quport-write"
+    other_stage.mkdir()
+    marker = other_stage / "writer.txt"
+    marker.write_bytes(b"unrelated publisher")
+
+    replace = Path.replace
+    redirected = False
+
+    def retarget_during_publication(source: Path, target: Path) -> Path:
+        nonlocal redirected
+        result = replace(source, target)
+        if (
+            not redirected
+            and target.name == previous_qasm.name
+            and (
+                (phase == "backup" and target.parent.name == "previous")
+                or (phase == "publish" and source.parent.name == "new")
+            )
+        ):
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+            redirected = True
+        return result
+
+    monkeypatch.setattr(Path, "replace", retarget_during_publication)
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "output directory changed" in result.output
+    assert redirected and directory.resolve() == second.resolve()
+    assert {file.name for file in first.iterdir()} == before.keys()
+    assert {file.name: file.read_bytes() for file in first.iterdir()} == before
+    assert previous_qasm.samefile(old_link)
+    assert (second / "qpu_0.qasm").read_bytes() == b"unrelated program"
+    assert marker.read_bytes() == b"unrelated publisher"
+    assert set(second.iterdir()) == {second / "qpu_0.qasm", other_stage}
 
 
 @pytest.mark.parametrize(

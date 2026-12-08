@@ -462,6 +462,51 @@ def test_audit_checks_pairwise_conflicting_multihop_routes(
         assert "pairwise conflicting routes need at least 300.0" in problems[0]
 
 
+@pytest.mark.parametrize(("capacity", "expected"), [(2, 200.0), (3, 300.0)])
+def test_audit_bounds_conflicting_routes_with_multiple_channels(
+    capacity: int, expected: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=9,
+        compute_qubits_per_qpu=capacity,
+        comm_qubits_per_qpu=capacity,
+        link_capacity=capacity,
+        inter_topology="ring",
+    )
+    model = LatencyModel(
+        twoq=0.0, epr_gen=25.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    qubits_by_route = [
+        (arch.block_of_qpu(root).compute, arch.block_of_qpu(target).compute)
+        for root, target in ((0, 4), (3, 7), (6, 1))
+    ]
+    if capacity == 2:
+        # One transfer per route can run together on a two-channel network.
+        for qubit_index in range(capacity):
+            for roots, targets in qubits_by_route:
+                mapped.cx(roots[qubit_index], targets[qubit_index])
+    else:
+        for roots, targets in qubits_by_route:
+            for root, target in zip(roots, targets):
+                mapped.cx(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if capacity == 3:
+        # Every pair shares a three-channel link, so at most four of the nine
+        # 100-unit transfers fit at once. Two batches cannot fit all nine.
+        forged = replace(summary, makespan=200.0)
+        problems = audit_entanglement_schedule(forged, mapped, arch, model)
+        assert len(problems) == 1
+        assert "pairwise conflicting routes need at least 300.0" in problems[0]
+
+
 def test_audit_allows_legacy_rounding_in_conflicting_routes() -> None:
     from dataclasses import replace
 

@@ -405,6 +405,28 @@ def test_split_windows_are_contiguous_and_start_at_zero():
             assert before.stop > before.start
 
 
+@pytest.mark.parametrize(("gate_count", "window_count"), [(25, 22), (34, 28)])
+def test_split_windows_rounds_exact_half_gate_boundaries_to_even(
+    gate_count: int, window_count: int
+) -> None:
+    from fractions import Fraction
+
+    circuit = QuantumCircuit(2)
+    for _ in range(gate_count):
+        circuit.cx(0, 1)
+        circuit.h(1)
+    packets = build_distributable_packets(circuit)
+    expected_stops = tuple(
+        2 * round(Fraction(index * gate_count, window_count)) - 1
+        for index in range(1, window_count + 1)
+    )
+
+    assert (
+        tuple(window.stop for window in split_windows(packets, window_count))
+        == expected_stops
+    )
+
+
 def test_split_windows_handles_a_circuit_with_no_communication():
     qc = QuantumCircuit(3)
     qc.h(0)

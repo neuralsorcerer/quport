@@ -100,6 +100,138 @@ def test_native_pauli_word_with_a_replaced_definition_refuses_a_cat_plan() -> No
         build_telegate_circuit(circuit, arch, plan)
 
 
+@pytest.mark.parametrize("form", ["single", "anticommuting", "controlled"])
+def test_both_verifiers_use_stable_large_matrix_evolution(form: str) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=2)
+    mapped = QuantumCircuit(arch.n_phys)
+    words = ["X", "Z"] if form == "single" else ["XX", "ZI"]
+    evolution = PauliEvolutionGate(
+        SparsePauliOp(words), time=1e16, synthesis=MatrixExponential()
+    )
+    if form == "single":
+        mapped.append(evolution, [0])
+    elif form == "anticommuting":
+        mapped.append(evolution, [0, 3])
+    else:
+        mapped.append(
+            AnnotatedOperation(evolution, [ControlModifier(1, 0), InverseModifier()]),
+            [1, 0, 3],
+        )
+    mapped.cx(0, 3)
+
+    program = split_into_qpus(mapped, arch)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(
+        mapped, program.local_circuits, program.remote_ops, arch
+    )
+
+
+def test_verification_respects_sdk_semantics_for_a_replaced_evolution_definition() -> (
+    None
+):
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    actual = QuantumCircuit(1)
+    actual.x(0)
+    evolution = PauliEvolutionGate(
+        SparsePauliOp(["X", "Z"]), time=1e16, synthesis=MatrixExponential()
+    )
+    evolution.definition = actual
+    mapped = QuantumCircuit(1)
+    mapped.append(evolution, [0])
+
+    assert verify_distributed_program(mapped, {0: actual}, [], arch) is (
+        PauliEvolutionGate.to_matrix is Gate.to_matrix
+    )
+
+
+def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() -> None:
+    import math
+
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    time = 1e16
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([("XX", 3.0), ("ZI", 4.0), ("II", 0.125)]),
+        time=time,
+        synthesis=MatrixExponential(),
+    )
+    mapped = QuantumCircuit(3)
+    mapped.append(
+        AnnotatedOperation(evolution, [ControlModifier(1, 0), InverseModifier()]),
+        [0, 1, 2],
+    )
+
+    # XX and ZI anticommute, so the exact norm is 5. A dense reference is
+    # easy to build without asking the SDK to exponentiate a large matrix.
+    normalized = (3 * Pauli("XX").to_matrix() + 4 * Pauli("ZI").to_matrix()) / 5
+    angle = 5 * time
+    inverse = math.cos(angle) * np.eye(4) + 1j * math.sin(angle) * normalized
+    phase_angle = time / 8
+    phase = complex(math.cos(phase_angle), math.sin(phase_angle))
+    matrix = np.eye(8, dtype=complex)
+    matrix[::2, ::2] = phase * inverse
+    actual = QuantumCircuit(3)
+    actual.unitary(matrix, [0, 1, 2])
+    assert verify_distributed_program(mapped, {0: actual}, [], arch)
+
+    matrix[::2, ::2] = inverse
+    missing_phase = QuantumCircuit(3)
+    missing_phase.unitary(matrix, [0, 1, 2])
+    assert not verify_distributed_program(mapped, {0: missing_phase}, [], arch)
+
+
+def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    arch = _arch(n_qpus=1, compute=12, comm=0)
+    mapped = QuantumCircuit(12)
+    evolution = PauliEvolutionGate(
+        SparsePauliOp(["I" * 10 + "XX", "I" * 10 + "ZI"]),
+        time=1e16,
+        synthesis=MatrixExponential(),
+    )
+    mapped.append(evolution, mapped.qubits)
+
+    def unexpected_matrix(self: PauliEvolutionGate) -> None:
+        raise AssertionError("verification formed a full-width evolution matrix")
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    assert verify_telegate_equivalence(mapped, arch)
+
+    mapped.data[0] = mapped.data[0].replace(
+        operation=AnnotatedOperation(evolution, [PowerModifier(0.5)])
+    )
+    with pytest.raises(ValueError, match="without building a dense matrix"):
+        verify_telegate_equivalence(mapped, arch)
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_expansion_reproduces_the_mapped_circuit(seed: int) -> None:
     """The emitted protocol must compute exactly what the mapped circuit does.

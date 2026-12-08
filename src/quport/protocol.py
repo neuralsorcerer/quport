@@ -86,6 +86,7 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.library import (
     Initialize,
+    PauliEvolutionGate,
     PauliGate,
     PermutationGate,
     QFTGate,
@@ -93,6 +94,7 @@ from qiskit.circuit.library import (
 )
 from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
+from qiskit.synthesis import MatrixExponential
 
 from quport._validation import is_boolean
 from quport.aggregation import (
@@ -677,9 +679,13 @@ def _unsupported_simulation_work(
         return "controlled", operation.name
     # A stored unitary runs directly from its matrix. Reading its definition
     # would synthesize a decomposition that the simulator does not use.
-    if isinstance(
-        operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS)
-    ) or is_standard_gate(operation):
+    if (
+        isinstance(operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS))
+        or is_standard_gate(operation)
+        or _uses_native_matrix_exponential(operation)
+    ):
+        # MatrixExponential has no classical work in its native form.
+        # Leave synthesis until the stable angle reduction can be selected.
         return None
     nested: Iterable[Any] = ()
     if isinstance(operation, AnnotatedOperation):
@@ -745,37 +751,83 @@ def _permutation_power(pattern: Sequence[int], exponent: int) -> list[int]:
     return powered
 
 
+def _uses_native_matrix_exponential(operation: Any) -> bool:
+    """Identify a built-in evolution that uses its Hamiltonian in Statevector."""
+    return (
+        type(operation) is PauliEvolutionGate
+        and type(operation.synthesis) is MatrixExponential
+        # Definition-driven SDKs can execute a caller's replacement circuit.
+        and (
+            type(operation).to_matrix is not Gate.to_matrix
+            or operation._definition is None
+        )
+    )
+
+
+def _lower_matrix_evolution(
+    operation: Any, ancestors: frozenset[int] = frozenset()
+) -> Gate | AnnotatedOperation | None:
+    """Reuse compilation's stable definition before invoking Statevector."""
+    if id(operation) in ancestors:
+        return None
+    if type(operation) is AnnotatedOperation:
+        base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
+        if base is not None:
+            return AnnotatedOperation(base, operation.modifiers)
+    elif _uses_native_matrix_exponential(operation):
+        from quport.pipeline import _range_reduced_evolution
+
+        definition = _range_reduced_evolution(operation)
+        if definition is not None:
+            # The stable synthesis can contain full-width Pauli rotations.
+            # Expand those rotations so simulation does not form their matrices.
+            return definition.decompose(gates_to_decompose=PauliEvolutionGate).to_gate()
+    return None
+
+
 def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
-    """Use compact circuit implementations where Statevector would form a matrix."""
+    """Use stable circuit implementations before Statevector forms a matrix."""
     lowered: QuantumCircuit | None = None
     for index, instruction in enumerate(circuit.data):
         operation = instruction.operation
         wide = operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
+        replacement = _lower_matrix_evolution(operation)
         if isinstance(operation, AnnotatedOperation):
-            if not wide:
-                continue
-            replacement = _synthesize_wide_annotation(operation)
+            if wide:
+                annotation = (
+                    replacement
+                    if isinstance(replacement, AnnotatedOperation)
+                    else operation
+                )
+                wide_gate = _synthesize_wide_annotation(annotation)
+                if wide_gate is None and replacement is not None:
+                    raise ValueError(
+                        "cannot verify a wide matrix evolution with these modifiers "
+                        "without building a dense matrix"
+                    )
+                replacement = wide_gate
             if replacement is None:
                 continue
-        elif wide and (compact := _compact_builtin_gate(operation)) is not None:
-            replacement = compact
-        else:
-            if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
-                continue
-            definition = getattr(operation, "definition", None)
-            if not isinstance(definition, QuantumCircuit):
-                continue
-            rewritten = _lower_for_statevector(definition)
-            if rewritten is definition:
-                continue
-            # Qiskit's immutable singleton instructions return themselves
-            # from copy(). A definition rewrite needs a mutable instance.
-            replacement = (
-                operation.to_mutable()
-                if isinstance(operation, Instruction)
-                else operation.copy()
-            )
-            replacement.definition = rewritten
+        elif replacement is None:
+            if wide:
+                replacement = _compact_builtin_gate(operation)
+            if replacement is None:
+                if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+                    continue
+                definition = getattr(operation, "definition", None)
+                if not isinstance(definition, QuantumCircuit):
+                    continue
+                rewritten = _lower_for_statevector(definition)
+                if rewritten is definition:
+                    continue
+                # Qiskit's immutable singleton instructions return themselves
+                # from copy(). A definition rewrite needs a mutable instance.
+                replacement = (
+                    operation.to_mutable()
+                    if isinstance(operation, Instruction)
+                    else operation.copy()
+                )
+                replacement.definition = rewritten
 
         if replacement.num_qubits != operation.num_qubits:
             raise ValueError(
@@ -794,6 +846,9 @@ def _base_for_annotation_synthesis(
     """Preserve the matrix that Qiskit uses before adding controls or inverting."""
     if id(base) in ancestors:
         return None
+    evolution = _lower_matrix_evolution(base, ancestors)
+    if evolution is not None:
+        return evolution
     compact = _compact_builtin_gate(base)
     if compact is not None:
         return compact if compact.num_qubits == base.num_qubits else None

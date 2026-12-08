@@ -427,15 +427,19 @@ def _balanced_greedy_partition_from_normalized(
     edges = tuple((i, j, weight) for (i, j), weight in normalized_weights.items())
     nbrs = _build_weighted_adjacency(n, edges)
     degrees: Sequence[int | float]
-    if _weight_sums_can_lose_small_terms(
+    score_nbrs: Sequence[Sequence[tuple[int, int | float]]] = nbrs
+    exact_scores = _weight_sums_can_lose_small_terms(
         normalized_weights, max_terms=max(map(len, nbrs))
-    ):
-        _, weighted_edges = _distance_weight_units(edges)
-        exact_degrees = [0] * n
-        for i, j, weight in weighted_edges:
-            exact_degrees[i] += weight
-            exact_degrees[j] += weight
-        degrees = exact_degrees
+    )
+    if exact_scores:
+        weight_scale, weighted_edges = _distance_weight_units(edges)
+        exact_nbrs = _build_weighted_adjacency(n, weighted_edges)
+        degrees = [sum(weight for _, weight in neighbors) for neighbors in exact_nbrs]
+        score_nbrs = exact_nbrs
+        # Scale affinity and the balance penalty to the same integer units.
+        alpha_numerator, alpha_denominator = alpha_balance.as_integer_ratio()
+        affinity_multiplier = capacity * alpha_denominator
+        load_penalty = alpha_numerator * weight_scale
     else:
         degrees = degree(normalized_weights, n)
     order = list(range(n))
@@ -453,13 +457,16 @@ def _balanced_greedy_partition_from_normalized(
             if loads[q] >= capacity:
                 continue
 
-            intra = 0.0
-            for u, w in nbrs[v]:
+            intra: int | float = 0 if exact_scores else 0.0
+            for u, w in score_nbrs[v]:
                 if part[u] == q:
                     intra += w
 
-            load_frac = loads[q] * inv_capacity
-            score = intra - alpha_balance * load_frac
+            if exact_scores:
+                score = intra * affinity_multiplier - loads[q] * load_penalty
+            else:
+                load_frac = loads[q] * inv_capacity
+                score = intra - alpha_balance * load_frac
 
             if best_score is None or score > best_score:
                 best_score = score

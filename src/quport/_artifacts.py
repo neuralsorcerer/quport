@@ -27,6 +27,16 @@ def is_windows_null(path: str | os.PathLike[str]) -> bool:
     )
 
 
+def verify_output_directory(path: Path, observed: os.stat_result) -> None:
+    """Refuse publication through a directory path that now names another entry."""
+    try:
+        if os.path.samestat(observed, path.stat()):
+            return
+    except OSError:
+        pass
+    raise OSError(f"output directory changed while preparing it: {path}")
+
+
 @contextmanager
 def stage_output(
     path: Path,
@@ -100,14 +110,17 @@ def _stage_regular_output(
     recover_partial: bool = False,
 ) -> Iterator[Path]:
     """Stage for an absent or regular entry observed before rendering."""
+    parent = path.parent.resolve(strict=True)
+    observed_parent = parent.stat()
+    destination = parent / path.name
     if existing is not None:
         # A directory rename alone would bypass write permissions on the
         # existing file. Check them without truncating it.
-        with _open_existing_output(path, existing):
+        with _open_existing_output(destination, existing):
             pass
 
     try:
-        staging = tempfile.TemporaryDirectory(prefix=".quport-file-", dir=path.parent)
+        staging = tempfile.TemporaryDirectory(prefix=".quport-file-", dir=parent)
     except PermissionError:
         if existing is None:
             raise
@@ -122,22 +135,23 @@ def _stage_regular_output(
         yield staged
         if existing is not None:
             staged.chmod(stat.S_IMODE(existing.st_mode))
-        current = _stat_output_entry(path)
+        current = _stat_output_entry(destination)
         if not _same_output_entry(existing, current):
             raise OSError(f"output file changed while preparing it: {path}")
         prepared = staged.lstat() if published is not None else None
+        verify_output_directory(path.parent, observed_parent)
         replaced = False
         try:
-            staged.replace(path)
+            staged.replace(destination)
             replaced = True
         except PermissionError:
             if existing is None or not _sticky_directory_blocks_replacement(
-                path, existing
+                destination, existing
             ):
                 raise
             _update_existing_file(
                 staged,
-                path,
+                destination,
                 existing,
                 published=published,
                 recover_partial=recover_partial,
@@ -145,16 +159,16 @@ def _stage_regular_output(
         finally:
             if published is not None and prepared is not None:
                 try:
-                    current = _stat_output_entry(path)
+                    current = _stat_output_entry(destination)
                 except OSError:
                     current = None
                 # A rename can change ctime. Record the renamed entry only
                 # if it is still the prepared file we supplied. An interrupt
                 # can be raised after the rename has already taken effect.
                 if current is not None and _same_output_entry(prepared, current):
-                    published(path, current)
+                    published(destination, current)
                 elif replaced:
-                    published(path, prepared)
+                    published(destination, prepared)
 
 
 def _regular_referent(path: Path, entry: os.stat_result) -> os.stat_result | None:

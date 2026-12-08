@@ -2711,7 +2711,7 @@ def audit_entanglement_schedule(
       its peak port count times the makespan in port-busy time; a link with
       ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
       and link transfer also requires one resource for its entire interval.
-      Routes sharing a single-channel link cannot transfer simultaneously;
+      Routes sharing a link are also constrained by its channel capacity;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3017,7 +3017,7 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
-    route_work: dict[tuple[QpuEdge, ...], tuple[int, int]] = {}
+    route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
     port_floor = [0] * n_qpus
@@ -3038,13 +3038,13 @@ def _plan_derived_problems(
                 link_windows.setdefault(edge, Counter())[distribute] += trips
         # A one-edge path can only form a conflict group whose traffic is
         # already included in that link's occupancy.
-        if link_cap == 1 and distribute and len(edges) > 1:
+        if distribute and len(edges) > 1:
             route = tuple(sorted(edges))
-            work, transfers = route_work.get(route, (0, 0))
             window = _legacy_phase_floor(
                 clock, distribute, clock.audit_time(distribute)
             )
-            route_work[route] = (work + window * trips, transfers + trips)
+            if window:
+                route_windows.setdefault(route, Counter())[window] += trips
         entangler = times.setup
         served = served_steps = 0
         for gate in block.gate_indices:
@@ -3136,8 +3136,11 @@ def _plan_derived_problems(
                 f"for its indivisible transfers on {link_cap} channels"
             )
 
-    if len(route_work) >= 3:
-        floor, transfers = _conflicting_route_floor(route_work)
+    if (
+        len(route_windows) >= 3
+        and sum(windows.total() for windows in route_windows.values()) > link_cap
+    ):
+        floor, transfers = _conflicting_route_floor(route_windows, link_cap, clock)
         duration = clock.audit_time(floor)
         if _below_makespan_floor(makespan, duration, transfers):
             problems.append(
@@ -3259,15 +3262,21 @@ def _resource_window_floor(
 
 
 def _conflicting_route_floor(
-    route_work: dict[tuple[QpuEdge, ...], tuple[int, int]],
+    route_windows: dict[tuple[QpuEdge, ...], Counter[int]],
+    link_capacity: int,
+    clock: _EntanglementClock,
 ) -> tuple[int, int]:
-    """Find serial work on pairwise conflicting single-channel routes.
+    """Bound the makespan for groups of routes with pairwise shared links.
 
     Group heavier routes first. Link masks keep the remaining candidates
     adjacent to every chosen route, without enumerating all route subsets.
     """
+    route_work = {
+        route: sum(duration * count for duration, count in windows.items())
+        for route, windows in route_windows.items()
+    }
     routes = sorted(
-        route_work, key=lambda route: (route_work[route][0], route), reverse=True
+        route_windows, key=lambda route: (route_work[route], route), reverse=True
     )
     link_routes: dict[QpuEdge, int] = {}
     for index, route in enumerate(routes):
@@ -3280,13 +3289,13 @@ def _conflicting_route_floor(
     while remaining:
         candidates = remaining
         shared_links: set[QpuEdge] | None = None
-        total = transfers = count = 0
+        windows: Counter[int] = Counter()
+        total = count = 0
         while candidates:
             bit = candidates & -candidates
             route = routes[bit.bit_length() - 1]
-            work, terms = route_work[route]
-            total += work
-            transfers += terms
+            total += route_work[route]
+            windows.update(route_windows[route])
             count += 1
             if shared_links is None:
                 shared_links = set(route)
@@ -3298,9 +3307,19 @@ def _conflicting_route_floor(
             remaining ^= bit
             candidates &= conflicting & remaining
         if count >= 3 and not shared_links:
-            best = max(best, (total, -transfers))
-    duration, negative_transfers = best
-    return duration, -negative_transfers
+            # For each pair, the sum of their active transfers is at most
+            # link_capacity. At most one route can use more than half the
+            # channels. Each extra channel on that route leaves one fewer
+            # channel for every other route in the group.
+            parallel = count * (link_capacity // 2) + (link_capacity % 2)
+            transfers = windows.total()
+            if transfers <= parallel:
+                continue
+            average_floor = (total + parallel - 1) // parallel
+            whole_floor, rounds = _resource_window_floor(windows, parallel, clock)
+            best = max(best, (average_floor, -transfers), (whole_floor, -rounds))
+    duration, negative_steps = best
+    return duration, -negative_steps
 
 
 def _normalized_port_budget(
