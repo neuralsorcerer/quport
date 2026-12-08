@@ -60,7 +60,13 @@ from qiskit.circuit.library import (
 )
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
-from qiskit.quantum_info import Pauli, SparseObservable, SparsePauliOp
+from qiskit.quantum_info import (
+    Clifford,
+    Pauli,
+    PauliList,
+    SparseObservable,
+    SparsePauliOp,
+)
 from qiskit.synthesis import (
     LieTrotter,
     MatrixExponential,
@@ -912,7 +918,7 @@ _PauliProduct: TypeAlias = tuple[
 @dataclass(frozen=True)
 class _PauliSymmetrySectors:
     wire: int
-    axis: str
+    basis: QuantumCircuit
     scalar: Fraction
     relative_scalar: Fraction
     positive: _PauliProduct
@@ -981,6 +987,16 @@ def _pauli_product(
     paulis = SparsePauliOp.from_sparse_list(
         [(label, list(indices), 1.0) for (label, indices), _ in active], width
     ).paulis
+    components = _pauli_component_partition(paulis)
+    if isinstance(components, tuple):
+        return None
+    return tuple(paulis), tuple(angle for _, angle in active), components
+
+
+def _pauli_component_partition(
+    paulis: PauliList,
+) -> list[list[int]] | tuple[int, int, int]:
+    """Return anticommuting cliques, or an induced three-word path."""
     components: list[list[int]] = []
     membership: list[int] = []
     for index, pauli in enumerate(paulis):
@@ -992,17 +1008,25 @@ def _pauli_product(
         # Each part of the processed graph is a clique. A new word must join
         # all of exactly one part, or start a singleton with no edges.
         if neighbors:
-            group = membership[neighbors[0]]
-            if len(neighbors) != len(components[group]) or any(
-                membership[neighbor] != group for neighbor in neighbors
-            ):
-                return None
+            first = neighbors[0]
+            group = membership[first]
+            other = next(
+                (neighbor for neighbor in neighbors if membership[neighbor] != group),
+                None,
+            )
+            if other is not None:
+                return first, index, other
+            if len(neighbors) != len(components[group]):
+                missing = next(
+                    member for member in components[group] if member not in neighbors
+                )
+                return index, first, missing
         else:
             group = len(components)
             components.append([])
         components[group].append(index)
         membership.append(group)
-    return tuple(paulis), tuple(angle for _, angle in active), components
+    return components
 
 
 def _pauli_symmetry_sectors(
@@ -1017,22 +1041,99 @@ def _pauli_symmetry_sectors(
             continue
         # Each term has identity or the same Pauli on this wire. In a sector
         # that Pauli can be replaced by its eigenvalue before coalescing terms.
-        plus_scalar, plus_angles = _pauli_sector_angles(angles, wire, 1)
-        positive = _pauli_product(width - 1, plus_angles)
-        if positive is None:
-            continue
-        minus_scalar, minus_angles = _pauli_sector_angles(angles, wire, -1)
-        negative = _pauli_product(width - 1, minus_angles)
-        if negative is not None:
-            return _PauliSymmetrySectors(
-                wire,
-                next(iter(on_wire)),
-                scalar + plus_scalar,
-                minus_scalar - plus_scalar,
-                positive,
-                negative,
-            )
+        basis = _pauli_symmetry_basis(width, wire, {wire: next(iter(on_wire))})
+        sectors = _pauli_sectors_in_basis(basis, wire, scalar, angles)
+        if sectors is not None:
+            return sectors
+    return _pauli_multiwire_sectors(width, scalar, angles)
+
+
+def _pauli_multiwire_sectors(
+    width: int, scalar: Fraction, angles: Mapping[_PauliWord, Fraction]
+) -> _PauliSymmetrySectors | None:
+    """Find a conserved product that coalesces distinct words in both sectors."""
+    paulis = SparsePauliOp.from_sparse_list(
+        [(label, list(indices), 1.0) for label, indices in angles], width
+    ).paulis
+    witness = _pauli_component_partition(paulis)
+    if isinstance(witness, list):
+        return None
+    tested: set[str] = set()
+    # The three-word path prevents a product of commuting cliques. At least
+    # one of its words must coalesce with another term in a solved sector.
+    # Unlike an isolated word, none can itself be a conserved symmetry.
+    for index in witness:
+        pauli = paulis[index]
+        for other in paulis:
+            symmetry = pauli.dot(other)
+            symmetry.phase = 0
+            label = symmetry.to_label()
+            if label in tested:
+                continue
+            tested.add(label)
+            support = {
+                wire: axis for wire, axis in enumerate(reversed(label)) if axis != "I"
+            }
+            if len(support) < 2 or not all(paulis.commutes(symmetry)):
+                continue
+            wire = next(iter(support))
+            basis = _pauli_symmetry_basis(width, wire, support)
+            conjugated = paulis.evolve(Clifford(basis), frame="s")
+            transformed: dict[_PauliWord, Fraction] = {}
+            for image, angle in zip(conjugated, angles.values(), strict=True):
+                axes = {
+                    qubit: axis
+                    for qubit, axis in enumerate(
+                        reversed(image.to_label().removeprefix("-"))
+                    )
+                    if axis != "I"
+                }
+                word = ("".join(axes.values()), tuple(axes))
+                transformed[word] = angle if image.phase == 0 else -angle
+            sectors = _pauli_sectors_in_basis(basis, wire, scalar, transformed)
+            if sectors is not None:
+                return sectors
     return None
+
+
+def _pauli_symmetry_basis(
+    width: int, wire: int, support: Mapping[int, str]
+) -> QuantumCircuit:
+    """Conjugate a Pauli word to Z on the selected wire."""
+    basis = QuantumCircuit(width)
+    for index, axis in support.items():
+        if axis == "Y":
+            basis.sdg(index)
+        if axis != "Z":
+            basis.h(index)
+    for index in support:
+        if index != wire:
+            basis.cx(index, wire)
+    return basis
+
+
+def _pauli_sectors_in_basis(
+    basis: QuantumCircuit,
+    wire: int,
+    scalar: Fraction,
+    angles: Mapping[_PauliWord, Fraction],
+) -> _PauliSymmetrySectors | None:
+    plus_scalar, plus_angles = _pauli_sector_angles(angles, wire, 1)
+    positive = _pauli_product(basis.num_qubits - 1, plus_angles)
+    if positive is None:
+        return None
+    minus_scalar, minus_angles = _pauli_sector_angles(angles, wire, -1)
+    negative = _pauli_product(basis.num_qubits - 1, minus_angles)
+    if negative is None:
+        return None
+    return _PauliSymmetrySectors(
+        wire,
+        basis,
+        scalar + plus_scalar,
+        minus_scalar - plus_scalar,
+        positive,
+        negative,
+    )
 
 
 def _pauli_sector_angles(
@@ -1060,12 +1161,8 @@ def _pauli_symmetry_exponential(
     width: int, sectors: _PauliSymmetrySectors
 ) -> QuantumCircuit:
     """Implement the two symmetry blocks in the eigenbasis of the shared Pauli."""
-    circuit = QuantumCircuit(width)
+    circuit = sectors.basis.copy()
     wire = sectors.wire
-    if sectors.axis == "Y":
-        circuit.sdg(wire)
-    if sectors.axis != "Z":
-        circuit.h(wire)
     # Lower the two sector scalars together. Reducing their exact difference
     # before converting to float preserves a small relative phase.
     with _decimal_exponential_angles(sectors.scalar, (sectors.relative_scalar,)) as (
@@ -1085,10 +1182,7 @@ def _pauli_symmetry_exponential(
             circuit.append(
                 AnnotatedOperation(body.to_gate(), ControlModifier(1, state)), qubits
             )
-    if sectors.axis != "Z":
-        circuit.h(wire)
-    if sectors.axis == "Y":
-        circuit.s(wire)
+    circuit.compose(sectors.basis.inverse(), inplace=True)
     return circuit
 
 

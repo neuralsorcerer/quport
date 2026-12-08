@@ -159,11 +159,19 @@ def test_verification_respects_sdk_semantics_for_a_replaced_evolution_definition
     )
 
 
-def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() -> None:
+@pytest.mark.parametrize("form", ["direct", "gate_definition", "nested_annotation"])
+def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution(
+    form: str,
+) -> None:
     import math
 
     import numpy as np
-    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        Gate,
+        InverseModifier,
+    )
     from qiskit.circuit.library import PauliEvolutionGate
     from qiskit.quantum_info import Pauli, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
@@ -177,11 +185,20 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() 
         time=time,
         synthesis=MatrixExponential(),
     )
+    added_phase = 0.0
+    base: Gate = evolution
+    if form != "direct":
+        added_phase = 0.3125
+        body = QuantumCircuit(2, global_phase=added_phase)
+        body.append(evolution, body.qubits)
+        base = body.to_gate()
+    if form == "nested_annotation":
+        controlled = AnnotatedOperation(base, ControlModifier(1, 0))
+        operation = AnnotatedOperation(controlled, InverseModifier())
+    else:
+        operation = AnnotatedOperation(base, [ControlModifier(1, 0), InverseModifier()])
     mapped = QuantumCircuit(3)
-    mapped.append(
-        AnnotatedOperation(evolution, [ControlModifier(1, 0), InverseModifier()]),
-        [0, 1, 2],
-    )
+    mapped.append(operation, mapped.qubits)
 
     # XX and ZI anticommute, so the exact norm is 5. A dense reference is
     # easy to build without asking the SDK to exponentiate a large matrix.
@@ -190,6 +207,7 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() 
     inverse = math.cos(angle) * np.eye(4) + 1j * math.sin(angle) * normalized
     phase_angle = time / 8
     phase = complex(math.cos(phase_angle), math.sin(phase_angle))
+    phase *= complex(math.cos(added_phase), -math.sin(added_phase))
     matrix = np.eye(8, dtype=complex)
     matrix[::2, ::2] = phase * inverse
     actual = QuantumCircuit(3)
@@ -200,6 +218,35 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution() 
     missing_phase = QuantumCircuit(3)
     missing_phase.unitary(matrix, [0, 1, 2])
     assert not verify_distributed_program(mapped, {0: missing_phase}, [], arch)
+
+
+def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
+    from qiskit.circuit.library import PauliEvolutionGate, ZGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    class CustomMatrixGate(Gate):
+        def to_matrix(self):
+            return ZGate().to_matrix()
+
+    arch = _arch(n_qpus=1, compute=2, comm=0)
+    base = CustomMatrixGate("custom", 1, [])
+    definition = QuantumCircuit(1)
+    definition.append(
+        PauliEvolutionGate(
+            SparsePauliOp(["X", "Z"]), time=1e16, synthesis=MatrixExponential()
+        ),
+        definition.qubits,
+    )
+    base.definition = definition
+    mapped = QuantumCircuit(2)
+    mapped.append(AnnotatedOperation(base, ControlModifier(1)), mapped.qubits)
+    expected = QuantumCircuit(2)
+    expected.cz(0, 1)
+    assert verify_distributed_program(mapped, {0: expected}, [], arch)
 
 
 @pytest.mark.parametrize("sector_split", [False, True])

@@ -979,8 +979,6 @@ def _phase_replay_expression(
                 ):
                     return None
                 continue
-            if legacy and name not in {"ADD", "SUB", "RSUB", "DIV"}:
-                return None
             rhs = getattr(instruction, "rhs", ...)
             lhs = getattr(instruction, "lhs", ...)
             if function := _PHASE_REPLAY_UNARY.get(name):
@@ -997,6 +995,8 @@ def _phase_replay_expression(
                     )
                 )
                 continue
+            if legacy and name not in {"ADD", "SUB", "RSUB", "MUL", "DIV"}:
+                return None
             operator = _PHASE_REPLAY_BINARY.get(name)
             if operator is None:
                 return None
@@ -1027,29 +1027,30 @@ def _qasm_phase_arithmetic_text(
     ]
     if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
         return source
-    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Div}:
+    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Mult, ast.Div}:
         return source
     expression = _phase_replay_expression(phase, legacy=legacy)
     if expression is None:
         return source
     if legacy:
         # Integer division has different semantics in OpenQASM. Replay only
-        # a single final quotient with a genuinely symbolic numerator.
-        if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Div):
-            denominator = expression.right
+        # a final quotient, optionally wrapped by the recorded functions.
+        arithmetic = expression
+        while isinstance(arithmetic, ast.Call):
+            arithmetic = arithmetic.args[0]
+        if isinstance(arithmetic, ast.BinOp) and isinstance(arithmetic.op, ast.Div):
+            denominator = arithmetic.right
             if (
                 not isinstance(denominator, ast.Constant)
                 or type(denominator.value) is not int
                 or not 0 < denominator.value < 2**63
                 or not any(
-                    isinstance(node, ast.Name) for node in ast.walk(expression.left)
+                    isinstance(node, ast.Name) for node in ast.walk(arithmetic.left)
                 )
             ):
                 return source
-            numerator = expression.left
-        else:
-            numerator = expression
-        if any(isinstance(node, ast.Div) for node in ast.walk(numerator)):
+            arithmetic = arithmetic.left
+        if any(isinstance(node, ast.Div) for node in ast.walk(arithmetic)):
             return source
     try:
         rebuilt = ast.unparse(expression)

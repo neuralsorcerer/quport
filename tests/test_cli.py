@@ -1574,6 +1574,128 @@ def test_qasm_loader_preserves_an_unhandled_index_error(
     assert failure.value.__cause__ is original
 
 
+@pytest.mark.parametrize("form", ["direct", "indexed", "captured", "wide"])
+def test_qasm_bundle_preserves_unsigned_loop_selectors(
+    tmp_path: Path, form: str
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    wide = form == "wide"
+    indexed = form in ("indexed", "captured")
+    width = 33 if wide else 1
+    temporary_type = "uint[33]" if wide else "int"
+    selector = "flags[offset]" if indexed else "offset"
+    if wide:
+        selector = f"uint[33]({selector})"
+    case_value = 1 << 32 if wide else 0
+    switch = (
+        f"switch_dummy = {selector};\nswitch (switch_dummy) {{"
+        f"case {case_value} {{ cx q[0], q[3]; }} default {{ x q[0]; }} }}"
+    )
+    if form == "captured":
+        switch = f"for int rotation_index in {{0, 1}} {{ rx(rotation_index) q[1]; {switch} }}"
+    source = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[4] q;\nbit[2] flags;\n'
+        f"{temporary_type} switch_dummy;\n"
+        "flags[0] = measure q[1];\nflags[1] = measure q[2];\n"
+        f"for uint[{width}] offset in {{0, 1}} {{ {switch} }}\n"
+    )
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter, match="cannot represent unsigned loop variables"
+        ):
+            _load_qasm_circuit(str(mapped_path))
+        return
+
+    mapped = _load_qasm_circuit(str(mapped_path))
+    _, offset, body = mapped.data[-1].operation.params
+    assert isinstance(offset, expr.Var) and offset.type == types.Uint(width)
+    if form == "captured":
+        legacy = body.data[0].operation
+        body = legacy.blocks[0]
+    operation = body.data[-1].operation
+    expected = expr.index(mapped.cregs[0], offset) if indexed else offset
+    assert operation.target == expected
+    assert [labels for labels, _ in operation.cases_specifier()][0] == (case_value,)
+
+    dumped = qasm3_text(mapped)
+    mapped_path.write_text(dumped, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(mapped_path))
+    reloaded_source = qasm3_text(reloaded)
+    if form == "captured":
+        reloaded_legacy = reloaded.data[-1].operation.blocks[0].data[0].operation
+        old_name, new_name = legacy.params[1].name, reloaded_legacy.params[1].name
+        assert (
+            re.sub(rf"\b{re.escape(new_name)}\b", old_name, reloaded_source) == dumped
+        )
+    else:
+        assert reloaded_source == dumped
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == reloaded_source
+
+
+def test_qasm_loader_checks_nested_unsigned_loop_switch_captures(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport._qasm_import import (
+        _supports_uint_loop_captures,
+        _supports_uint_loop_variables,
+    )
+
+    path = tmp_path / "captured-switch.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit q;\nint switch_dummy;\n'
+        "for uint[1] outer in {0, 1} { for uint[1] inner in {0, 1} {\n"
+        "switch_dummy = outer ^ inner;\n"
+        "switch (switch_dummy) { case 0 { x q; } } } }\n",
+        encoding="utf-8",
+    )
+    if not _supports_uint_loop_variables():
+        diagnostic = "cannot represent unsigned loop variables"
+    elif not _supports_uint_loop_captures():
+        diagnostic = "'inner'.*a captured outer loop index"
+    else:
+        loaded = _load_qasm_circuit(str(path))
+        _, outer, outer_body = loaded.data[0].operation.params
+        _, inner, inner_body = outer_body.data[0].operation.params
+        assert inner_body.data[0].operation.target == expr.bit_xor(outer, inner)
+        return
+    with pytest.raises(typer.BadParameter, match=diagnostic):
+        _load_qasm_circuit(str(path))
+
+
 @pytest.mark.parametrize(
     "change", ["extra-use", "intervening-gate", "late-declaration", "fixed-width"]
 )
@@ -5289,6 +5411,69 @@ def test_ebits_recovers_if_its_companion_directory_alias_changes(
     assert set(first.iterdir()) == ({original} if previous_program else set())
     if previous_program:
         assert original.read_bytes() == b"previous program"
+
+
+@pytest.mark.parametrize("plan_kind", ["regular", "symlink", "hardlink"])
+def test_ebits_restores_original_plan_after_its_directory_alias_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan_kind: str
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    original = first / "plan.json"
+    previous = original if plan_kind == "regular" else first / "previous.json"
+    previous.write_bytes(b"previous plan")
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+        if plan_kind == "symlink":
+            original.symlink_to(previous.name)
+        elif plan_kind == "hardlink":
+            original.hardlink_to(previous)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support the links: {exc}")
+
+    program = tmp_path / "protocol.qasm"
+    program.write_bytes(b"previous program")
+    (second / original.name).write_bytes(b"unrelated plan")
+    original_names = set(first.iterdir())
+
+    replace = Path.replace
+
+    def retarget_on_companion_failure(source: Path, target: Path) -> Path:
+        if target == program:
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+            raise OSError("companion failed to publish")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", retarget_on_companion_failure)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(directory / original.name),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "companion failed to publish" in result.output
+    assert directory.resolve() == second.resolve()
+    assert (second / original.name).read_bytes() == b"unrelated plan"
+    assert program.read_bytes() == b"previous program"
+    assert original.read_bytes() == previous.read_bytes() == b"previous plan"
+    assert set(first.iterdir()) == original_names
+    assert original.samefile(previous)
+    if plan_kind == "symlink":
+        assert original.is_symlink()
 
 
 @pytest.mark.parametrize("phase", ["backup", "publish"])

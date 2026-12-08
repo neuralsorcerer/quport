@@ -2590,6 +2590,135 @@ def test_dense_pauli_symmetry_keeps_a_tiny_sector_phase_on_the_middle_wire() -> 
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    ("symmetry", "ctrl_state"), [("ZZ", None), ("ZZ", 0), ("ZY", 1)]
+)
+def test_dense_pauli_multiwire_symmetry_preserves_the_controlled_phase(
+    symmetry: str, ctrl_state: int | None
+) -> None:
+    from cmath import exp
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    time = 1e16
+    second = ("YY", -1.5) if symmetry == "ZZ" else ("YZ", 1.5)
+    generator = SparsePauliOp.from_list(
+        [("XX", 1.5), second, ("ZI", 4.0), (symmetry, -0.25), ("II", 0.125)]
+    )
+    evolution = PauliEvolutionGate(generator, time=time, synthesis=MatrixExponential())
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    # In the Clifford basis the positive sector has a 3/4/5 axis and the
+    # negative sector cancels its transverse term, leaving a Z rotation.
+    basis = QuantumCircuit(2)
+    if symmetry == "ZY":
+        basis.sdg(0)
+        basis.h(0)
+    basis.cx(1, 0)
+    change = Operator(basis).data
+    identity = np.eye(2)
+    z = Pauli("Z").to_matrix()
+    transverse = Pauli("X" if symmetry == "ZZ" else "Y").to_matrix()
+    positive = exp(0.125j * time) * (
+        cos(5 * time) * identity - 1j * sin(5 * time) * (3 * transverse + 4 * z) / 5
+    )
+    negative = exp(-0.375j * time) * (cos(4 * time) * identity - 1j * sin(4 * time) * z)
+    internal = np.kron(positive, (identity + z) / 2) + np.kron(
+        negative, (identity - z) / 2
+    )
+    unitary = change.conj().T @ internal @ change
+    if ctrl_state is None:
+        expected = unitary
+    else:
+        active = list(range(ctrl_state, 8, 2))
+        expected = np.eye(8, dtype=complex)
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
+def test_three_wire_pauli_symmetry_preserves_a_subnormal_sector_phase() -> None:
+    from cmath import exp
+    from math import cos, ldexp, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate, PhaseGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _range_reduced_evolution, _translate_to_basis
+
+    time = ldexp(1.0, 1023)
+    tiny_phase = ldexp(1.0, -51)
+    generator = SparsePauliOp.from_list(
+        [
+            ("XXI", 1.5),
+            ("YYZ", -1.5),
+            ("ZII", 4.0),
+            ("IXX", 1.0),
+            ("ZZZ", ldexp(1.0, -1074)),
+            ("III", 0.125),
+        ]
+    )
+    evolution = PauliEvolutionGate(generator, time=time, synthesis=MatrixExponential())
+    circuit = QuantumCircuit(3)
+    circuit.append(evolution, circuit.qubits)
+
+    reduced = _range_reduced_evolution(evolution)
+    assert reduced is not None
+    assert any(
+        type(item.operation) is PhaseGate
+        and item.operation.params == [2 * tiny_phase]
+        and item.qubits == (reduced.qubits[0],)
+        for item in reduced.data
+    )
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    basis = QuantumCircuit(3)
+    basis.cx(1, 0)
+    basis.cx(2, 0)
+    change = Operator(basis).data
+    identity = np.eye(4)
+    turn = complex(cos(time), sin(time))
+    z = Pauli("ZI").to_matrix()
+    commuting = turn.real * identity - 1j * turn.imag * Pauli("IX").to_matrix()
+    plus_angle, minus_angle = turn**5, turn**4
+    positive = (
+        exp(-1j * tiny_phase)
+        * commuting
+        @ (
+            plus_angle.real * identity
+            - 1j * plus_angle.imag * (3 * Pauli("XX").to_matrix() + 4 * z) / 5
+        )
+    )
+    negative = (
+        exp(1j * tiny_phase)
+        * commuting
+        @ (minus_angle.real * identity - 1j * minus_angle.imag * z)
+    )
+    internal = np.kron(positive, np.diag([1, 0])) + np.kron(negative, np.diag([0, 1]))
+    expected = exp(-0.125j * time) * change.conj().T @ internal @ change
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() -> None:
     from qiskit.circuit.library import PauliEvolutionGate
     from qiskit.quantum_info import SparsePauliOp
@@ -2603,13 +2732,21 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
         synthesis=MatrixExponential(),
     )
     nonclique = PauliEvolutionGate(
-        SparsePauliOp.from_list([("XX", 1.0), ("ZI", 1.0), ("YZ", 1.0)]),
+        SparsePauliOp.from_list([("IX", 1.0), ("IY", 1.0), ("XI", 1.0), ("YX", 1.0)]),
         time=1e16,
         synthesis=MatrixExponential(),
     )
     one_bad_sector = PauliEvolutionGate(
         SparsePauliOp.from_list(
-            [("IXX", 0.5), ("IZI", 1.0), ("IYZ", 0.5), ("ZXX", 0.5), ("ZYZ", 0.5)]
+            [
+                ("IIX", 0.5),
+                ("IIY", 0.5),
+                ("IXI", 1.0),
+                ("IYX", 0.5),
+                ("ZIX", 0.5),
+                ("ZIY", 0.5),
+                ("ZYX", 0.5),
+            ]
         ),
         time=1e16,
         synthesis=MatrixExponential(),

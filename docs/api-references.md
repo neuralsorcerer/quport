@@ -225,8 +225,10 @@ also preserves the declared width of unused indices when their scope allows it.
 It accepts explicit Boolean casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 It also reloads switches on bit and register selectors, including grouped
-labels and default branches. QuPort exports wide unsigned selectors through a
-temporary that has the selector's declared width. Constant classical-register
+labels and default branches. On Qiskit releases that support typed loop
+variables, QuPort reloads exported switches that read the unsigned loop index
+or a register bit indexed by it. QuPort exports wide unsigned selectors through
+a temporary that has the selector's declared width. Constant classical-register
 indices refer to the selected bit in both selector and access checks.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. Qiskit releases that cannot combine a typed inner index with a
@@ -269,9 +271,10 @@ including noncommuting terms and single-qubit projectors. The compiler computes
 the rotation norm before rounding the reduced angles to binary64. A group of
 pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
 with the same angle reduction. When such groups commute with one another,
-the compiler multiplies their exact evolutions. If all terms commute with a
-single-qubit Pauli and both of its eigenspaces admit these products, the compiler
-also synthesizes their evolutions separately and preserves their relative phase.
+the compiler multiplies their exact evolutions. If both eigenspaces of a
+conserved Pauli admit these products, the compiler synthesizes their evolutions
+separately and preserves their relative phase. It checks single-qubit Paulis
+and multi-qubit symmetries formed from products of terms in the generator.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
 against the evolution time while keeping its sampling settings.
@@ -579,7 +582,9 @@ whether the summary, trace, and resource budgets agree.
   generated traces. The audit checks cumulative timing and also recognizes
   earlier traces that rounded each round's `start_time + duration` separately.
 - A layer lasts `max(local_duration, sum of its round durations)`. Its local
-  duration is zero or one of the modeled local gate durations.
+  duration is zero or one of the modeled local gate durations. With the standard
+  physical layout, every round uses distinct gate operands within the whole
+  layer, and any local gate needs enough remaining physical qubits on a QPU.
 - Each round's `qpu_ports_used` and `link_utilization` are exactly what routing its
   `qpu_pairs` consumes, within `comm_qubits_per_qpu` and `link_capacity`.
 - Each round lasts as long as its slowest placed operation.
@@ -740,6 +745,7 @@ optimize_temporal_partition(decomposition, part, n_qpus, capacity, windows, *,
 ```
 
 Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
+A zero-cost stationary placement eliminates the need for a multi-window search.
 
 - `TemporalWindow(start, stop)` is a half-open instruction range; windows must be
   contiguous and the first must start at 0. `split_windows` cuts the stream into
@@ -878,7 +884,8 @@ Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
 The minimum of `1e-12` allows for floating-point rounding. The verifiers use
 stable angle reduction for supported large matrix-exponential gates, including
-annotated controls, before simulating the resulting rotations.
+ones inside a custom gate definition with annotated modifiers, before simulating
+the resulting rotations.
 
 ### Schedule dataclasses
 

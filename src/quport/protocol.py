@@ -814,29 +814,16 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
                         "without building a dense matrix"
                     )
                 replacement = wide_gate
-            if replacement is None:
-                continue
+            elif replacement is None:
+                replacement = _lower_annotated_definition(operation)
         elif replacement is None:
             if wide:
                 replacement = _compact_builtin_gate(operation)
             if replacement is None:
-                if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
-                    continue
-                definition = getattr(operation, "definition", None)
-                if not isinstance(definition, QuantumCircuit):
-                    continue
-                rewritten = _lower_for_statevector(definition)
-                if rewritten is definition:
-                    continue
-                # Qiskit's immutable singleton instructions return themselves
-                # from copy(). A definition rewrite needs a mutable instance.
-                replacement = (
-                    operation.to_mutable()
-                    if isinstance(operation, Instruction)
-                    else operation.copy()
-                )
-                replacement.definition = rewritten
+                replacement = _with_lowered_simulation_definition(operation)
 
+        if replacement is None:
+            continue
         if replacement.num_qubits != operation.num_qubits:
             raise ValueError(
                 f"cannot synthesize {operation.name} for verification: "
@@ -846,6 +833,49 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
             lowered = circuit.copy()
         lowered.data[index] = lowered.data[index].replace(operation=replacement)
     return circuit if lowered is None else lowered
+
+
+def _with_lowered_simulation_definition(operation: Any) -> Any:
+    """Copy an operation only when a child needs stable simulation."""
+    if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+        return None
+    definition = getattr(operation, "definition", None)
+    if not isinstance(definition, QuantumCircuit):
+        return None
+    rewritten = _lower_for_statevector(definition)
+    if rewritten is definition:
+        return None
+    # An immutable singleton can return itself from copy().
+    replacement = (
+        operation.to_mutable()
+        if isinstance(operation, Instruction)
+        else operation.copy()
+    )
+    replacement.definition = rewritten
+    return replacement
+
+
+def _lower_annotated_definition(
+    operation: AnnotatedOperation,
+) -> AnnotatedOperation | None:
+    """Lower a definition before a small annotation converts it to an operator."""
+    if type(operation) is not AnnotatedOperation:
+        return None
+    base = operation.base_op
+    if isinstance(base, AnnotatedOperation):
+        replacement = _lower_annotated_definition(base)
+    else:
+        # Operator consults a custom matrix before looking at the definition.
+        to_matrix = getattr(base, "to_matrix", None)
+        if to_matrix is not None and (
+            getattr(to_matrix, "__func__", None) is not Gate.to_matrix
+            or hasattr(base, "__array__")
+        ):
+            return None
+        replacement = _with_lowered_simulation_definition(base)
+    if replacement is None:
+        return None
+    return AnnotatedOperation(replacement, operation.modifiers)
 
 
 def _base_for_annotation_synthesis(

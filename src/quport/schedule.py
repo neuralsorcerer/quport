@@ -1545,7 +1545,9 @@ def audit_topology_schedule_plan(
       rounded to floats for the trace; historical float-clock traces are
       replayed with their original rounding;
     - a layer lasts ``max(local_duration, sum of its round durations)``. Its
-      local duration is zero or one of the modeled local gate durations;
+      local duration is zero or one of the modeled local gate durations.
+      The layer's operations also need distinct physical operands across all
+      of its communication rounds;
     - each round's ``qpu_ports_used`` and ``link_utilization`` are exactly what
       routing its ``qpu_pairs`` over shortest paths consumes, and neither exceeds
       ``comm_qubits_per_qpu`` or ``link_capacity``; on a switch-like fabric a
@@ -1624,6 +1626,15 @@ def audit_topology_schedule_plan(
     older_costs_match = True
     costs_by_hops: dict[int, tuple[int, int, float, float]] = {}
     local_durations = tuple(sorted({0.0, lat.oneq, lat.twoq, lat.swap}))
+    # The standard resolver assigns a fixed-width physical block to each QPU.
+    # A custom resolver may place physical wires differently.
+    qubits_per_qpu = (
+        arch.block
+        if mapped is None
+        and getattr(arch.qpu_of_phys, "__func__", None)
+        is MultiQPUArchitecture.qpu_of_phys
+        else None
+    )
 
     for index, layer in enumerate(plan.layers):
         where = f"layer {index}"
@@ -1652,6 +1663,7 @@ def audit_topology_schedule_plan(
             )
         layer_pairs: Counter[QpuEdge] = Counter()
         traced_pairs.append(layer_pairs)
+        layer_operands: Counter[int] = Counter()
         if layer.layer_index != index:
             problems.append(f"{where}: layer_index is {layer.layer_index}")
         durations: list[int] = []
@@ -1854,8 +1866,13 @@ def audit_topology_schedule_plan(
             previous_durations.append(previous_duration)
             historical_costs_match &= rnd.duration == historical_duration
             older_costs_match &= rnd.duration == older_duration
-            if valid_qpus and mapped is not None:
-                layer_pairs.update((min(a, b), max(a, b)) for a, b in rnd.qpu_pairs)
+            if valid_qpus:
+                if mapped is not None:
+                    layer_pairs.update((min(a, b), max(a, b)) for a, b in rnd.qpu_pairs)
+                elif qubits_per_qpu is not None:
+                    for a, b in rnd.qpu_pairs:
+                        if a != b:
+                            layer_operands.update((a, b))
             seen_rounds += 1
             seen_remote += rnd.unschedulable_ops or len(rnd.qpu_pairs)
 
@@ -1867,6 +1884,28 @@ def audit_topology_schedule_plan(
                 f"{where}: claims {layer.remote_ops} remote ops, its rounds hold "
                 f"{counted}"
             )
+        if qubits_per_qpu is not None:
+            for qpu, used in sorted(layer_operands.items()):
+                if used > qubits_per_qpu:
+                    problems.append(
+                        f"{where}: QPU {qpu} needs at least {used} distinct physical "
+                        f"operands, but its physical qubit capacity is {qubits_per_qpu}"
+                    )
+            if 0 < layer.local_duration and layer.local_duration in local_durations:
+                # A representative pair accounts for at least one wire on
+                # each endpoint. A local gate must fit on one QPU's other wires.
+                occupied = (
+                    min(layer_operands.values()) if len(layer_operands) == n_qpus else 0
+                )
+                available = qubits_per_qpu - occupied
+                required = 1 if layer.local_duration == lat.oneq else 2
+                if required > available:
+                    qubit_label = "qubit" if required == 1 else "qubits"
+                    problems.append(
+                        f"{where}: local duration {layer.local_duration} requires a QPU "
+                        f"with at least {required} available {qubit_label}, but the "
+                        f"largest remaining capacity is {max(available, 0)}"
+                    )
     if summary.layers != len(plan.layers):
         problems.append(
             f"summary: claims {summary.layers} layers, the trace has "

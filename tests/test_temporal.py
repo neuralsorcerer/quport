@@ -576,6 +576,27 @@ def test_result_reduction_is_zero_when_nothing_is_cut():
     assert result.cost.total == 0
     assert result.reduction == 0.0
     assert result.saved == 0
+    assert result.passes == 0
+
+
+def test_zero_stationary_cost_skips_the_temporal_search() -> None:
+    circuit = QuantumCircuit(4)
+    circuit.cx(0, 1)
+    circuit.cx(2, 3)
+    packets = build_distributable_packets(circuit)
+    part = [0, 1, 0, 1]
+
+    stationary = optimize_temporal_partition(
+        packets, part, 2, 2, split_windows(packets, 1), seed=0
+    )
+    temporal = optimize_temporal_partition(
+        packets, part, 2, 2, split_windows(packets, 2), seed=0
+    )
+
+    assert temporal.passes == stationary.passes
+    assert temporal.partition.assignments == stationary.partition.assignments * 2
+    assert temporal.stationary_cost == temporal.cost.total == 0
+    assert temporal.cost == temporal_ebit_cost(packets, temporal.partition, 2)
 
 
 def test_a_bad_first_window_is_reported_as_a_value_error() -> None:

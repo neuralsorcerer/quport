@@ -457,8 +457,11 @@ def _restore_on_error(
     companion_published: Callable[[], bool],
 ) -> Iterator[None]:
     """Keep the prior bytes and only restore over this writer's publication."""
-    destination = path.resolve()
-    entry = _stat_output_entry(path)
+    # An alias of the parent can change after publication. Verify the same
+    # physical entry, including any symlink at the output name, during recovery.
+    entry_path = path.parent.resolve() / path.name
+    destination = entry_path.resolve()
+    entry = _stat_output_entry(entry_path)
     previous = _stat_output_entry(destination)
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         yield
@@ -508,15 +511,17 @@ def _restore_on_error(
                         raise OSError("the partial output could not be verified")
                     current = _stat_output_entry(destination)
                     if (
-                        location.resolve() != destination
-                        or path.resolve() != destination
+                        location not in (path, destination)
+                        or entry_path.resolve() != destination
                         or current is None
                         or not _same_output_entry(written, current)
                         or written.st_ctime_ns != current.st_ctime_ns
                         or (
                             entry is not None
                             and stat.S_ISLNK(entry.st_mode)
-                            and not _same_output_entry(entry, _stat_output_entry(path))
+                            and not _same_output_entry(
+                                entry, _stat_output_entry(entry_path)
+                            )
                         )
                     ):
                         raise OSError("the output changed before rollback")

@@ -353,15 +353,16 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
 
 
 class _ControlFlowUsage(QASMVisitor):
-    """Find real-time unsigned binders and compound conditions."""
+    """Find real-time unsigned binders used by classical control."""
 
-    def __init__(self) -> None:
+    def __init__(self, switch_selectors: dict[int, _SwitchSelector]) -> None:
         self.explicit_uint: set[int] = set()
         self.referenced: set[int] = set()
         self.conditional: set[int] = set()
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
+        self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
 
@@ -395,6 +396,9 @@ class _ControlFlowUsage(QASMVisitor):
         self.generic_visit(node)
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement) -> None:
+        if (selector := self._switch_selectors.get(id(node))) is not None:
+            # Its proven assignment is the previous statement in this scope.
+            self._select(selector.expression)
         self.visit(node.target)
         for labels, branch in node.cases:
             for label in labels:
@@ -1058,7 +1062,8 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         if not _supports_uint_loop_variables():
             raise QASM3ImporterError(
-                "This Qiskit version cannot represent unsigned loop variables in classical conditions."
+                "This Qiskit version cannot represent unsigned loop variables "
+                "in classical conditions or switch selectors."
             )
 
         name = node.identifier.name
@@ -1087,18 +1092,22 @@ class _CompatibilityConverter(ConvertVisitor):
                 del self._active[variable]
         return context
 
+    def _record_loop_index_uses(self, variables: Iterable[expr.Var]) -> bool:
+        uses_index = False
+        for variable in variables:
+            if variable not in self._active:
+                continue
+            uses_index = True
+            for loop_variable in reversed(self._active):
+                if loop_variable == variable:
+                    break
+                self._active[loop_variable] = True
+        return uses_index
+
     def _resolve_condition(self, node: ast.Expression, context: State) -> object:
         if id(node) in self._conditions:
             condition = self._resolve_predicate(node, context)
-            variables = [
-                var for var in expr.iter_vars(condition) if var in self._active
-            ]
-            for variable in variables:
-                for loop_variable in reversed(self._active):
-                    if loop_variable == variable:
-                        break
-                    self._active[loop_variable] = True
-            if variables:
+            if self._record_loop_index_uses(expr.iter_vars(condition)):
                 if condition.type.kind is types.Uint:
                     return expr.Cast(condition, types.Bool(), implicit=True)
                 return condition
@@ -1141,10 +1150,13 @@ class _CompatibilityConverter(ConvertVisitor):
         selector = switch_selector.expression
         target = self._resolve_operand(selector, context)
         if not isinstance(target, (Clbit, ClassicalRegister, expr.Expr)):
-            raise_from_node(selector, "a switch selector must read classical bits")
+            raise_from_node(
+                selector, "a switch selector must read bits or a loop index"
+            )
         lifted = expr.lift(target)
-        if any(variable.standalone for variable in expr.iter_vars(lifted)):
-            raise_from_node(selector, "a switch selector must read classical bits")
+        variables = tuple(expr.iter_vars(lifted))
+        if any(var.standalone and var not in self._active for var in variables):
+            raise_from_node(selector, "a switch selector reads an unsupported variable")
         width = switch_selector.unsigned_width
         if width is not None:
             if not isinstance(lifted.type, types.Uint) or lifted.type.width != width:
@@ -1153,6 +1165,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
         elif isinstance(lifted.type, types.Uint) and lifted.type.width >= 32:
             raise_from_node(selector, "a switch selector must fit its signed temporary")
+        self._record_loop_index_uses(variables)
 
         def import_branch(branch: ast.CompoundStatement) -> None:
             if branch.annotations:
@@ -1326,17 +1339,17 @@ def load_compatible_qasm3(
         program = openqasm3.parse(source)
     except QASM3ParsingError:
         return None
-    collector = _ControlFlowUsage()
+    switches = (
+        _exported_switches(program)
+        if required_comparisons and "switch" in source
+        else _ExportedSwitches(set(), {})
+    )
+    collector = _ControlFlowUsage(switches.selectors)
     collector.visit(program)
     selected = set(collector.conditional) if required_comparisons else set()
     conditions = collector.conditions if required_comparisons else set()
     compound_conditions = (
         collector.compound_conditions if required_comparisons else set()
-    )
-    switches = (
-        _exported_switches(program)
-        if required_comparisons and "switch" in source
-        else _ExportedSwitches(set(), {})
     )
     unused = collector.explicit_uint - collector.referenced
     if unused and _supports_uint_loop_variables():

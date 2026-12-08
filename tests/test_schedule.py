@@ -2477,6 +2477,75 @@ def test_topology_audit_checks_modeled_local_costs_without_a_circuit(
         )
 
 
+def test_topology_audit_counts_operands_across_rounds_in_one_layer() -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        mapped.cx(0, 2)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert len(plan.layers) == 3
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+    # Keep each communication round and clock boundary intact. The pairs
+    # cannot all belong to the same DAG layer on these two-wire QPUs.
+    rounds = tuple(
+        replace(layer.remote_rounds[0], layer_index=0, round_index=index)
+        for index, layer in enumerate(plan.layers)
+    )
+    combined = replace(
+        plan.layers[0],
+        remote_ops=3,
+        remote_rounds=rounds,
+        duration=plan.summary.makespan,
+        end_time=plan.summary.makespan,
+    )
+    forged = replace(plan, summary=replace(plan.summary, layers=1), layers=(combined,))
+    problems = audit_topology_schedule_plan(forged, arch, model)
+    assert problems == tuple(
+        f"layer 0: QPU {qpu} needs at least 3 distinct physical operands, "
+        "but its physical qubit capacity is 2"
+        for qpu in (0, 1)
+    )
+
+
+@pytest.mark.parametrize("remote_ops", [1, 2])
+def test_topology_audit_checks_wires_available_for_local_work(remote_ops: int) -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0, swap=30.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    if remote_ops == 1:
+        mapped.x(1)
+    else:
+        mapped.cx(1, 3)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    (layer,) = plan.layers
+    assert layer.remote_ops == remote_ops
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+
+    # Remote work determines the layer end in both cases. A local SWAP
+    # cannot use the one remaining wire, and a one-qubit gate needs one.
+    local_cost, required = (model.swap, 2) if remote_ops == 1 else (model.oneq, 1)
+    forged_layer = replace(layer, local_duration=local_cost)
+    forged = replace(plan, layers=(forged_layer,))
+    problems = audit_topology_schedule_plan(forged, arch, model)
+    qubit_label = "qubit" if required == 1 else "qubits"
+    assert problems == (
+        f"layer 0: local duration {local_cost} requires a QPU with at least "
+        f"{required} available {qubit_label}, but the largest remaining "
+        f"capacity is {2 - remote_ops}",
+    )
+
+
 def test_topology_audit_detects_a_shift_late_on_the_timeline() -> None:
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)

@@ -542,7 +542,8 @@ def optimize_temporal_partition(
         Qubits per QPU, enforced in every window.
     max_passes:
         Maximum sweeps in each search phase. A sweep without improvement ends
-        its phase early. A zero budget reports the held seed directly.
+        its phase early. A zero budget reports the held seed directly. A
+        zero-cost stationary placement proves optimality for both phases.
     seed:
         Orders the candidates within a sweep. Results are deterministic given a
         seed; a different one explores a different local optimum.
@@ -588,15 +589,16 @@ def optimize_temporal_partition(
             )
 
     static_cost = ebit_cost(decomposition, seed_assignment, n_qpus_value)
-    if not passes_allowed:
+    if not passes_allowed or static_cost == 0:
         cost = _cost(decomposition, [seed_assignment], [0], last_stop, migration)
-        return TemporalResult(
-            partition=seed_partition,
-            cost=cost,
-            static_cost=static_cost,
-            stationary_cost=cost.total,
-            passes=0,
-        )
+        if not passes_allowed or cost.total == 0:
+            return TemporalResult(
+                partition=seed_partition,
+                cost=cost,
+                static_cost=static_cost,
+                stationary_cost=cost.total,
+                passes=0,
+            )
     if static_cost and n_qubits <= capacity_value:
         # Co-location makes all gates local and avoids migrations. The local
         # move and swap neighborhoods may be unable to reach it from the seed.
@@ -649,8 +651,8 @@ def optimize_temporal_partition(
             if candidate.total < held_cost.total:
                 held_assignment, held_cost = assignment, candidate
 
-    if len(windows) == 1:
-        assignments = [list(base)]
+    if len(windows) == 1 or stationary_cost.total == 0:
+        assignments = [list(base) for _ in windows]
         best = stationary_cost
         passes = stationary_passes
     else:

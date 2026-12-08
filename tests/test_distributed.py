@@ -6825,7 +6825,10 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "rational_offset",
         "subtract_sum",
         "subtract_difference",
+        "subtract_sum_with_product",
         "quotient_of_sum",
+        "quotient_of_sum_with_product",
+        "sine_of_quotient_of_sum",
     ],
 )
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
@@ -6860,7 +6863,19 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             a - (b - c),
             {"a": 1e16, "b": 1e16, "c": 1e-200},
         ),
+        "subtract_sum_with_product": (
+            a - (b * c + d),
+            {"a": 0.125, "b": 1e16, "c": 1, "d": -1e16},
+        ),
         "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
+        "quotient_of_sum_with_product": (
+            (a + b * c + 1) / 3,
+            {"a": 1e16, "b": 2, "c": 1},
+        ),
+        "sine_of_quotient_of_sum": (
+            ((a + b + 1) / 3).sin(),
+            {"a": 1e16, "b": 2},
+        ),
     }
     angle, values = cases[case]
     source = QuantumCircuit(1)
