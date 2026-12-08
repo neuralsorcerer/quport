@@ -2387,7 +2387,7 @@ def _local_work(
 
     Returns per-qubit work, per-QPU work and gate counts, cross-QPU
     ``(index, qubits)`` pairs, the longest dependency chain counting only
-    local work, and the number of local timed or remote operations.
+    local work, and the number of local timed operations.
     Remote gates propagate readiness without adding time. A live cat copy
     has a timeline separate from the root from the block's opening through
     its release.
@@ -2444,10 +2444,9 @@ def _local_work(
             duration = swap
         else:
             duration = twoq
-        # The legacy tolerance covers additions of elapsed time. Directives,
-        # zero-wire operations and zero-cost local gates leave no rounding to
-        # account for even when they propagate a dependency.
-        steps += int(is_remote or duration > 0)
+        # Propagating readiness without adding local work cannot round the
+        # local-work floor, even for a remote gate with a nonzero protocol cost.
+        steps += int(duration > 0)
 
         for root, copy in copy_starts.get(index, ()):
             ready[copy] = ready[root]
@@ -2831,10 +2830,11 @@ def _plan_derived_problems(
             if distribute:
                 link_terms[edge] += trips
         entangler = distribute + classical + overhead
-        served = sum(
-            penalty if gate in failed else gate_duration(gate)
-            for gate in block.gate_indices
-        )
+        served = served_steps = 0
+        for gate in block.gate_indices:
+            served_ticks = penalty if gate in failed else gate_duration(gate)
+            served += served_ticks
+            served_steps += int(served_ticks > 0)
         return_time = classical + (distribute if teleport else 0)
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
@@ -2843,7 +2843,11 @@ def _plan_derived_problems(
         port_floor[block.root_qpu] += source_hold
         root_work[block.root_phys] += source_hold
         port_floor[block.remote_qpu] += hold
-        longest_hold = max(longest_hold, (hold, len(block.gate_indices) + 6))
+        # Earlier clocks rounded the protocol durations as well as their sums.
+        # A side with no protocol time has no such rounding to allow for.
+        rounding_steps += 8 * int(source_hold > 0)
+        host_steps = served_steps + 6 * int(entangler > 0 or return_time > 0)
+        longest_hold = max(longest_hold, (hold, host_steps))
 
     problems: list[str] = []
     expected = len(remote) - len(host_of) + len(failed)
@@ -2949,17 +2953,18 @@ def _plan_derived_problems(
     chain = [work * clock.scale + held for work, held in zip(load, root_work)]
     for gate_index, qubits in remote:
         if gate_index not in host_of or gate_index in failed:
+            rounding_steps += 1
             for qubit in qubits:
                 chain[qubit] += penalty
             continue
-        duration = gate_duration(gate_index)
+        gate_ticks = gate_duration(gate_index)
+        rounding_steps += int(gate_ticks > 0)
         cat_roots = cat_roots_of.get(gate_index, ())
         for qubit in qubits:
             if qubit not in cat_roots:
-                chain[qubit] += duration
+                chain[qubit] += gate_ticks
     busiest = clock.audit_time(max(chain, default=0))
-    steps = rounding_steps + 8 * len(plan.blocks)
-    if _below_makespan_floor(makespan, busiest, steps):
+    if _below_makespan_floor(makespan, busiest, rounding_steps):
         problems.append(
             f"makespan is {makespan}, below the {busiest} of gates, entanglers, "
             "teleport returns and penalties the plan serialises on one qubit"
