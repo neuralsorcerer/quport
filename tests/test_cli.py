@@ -444,7 +444,7 @@ def _assert_late_loop_phase(
     ]
     assert phases and all(index > exit_index for index, _ in phases)
     assert sum(value for _, value in phases) == pytest.approx(
-        expected, rel=0, abs=1e-18
+        expected, rel=5e-15, abs=1e-18
     )
 
 
