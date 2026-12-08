@@ -74,12 +74,6 @@ app = typer.Typer(
 )
 console = Console()
 
-_QASM_VERSION_RE = re.compile(
-    r"\AOPENQASM(?:\s|//[^\r\n]*(?:\r\n?|\n))+"
-    r"([23])(?:\.\d+)?(?:\s|//[^\r\n]*(?:\r\n?|\n))*;",
-    re.ASCII,
-)
-
 
 def _write_output_text(out: str, text: str) -> None:
     with open_text_output(Path(out)) as stream:
@@ -99,28 +93,60 @@ def _print_path(message: str) -> None:
     console.print(message, soft_wrap=True, markup=False, highlight=False)
 
 
+def _skip_qasm_header_trivia(source: str, index: int) -> int:
+    """Skip ASCII whitespace and line comments between header tokens."""
+    end = len(source)
+    while index < end:
+        if source[index] in " \t\r\n\f\v":
+            index += 1
+        elif source.startswith("//", index):
+            index += 2
+            while index < end and source[index] not in "\r\n":
+                index += 1
+        else:
+            break
+    return index
+
+
 def _qasm_version(source: str) -> int | None:
     """Return the declared OpenQASM major version, ignoring leading comments."""
-    remaining = source.lstrip("\ufeff \t\r\n")
+    index = 0
+    end = len(source)
+    while index < end and source[index] in "\ufeff \t\r\n":
+        index += 1
     while True:
-        if remaining.startswith("//"):
-            _comment, separator, rest = remaining.partition("\n")
-            if not separator:
-                return None
-            remaining = rest.lstrip(" \t\r\n")
-            continue
-        if remaining.startswith("/*"):
-            end = remaining.find("*/", 2)
-            if end < 0:
-                return None
-            remaining = remaining[end + 2 :].lstrip(" \t\r\n")
-            continue
-        break
+        if source.startswith("//", index):
+            terminator = "\n"
+        elif source.startswith("/*", index):
+            terminator = "*/"
+        else:
+            break
+        closing = source.find(terminator, index + 2)
+        if closing < 0:
+            return None
+        index = closing + len(terminator)
+        while index < end and source[index] in " \t\r\n":
+            index += 1
 
-    match = _QASM_VERSION_RE.match(remaining)
-    if match is None:
+    keyword = "OPENQASM"
+    if not source.startswith(keyword, index):
         return None
-    return int(match.group(1))
+    after_keyword = index + len(keyword)
+    major = _skip_qasm_header_trivia(source, after_keyword)
+    if major == after_keyword or major == end or source[major] not in "23":
+        return None
+
+    index = major + 1
+    if source.startswith(".", index):
+        index += 1
+        minor = index
+        while index < end and "0" <= source[index] <= "9":
+            index += 1
+        if index == minor:
+            return None
+
+    index = _skip_qasm_header_trivia(source, index)
+    return int(source[major]) if source.startswith(";", index) else None
 
 
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')

@@ -92,8 +92,16 @@ def _write_qasm(path: Path, *, leading_text: str = "") -> None:
         ("qreg q[1];\n", None),
         ("// trailing line comment with no newline", None),
         ("// one\n// two\nOPENQASM 3;\n", 3),
+        ("// leading comment\r\nOPENQASM\v\f3.0042\t;", 3),
+        ("// leading comment\rOPENQASM 3.0;", None),
         ("OPENQASM 3.1;\n", 3),
         ("OPENQASM// version follows\n2.0 // comment\n;\n", 2),
+        ("OPENQASM// version follows\r\n2// comment\r;\n", 2),
+        ("OPENQASM3;", None),
+        ("OPENQASM\u00a03;", None),
+        ("OPENQASM 3.;", None),
+        ("OPENQASM 3.\u0661;", None),
+        ("OPENQASM 3 /* block comment */;", None),
         ("OPENQASM 3 // ;", None),
         ("OPENQASM 4.0;\n", None),
     ],
@@ -102,6 +110,14 @@ def test_qasm_version_detects_headers_after_leading_comments(
     source: str, version: int | None
 ) -> None:
     assert _qasm_version(source) == version
+
+
+def test_qasm_version_scans_many_comments() -> None:
+    leading = "/* generated file */\n" * 2_000
+    comments = "// generated header comment\n" * 2_000
+    source = f"{leading}OPENQASM{comments}3.0{comments}"
+    assert _qasm_version(source + ";") == 3
+    assert _qasm_version(source) is None
 
 
 def test_input_qasm_loader_accepts_qasm2_with_leading_comments(tmp_path: Path) -> None:
