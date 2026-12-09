@@ -34,6 +34,7 @@ from qiskit.circuit import (
     CircuitInstruction,
     ClassicalRegister,
     Clbit,
+    ControlFlowOp,
     ForLoopOp,
     Gate,
     Parameter,
@@ -50,6 +51,7 @@ from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.expression import ValueResolver
 from qiskit_qasm3_import.state import LocalScope, State
 
+from quport._classical import _UnusedUintDeclaration
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
     _PhaseBinding,
@@ -764,6 +766,7 @@ class _CompatibilityConverter(ConvertVisitor):
         compound_conditions: set[int],
         switches: _ExportedSwitches,
         *,
+        unused_legacy_indices: set[int],
         preserve_phases: bool,
         ordered_phases: set[int],
         phase_groups: dict[int, int],
@@ -775,6 +778,8 @@ class _CompatibilityConverter(ConvertVisitor):
         self._conditions = conditions
         self._compound_conditions = compound_conditions
         self._switches = switches
+        self._unused_legacy_indices = unused_legacy_indices
+        self._unused_uint_declarations: dict[Parameter, _UnusedUintDeclaration] = {}
         self._active: dict[expr.Var, bool] = {}
         self._preserve_phases = preserve_phases
         self._ordered_phases = ordered_phases
@@ -1396,7 +1401,8 @@ class _CompatibilityConverter(ConvertVisitor):
         return tuple(offsets) if symbolic is None else (symbolic, *offsets)
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
-        if id(node) not in self._selected:
+        use_legacy_index = id(node) in self._unused_legacy_indices
+        if id(node) not in self._selected and not use_legacy_index:
             return super().visit_ForInLoop(node, context)
 
         width = self._resolve_constant_int(node.type.size, context)
@@ -1417,13 +1423,33 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(
                 node, "a loop value does not fit its declared unsigned width"
             )
+        name = node.identifier.name
+        if use_legacy_index:
+            index = Parameter(context.unique_name("_quport_unused_index_"))
+            values = indexset if isinstance(indexset, range) else tuple(indexset)
+            with context.circuit.for_loop(values, index):
+                with LocalScope(context) as inner:
+                    inner.symbol_table.insert(
+                        Symbol(
+                            name,
+                            index,
+                            import_types.Uint(size=width),
+                            Scope.LOCAL,
+                            node,
+                        )
+                    )
+                    for statement in node.block:
+                        self.visit(statement, inner)
+            self._unused_uint_declarations[index] = _UnusedUintDeclaration(
+                index, values, width
+            )
+            return context
         if not _supports_uint_loop_variables():
             raise QASM3ImporterError(
                 "This Qiskit version cannot represent unsigned loop variables "
                 "in classical conditions or switch selectors."
             )
 
-        name = node.identifier.name
         variable = expr.Var.new(name, types.Uint(width))
         with context.circuit.for_loop(indexset, variable):
             self._active[variable] = False
@@ -1448,6 +1474,28 @@ class _CompatibilityConverter(ConvertVisitor):
             finally:
                 del self._active[variable]
         return context
+
+    def remember_unused_uint_declarations(self, circuit: QuantumCircuit) -> bool:
+        if not self._unused_uint_declarations:
+            return False
+        remembered = False
+        pending = [circuit]
+        while pending:
+            for instruction in pending.pop().data:
+                operation = instruction.operation
+                if isinstance(operation, ForLoopOp):
+                    _, index, body = operation.params
+                    if (
+                        index in self._unused_uint_declarations
+                        and index not in body.parameters
+                    ):
+                        body._quport_unused_uint_declaration = (
+                            self._unused_uint_declarations[index]
+                        )
+                        remembered = True
+                if isinstance(operation, ControlFlowOp):
+                    pending.extend(operation.blocks)
+        return remembered
 
     def _record_loop_index_uses(self, variables: Iterable[expr.Var]) -> bool:
         uses_index = False
@@ -1724,11 +1772,14 @@ def load_compatible_qasm3(
         collector.compound_conditions if required_comparisons else set()
     )
     unused = collector.explicit_uint - collector.referenced
+    unused_legacy_indices: set[int] = set()
     if unused and _supports_uint_loop_variables():
         if not _supports_uint_loop_captures():
             # A legacy unused index leaves the parent variables capturable.
             unused.difference_update(collector.capturing)
         selected.update(unused)
+    elif unused:
+        unused_legacy_indices = unused
     has_phases = "gphase" in source
     has_reordered_gate = any(
         isinstance(statement, ast.QuantumGateDefinition)
@@ -1742,6 +1793,7 @@ def load_compatible_qasm3(
     )
     if (
         not selected
+        and not unused_legacy_indices
         and not has_phases
         and not has_reordered_gate
         and not compound_conditions
@@ -1762,6 +1814,7 @@ def load_compatible_qasm3(
         conditions,
         compound_conditions,
         switches,
+        unused_legacy_indices=unused_legacy_indices,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
         phase_groups=phase_groups,
@@ -1774,6 +1827,9 @@ def load_compatible_qasm3(
         # Keep the ordinary importer diagnostic for unsupported input.
         return None
     has_divisor_sources = converter.remember_phase_divisor_sources(state.circuit)
+    has_unused_uint_declarations = converter.remember_unused_uint_declarations(
+        state.circuit
+    )
     if converter.numeric_phase_repaired:
         # An old bundle can record the rounded entry phase from these same
         # statements, before the newer converter exposed a lost correction.
@@ -1787,6 +1843,7 @@ def load_compatible_qasm3(
             _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
     repaired = (
         selected
+        or has_unused_uint_declarations
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired

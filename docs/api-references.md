@@ -226,7 +226,9 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
-It accepts Boolean literals and casts, whole-register truth tests, and typed
+When an older SDK lowers an unused unsigned index to a parameter, reassembly
+checks the recorded width and iteration values against the imported declaration.
+The loader accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,

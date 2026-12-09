@@ -66,7 +66,7 @@ from quport._artifacts import (
     open_text_output,
     verify_output_directory,
 )
-from quport._classical import iter_expression_wires
+from quport._classical import _UnusedUintDeclaration, iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
     _PhaseBinding,
@@ -3420,11 +3420,25 @@ def _has_symbolic_phase_denominator(phase: ParameterExpression) -> bool:
 
 
 def _legacy_loop_index_record(
-    index: Parameter | None, body: QuantumCircuit, *, declared: object = None
-) -> dict[str, str | bool] | None:
+    index: Parameter | None,
+    body: QuantumCircuit,
+    *,
+    values: range | tuple[int, ...],
+    declared: object = None,
+) -> dict[str, str | int | bool] | None:
     if index is None or index not in body.parameters:
+        proof = getattr(body, "_quport_unused_uint_declaration", None)
+        if (
+            index is not None
+            and isinstance(declared, Mapping)
+            and declared.get("kind") == "loop_index"
+            and isinstance(proof, _UnusedUintDeclaration)
+            and proof.index == index
+            and proof.values == values
+        ):
+            return {"kind": "loop_index", "type": "Uint", "width": proof.width}
         return None
-    record: dict[str, str | bool] = {"kind": "loop_parameter"}
+    record: dict[str, str | int | bool] = {"kind": "loop_parameter"}
     legacy = isinstance(declared, Mapping) and declared == record
     phase = body.global_phase
     if isinstance(phase, ParameterExpression) and index in phase.parameters:
@@ -3469,7 +3483,9 @@ def _remote_parameters(
     if include_structure:
         return (
             _loop_values(values),
-            _legacy_loop_index_record(index, body, declared=declared_loop_index),
+            _legacy_loop_index_record(
+                index, body, values=values, declared=declared_loop_index
+            ),
             body,
         )
     return params
@@ -4004,6 +4020,7 @@ def _control_record(
             control["loop_index"] = _legacy_loop_index_record(
                 index,
                 body,
+                values=values,
                 declared=(
                     written_control.get("loop_index")
                     if written_control is not None

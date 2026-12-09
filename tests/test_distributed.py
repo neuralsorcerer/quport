@@ -2227,6 +2227,91 @@ def test_persisted_manifest_detects_changed_remote_control(kind: str) -> None:
     )
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
+    tmp_path: Path, nested: bool
+) -> None:
+    import json
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp
+
+    from quport._qasm_import import _supports_uint_loop_variables
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    loop = "for uint[8] i in [0:2] { cx q[0], q[3]; }"
+    statement = f"if (c[0]) {{ {loop} }}" if nested else loop
+    source = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        f"qubit[{arch.n_phys}] q;\nbit[1] c;\n{statement}\n"
+    )
+    path = tmp_path / "mapped.qasm"
+
+    def read(qasm: str) -> QuantumCircuit:
+        path.write_text(qasm, encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    mapped = read(source)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    control = saved["control"]
+    params = saved["params"]
+    loop_record = control["nested"][0]["control"] if nested else control
+    declaration = {"kind": "loop_index", "type": "Uint", "width": 8}
+    if _supports_uint_loop_variables():
+        assert loop_record["loop_index"] == declaration
+        if not nested:
+            assert params[1] == declaration
+    else:
+        # These are the declaration fields saved by an SDK with typed loops.
+        loop_record["loop_index"] = declaration
+        if not nested:
+            params[1] = declaration
+    manifest = replace(program.remote_ops[0], params=tuple(params), control=control)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    assert reassemble_distributed_program(mapped, local, [manifest], arch) == mapped
+
+    for changed in (
+        source.replace("uint[8]", "uint[7]"),
+        source.replace("uint[8]", "uint[1]"),
+        source.replace("uint[8]", "int"),
+        source.replace("[0:2]", "[0:3]"),
+        source.replace("cx q[0]", "rx(i) q[0]; cx q[0]"),
+    ):
+        with pytest.raises(
+            ValueError, match="different classical control|gives parameters"
+        ):
+            reassemble_distributed_program(read(changed), local, [manifest], arch)
+
+    if not nested and not _supports_uint_loop_variables():
+        # A copied declaration cannot authorize a different iteration set.
+        changed = mapped.copy()
+        (instruction,) = changed.data
+        _, binder, body = instruction.operation.params
+        changed.data[0] = instruction.replace(
+            operation=ForLoopOp(range(4), binder, body)
+        )
+        altered_control = deepcopy(control)
+        altered_control["index_set"]["last"] = 3
+        altered = replace(
+            manifest,
+            params=(altered_control["index_set"], *manifest.params[1:]),
+            control=altered_control,
+        )
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(changed, local, [altered], arch)
+
+
 def test_persisted_manifest_keeps_remote_uint_loop_indices_in_scope() -> None:
     import json
     from copy import deepcopy

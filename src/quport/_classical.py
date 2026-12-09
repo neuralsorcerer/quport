@@ -5,9 +5,19 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 
-from qiskit.circuit import ClassicalRegister, Clbit
+from qiskit.circuit import ClassicalRegister, Clbit, Parameter
 from qiskit.circuit.classical import expr
+
+
+@dataclass(frozen=True, slots=True)
+class _UnusedUintDeclaration:
+    """An unused unsigned loop declaration lowered to a legacy parameter."""
+
+    index: Parameter
+    values: range | tuple[int, ...]
+    width: int
 
 
 def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
