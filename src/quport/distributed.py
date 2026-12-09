@@ -819,7 +819,8 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     original precision. Export zero-qubit scalar gates as phases, and preserve
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
-    Give wide switch selectors an unsigned temporary of their original width.
+    Give wide and literal unsigned switch selectors temporaries of their
+    original width.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -1105,8 +1106,8 @@ def _phase_replay_expression(
 def _phase_substitution_matches(
     phase: ParameterExpression, expression: ast.expr
 ) -> bool:
-    """Prove a bounded polynomial spelling preserves Symengine's grouping."""
-    from symengine import Symbol, sympify
+    """Prove bounded scalar arithmetic preserves Symengine's grouping."""
+    import symengine
 
     operations = {
         ast.Add: operator.add,
@@ -1115,21 +1116,60 @@ def _phase_substitution_matches(
         ast.Div: operator.truediv,
         ast.Pow: operator.pow,
     }
+    functions = {
+        name: getattr(symengine, name.replace("arc", "a"))
+        for name in _PHASE_REPLAY_UNARY.values()
+        if name != "abs"
+    }
+    functions.update(
+        abs=abs, acos=symengine.acos, asin=symengine.asin, atan=symengine.atan
+    )
+    calls = 0
+
+    def polynomial(node: ast.expr) -> ast.expr:
+        """Check each function argument and count its result as one term."""
+        nonlocal calls
+        if isinstance(node, ast.Call):
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in functions
+                or len(node.args) != 1
+                or node.keywords
+                or _qasm_phase_coefficients(
+                    polynomial(node.args[0]), allow_reciprocals=False
+                )
+                is None
+            ):
+                raise ValueError("unsupported scalar function expression")
+            calls += 1
+            return ast.Name(id=f"$call{calls}", ctx=ast.Load())
+        if isinstance(node, ast.UnaryOp):
+            return ast.UnaryOp(op=node.op, operand=polynomial(node.operand))
+        if isinstance(node, ast.BinOp):
+            return ast.BinOp(
+                left=polynomial(node.left), op=node.op, right=polynomial(node.right)
+            )
+        return node
 
     def symbolic(node: ast.expr) -> Any:
         if isinstance(node, ast.Name):
-            return Symbol(node.id)
+            return symengine.Symbol(node.id)
         if isinstance(node, ast.Constant):
-            return sympify(node.value)
+            return symengine.sympify(node.value)
         if isinstance(node, ast.UnaryOp):
             term = symbolic(node.operand)
             return -term if isinstance(node.op, ast.USub) else term
         if isinstance(node, ast.BinOp):
             return operations[type(node.op)](symbolic(node.left), symbolic(node.right))
-        raise ValueError("not a polynomial expression")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return functions[node.func.id](symbolic(node.args[0]))
+        raise ValueError("unsupported scalar expression")
 
     try:
-        if _qasm_phase_coefficients(expression, allow_reciprocals=False) is None:
+        if (
+            _qasm_phase_coefficients(polynomial(expression), allow_reciprocals=False)
+            is None
+        ):
             return False
         return bool(symbolic(expression) == phase.sympify())
     except (ArithmeticError, RecursionError, RuntimeError, TypeError, ValueError):
@@ -1552,7 +1592,9 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             operation = instruction.operation
             assert isinstance(operation, SwitchCaseOp)
             target_type = expr.lift(operation.target).type
-            if not isinstance(target_type, types.Uint) or target_type.width < 32:
+            if not isinstance(target_type, types.Uint) or (
+                target_type.width < 32 and not isinstance(operation.target, expr.Value)
+            ):
                 narrow: Iterable[ast.Statement] = super().build_switch_statement(
                     instruction
                 )

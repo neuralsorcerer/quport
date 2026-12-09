@@ -100,8 +100,10 @@ from quport._validation import is_boolean, validate_nonnegative_integral
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _plan_port_shortfall,
     _require_cat_copy_semantics,
     _require_plan_for,
+    _validate_ports,
     aggregate_remote_operations,
 )
 from quport.architecture import MultiQPUArchitecture
@@ -280,8 +282,8 @@ def build_telegate_circuit(
         measurement. ``False`` emits protocol measurements with classical
         feedforward. Both forms preserve operations from the mapped circuit.
     ports_per_qpu:
-        Forwarded to :func:`quport.aggregation.aggregate_remote_operations` when
-        ``plan`` is omitted.
+        Communication-port budget, defaulting to the architecture's budget.
+        A supplied plan's emitted blocks must fit this budget.
 
     Returns
     -------
@@ -336,6 +338,16 @@ def _build_telegate_circuit(
     cindex = {clbit: index for index, clbit in enumerate(mapped.clbits)}
 
     blocks = _routable_blocks(resolved.blocks, arch)
+    if plan is not None and blocks:
+        ports = _validate_ports(
+            ports_per_qpu,
+            n_qpus=arch.cfg.n_qpus,
+            default=arch.cfg.comm_qubits_per_qpu,
+        )
+        if shortfall := _plan_port_shortfall(blocks, ports):
+            raise ValueError(
+                f"aggregation plan exceeds the protocol's comm-port budget ({shortfall})"
+            )
     starts: dict[int, list[int]] = {}
     ends: dict[int, list[int]] = {}
     members: dict[int, list[int]] = {}

@@ -450,7 +450,7 @@ def _exported_switches(program: ast.Program) -> _ExportedSwitches:
             or (
                 isinstance(node.type, ast.UintType)
                 and isinstance(node.type.size, ast.IntegerLiteral)
-                and node.type.size.value >= 32
+                and node.type.size.value > 0
             )
         )
         and node.init_expression is None
@@ -508,6 +508,10 @@ def _exported_switches(program: ast.Program) -> _ExportedSwitches:
                     and isinstance(cast.type, ast.UintType)
                     and isinstance(cast.type.size, ast.IntegerLiteral)
                     and cast.type.size.value == size.value
+                    and (
+                        size.value >= 32
+                        or isinstance(cast.argument, ast.IntegerLiteral)
+                    )
                 ):
                     continue
                 # The converter verifies this outer cast is a width-preserving
@@ -1150,9 +1154,17 @@ class _CompatibilityConverter(ConvertVisitor):
         if node.annotations:
             raise_from_node(node, "switch annotations are unsupported")
         selector = switch_selector.expression
+        width = switch_selector.unsigned_width
         target = self._resolve_operand(selector, context)
         if isinstance(target, bool):
             target = expr.lift(target)
+        elif isinstance(selector, ast.IntegerLiteral) and type(target) is int:
+            # A width-preserving adapter records the literal's original type.
+            # A signed legacy temporary can hold nonnegative values in 31 bits.
+            literal_width = 31 if width is None else width
+            if not _fits_uint(target, literal_width):
+                raise_from_node(selector, "a switch literal must fit its temporary")
+            target = expr.Value(target, types.Uint(literal_width))
         if not isinstance(target, (Clbit, ClassicalRegister, expr.Expr)):
             raise_from_node(
                 selector, "a switch selector must be a Boolean or unsigned expression"
@@ -1161,7 +1173,6 @@ class _CompatibilityConverter(ConvertVisitor):
         variables = tuple(expr.iter_vars(lifted))
         if any(var.standalone and var not in self._active for var in variables):
             raise_from_node(selector, "a switch selector reads an unsupported variable")
-        width = switch_selector.unsigned_width
         if width is not None:
             if not isinstance(lifted.type, types.Uint) or lifted.type.width != width:
                 raise_from_node(

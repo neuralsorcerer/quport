@@ -6902,10 +6902,24 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
     assert actual == expected
 
 
-@pytest.mark.parametrize("form", ["single", "chained", "simultaneous", "gate_scope"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "single",
+        "chained",
+        "simultaneous",
+        "gate_scope",
+        "sine",
+        "inverse_function",
+        "nested_function",
+        "gate_function",
+    ],
+)
 def test_qasm3_text_preserves_symbolic_phase_substitutions(
     tmp_path: Path, form: str
 ) -> None:
+    import ast
+
     pytest.importorskip("qiskit_qasm3_import")
     import numpy as np
     from qiskit.circuit import Parameter
@@ -6922,21 +6936,42 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
     elif form == "simultaneous":
         angle = (a - (removed + carried)).subs({removed: carried + c, carried: b})
         values["carried"] = 0.0
+    elif form in {"sine", "gate_function"}:
+        angle = (a - removed).sin().subs({removed: b + c})
+    elif form == "inverse_function":
+        angle = (a - removed).arcsin().subs({removed: b + c})
+    elif form == "nested_function":
+        angle = ((a - removed) / 3).sin().exp().subs({removed: b + c})
     else:
         angle = (a - removed).subs({removed: b + c})
 
     source = QuantumCircuit(1)
-    if form == "gate_scope":
+    has_gate_definition = form in {"gate_scope", "gate_function"}
+    if has_gate_definition:
         body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)
         body.x(0)
         source.append(body.to_gate(), [0])
     else:
         source.append(GlobalPhaseGate(angle), [])
     path = tmp_path / "substituted.qasm"
-    path.write_text(qasm3_text(source), encoding="utf-8")
+    written = qasm3_text(source)
+    if form == "gate_function":
+        line = next(line.strip() for line in written.splitlines() if "gphase(" in line)
+        phase_call = ast.parse(
+            line.removeprefix("gphase(").removesuffix(");"), mode="eval"
+        ).body
+        assert isinstance(phase_call, ast.Call)
+        assert isinstance(phase_call.func, ast.Name) and phase_call.func.id == "sin"
+        argument = phase_call.args[0]
+        assert isinstance(argument, ast.BinOp) and isinstance(argument.op, ast.Sub)
+        assert isinstance(argument.right, ast.BinOp) and isinstance(
+            argument.right.op, ast.Add
+        )
+        return
+    path.write_text(written, encoding="utf-8")
     expected = source.assign_parameters(values)
     actual = _load_qasm_circuit(path).assign_parameters(values)
-    if form == "gate_scope":
+    if has_gate_definition:
         np.testing.assert_allclose(Operator(actual).data, Operator(expected).data)
     else:
         assert (
@@ -6945,8 +6980,9 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
 
 
 @pytest.mark.parametrize("change", ["different", "equivalent", "removed"])
+@pytest.mark.parametrize("in_function", [False, True])
 def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
-    tmp_path: Path, change: str
+    tmp_path: Path, change: str, in_function: bool
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
@@ -6957,7 +6993,8 @@ def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
 
     a, b, c, d, removed = map(Parameter, ("a", "b", "c", "d", "removed"))
     bindings = {removed: a - (b + c)}
-    angle = (d + removed).subs(bindings)
+    expression = (d + removed).arctan() if in_function else d + removed
+    angle = expression.subs(bindings)
     if change == "removed":
         del bindings[removed]
     elif change == "equivalent":

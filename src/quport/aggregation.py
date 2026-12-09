@@ -342,6 +342,37 @@ def _require_cat_copy_semantics(plan: AggregationPlan, mapped: QuantumCircuit) -
                 del live[root]
 
 
+def _plan_port_shortfall(
+    blocks: Sequence[RemoteBlock], ports: Sequence[int]
+) -> str | None:
+    """Describe the first port shortage while establishing or holding blocks.
+
+    Establishments precede each instruction, and releases follow it. Both
+    endpoints need an available port to establish the block. The host keeps
+    its port until release. A single-instruction teleport can use the same
+    source port for its outward and return trips.
+    """
+    starts: dict[int, list[RemoteBlock]] = {}
+    ends: dict[int, list[RemoteBlock]] = {}
+    for block in blocks:
+        starts.setdefault(block.start_index, []).append(block)
+        ends.setdefault(block.end_index, []).append(block)
+
+    held = [0] * len(ports)
+    for index in sorted(starts.keys() | ends.keys()):
+        for block in starts.get(index, ()):
+            for qpu, role in ((block.remote_qpu, "host"), (block.root_qpu, "root")):
+                if held[qpu] >= ports[qpu]:
+                    return (
+                        f"instruction {index} needs a {role} port on QPU {qpu}, "
+                        f"which has all {ports[qpu]} in use"
+                    )
+            held[block.remote_qpu] += 1
+        for block in ends.get(index, ()):
+            held[block.remote_qpu] -= 1
+    return None
+
+
 class _OpenBlock:
     """A cat block that is still accepting gates."""
 

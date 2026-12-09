@@ -1705,6 +1705,43 @@ def test_unreachable_operand_drops_all_blocks_for_only_that_gate() -> None:
         verify_telegate_equivalence(mapped, arch, plan)
 
 
+@pytest.mark.parametrize(
+    ("form", "shortage"),
+    [("teleports", "host"), ("cat_copies", "host"), ("relay", "root")],
+)
+def test_supplied_protocol_plan_requires_enough_comm_ports(
+    form: str, shortage: str
+) -> None:
+    from dataclasses import replace
+
+    arch = _arch(n_qpus=3, compute=2, comm=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    if form == "teleports":
+        mapped.ccx(0, 3, 6)
+    else:
+        mapped.cx(0, 3)
+        if form == "cat_copies":
+            mapped.cx(1, 3)
+        else:
+            mapped.cx(3, 6)
+        mapped.cx(0, 3)
+
+    budget = (2, 2, 2)
+    plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=budget)
+    # The actual holds determine feasibility, including an understated summary.
+    plan = replace(plan, peak_cat_copies=(0, 0, 0))
+    pattern = f"comm-port budget .*needs a {shortage} port"
+    with pytest.raises(ValueError, match=pattern):
+        build_telegate_circuit(mapped, arch, plan)
+    with pytest.raises(ValueError, match=pattern):
+        verify_telegate_equivalence(mapped, arch, plan)
+
+    assert not build_telegate_circuit(
+        mapped, arch, plan, ports_per_qpu=budget
+    ).unschedulable_gates
+    assert verify_telegate_equivalence(mapped, arch, plan, ports_per_qpu=budget)
+
+
 def _plan_with(*blocks: RemoteBlock) -> AggregationPlan:
     epr_pairs = sum(block.epr_pairs for block in blocks)
     return AggregationPlan(

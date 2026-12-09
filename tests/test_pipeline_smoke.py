@@ -1968,10 +1968,9 @@ def test_basis_translation_keeps_a_large_pauli_product_formula(
     from quport.pipeline import _translate_to_basis
 
     if formula == "grouped Suzuki":
-        hamiltonian = [
-            SparsePauliOp.from_list([("ZIZ", 1.0), ("III", -0.25)]),
-            SparsePauliOp.from_list([("XXX", 0.5)]),
-        ]
+        first = [("ZIZ", 1.0), ("III", -0.25)]
+        second = [("XXX", 0.5)]
+        hamiltonian = [SparsePauliOp.from_list(group) for group in (first, second)]
         synthesis = SuzukiTrotter(
             order=4,
             reps=2,
@@ -2014,14 +2013,20 @@ def test_basis_translation_keeps_a_large_pauli_product_formula(
     if synthesis.insert_barriers:
         assert mapped.count_ops()["barrier"] == len(rotations) - 1
 
-    identity = np.eye(2**width)
-    expected = identity
-    for pauli, indices, angle in rotations:
-        label = ["I"] * width
-        for letter, index in zip(pauli, indices, strict=True):
-            label[width - 1 - index] = letter
-        matrix = Pauli("".join(label)).to_matrix()
-        expected = (cos(angle / 2) * identity - 1j * sin(angle / 2) * matrix) @ expected
+    if formula == "grouped Suzuki":
+        steps = ((first, 2), (second, 1), (first, 2))
+        expected = _reference_pauli_formula(steps, width, 1e16, 4, 2)
+    else:
+        identity = np.eye(2**width)
+        expected = identity
+        for pauli, indices, angle in rotations:
+            label = ["I"] * width
+            for letter, index in zip(pauli, indices, strict=True):
+                label[width - 1 - index] = letter
+            matrix = Pauli("".join(label)).to_matrix()
+            expected = (
+                cos(angle / 2) * identity - 1j * sin(angle / 2) * matrix
+            ) @ expected
     # The fourth-order formula accumulates roundoff through repeated basis changes.
     np.testing.assert_allclose(Operator(mapped).data, expected, rtol=0, atol=1e-13)
 
@@ -2054,11 +2059,66 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
     np.testing.assert_allclose(Operator(mapped).data, step @ step, rtol=0, atol=1e-14)
 
 
-@pytest.mark.parametrize("formula", ["Lie", "projector Suzuki", "overflow"])
-def test_pauli_product_formula_reduces_exact_atom_angles(formula: str) -> None:
+def _reference_pauli_formula(steps, width, duration, order, reps):
     from fractions import Fraction
-    from math import cos, sin
+    from itertools import product
+    from math import cos, prod, sin
 
+    import numpy as np
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
+
+    layers = []
+    for degree in range(order, 2, -2):
+        outer = 1 / (4 - 4 ** (1 / (degree - 1)))
+        middle = Fraction(1 - 4 * outer)
+        weight = Fraction(outer)
+        layers.append((weight, weight, middle, weight, weight))
+    weights = [prod(factors) for factors in product(*layers)]
+    identity = np.eye(2**width)
+    result = identity
+    for weight in weights * reps:
+        for terms, divisor in steps:
+            for label, coefficient in terms:
+                # Scale first so even overflowing exponents fit in binary64.
+                # Compute the scaled phase using separate high and low parts.
+                scaled = (
+                    Fraction(duration)
+                    * Fraction(coefficient)
+                    * weight
+                    / (16 * reps * divisor)
+                )
+                high = float(scaled)
+                low = float(scaled - Fraction(high))
+                phase = (
+                    complex(cos(high), -sin(high)) * complex(cos(low), -sin(low))
+                ) ** 16
+                pauli = SparsePauliOp.from_sparse_observable(
+                    SparseObservable.from_list([(label, 1)])
+                ).to_matrix()
+                # Projector atoms also have eigenvalue zero.
+                atom = (
+                    identity
+                    + (phase.real - 1) * (pauli @ pauli)
+                    + 1j * phase.imag * pauli
+                )
+                result = atom @ result
+    return result
+
+
+@pytest.mark.parametrize(
+    ("formula", "order"),
+    [
+        ("Lie", 1),
+        ("projector Suzuki", 2),
+        ("overflow", 1),
+        ("projector Suzuki", 4),
+        ("projector Suzuki", 6),
+        ("overflow", 4),
+    ],
+)
+def test_pauli_product_formula_reduces_exact_atom_angles(
+    formula: str, order: int
+) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
     from qiskit.circuit.library import PauliEvolutionGate
@@ -2074,7 +2134,7 @@ def test_pauli_product_formula_reduces_exact_atom_angles(formula: str) -> None:
         operators = [SparseObservable.from_list(group) for group in (first, second)]
         steps = ((first, 2), (second, 1), (first, 2))
         synthesis = SuzukiTrotter(
-            order=2,
+            order=order,
             reps=reps,
             cx_structure="fountain",
             wrap=True,
@@ -2085,46 +2145,29 @@ def test_pauli_product_formula_reduces_exact_atom_angles(formula: str) -> None:
         circuit = QuantumCircuit(2)
     else:
         terms = (
-            [("X", 2.0), ("Z", -0.5)]
+            [("X", 16.0), ("Z", -8.0)]
             if formula == "overflow"
             else [("X", 0.3), ("Z", -0.1)]
         )
         operators = SparsePauliOp.from_list(terms)
-        steps = ((terms, 1),)
-        synthesis = LieTrotter(reps=reps)
+        if order == 1:
+            steps = ((terms, 1),)
+            synthesis = LieTrotter(reps=reps)
+        else:
+            first, second = terms[:1], terms[1:]
+            steps = ((first, 2), (second, 1), (first, 2))
+            synthesis = SuzukiTrotter(order=order, reps=reps)
         duration = 1e308 if formula == "overflow" else 1e16
         circuit = QuantumCircuit(1)
     evolution = PauliEvolutionGate(operators, time=duration, synthesis=synthesis)
     circuit.append(evolution, circuit.qubits)
     translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
     if synthesis.insert_barriers:
-        assert translated.count_ops()["barrier"] == 5 * reps - 1
+        assert translated.count_ops()["barrier"] == 5 ** (order // 2) * reps - 1
 
-    identity = np.eye(2**circuit.num_qubits)
-    expected = identity
-    for _ in range(reps):
-        for terms, divisor in steps:
-            for label, coefficient in terms:
-                # Quartering makes even the overflowing exponent finite.
-                # Compute that phase with separate high and low parts.
-                quarter = (
-                    Fraction(duration) * Fraction(coefficient) / (4 * reps * divisor)
-                )
-                high = float(quarter)
-                low = float(quarter - Fraction(high))
-                phase = (
-                    complex(cos(high), -sin(high)) * complex(cos(low), -sin(low))
-                ) ** 4
-                pauli = SparsePauliOp.from_sparse_observable(
-                    SparseObservable.from_list([(label, 1)])
-                ).to_matrix()
-                # Projector atoms also have eigenvalue zero.
-                atom = (
-                    identity
-                    + (phase.real - 1) * (pauli @ pauli)
-                    + 1j * phase.imag * pauli
-                )
-                expected = atom @ expected
+    expected = _reference_pauli_formula(
+        steps, circuit.num_qubits, duration, order, reps
+    )
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 

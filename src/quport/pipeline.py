@@ -1212,9 +1212,7 @@ def _range_reduce_pauli_formula(
 ) -> QuantumCircuit | None:
     """Keep the vendor's atom sequence and range-reduce each exponent."""
     synthesis = evolution.synthesis
-    exact_rotations = (
-        _exact_pauli_formula_rotations(evolution) if synthesis.order in (1, 2) else None
-    )
+    exact_rotations = _exact_pauli_formula_rotations(evolution)
     if exact_rotations is not None:
         rotations = exact_rotations
     else:
@@ -1245,15 +1243,30 @@ def _range_reduce_pauli_formula(
     return ExpandedFormula(**options).synthesize(evolution)
 
 
+@dataclass(frozen=True, slots=True)
+class _PauliFormulaAngle:
+    """Carry a rational angle through the SDK's binary64 step weights."""
+
+    value: Fraction
+
+    def __mul__(self, factor: float) -> _PauliFormulaAngle:
+        return _PauliFormulaAngle(self.value * Fraction(factor))
+
+    def __truediv__(self, divisor: int) -> _PauliFormulaAngle:
+        return _PauliFormulaAngle(self.value / divisor)
+
+
 def _exact_pauli_formula_rotations(
     evolution: PauliEvolutionGate,
 ) -> list[tuple[str, list[int], float]] | None:
-    """Reduce the rational Lie or second-order Suzuki atoms before rounding."""
+    """Apply Qiskit's step weights exactly before reducing each exponent."""
     from qiskit.synthesis.evolution.product_formula import reorder_paulis
 
     synthesis = evolution.synthesis
     time = finite_phase_angle(evolution.time)
-    if time is None:
+    order = synthesis.order
+    recurse = getattr(synthesis, "_recurse", None)
+    if time is None or recurse is None or (order != 1 and (order < 2 or order % 2)):
         return None
     try:
         repetitions = index(synthesis.reps)
@@ -1262,14 +1275,16 @@ def _exact_pauli_formula_rotations(
     duration = Fraction(time) / repetitions
     operator = evolution.operator
     grouped = isinstance(operator, list)
-    groups: list[list[tuple[str, list[int], Fraction]]] = []
+    groups: list[list[tuple[str, list[int], _PauliFormulaAngle]]] = []
     for item in operator if grouped else [operator]:
-        terms: list[tuple[str, list[int], Fraction]] = []
+        terms: list[tuple[str, list[int], _PauliFormulaAngle]] = []
         for label, qubits, coefficient in item.to_sparse_list():
             value = complex(coefficient)
             if value.imag or not isfinite(value.real):
                 return None
-            terms.append((label, qubits, Fraction(value.real) * duration))
+            terms.append(
+                (label, qubits, _PauliFormulaAngle(Fraction(value.real) * duration))
+            )
         if not synthesis.preserve_order:
             terms = reorder_paulis(terms)
         if grouped:
@@ -1277,19 +1292,11 @@ def _exact_pauli_formula_rotations(
         else:
             groups.extend([term] for term in terms)
 
-    if synthesis.order == 2:
-        # The final group is full size, with the earlier half steps mirrored.
-        halves = [
-            [(label, qubits, angle / 2) for label, qubits, angle in group]
-            for group in groups[:-1]
-        ]
-        groups = [*halves, *groups[-1:], *reversed(halves)]
-    atoms = [term for group in groups for term in group]
-    with _decimal_exponential_angles(Fraction(), tuple(term[2] for term in atoms)) as (
-        _,
-        angles,
-        turn,
-    ):
+    # The recursion supplies Qiskit's own order and binary64 step constants.
+    # Fraction arithmetic avoids rounding the angle at every recursive step.
+    atoms = [term for group in recurse(order, groups) for term in group]
+    coefficients = tuple(term[2].value for term in atoms)
+    with _decimal_exponential_angles(Fraction(), coefficients) as (_, angles, turn):
         rotations = [
             (label, qubits, float(2 * angle.remainder_near(turn)))
             for (label, qubits, _), angle in zip(atoms, angles, strict=True)

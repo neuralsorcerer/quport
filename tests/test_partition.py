@@ -2127,6 +2127,38 @@ def test_tpccap_preserves_a_cut_that_can_be_reported() -> None:
     assert result.cut == 1.5e308
 
 
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+def test_topology_aware_seed_can_recover_a_reportable_cut_by_swapping(
+    variant: str,
+) -> None:
+    maximum = float_info.max
+    weights = {
+        (0, 3): maximum / 4,
+        (1, 2): maximum / 2,
+        (1, 3): maximum / 2,
+        (2, 3): maximum / 2,
+    }
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    # The balanced seed fills both QPUs with the expensive edge (1, 2) cut.
+    # Moving either endpoint directly would exceed the destination's capacity.
+    with pytest.raises(ValueError, match="cut weight must be finite"):
+        tpccap_partition(4, weights, 2, 2, 1, paths, seed=0, max_passes=0)
+    if variant == "tpccap":
+        result, diagnostics = tpccap_partition(
+            4, weights, 2, 2, 1, paths, seed=0, max_passes=1
+        )
+    else:
+        result, diagnostics, _ = tpccap_sa_partition(
+            4, weights, 2, 2, 1, paths, seed=0, steps=0
+        )
+
+    assert result.loads == [2, 2]
+    assert result.part[1] == result.part[2]
+    assert result.part[0] == result.part[3]
+    assert result.cut == diagnostics.weighted_cut_distance == maximum
+
+
 def test_annealing_preserves_a_cut_that_can_be_reported() -> None:
     weights = {
         (0, 1): 6e307,

@@ -494,6 +494,11 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
         "cast_to_float",
         "narrowed_zero",
         "boolean_zero",
+        "logical_not",
+        "bitwise_not",
+        "boolean_xor",
+        "constant_predicate",
+        "unsigned_truth_test",
         "dimensionless_ratio",
     ],
 )
@@ -533,6 +538,26 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
         else:
             target = types.Float() if form == "cast_to_float" else types.Uint(1)
             scalar = expr.cast(expr.lift(0, types.Uint(64)), target)
+        delay = Delay(expr.mul(duration, scalar))
+    elif form in {
+        "logical_not",
+        "bitwise_not",
+        "boolean_xor",
+        "constant_predicate",
+        "unsigned_truth_test",
+    }:
+        duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        if form == "logical_not":
+            predicate = expr.logic_not(True)
+        elif form == "bitwise_not":
+            predicate = expr.bit_not(True)
+        elif form == "boolean_xor":
+            predicate = expr.bit_xor(True, True)
+        elif form == "unsigned_truth_test":
+            predicate = expr.logic_not(expr.cast(12, types.Bool()))
+        else:
+            predicate = expr.logic_and(True, expr.logic_or(expr.equal(1, 2), False))
+        scalar = expr.cast(predicate, types.Float())
         delay = Delay(expr.mul(duration, scalar))
     elif form == "dimensionless_ratio":
         ratio_duration = Duration.ns(3) if unit == "dt" else Duration.dt(3)
@@ -881,6 +906,10 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
         "lossy_nonzero_cast",
         "rounded_zero",
         "rounded_residue",
+        "true_predicate",
+        "stretch_predicate",
+        "mixed_unit_predicate",
+        "rounded_predicate",
     ],
 )
 def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
@@ -903,6 +932,19 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     elif form == "lossy_nonzero_cast":
         scalar = expr.cast(expr.lift(3, types.Uint(64)), types.Uint(1))
         delay = Delay(expr.mul(Duration.dt(1), scalar))
+    elif form.endswith("_predicate"):
+        if form == "true_predicate":
+            predicate = expr.logic_not(False)
+        elif form == "stretch_predicate":
+            predicate = expr.logic_not(
+                expr.less(circuit.add_stretch("wait"), Duration.ns(1))
+            )
+        elif form == "mixed_unit_predicate":
+            predicate = expr.not_equal(Duration.dt(1), Duration.ns(1))
+        else:
+            large = float(2**53)
+            predicate = expr.greater(expr.add(large, 1.0), large)
+        delay = Delay(expr.mul(Duration.ns(1), expr.cast(predicate, types.Float())))
     else:
         large, small = Duration.s(2.0**60), Duration.s(1)
         lost = expr.sub(expr.add(large, small), large)

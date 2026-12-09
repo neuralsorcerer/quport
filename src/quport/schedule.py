@@ -41,6 +41,7 @@ from quport._validation import is_boolean
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _plan_port_shortfall,
     _require_cat_copy_semantics,
     _require_plan_for,
     aggregate_remote_operations,
@@ -261,6 +262,21 @@ _DURATION_ARITHMETIC = {
     expr.Binary.Op.MUL: operator.mul,
     expr.Binary.Op.DIV: operator.truediv,
 }
+_DURATION_COMPARISONS = {
+    expr.Binary.Op.EQUAL: operator.eq,
+    expr.Binary.Op.NOT_EQUAL: operator.ne,
+    expr.Binary.Op.LESS: operator.lt,
+    expr.Binary.Op.LESS_EQUAL: operator.le,
+    expr.Binary.Op.GREATER: operator.gt,
+    expr.Binary.Op.GREATER_EQUAL: operator.ge,
+}
+_DURATION_BOOLEAN_LOGIC = {
+    expr.Binary.Op.BIT_AND: operator.and_,
+    expr.Binary.Op.BIT_OR: operator.or_,
+    expr.Binary.Op.BIT_XOR: operator.xor,
+    expr.Binary.Op.LOGIC_AND: operator.and_,
+    expr.Binary.Op.LOGIC_OR: operator.or_,
+}
 
 
 def _constant_duration_value(
@@ -269,6 +285,11 @@ def _constant_duration_value(
     """Evaluate a constant with exact and binary arithmetic and track its units."""
     if isinstance(node, expr.Value):
         value = node.value
+        if node.type.kind is types.Bool:
+            # Qiskit has used both bool and int to store Boolean literals.
+            if type(value) not in (bool, int) or value not in (0, 1):
+                return None
+            return Fraction(value), int(value), None
         if isinstance(value, Duration):
             magnitude, unit = value.value(), value.unit()
             if unit == "dt":
@@ -290,13 +311,6 @@ def _constant_duration_value(
         if kind is types.CastKind.NONE:
             return None
         operand = _constant_duration_value(node.operand)
-        if (
-            operand is None
-            and isinstance(node.operand, expr.Value)
-            and node.operand.type.kind is types.Bool
-            and node.operand.value is False
-        ):
-            operand = Fraction(0), 0, None
         scalar_types = (types.Bool, types.Uint, types.Float)
         if (
             operand == (0, 0, None)
@@ -305,6 +319,13 @@ def _constant_duration_value(
         ):
             # Even a narrowing scalar cast preserves a known zero.
             return Fraction(0), (0.0 if node.type.kind is types.Float else 0), None
+        if (
+            node.type.kind is types.Bool
+            and node.operand.type.kind is types.Uint
+            and operand is not None
+        ):
+            exact, rounded, _ = operand
+            return Fraction(bool(exact)), int(bool(rounded)), None
         if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
             return operand
         return None
@@ -313,7 +334,25 @@ def _constant_duration_value(
         if operand is not None:
             exact, rounded, unit = operand
             return -exact, -rounded, unit
-    if not isinstance(node, expr.Binary) or node.op not in _DURATION_ARITHMETIC:
+    if (
+        isinstance(node, expr.Unary)
+        and node.op in (expr.Unary.Op.LOGIC_NOT, expr.Unary.Op.BIT_NOT)
+        and node.type.kind is types.Bool
+        and node.operand.type.kind is types.Bool
+    ):
+        operand = _constant_duration_value(node.operand)
+        if operand is not None:
+            exact, rounded, _ = operand
+            return Fraction(not exact), int(not rounded), None
+    if not isinstance(node, expr.Binary):
+        return None
+    arithmetic = _DURATION_ARITHMETIC.get(node.op)
+    comparison = logic = None
+    if node.type.kind is types.Bool:
+        comparison = _DURATION_COMPARISONS.get(node.op)
+        if node.left.type.kind is types.Bool and node.right.type.kind is types.Bool:
+            logic = _DURATION_BOOLEAN_LOGIC.get(node.op)
+    if arithmetic is None and comparison is None and logic is None:
         return None
     left = _constant_duration_value(node.left)
     right = _constant_duration_value(node.right)
@@ -350,9 +389,21 @@ def _constant_duration_value(
     if left_unit is not None and right_unit is not None and left_unit != right_unit:
         # Device cycles cannot be converted to wall time without a backend dt.
         return None
-    apply = _DURATION_ARITHMETIC[node.op]
-    exact = apply(left_exact, right_exact)
-    rounded = apply(left_rounded, right_rounded)
+    if comparison is not None:
+        return (
+            Fraction(comparison(left_exact, right_exact)),
+            int(comparison(left_rounded, right_rounded)),
+            None,
+        )
+    if logic is not None:
+        return (
+            Fraction(logic(bool(left_exact), bool(right_exact))),
+            int(logic(bool(left_rounded), bool(right_rounded))),
+            None,
+        )
+    assert arithmetic is not None
+    exact = arithmetic(left_exact, right_exact)
+    rounded = arithmetic(left_rounded, right_rounded)
     if not math.isfinite(rounded):
         return None
     if isinstance(node.type, types.Uint) and (
@@ -3469,55 +3520,13 @@ def _require_schedule_plan_for(
                 f"(QPU {qpu} holds {peak} cat copies, budget is {ports[qpu]}); "
                 "build the plan with the same ports_per_qpu"
             )
-    shortfall = _plan_port_shortfall(plan, ports)
+    # Aggregation charges the budget for all blocks before routing is resolved.
+    shortfall = _plan_port_shortfall(plan.blocks, ports)
     if shortfall is not None:
         raise ValueError(
             "aggregation plan exceeds the schedule's comm-port budget "
             f"({shortfall}); build the plan with the same ports_per_qpu"
         )
-
-
-def _plan_port_shortfall(plan: AggregationPlan, ports: Sequence[int]) -> str | None:
-    """Replay a plan's port holds in the order the scheduler takes them.
-
-    :func:`estimate_entanglement_schedule` establishes every block starting at
-    an instruction before running it, and releases the blocks ending there
-    after. Establishing needs a free port on both ends: the host keeps its port
-    until the block is released. A one-gate teleport also takes a port back on
-    its root QPU before releasing the host; the source can use the same port
-    it used for the outward trip.
-    A plan that ever asks for a port when none is free would drain a pool and be
-    reported as unschedulable gates, so it is described here instead.
-
-    A port is counted for every block, including ones the scheduler later finds
-    unreachable and never actually acquires for. That never rejects a plan built
-    with the same budget: :func:`quport.aggregation.aggregate_remote_operations`
-    reserves those ports the same way, without knowing about reachability, and
-    keeps a copy live at least until its last gate, which is when the scheduler
-    releases it.
-
-    Returns ``None`` when the plan fits, otherwise a description of the first
-    shortfall.
-    """
-    starts: dict[int, list[RemoteBlock]] = {}
-    ends: dict[int, list[RemoteBlock]] = {}
-    for block in plan.blocks:
-        starts.setdefault(block.start_index, []).append(block)
-        ends.setdefault(block.end_index, []).append(block)
-
-    held = [0] * len(ports)
-    for index in sorted(starts.keys() | ends.keys()):
-        for block in starts.get(index, ()):
-            for qpu, role in ((block.remote_qpu, "host"), (block.root_qpu, "root")):
-                if held[qpu] >= ports[qpu]:
-                    return (
-                        f"instruction {index} needs a {role} port on QPU {qpu}, "
-                        f"which has all {ports[qpu]} in use"
-                    )
-            held[block.remote_qpu] += 1
-        for block in ends.get(index, ()):
-            held[block.remote_qpu] -= 1
-    return None
 
 
 def _peak_overlap(intervals: Sequence[tuple[int, int]]) -> int:

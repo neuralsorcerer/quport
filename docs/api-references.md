@@ -228,8 +228,8 @@ An in-range literal index can select a bit from a typed unsigned expression.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
 typed loop variables, QuPort reloads exported switches that read the unsigned
-loop index or a register bit indexed by it. QuPort exports wide unsigned
-selectors through a temporary that has the selector's declared width. Constant
+loop index or a register bit indexed by it. QuPort exports wide selectors and
+unsigned literal selectors through a temporary of the original width. Constant
 classical-register indices refer to the selected bit in both selector and
 access checks.
 Distributed compilation keeps each index local to its owning loop and its
@@ -265,16 +265,15 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
-the synthesis algorithm's order and step count. Lie–Trotter and second-order
-Suzuki–Trotter use exact coefficient and duration products for large atoms.
-For higher Suzuki orders, basis translation reduces the angles from Qiskit's
-expansion. For large, bound angles and commuting Pauli terms, built-in
-matrix-exponential synthesis reduces each coefficient-times-duration product
-before rounding its rotation angle. A large,
-bound matrix exponential whose nonidentity terms act on one qubit uses the
-closed-form Pauli exponential, including noncommuting terms and single-qubit
-projectors. The compiler computes the rotation norm before rounding the
-reduced angles to binary64. A group of
+the synthesis algorithm's order and step count. For large atoms, QuPort
+multiplies the coefficients, duration, and Qiskit step weights exactly before
+rounding the reduced rotation. For large, bound angles and commuting Pauli
+terms, built-in matrix-exponential synthesis reduces each coefficient-times-
+duration product before rounding its rotation angle. A large, bound matrix
+exponential whose nonidentity terms act on one qubit uses the closed-form
+Pauli exponential, including noncommuting terms and single-qubit projectors.
+The compiler computes the rotation norm before rounding the reduced angles
+to binary64. A group of
 pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
 with the same angle reduction. When such groups commute with one another,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -496,9 +495,9 @@ outputs without re-deriving file names.
 ## Scheduling API
 
 Zero-duration delays add no modeled work or DAG layers. This includes
-constant duration expressions with compatible units whose value is zero, including
-casts that preserve a known scalar zero. It also includes a stretch subtracted
-from itself or multiplied by a constant zero.
+constant duration expressions with compatible units whose value is zero,
+including casts of constant comparisons and Boolean expressions. It also
+includes a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
 
@@ -886,7 +885,9 @@ and when active data qubits plus protocol ancillas exceed
 `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
 A supplied plan must name instructions between each block's root and remote
 QPU, gather all operands of every served gate onto one QPU, and account for
-its blocks' EPR pairs. `build_telegate_circuit` also requires every operation
+its blocks' EPR pairs. Its emitted blocks must fit the communication-port
+budget. Pass `ports_per_qpu` if the plan uses a different budget from the
+architecture. `build_telegate_circuit` also requires every operation
 on a live cat copy's root to be diagonal on that root.
 A cross-QPU gate with a missing block or an unavailable network route counts
 toward `unschedulable_gates` and is emitted verbatim. When a gate requires

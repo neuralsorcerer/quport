@@ -12,6 +12,7 @@ import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import combinations
 from numbers import Integral
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
@@ -1140,23 +1141,27 @@ def _tpccap_partition_from_normalized(
         normalized_weights, n, n_qpus, sp, congestion_routing
     )
     nbrs = _build_weighted_adjacency(n, prepared.distance_edges)
-    best_obj, best_diag = _objective_tpccap(
-        weights=normalized_weights,
-        part=part,
-        n_qpus=n_qpus,
-        comm_ports_per_qpu=comm_ports_per_qpu,
-        sp=sp,
-        w_dist=w_dist,
-        w_port=w_port,
-        w_cong=w_cong,
-        congestion_routing=congestion_routing,
-        packets=packets,
-        w_ebit=w_ebit,
-        congestion_source=congestion_source,
-        prepared=prepared,
-        precision="exact",
-    )
-    best_score = _search_score(best_obj, best_diag, report_weights, part)
+
+    def evaluate() -> tuple[tuple[bool, float | Fraction], PartitionDiagnostics]:
+        objective, diagnostics = _objective_tpccap(
+            weights=normalized_weights,
+            part=part,
+            n_qpus=n_qpus,
+            comm_ports_per_qpu=comm_ports_per_qpu,
+            sp=sp,
+            w_dist=w_dist,
+            w_port=w_port,
+            w_cong=w_cong,
+            congestion_routing=congestion_routing,
+            packets=packets,
+            w_ebit=w_ebit,
+            congestion_source=congestion_source,
+            prepared=prepared,
+            precision="exact",
+        )
+        return _search_score(objective, diagnostics, report_weights, part), diagnostics
+
+    best_score, best_diag = evaluate()
 
     topk = min(max_candidate_qpus, n_qpus)
 
@@ -1184,29 +1189,7 @@ def _tpccap_partition_from_normalized(
 
             for q in cands:
                 part[v] = q
-                loads[old_q] -= 1
-                loads[q] += 1
-
-                obj, diag = _objective_tpccap(
-                    weights=normalized_weights,
-                    part=part,
-                    n_qpus=n_qpus,
-                    comm_ports_per_qpu=comm_ports_per_qpu,
-                    sp=sp,
-                    w_dist=w_dist,
-                    w_port=w_port,
-                    w_cong=w_cong,
-                    congestion_routing=congestion_routing,
-                    packets=packets,
-                    w_ebit=w_ebit,
-                    congestion_source=congestion_source,
-                    prepared=prepared,
-                    precision="exact",
-                )
-                score = _search_score(obj, diag, report_weights, part)
-
-                loads[q] -= 1
-                loads[old_q] += 1
+                score, diag = evaluate()
                 part[v] = old_q
 
                 if score < best_here_score:
@@ -1220,6 +1203,25 @@ def _tpccap_partition_from_normalized(
                 loads[best_q] += 1
                 best_score = best_here_score
                 best_diag = best_here_diag
+                improved = True
+
+        if best_score[0] and 1 < capacity < n:
+            # Single-qubit moves cannot change a full placement. If its cut
+            # overflows, look for a reportable one through a swap.
+            best_swap: tuple[int, int] | None = None
+            for first, second in combinations(order, 2):
+                a, b = part[first], part[second]
+                if a == b:
+                    continue
+                part[first], part[second] = b, a
+                score, diag = evaluate()
+                part[first], part[second] = a, b
+                if not score[0] and score < best_score:
+                    best_swap = first, second
+                    best_score, best_diag = score, diag
+            if best_swap is not None:
+                first, second = best_swap
+                part[first], part[second] = part[second], part[first]
                 improved = True
 
         if not improved:
@@ -1325,7 +1327,8 @@ def tpccap_partition(
     Refinement considers a zero-cost single-QPU placement when the entire
     circuit fits.
     Placements with a cut weight representable as a float take priority over
-    candidates whose cut exceeds that range.
+    candidates whose cut exceeds that range. If the selected cut still
+    overflows, refinement also checks capacity-preserving swaps.
     """
     _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,

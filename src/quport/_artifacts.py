@@ -152,7 +152,7 @@ def _stage_regular_output(
                 raise
             _update_existing_file(
                 staged,
-                destination,
+                path,
                 existing,
                 published=published,
                 recover_partial=recover_partial,

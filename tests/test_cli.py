@@ -1808,6 +1808,87 @@ def test_persisted_qasm_bundle_preserves_boolean_literal_selectors(
         )
 
 
+@pytest.mark.parametrize(
+    ("width", "value"), [(1, 0), (5, 2), (31, 1 << 30), (40, (1 << 39) + 1)]
+)
+def test_persisted_qasm_bundle_preserves_uint_literal_switch_width(
+    tmp_path: Path, width: int, value: int
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys)
+    target = expr.Value(value, types.Uint(width))
+    with original.switch(target) as case:
+        with case(value):
+            original.cx(0, 3)
+        with case(case.DEFAULT):
+            original.x(0)
+
+    source = qasm3_text(original)
+    assert f"uint[{width}] switch_dummy;" in source
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    assert mapped.data[0].operation.target == target
+    assert qasm3_text(mapped) == source
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    modified = deepcopy(record["control"])
+    modified["target"]["value"] = value ^ 1
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            mapped, local, [replace(manifest, control=modified)], arch
+        )
+
+
+def test_qasm_loader_preserves_a_legacy_unsigned_switch_literal(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    path = tmp_path / "legacy-switch.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "int switch_dummy;\nqubit[1] q;\nswitch_dummy = 2;\n"
+        "switch (switch_dummy) { case 2 { x q[0]; } case 255 { h q[0]; } }\n",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(str(path))
+    (instruction,) = loaded.data
+    assert instruction.operation.target == expr.Value(2, types.Uint(31))
+    assert [labels for labels, _ in instruction.operation.cases_specifier()] == [
+        (2,),
+        (255,),
+    ]
+
+
 def test_qasm_loader_preserves_boolean_literals_in_a_typed_loop(tmp_path: Path) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr
@@ -1978,9 +2059,13 @@ def test_qasm_loader_does_not_fold_an_unproven_switch_temporary(
         ("uint[33]", "uint[32](c)"),
         ("uint[32]", "uint[32](c)"),
         ("uint[33]", "c"),
+        ("uint[5]", "uint[5](c)"),
+        ("uint[5]", "uint[4](2)"),
+        ("uint[5]", "uint[5](32)"),
+        ("int", "2147483648"),
     ],
 )
-def test_qasm_loader_does_not_discard_a_wide_switch_conversion(
+def test_qasm_loader_does_not_discard_an_unproven_switch_conversion(
     declaration: str, assignment: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
@@ -2428,9 +2513,19 @@ def test_bench_preserves_a_linked_csv_when_rendering_fails(
     assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
 
 
-@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
-def test_bench_reports_an_alias_changed_during_a_linked_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+@pytest.mark.parametrize(
+    "write_kind",
+    [
+        "symlink",
+        "hardlink",
+        pytest.param(
+            "sticky",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX sticky bit"),
+        ),
+    ],
+)
+def test_bench_reports_an_alias_changed_during_an_in_place_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write_kind: str
 ) -> None:
     import shutil
 
@@ -2441,13 +2536,13 @@ def test_bench_reports_an_alias_changed_during_a_linked_write(
     directory = tmp_path / "current"
     name = "benchmark.csv"
     destination = first / name
-    previous = tmp_path / "previous.csv"
+    previous = destination if write_kind == "sticky" else tmp_path / "previous.csv"
     previous.write_bytes(b"previous CSV\n")
     try:
         directory.symlink_to(first, target_is_directory=True)
-        if link_kind == "symlink":
+        if write_kind == "symlink":
             destination.symlink_to(previous)
-        else:
+        elif write_kind == "hardlink":
             destination.hardlink_to(previous)
     except OSError as exc:
         pytest.skip(f"this filesystem does not support the links: {exc}")
@@ -2457,6 +2552,17 @@ def test_bench_reports_an_alias_changed_during_a_linked_write(
     identity = previous.stat()
     copy = shutil.copyfileobj
     redirected = False
+
+    if write_kind == "sticky":
+        first.chmod(0o1777)
+        user = max(first.stat().st_uid, identity.st_uid) + 1
+
+        def deny_replace(source: Path, target: Path) -> Path:
+            assert target == destination
+            raise PermissionError("sticky directory blocks replacement")
+
+        monkeypatch.setattr(os, "geteuid", lambda: user)
+        monkeypatch.setattr(Path, "replace", deny_replace)
 
     def retarget_after_copy(source, target, length=0):
         nonlocal redirected
@@ -2477,6 +2583,7 @@ def test_bench_reports_an_alias_changed_during_a_linked_write(
     assert redirected and output.samefile(unrelated)
     assert unrelated.read_bytes() == b"unrelated CSV\n"
     assert destination.samefile(previous)
+    assert os.path.samestat(identity, destination.stat())
     assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
 
 
