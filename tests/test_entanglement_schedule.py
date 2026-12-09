@@ -1661,6 +1661,74 @@ def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     assert audit_entanglement_schedule(summary, mapped, starved, model, plan=plan) == ()
 
 
+def test_unroutable_wide_gate_skips_even_its_reachable_transfers() -> None:
+    from dataclasses import replace
+
+    from quport.aggregation import RemoteBlock
+    from quport.schedule import UNSCHEDULABLE_PENALTY, audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=2,
+        inter_topology="degree_d",
+        inter_degree=1,
+    )
+    model = LatencyModel(
+        twoq=4.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.ccx(0, 6, 3)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert len(plan.blocks) == 2
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert (summary.blocks, summary.epr_pairs) == (2, 4)
+    assert summary.remote_gates == summary.unschedulable_gates == 1
+    assert summary.makespan == UNSCHEDULABLE_PENALTY
+    assert summary.link_busy_time == ()
+    assert summary.entanglement_time == 0.0
+    assert summary.peak_ports_in_use == (0, 0, 0, 0)
+    assert summary.port_busy_time == (0.0, 0.0, 0.0, 0.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    # Older saved summaries include an outward trip to QPU 0 and a return to
+    # QPU 2, even though the block gathering QPU 1 could never start.
+    legacy = replace(
+        summary,
+        makespan=UNSCHEDULABLE_PENALTY + 20,
+        entanglement_time=20.0,
+        peak_ports_in_use=(1, 0, 1, 0),
+        port_busy_time=(UNSCHEDULABLE_PENALTY + 20, 0.0, 20.0, 0.0),
+        link_busy_time=(((0, 2), 20.0),),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model, plan=plan) == ()
+    altered = replace(legacy, link_busy_time=(((0, 2), 19.0),))
+    assert audit_entanglement_schedule(altered, mapped, arch, model, plan=plan)
+
+    mapped.cx(0, 6)
+    shared = replace(
+        plan,
+        blocks=(
+            RemoteBlock("cat", 0, 0, 2, (0, 1), 1),
+            RemoteBlock("teleport", 3, 1, 2, (0,), 2),
+        ),
+        remote_gates=2,
+        epr_pairs=3,
+        baseline_epr_pairs=5,
+        peak_cat_copies=(0, 0, 2, 0),
+    )
+    following = estimate_entanglement_schedule(mapped, arch, model, plan=shared)
+    assert following.remote_gates == 2
+    assert following.unschedulable_gates == 1
+    assert following.makespan == UNSCHEDULABLE_PENALTY + 14
+    assert following.link_busy_time == (((0, 2), 10.0),)
+    assert following.port_busy_time == (10.0, 0.0, 14.0, 0.0)
+    assert (
+        audit_entanglement_schedule(following, mapped, arch, model, plan=shared) == ()
+    )
+
+
 def test_an_infeasible_cat_block_still_charges_every_gate_it_served() -> None:
     """One block, many gates: each gate it cannot serve is one gate lost."""
     arch = MultiQPUArchitecture(

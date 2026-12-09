@@ -460,6 +460,7 @@ def accumulate_traffic(
     search evaluates thousands of candidates against one fixed edge set -- can
     reuse them instead of re-validating every edge on every evaluation. Each
     QPU pair's weights are summed together before rounding into the matrix.
+    If any sum overflows, the matrix is left unchanged.
     """
     by_source: list[dict[int, list[float]]] = [{} for _ in traffic]
     for i, j, w in edges:
@@ -470,6 +471,7 @@ def accumulate_traffic(
             a, b = b, a
         by_source[a].setdefault(b, []).append(w)
 
+    updates: list[tuple[int, int, float, float]] = []
     for a, by_destination in enumerate(by_source):
         for b, weights in by_destination.items():
             previous_forward, previous_backward = traffic[a][b], traffic[b][a]
@@ -488,7 +490,10 @@ def accumulate_traffic(
                 ) from None
             if not math.isfinite(forward) or not math.isfinite(backward):
                 raise ValueError(f"traffic between QPU {a} and {b} must be finite")
-            traffic[a][b], traffic[b][a] = forward, backward
+            updates.append((a, b, forward, backward))
+
+    for a, b, forward, backward in updates:
+        traffic[a][b], traffic[b][a] = forward, backward
 
 
 def compute_boundary_counts(

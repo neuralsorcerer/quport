@@ -55,8 +55,8 @@ which is where port hold times and link capacity turn into a makespan.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Any, Literal
 
@@ -138,6 +138,31 @@ class RemoteBlock:
             "epr_pairs": self.epr_pairs,
             "gates": self.size(),
         }
+
+
+def _filter_unroutable_blocks(
+    blocks: Sequence[RemoteBlock], can_route: Callable[[int, int], bool]
+) -> Sequence[RemoteBlock]:
+    """Remove each gate that cannot bring every operand to its host."""
+    unavailable = {
+        index
+        for block in blocks
+        if not can_route(block.root_qpu, block.remote_qpu)
+        for index in block.gate_indices
+    }
+    if not unavailable:
+        return blocks
+
+    routed: list[RemoteBlock] = []
+    for block in blocks:
+        indices = tuple(
+            index for index in block.gate_indices if index not in unavailable
+        )
+        if indices == block.gate_indices:
+            routed.append(block)
+        elif indices:
+            routed.append(replace(block, gate_indices=indices))
+    return tuple(routed)
 
 
 @dataclass(frozen=True)

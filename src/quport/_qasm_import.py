@@ -586,7 +586,10 @@ class _LegacyGatePhases:
         phase: ParameterExpression,
         bindings: dict[Parameter, float | ParameterExpression],
     ) -> float | ParameterExpression:
-        from quport.distributed import _phase_replay_expression
+        from quport.distributed import (
+            _legacy_real_phase_exponent,
+            _phase_replay_expression,
+        )
 
         expression = _phase_replay_expression(phase, legacy=True)
         names = {key.name: bindings.get(key, key) for key in phase.parameters}
@@ -611,8 +614,11 @@ class _LegacyGatePhases:
                 return -value if isinstance(node.op, python_ast.USub) else value
             if isinstance(node, python_ast.BinOp):
                 left, right = evaluate(node.left), evaluate(node.right)
-                if isinstance(node.op, python_ast.Pow) and (
-                    type(right) is not int or not 0 < right <= 8
+                if isinstance(node.op, python_ast.Pow) and not (
+                    type(right) is int
+                    and 0 < right <= 8
+                    or isinstance(node.right, python_ast.Constant)
+                    and _legacy_real_phase_exponent(right)
                 ):
                     raise ValueError("unsupported legacy replay power")
                 if (

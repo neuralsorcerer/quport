@@ -4319,6 +4319,93 @@ def test_persisted_remote_selectors_accept_width_independent_literals(
             )
 
 
+@pytest.mark.parametrize("direction", ["left", "right"])
+@pytest.mark.parametrize("form", ["register", "implicit", "literal"])
+def test_persisted_remote_selectors_preserve_the_width_of_a_shift(
+    tmp_path: Path, direction: str, form: str
+) -> None:
+    import json
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    (register,) = mapped.cregs
+    shift = expr.shift_left if direction == "left" else expr.shift_right
+    width = 35 if form == "literal" else 5
+    if form == "literal":
+        left = 1 << 33
+        target = shift(left, register, type=types.Uint(width))
+        with mapped.switch(target) as case:
+            with case(left):
+                mapped.cx(0, 3)
+            with case(case.DEFAULT):
+                mapped.z(0)
+    else:
+        left = register.name
+        operand = (
+            expr.Cast(expr.lift(register), types.Uint(width), implicit=True)
+            if form == "implicit"
+            else register
+        )
+        with mapped.if_test(expr.equal(shift(operand, 2, type=types.Uint(width)), 0)):
+            mapped.cx(0, 3)
+
+    source = qasm3_text(mapped)
+    assert f"uint[{width}]({left})" in source
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    loaded = _load_qasm_circuit(str(mapped_path))
+    operation = loaded.data[0].operation
+    shifted = operation.target if form == "literal" else operation.condition.left
+    assert shifted.type == types.Uint(width)
+    assert shifted.left.type == shifted.type
+    assert qasm3_text(loaded) == source
+
+    original = split_into_qpus(mapped, arch)
+    bundle = write_distributed_program(original, tmp_path / "bundle")
+    (record,) = json.loads(bundle["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        original.remote_ops[0],
+        params=tuple(record["params"]),
+        control=record["control"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(bundle[f"qpu_{qpu}"]))
+        for qpu in original.local_circuits
+    }
+    merged = reassemble_distributed_program(loaded, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    changed = source.replace(f"uint[{width}]", f"uint[{width - 1}]")
+    mapped_path.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(str(mapped_path)), local, [manifest], arch
+        )
+
+    modified = deepcopy(record["control"])
+    recorded = (
+        modified["target"] if form == "literal" else modified["condition"]["left"]
+    )
+    assert recorded["width"] == width
+    recorded["left"]["width"] += 1
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            loaded, local, [replace(manifest, control=modified)], arch
+        )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 
@@ -6915,6 +7002,7 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "subtract_difference",
         "subtract_sum_with_product",
         "power_of_grouped_difference",
+        "fractional_power_of_grouped_difference",
         "quotient_of_sum",
         "quotient_of_sum_with_product",
         "sine_of_quotient_of_sum",
@@ -6961,6 +7049,10 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             (a - (b + c)) ** 2,
             {"a": 0.125, "b": 1e16, "c": -1e16},
         ),
+        "fractional_power_of_grouped_difference": (
+            (a - (b + c)) ** 2.5,
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
         "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
         "quotient_of_sum_with_product": (
             (a + b * c + 1) / 3,
@@ -6997,6 +7089,8 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "inverse_function",
         "nested_function",
         "gate_function",
+        "fractional_power",
+        "gate_fractional_power",
     ],
 )
 def test_qasm3_text_preserves_symbolic_phase_substitutions(
@@ -7026,11 +7120,19 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         angle = (a - removed).arcsin().subs({removed: b + c})
     elif form == "nested_function":
         angle = ((a - removed) / 3).sin().exp().subs({removed: b + c})
+    elif form == "fractional_power":
+        angle = ((a - removed) ** 0.5000000000000001).subs({removed: b + c})
+    elif form == "gate_fractional_power":
+        angle = ((a - removed) ** 2.5).sin().subs({removed: b + c})
     else:
         angle = (a - removed).subs({removed: b + c})
 
     source = QuantumCircuit(1)
-    has_gate_definition = form in {"gate_scope", "gate_function"}
+    has_gate_definition = form in {
+        "gate_scope",
+        "gate_function",
+        "gate_fractional_power",
+    }
     if has_gate_definition:
         body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)
         body.x(0)
@@ -7063,9 +7165,9 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
 
 
 @pytest.mark.parametrize("change", ["different", "equivalent", "removed"])
-@pytest.mark.parametrize("in_function", [False, True])
+@pytest.mark.parametrize("wrapper", ["linear", "function", "fractional_power"])
 def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
-    tmp_path: Path, change: str, in_function: bool
+    tmp_path: Path, change: str, wrapper: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
@@ -7076,7 +7178,11 @@ def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
 
     a, b, c, d, removed = map(Parameter, ("a", "b", "c", "d", "removed"))
     bindings = {removed: a - (b + c)}
-    expression = (d + removed).arctan() if in_function else d + removed
+    expression = d + removed
+    if wrapper == "function":
+        expression = expression.arctan()
+    elif wrapper == "fractional_power":
+        expression **= 2.5
     angle = expression.subs(bindings)
     if change == "removed":
         del bindings[removed]

@@ -5512,6 +5512,80 @@ def test_ebits_does_not_restore_over_a_changed_plan(
     assert backup.read_bytes() == b"previous plan"
 
 
+@pytest.mark.parametrize("backup_kind", ["plan", "companion"])
+def test_ebits_stops_if_a_readable_output_cannot_be_backed_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backup_kind: str
+) -> None:
+    import shutil
+
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    target = tmp_path / "target.qasm" if backup_kind == "companion" else program
+    plan.write_bytes(b"previous plan")
+    target.write_bytes(b"previous program")
+    if target != program:
+        try:
+            program.hardlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"this filesystem does not support hard links: {exc}")
+
+    backup_name = plan.name if backup_kind == "plan" else program.name
+    original_open = Path.open
+
+    def deny_backup(path: Path, mode: str = "r", *args, **kwargs):
+        if path.name == backup_name and path.parent.name.startswith(
+            ".quport-rollback-"
+        ):
+            raise PermissionError("cannot open rollback backup for writing")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_backup)
+    if backup_kind == "plan":
+        replace = Path.replace
+
+        def fail_companion(source: Path, destination: Path) -> Path:
+            if destination == program:
+                raise OSError("companion publication failed")
+            return replace(source, destination)
+
+        monkeypatch.setattr(Path, "replace", fail_companion)
+    else:
+        identity = target.stat()
+        copy = shutil.copyfileobj
+
+        def fail_companion_copy(source, output, length=0):
+            if os.path.samestat(identity, os.fstat(output.fileno())):
+                output.write(source.read(8))
+                output.flush()
+                raise OSError("companion write ended partway")
+            return copy(source, output, length)
+
+        monkeypatch.setattr(shutil, "copyfileobj", fail_companion_copy)
+
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert plan.read_bytes() == b"previous plan"
+    assert target.read_bytes() == b"previous program"
+    assert program.samefile(target)
+    assert "cannot open rollback backup for writing" in result.output
+    assert set(tmp_path.iterdir()) == before
+
+
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
 @pytest.mark.parametrize("concurrent_edit", [False, True])
 def test_ebits_recovers_from_a_partial_linked_plan_write(

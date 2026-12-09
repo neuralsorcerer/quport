@@ -46,7 +46,9 @@ from qiskit.circuit.library import (
     CRYGate,
     CRZGate,
     CU1Gate,
+    DiagonalGate,
     GlobalPhaseGate,
+    HamiltonianGate,
     PauliEvolutionGate,
     PhaseGate,
     RXGate,
@@ -581,11 +583,16 @@ def _needs_operation_expansion(
             type(synthesis) not in _BUILTIN_EVOLUTION_SYNTHESIS
             or getattr(synthesis, "atomic_evolution", None) is not None
             or _pauli_formula_scale(operation) is not None
-            or _single_site_exponential_angles(operation) is not None
+            or _local_exponential_angles(operation) is not None
             or _pauli_exponential_plan(operation) is not None
             or _qdrift_adjustment(operation) is not None
         ):
             return True
+    if (
+        type(operation) is HamiltonianGate
+        and _large_diagonal_hamiltonian(operation, respect_definition=True) is not None
+    ):
+        return True
     # Qiskit's transpiler also reserves instruction and control-flow names
     # outside its standard gate mapping.
     if (
@@ -744,6 +751,12 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         definition = _range_reduced_evolution(evolution)
         if definition is None:
             definition = evolution.synthesis.synthesize(evolution)
+    elif type(operation) is HamiltonianGate:
+        definition = _range_reduced_diagonal_evolution(
+            operation, respect_definition=True
+        )
+        if definition is None:
+            definition = operation.definition
     else:
         definition = getattr(operation, "definition", None)
     if definition is None:
@@ -754,11 +767,98 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
     return definition
 
 
+def _large_diagonal_hamiltonian(
+    operation: HamiltonianGate, *, respect_definition: bool = False
+) -> tuple[float, tuple[float, ...]] | None:
+    """Read the finite eigenvalues of a large, exactly diagonal generator."""
+    import numpy as np
+
+    time = finite_phase_angle(operation.params[1])
+    if not time:
+        return None
+    matrix = operation.params[0]
+    size = 1 << operation.num_qubits
+    if not isinstance(matrix, np.ndarray) or matrix.shape != (size, size):
+        return None
+    diagonal = matrix.diagonal()
+    if (
+        np.any(diagonal.imag)
+        or not np.all(np.isfinite(diagonal.real))
+        or abs(time) * float(np.max(np.abs(diagonal.real))) < _LARGE_DENSE_ANGLE
+        or np.count_nonzero(matrix) != np.count_nonzero(diagonal)
+    ):
+        return None
+    if respect_definition and not _matches_native_diagonal_definition(
+        operation, diagonal, time
+    ):
+        return None
+    return time, tuple(map(float, diagonal.real))
+
+
+def _matches_native_diagonal_definition(
+    operation: HamiltonianGate, diagonal: Any, time: float
+) -> bool:
+    """Recognize the SDK's cached diagonal exponential without rebuilding it."""
+    import numpy as np
+
+    definition = operation._definition
+    if definition is None:
+        return True
+    if definition.global_phase or len(definition.data) != 1:
+        return False
+    (item,) = definition.data
+    if type(item.operation) is not UnitaryGate or item.qubits != tuple(
+        definition.qubits
+    ):
+        return False
+    matrix = item.operation.params[0]
+    if (
+        not isinstance(matrix, np.ndarray)
+        or matrix.shape != (diagonal.size, diagonal.size)
+        or np.count_nonzero(matrix) != diagonal.size
+    ):
+        return False
+    with np.errstate(over="ignore", invalid="ignore"):
+        rounded = np.exp(-1j * diagonal * time)
+    return bool(np.array_equal(matrix.diagonal(), rounded))
+
+
+def _range_reduced_diagonal_evolution(
+    operation: HamiltonianGate, *, respect_definition: bool = False
+) -> QuantumCircuit | None:
+    """Exponentiate diagonal entries without rounding their large products."""
+    spectrum = _large_diagonal_hamiltonian(
+        operation, respect_definition=respect_definition
+    )
+    if spectrum is None:
+        return None
+    time, eigenvalues = spectrum
+    duration = Fraction(time)
+    first = eigenvalues[0]
+    if all(value == first for value in eigenvalues):
+        # Keeping this scalar explicit also preserves it under an annotation.
+        circuit = QuantumCircuit(operation.num_qubits)
+        with _decimal_exponential_angles(duration * Fraction(first), ()) as (
+            phase,
+            _,
+            _,
+        ):
+            circuit.append(GlobalPhaseGate(phase), [])
+        return circuit
+
+    vector = tuple(duration * Fraction(value) for value in eigenvalues)
+    with _decimal_exponential_angles(Fraction(), vector) as (_, angles, turn):
+        reduced = [float(-angle.remainder_near(turn)) for angle in angles]
+    return DiagonalGate(
+        [complex(cos(angle), sin(angle)) for angle in reduced]
+    ).definition
+
+
 def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | None:
     """Return a stable large-angle expansion when one is supported."""
-    angles = _single_site_exponential_angles(operation)
+    angles = _local_exponential_angles(operation)
     if angles is not None:
-        return _single_site_exponential(operation.num_qubits, *angles)
+        return _local_exponential(operation.num_qubits, *angles)
     scale = _pauli_formula_scale(operation)
     if scale is not None:
         return _range_reduce_pauli_formula(operation, scale)
@@ -803,17 +903,17 @@ def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
     return max(0, exponent - float_info.max_exp)
 
 
-def _single_site_exponential_angles(
+def _local_exponential_angles(
     evolution: PauliEvolutionGate,
-) -> tuple[int | None, Fraction, tuple[Fraction, ...]] | None:
-    """Return time-scaled coefficients of a large, at most one-site generator."""
+) -> tuple[Fraction, dict[int, tuple[Fraction, ...]]] | None:
+    """Return time-scaled coefficients when the generator separates by qubit."""
     if (
         type(evolution) is not PauliEvolutionGate
         or type(evolution.synthesis) is not MatrixExponential
     ):
         return None
     time = finite_phase_angle(evolution.time)
-    if not time:
+    if time is None:
         return None
     generator = evolution.operator
     groups = generator if isinstance(generator, list) else [generator]
@@ -846,17 +946,23 @@ def _single_site_exponential_angles(
             axes = sites.setdefault(qubits[0], {})
             axes[label] = axes.get(label, Fraction()) + value
 
-    active = [(qubit, axes) for qubit, axes in sites.items() if any(axes.values())]
-    if len(active) > 1:
-        return None
-    target, axes = active[0] if active else (None, {})
     duration = Fraction(time)
     scalar *= duration
-    vector = tuple(axes.get(axis, Fraction()) * duration for axis in "XYZ")
-    largest_angle = max(abs(duration) * largest_term, abs(scalar), *map(abs, vector))
-    if largest_angle < _LARGE_DENSE_ANGLE:
+    vectors = {
+        qubit: tuple(axes.get(axis, Fraction()) * duration for axis in "XYZ")
+        for qubit, axes in sites.items()
+        if duration and any(axes.values())
+    }
+    largest_axis = max(
+        (abs(angle) for vector in vectors.values() for angle in vector),
+        default=Fraction(),
+    )
+    # Retain native synthesis at ordinary angles when the SDK has its matrix method.
+    if max(
+        abs(duration) * largest_term, abs(scalar), largest_axis
+    ) < _LARGE_DENSE_ANGLE and all(hasattr(group, "to_matrix") for group in groups):
         return None
-    return target, scalar, vector
+    return scalar, vectors
 
 
 @cache
@@ -899,15 +1005,17 @@ def _decimal_exponential_angles(
         yield float(phase.remainder_near(turn)), axes, turn
 
 
-def _single_site_exponential(
-    width: int, target: int | None, scalar: Fraction, vector: tuple[Fraction, ...]
+def _local_exponential(
+    width: int, scalar: Fraction, vectors: Mapping[int, tuple[Fraction, ...]]
 ) -> QuantumCircuit:
-    """Evaluate the closed-form exponential of a one-qubit Pauli generator."""
+    """Exponentiate each independent one-qubit generator in closed form."""
     body = QuantumCircuit(width)
-    with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
-        if phase:
-            body.append(GlobalPhaseGate(phase), [])
-        if target is not None:
+    if scalar:
+        with _decimal_exponential_angles(scalar, ()) as (phase, _, _):
+            if phase:
+                body.append(GlobalPhaseGate(phase), [])
+    for target, vector in vectors.items():
+        with _decimal_exponential_angles(Fraction(), vector) as (_, axes, turn):
             radius = sum((value**2 for value in axes), Decimal()).sqrt()
             angle = float(radius.remainder_near(turn))
             sine = sin(angle)

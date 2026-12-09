@@ -820,7 +820,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
     Give wide and literal unsigned switch selectors temporaries of their
-    original width.
+    original width. Preserve unsigned widths that determine shift results.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -929,6 +929,11 @@ def _qasm_phase_real_literal(match: re.Match[str]) -> str:
         # integers wider than Qiskit's symbolic integer operand type.
         return f"{digits}.0"
     return digits
+
+
+def _legacy_real_phase_exponent(value: object) -> bool:
+    """Recognize finite positive binary64 exponents in legacy phase replay."""
+    return type(value) is float and 0 < value and math.isfinite(value)
 
 
 def _phase_replay_expression(
@@ -1062,8 +1067,11 @@ def _phase_replay_expression(
                 and name == "POW"
                 and (
                     not isinstance(right, ast.Constant)
-                    or type(right.value) is not int
-                    or not 0 < right.value < 2**63
+                    or not (
+                        type(right.value) is int
+                        and 0 < right.value < 2**63
+                        or _legacy_real_phase_exponent(right.value)
+                    )
                 )
             ):
                 return None
@@ -1124,28 +1132,38 @@ def _phase_substitution_matches(
     functions.update(
         abs=abs, acos=symengine.acos, asin=symengine.asin, atan=symengine.atan
     )
-    calls = 0
+    scalar_terms = 0
+
+    def scalar_term(argument: ast.expr) -> ast.Name:
+        """Require bounded arithmetic before treating an operation as one term."""
+        nonlocal scalar_terms
+        if (
+            _qasm_phase_coefficients(polynomial(argument), allow_reciprocals=False)
+            is None
+        ):
+            raise ValueError("unsupported scalar phase argument")
+        scalar_terms += 1
+        return ast.Name(id=f"$scalar{scalar_terms}", ctx=ast.Load())
 
     def polynomial(node: ast.expr) -> ast.expr:
-        """Check each function argument and count its result as one term."""
-        nonlocal calls
         if isinstance(node, ast.Call):
             if (
                 not isinstance(node.func, ast.Name)
                 or node.func.id not in functions
                 or len(node.args) != 1
                 or node.keywords
-                or _qasm_phase_coefficients(
-                    polynomial(node.args[0]), allow_reciprocals=False
-                )
-                is None
             ):
                 raise ValueError("unsupported scalar function expression")
-            calls += 1
-            return ast.Name(id=f"$call{calls}", ctx=ast.Load())
+            return scalar_term(node.args[0])
         if isinstance(node, ast.UnaryOp):
             return ast.UnaryOp(op=node.op, operand=polynomial(node.operand))
         if isinstance(node, ast.BinOp):
+            if (
+                isinstance(node.op, ast.Pow)
+                and isinstance(node.right, ast.Constant)
+                and _legacy_real_phase_exponent(node.right.value)
+            ):
+                return scalar_term(node.left)
             return ast.BinOp(
                 left=polynomial(node.left), op=node.op, right=polynomial(node.right)
             )
@@ -1356,7 +1374,12 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
     from qiskit.circuit import ControlledGate
     from qiskit.qasm3 import ast
     from qiskit.qasm3.exceptions import QASM3ExporterError
-    from qiskit.qasm3.exporter import BuildScope, QASM3Builder, SymbolTable
+    from qiskit.qasm3.exporter import (
+        BuildScope,
+        QASM3Builder,
+        SymbolTable,
+        _ExprBuilder,
+    )
     from qiskit.qasm3.printer import BasicPrinter
 
     gate_parameter_prefix = "quport_gate_arg_"
@@ -1518,7 +1541,35 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         ) -> None:
             self.terms = tuple(terms)
 
+    class ShiftExprBuilder(_ExprBuilder):
+        def visit_binary(self, node: expr.Binary, /) -> ast.Binary:
+            rendered: ast.Binary = super().visit_binary(node)
+            left = node.left
+            if node.op not in (expr.Binary.Op.SHIFT_LEFT, expr.Binary.Op.SHIFT_RIGHT):
+                return rendered
+            if not isinstance(left.type, types.Uint):
+                return rendered
+            if (
+                isinstance(left, expr.Value)
+                or (isinstance(left, expr.Cast) and left.implicit)
+                or (
+                    isinstance(left, expr.Var)
+                    and isinstance(left.var, ClassicalRegister)
+                    and left.type.width > left.var.size
+                )
+            ):
+                # Bare literals, implicit casts and widened register references
+                # do not otherwise carry the width that determines a shift.
+                rendered.left = ast.Cast(ast.UintType(left.type.width), rendered.left)
+            return rendered
+
     class PhaseBuilder(QASM3Builder):
+        def build_expression(self, node: expr.Expr) -> ast.Expression:
+            rendered: ast.Expression = node.accept(
+                ShiftExprBuilder(self._lookup_variable_for_expression)
+            )
+            return rendered
+
         def define_gate(self, gate: Gate) -> ast.Identifier:
             with visiting_definition(gate):
                 identifier: ast.Identifier = super().define_gate(gate)
@@ -3055,6 +3106,60 @@ def _canonical_uint_literal(record: object) -> object:
     return dict(record) | {"width": minimum}
 
 
+def _canonical_shift_operand(
+    record: object, width: object, register_layouts: set[tuple[int, ...]]
+) -> object:
+    """Use explicit widening for the equivalent spellings of a shift operand."""
+    if (
+        not isinstance(record, Mapping)
+        or record.get("type") != "Uint"
+        or type(width) is not int
+        or type(record.get("width")) is not int
+        or record["width"] != width
+        or width <= 0
+    ):
+        return record
+
+    if record.keys() == {"kind", "type", "width", "operand", "implicit"}:
+        operand = record["operand"]
+        if (
+            record["kind"] == "cast"
+            and record["implicit"] is True
+            and isinstance(operand, Mapping)
+            and (
+                operand.get("type") == "Bool"
+                or (
+                    operand.get("type") == "Uint"
+                    and type(operand.get("width")) is int
+                    and 0 < operand["width"] <= width
+                )
+            )
+        ):
+            return dict(record) | {"implicit": False}
+        return record
+
+    operand = _canonical_uint_literal(record)
+    if operand is record:
+        bits = record.get("indices")
+        if not (
+            record.keys() == {"kind", "type", "width", "indices"}
+            and record["kind"] == "register"
+            and isinstance(bits, (list, tuple))
+            and 0 < len(bits) < width
+            and all(type(bit) is int for bit in bits)
+            and tuple(bits) in register_layouts
+        ):
+            return record
+        operand = dict(record) | {"width": len(bits)}
+    return {
+        "kind": "cast",
+        "type": "Uint",
+        "width": width,
+        "implicit": False,
+        "operand": operand,
+    }
+
+
 def _canonical_selector_record(
     node: object,
     register_layouts: set[tuple[int, ...]],
@@ -3121,8 +3226,12 @@ def _canonical_selector_record(
     elif (
         kind == "binary"
         and result.get("operator") in ("SHIFT_LEFT", "SHIFT_RIGHT")
+        and "left" in result
         and "right" in result
     ):
+        result["left"] = _canonical_shift_operand(
+            result["left"], result.get("width"), register_layouts
+        )
         result["right"] = _canonical_uint_literal(result["right"])
     if (
         kind == "unary"

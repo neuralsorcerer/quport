@@ -317,6 +317,90 @@ def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
     assert verify_distributed_program(mapped, {0: expected}, [], arch)
 
 
+@pytest.mark.parametrize(
+    "control_state, overflow, cached",
+    [(None, False, False), (0, False, False), (1, True, False), (0, False, True)],
+)
+def test_large_diagonal_hamiltonian_reduces_each_eigenvalue_before_rounding(
+    control_state: int | None, overflow: bool, cached: bool
+) -> None:
+    from fractions import Fraction
+    from math import cos, ldexp, sin
+
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import HamiltonianGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    if overflow:
+        time = ldexp(1.0, 1023)
+        eigenvalues = [2.0, -2.0, 1.0, 0.5]
+        half_phase = complex(cos(time / 2), -sin(time / 2))
+        phases = [half_phase**exponent for exponent in (4, -4, 2, 1)]
+    else:
+        time = 1e16
+        eigenvalues = [0.3, -0.45, 0.1, -0.2]
+        phases = []
+        for value in eigenvalues:
+            rounded = time * value
+            correction = float(Fraction(time) * Fraction(value) - Fraction(rounded))
+            phases.append(
+                complex(cos(rounded), -sin(rounded))
+                * complex(cos(correction), -sin(correction))
+            )
+
+    evolution = HamiltonianGate(np.diag(eigenvalues), time)
+    if cached:
+        assert evolution.definition.data[0].operation.name == "unitary"
+    if control_state is None:
+        mapped = QuantumCircuit(2)
+        mapped.append(evolution, mapped.qubits)
+        matrix = np.diag(phases)
+    else:
+        mapped = QuantumCircuit(3)
+        mapped.append(
+            AnnotatedOperation(
+                evolution, [ControlModifier(1, control_state), InverseModifier()]
+            ),
+            mapped.qubits,
+        )
+        matrix = np.eye(8, dtype=complex)
+        active = slice(control_state, None, 2)
+        matrix[active, active] = np.diag(np.conjugate(phases))
+
+    compiled = _translate_to_basis(mapped, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(compiled).data, matrix, rtol=0, atol=1e-13)
+
+    arch = _arch(n_qpus=1, compute=mapped.num_qubits, comm=0)
+    expected = QuantumCircuit(mapped.num_qubits)
+    expected.unitary(matrix, expected.qubits)
+    assert verify_distributed_program(mapped, {0: expected}, [], arch, atol=1e-12)
+    assert verify_telegate_equivalence(mapped, arch, atol=1e-12)
+
+
+def test_large_diagonal_hamiltonian_keeps_a_custom_compiler_definition() -> None:
+    import numpy as np
+    from qiskit.circuit.library import HamiltonianGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    evolution = HamiltonianGate(np.diag([0.3, -0.45]), 1e16)
+    definition = QuantumCircuit(1)
+    definition.unitary([[1, 0], [0, -1]], [0])
+    evolution.definition = definition
+    circuit = QuantumCircuit(1)
+    circuit.append(evolution, [0])
+
+    lowered = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(
+        Operator(lowered).data, Operator(definition).data, atol=1e-14
+    )
+
+
 @pytest.mark.parametrize("sector_split", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(

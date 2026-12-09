@@ -2438,6 +2438,70 @@ def test_dense_single_site_evolution_adds_extreme_opposite_terms_exactly() -> No
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    ("duration", "ctrl_state"),
+    [(0.0, None), (0.25, 0), (1e16, None), (-1e16, 0), (1e308, 1)],
+)
+def test_dense_local_projectors_factor_across_separate_wires(
+    duration: float, ctrl_state: int | None
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    # Projectors on individual wires commute with the other wire's terms.
+    # On each wire the two projectors are noncommuting.
+    generator = [
+        SparseObservable.from_list([("rII", 6.0), ("1II", 8.0)]),
+        SparseObservable.from_list([("II+", 10.0), ("II0", 24.0), ("III", -0.125)]),
+    ]
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    def turn(multiplier: float) -> complex:
+        # Scale the exact angle to fit binary64, then use libm on its high and low parts.
+        scaled = Fraction(duration) * Fraction(multiplier) / 32
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        return (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 32
+
+    identity = np.eye(2)
+    upper_axis = (3 * Pauli("Y").to_matrix() - 4 * Pauli("Z").to_matrix()) / 5
+    lower_axis = (5 * Pauli("X").to_matrix() + 12 * Pauli("Z").to_matrix()) / 13
+    upper_angle, lower_angle = turn(5.0), turn(13.0)
+    upper = upper_angle.real * identity - 1j * upper_angle.imag * upper_axis
+    lower = lower_angle.real * identity - 1j * lower_angle.imag * lower_axis
+    unitary = turn(-23.875) * np.kron(upper, np.kron(identity, lower))
+    if ctrl_state is None:
+        expected = unitary
+        assert all(len(item.qubits) <= 1 for item in translated.data)
+    else:
+        expected = np.eye(16, dtype=complex)
+        active = list(range(ctrl_state, 16, 2))
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
     import numpy as np
     from qiskit import QuantumCircuit

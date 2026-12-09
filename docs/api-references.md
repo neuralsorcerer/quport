@@ -224,6 +224,8 @@ as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
 It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
+Export and bundle reassembly preserve the result width of explicitly widened
+unsigned shifts, including shifts of register references and literals.
 An in-range literal index can select a bit from a typed unsigned expression.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
@@ -250,7 +252,8 @@ It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. On legacy Qiskit, the loader
 substitutes a custom gate's arguments together in supported symbolic phases
-to preserve grouping. Gate calls bind arguments in declaration order.
+to preserve grouping, including bases raised to positive real literal powers.
+Gate calls bind arguments in declaration order.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
@@ -272,13 +275,16 @@ the synthesis algorithm's order and step count. For large atoms, QuPort
 multiplies the coefficients, duration, and Qiskit step weights exactly before
 rounding the reduced rotation. For large, bound angles and commuting Pauli
 terms, built-in matrix-exponential synthesis reduces each coefficient-times-
-duration product before rounding its rotation angle. A large, bound matrix
-exponential whose nonidentity terms act on one qubit uses the closed-form
-Pauli exponential, including noncommuting terms and single-qubit projectors.
-The compiler computes the rotation norm before rounding the reduced angles
-to binary64. A group of
-pairwise anticommuting Pauli terms can be conjugated to a single Pauli rotation
-with the same angle reduction. When such groups commute with one another,
+duration product before rounding its rotation angle. When each nonidentity
+term acts on one qubit, a large, bound matrix exponential uses a closed-form
+Pauli exponential for each qubit. This covers noncommuting terms and
+single-qubit projectors. The compiler computes each rotation norm before
+rounding the reduced angles to binary64. It also uses this path for ordinary
+values on Qiskit releases that lack a dense matrix conversion for local
+`SparseObservable` input. A large, bound diagonal `HamiltonianGate` with its
+native definition reduces each eigenvalue-duration product before synthesis.
+A group of pairwise anticommuting Pauli terms can be conjugated to a single
+Pauli rotation with the same angle reduction. When such groups commute,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
 conserved Pauli admit these products, the compiler synthesizes their evolutions
 separately and preserves their relative phase. It checks single-qubit Paulis
@@ -901,9 +907,10 @@ several blocks, its protocol is emitted only if every block can reach its host.
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
 The minimum of `1e-12` allows for floating-point rounding. The verifiers use
-stable angle reduction for supported large matrix-exponential gates, including
-ones inside a custom gate definition with annotated modifiers, before simulating
-the resulting rotations. On definition-driven Qiskit releases, this also applies
+stable angle reduction for supported large matrix-exponential gates and
+diagonal `HamiltonianGate` operations, including ones inside a custom gate
+definition with annotated modifiers, before simulating the resulting rotations.
+On definition-driven Qiskit releases, this also applies
 to small cached native definitions whose Hamiltonian and duration match the
 current gate. A wide controlled power can use a matrix for the
 small, angle-reduced base and synthesize the controls separately.
@@ -932,6 +939,10 @@ classical RTT before rounding, and the entanglement scheduler does the same for
 the expected EPR distribution. Public timing fields round to the nearest Python
 float. The same fields and JSON number types carry these timings in saved
 schedules.
+
+An entanglement schedule charges only the gate penalty when a gate needs
+multiple transfers and any required transfer is unroutable. The block and
+EPR counts still describe the requested aggregation plan.
 
 `LayerScheduleTrace.start_time` and `end_time` are the absolute offsets of the
 DAG layer. Remote rounds are serialized from the layer start, with each round's

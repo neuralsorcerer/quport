@@ -42,6 +42,7 @@ from quport._validation import is_boolean
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _filter_unroutable_blocks,
     _plan_port_shortfall,
     _require_cat_copy_semantics,
     _require_plan_for,
@@ -2061,7 +2062,7 @@ class EntanglementScheduleSummary:
     makespan:
         End of the last activity on any qubit, comm port, or link.
     epr_pairs:
-        EPR pairs the plan consumes, counting two per teleport block.
+        EPR pairs requested by the plan, counting two per teleport block.
     entanglement_time:
         Total wall time links spend distributing entanglement, summed over
         links. Divided by ``makespan`` it gives average interconnect occupancy.
@@ -2229,6 +2230,17 @@ class _BlockRuntime:
     feasible: bool = True
 
 
+def _routable_schedule_blocks(
+    blocks: Sequence[RemoteBlock], sp: QpuShortestPaths, link_capacity: int
+) -> Sequence[RemoteBlock]:
+    """Keep transfers only for gates that can gather all their operands."""
+    return _filter_unroutable_blocks(
+        blocks,
+        lambda source, host: link_capacity > 0
+        and sp.dist[source][host] < UNREACHABLE_DISTANCE,
+    )
+
+
 def estimate_entanglement_schedule(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
@@ -2263,7 +2275,8 @@ def estimate_entanglement_schedule(
 
     Gates are grouped by :func:`quport.aggregation.aggregate_remote_operations`,
     so a run of gates sharing one root and one remote QPU costs a single EPR pair
-    and a single protocol setup.
+    and a single protocol setup. An unroutable gate incurs only its penalty.
+    The block and EPR counts describe the requested plan.
 
     Parameters
     ----------
@@ -2312,7 +2325,7 @@ def estimate_entanglement_schedule(
     overhead = clock.ticks(lat.remote_gate_overhead)
     penalty = _PENALTY_TICKS * clock.scale
 
-    blocks = plan.blocks
+    blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
     runtime = [_BlockRuntime() for _ in blocks]
     # Blocks established and not yet released, by root. A gate a block serves
     # runs on the cat copy's timeline, not the root's, so a barrier over the
@@ -2389,12 +2402,7 @@ def estimate_entanglement_schedule(
         host = block.remote_qpu
         hops = sp.dist[source][host]
 
-        if (
-            hops >= UNREACHABLE_DISTANCE
-            or link_cap == 0
-            or not port_pools[host].available()
-            or not port_pools[source].available()
-        ):
+        if not port_pools[host].available() or not port_pools[source].available():
             state.feasible = False
             state.ready = qubit_ready[block.root_phys]
             open_blocks.setdefault(block.root_phys, set()).add(ordinal)
@@ -2586,7 +2594,7 @@ def estimate_entanglement_schedule(
 
     return EntanglementScheduleSummary(
         makespan=clock.time(makespan),
-        blocks=len(blocks),
+        blocks=len(plan.blocks),
         epr_pairs=plan.epr_pairs,
         remote_gates=remote_gates,
         unschedulable_gates=unschedulable,
@@ -2633,7 +2641,7 @@ def _gate_work(
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
     clock: _EntanglementClock,
-    plan: AggregationPlan,
+    blocks: Sequence[RemoteBlock],
     block_times: Sequence[_AuditBlockTimes | None],
     host_of: dict[int, int],
     failed: set[int],
@@ -2662,7 +2670,7 @@ def _gate_work(
     copy_ends: dict[int, list[tuple[int, int, int]]] = {}
     copy_operands: dict[int, dict[int, int]] = {}
     open_copies: dict[int, set[int]] = {}
-    for block, times in zip(plan.blocks, block_times):
+    for block, times in zip(blocks, block_times):
         root, copy = block.root_phys, len(ready)
         ready.append(0)
         setup = return_time = 0
@@ -2744,7 +2752,7 @@ def _gate_work(
 
 
 def _remote_gate_resources(
-    plan: AggregationPlan,
+    blocks: Sequence[RemoteBlock],
     sp: QpuShortestPaths,
     link_capacity: int,
     clock: _EntanglementClock,
@@ -2756,7 +2764,7 @@ def _remote_gate_resources(
     failed: set[int] = set()
     block_times: list[_AuditBlockTimes | None] = []
     overhead_ticks = clock.ticks(overhead)
-    for block in plan.blocks:
+    for block in blocks:
         for index in block.gate_indices:
             host_of.setdefault(index, block.remote_qpu)
         hops = sp.dist[block.root_qpu][block.remote_qpu]
@@ -2940,8 +2948,38 @@ def audit_entanglement_schedule(
             return tuple(problems)
 
     sp = arch.qpu_shortest_paths()
+    blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
+    work_problems = _audit_entanglement_work(
+        summary, mapped, arch, lat, clock, plan, blocks, sp, link_cap, ports
+    )
+    if work_problems and blocks is not plan.blocks:
+        # Older schedules charged traffic for reachable parts of an unroutable
+        # gate. Recheck those summaries against the previous execution model.
+        legacy = _audit_entanglement_work(
+            summary, mapped, arch, lat, clock, plan, plan.blocks, sp, link_cap, ports
+        )
+        if not legacy:
+            return tuple(problems)
+    return tuple(problems + work_problems)
+
+
+def _audit_entanglement_work(
+    summary: EntanglementScheduleSummary,
+    mapped: QuantumCircuit,
+    arch: MultiQPUArchitecture,
+    lat: _ValidatedLatencyValues,
+    clock: _EntanglementClock,
+    plan: AggregationPlan,
+    blocks: Sequence[RemoteBlock],
+    sp: QpuShortestPaths,
+    link_cap: int,
+    ports: Sequence[int],
+) -> list[str]:
+    """Check the gates and resources for a particular set of executed blocks."""
+    problems: list[str] = []
+    makespan = summary.makespan
     host_of, failed, block_times = _remote_gate_resources(
-        plan,
+        blocks,
         sp,
         link_cap,
         clock,
@@ -2949,7 +2987,7 @@ def audit_entanglement_schedule(
         _effective_classical_rtt(arch.cfg, lat),
     )
     load, local_work, work_counts, remote, dependency_floor, steps = _gate_work(
-        mapped, arch, lat, clock, plan, block_times, host_of, failed
+        mapped, arch, lat, clock, blocks, block_times, host_of, failed
     )
     local_steps = sum(work_counts)
     load_floor = max(load, default=0)
@@ -3013,7 +3051,7 @@ def audit_entanglement_schedule(
             sp,
             clock,
             lat,
-            plan,
+            blocks,
             link_cap,
             (load, local_work, work_counts, remote),
             host_of=host_of,
@@ -3024,7 +3062,7 @@ def audit_entanglement_schedule(
         )
     )
 
-    return tuple(problems)
+    return problems
 
 
 def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[str]:
@@ -3107,7 +3145,7 @@ def _plan_derived_problems(
     sp: QpuShortestPaths,
     clock: _EntanglementClock,
     lat: _ValidatedLatencyValues,
-    plan: AggregationPlan,
+    blocks: Sequence[RemoteBlock],
     link_cap: int,
     serialised: tuple[list[int], list[int], list[int], list[tuple[int, list[int]]]],
     *,
@@ -3152,7 +3190,7 @@ def _plan_derived_problems(
     host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
-    for block, times in zip(plan.blocks, block_times):
+    for block, times in zip(blocks, block_times):
         if times is None:
             continue
         distribute = times.distribution
@@ -3368,7 +3406,7 @@ def _plan_derived_problems(
         )
 
     cat_roots_of: dict[int, set[int]] = {}
-    for block in plan.blocks:
+    for block in blocks:
         if block.protocol == "cat":
             for gate_index in block.gate_indices:
                 cat_roots_of.setdefault(gate_index, set()).add(block.root_phys)

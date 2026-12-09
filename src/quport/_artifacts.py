@@ -492,18 +492,19 @@ def _restore_on_error(
 
     try:
         if backup is not None and previous is not None:
-            try:
-                with (
-                    _open_observed_input(destination, previous) as before,
-                    backup.open("wb") as saved,
-                ):
+            with ExitStack() as files:
+                try:
+                    before = files.enter_context(
+                        _open_observed_input(destination, previous)
+                    )
+                except PermissionError:
+                    # A write-only output remains usable, but there are no
+                    # prior bytes we can recover if publication fails.
+                    yield
+                    return
+                with backup.open("wb") as saved:
                     shutil.copyfileobj(before, saved)
-                shutil.copystat(destination, backup)
-            except PermissionError:
-                # A write-only output remains usable, but there are no prior
-                # bytes we can recover if the second publication fails.
-                yield
-                return
+            shutil.copystat(destination, backup)
             current = _stat_output_entry(destination)
             if (
                 current is None

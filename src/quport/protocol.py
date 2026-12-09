@@ -62,7 +62,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, SupportsFloat, SupportsIndex, cast
 
@@ -101,6 +101,7 @@ from quport._validation import is_boolean, validate_nonnegative_integral
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
+    _filter_unroutable_blocks,
     _plan_port_shortfall,
     _require_cat_copy_semantics,
     _require_plan_for,
@@ -233,9 +234,8 @@ def _routable_blocks(
 
     graph = arch.qpu_graph()
     components: dict[int, int] = {}
-    unavailable: set[int] = set()
-    for block in blocks:
-        source = block.root_qpu
+
+    def can_route(source: int, host: int) -> bool:
         if source not in components:
             components[source] = source
             pending = [source]
@@ -244,19 +244,9 @@ def _routable_blocks(
                     if neighbor not in components:
                         components[neighbor] = source
                         pending.append(neighbor)
-        if components.get(block.remote_qpu) != components[source]:
-            unavailable.update(block.gate_indices)
+        return components.get(host) == components[source]
 
-    if not unavailable:
-        return blocks
-    reachable: list[RemoteBlock] = []
-    for block in blocks:
-        indices = tuple(
-            index for index in block.gate_indices if index not in unavailable
-        )
-        if indices:
-            reachable.append(replace(block, gate_indices=indices))
-    return tuple(reachable)
+    return _filter_unroutable_blocks(blocks, can_route)
 
 
 def build_telegate_circuit(
@@ -866,6 +856,12 @@ def _lower_matrix_evolution(
         base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
+    elif type(operation) is HamiltonianGate:
+        from quport.pipeline import _range_reduced_diagonal_evolution
+
+        definition = _range_reduced_diagonal_evolution(operation)
+        if definition is not None:
+            return definition.to_gate()
     elif _is_matrix_exponential(operation):
         from quport.pipeline import _range_reduced_evolution
 

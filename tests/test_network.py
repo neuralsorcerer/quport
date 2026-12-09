@@ -1630,6 +1630,31 @@ def test_accumulate_traffic_is_additive_into_an_existing_matrix() -> None:
     assert traffic == [[0.0, 4.0], [4.0, 0.0]]
 
 
+def test_accumulate_traffic_leaves_the_matrix_unchanged_on_overflow() -> None:
+    from quport.network import accumulate_traffic
+
+    largest = float_info.max
+    traffic = [
+        [0.0, 2.0, largest / 2],
+        [2.0, 0.0, 0.0],
+        [largest / 2, 0.0, 0.0],
+    ]
+    original = [row.copy() for row in traffic]
+    part = [0, 1, 2]
+
+    with pytest.raises(ValueError, match="traffic between QPU 0 and 2 must be finite"):
+        accumulate_traffic([(0, 1, 1.5), (0, 2, largest)], part, traffic)
+
+    assert traffic == original
+
+    accumulate_traffic([(0, 1, 1.5), (0, 2, largest / 4)], part, traffic)
+    assert traffic == [
+        [0.0, 3.5, 0.75 * largest],
+        [3.5, 0.0, 0.0],
+        [0.75 * largest, 0.0, 0.0],
+    ]
+
+
 def test_cached_shortest_path_dags_route_bit_for_bit_like_fresh_ones() -> None:
     """Reusing tables across routings must not change a single load.
 
