@@ -1917,6 +1917,51 @@ def test_a_barrier_over_a_root_orders_the_gates_its_cat_copy_serves(
     assert summary.makespan >= 210.0
 
 
+@pytest.mark.parametrize(
+    ("wire", "duration", "makespan", "host_busy"),
+    [(0, 8, 124.0, 124.0), (1, 8, 100.0, 24.0), (0, 0, 24.0, 24.0)],
+)
+def test_a_timed_delay_orders_the_gates_its_cat_copy_serves(
+    wire: int, duration: int, makespan: float, host_busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=100.0, twoq=10.0, epr_gen=4.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    mapped.delay(duration, wire)
+    mapped.cx(0, 4)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    (block,) = plan.blocks
+    assert block.gate_indices == (0, 2)
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time == (4.0, host_busy)
+    assert summary.qpu_busy_time == (100.0 if duration else 0.0, 20.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    if wire == 0 and duration:
+        shortened = replace(summary, makespan=104.0, port_busy_time=(4.0, 24.0))
+        problems = audit_entanglement_schedule(
+            shortened, mapped, arch, model, plan=plan
+        )
+        assert any("gate dependency chain" in issue for issue in problems)
+
+        missing_hold = replace(summary, port_busy_time=(4.0, 24.0))
+        problems = audit_entanglement_schedule(
+            missing_hold, mapped, arch, model, plan=plan
+        )
+        assert any(
+            "its blocks hold ports for at least 124.0" in issue for issue in problems
+        )
+
+
 def test_a_huge_comm_budget_measures_the_unconstrained_schedule() -> None:
     """Passing a large budget is the documented way to lift a constraint."""
     import sys

@@ -1820,6 +1820,75 @@ def test_inlining_keeps_offset_with_explicit_symbolic_definition_phase() -> None
     assert Operator(bound).data[1, 0].imag == pytest.approx(offset, rel=0, abs=1e-18)
 
 
+@pytest.mark.parametrize(
+    "form", ["direct", "open", "closed", "nested", "branch", "scalar", "negative"]
+)
+def test_basis_translation_preserves_principal_power_branches(form: str) -> None:
+    from cmath import exp
+    from math import pi
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import GlobalPhaseGate, PhaseGate, ZGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    base = PhaseGate(3 * pi / 4)
+    square, root = PowerModifier(2), PowerModifier(0.5)
+    phase = -pi / 4
+    if form == "nested":
+        inner = AnnotatedOperation(base, [square, ControlModifier(1, 0)])
+        operation = AnnotatedOperation(
+            inner, [root, ControlModifier(1, 1), InverseModifier()]
+        )
+        affected = 0b101
+        phase = -phase
+    elif form == "scalar":
+        operation = AnnotatedOperation(
+            GlobalPhaseGate(3 * pi / 4), [square, ControlModifier(1, 0), root]
+        )
+        affected = 0
+    elif form == "direct":
+        operation = AnnotatedOperation(base, [square, root])
+        affected = 1
+    elif form == "negative":
+        operation = AnnotatedOperation(
+            ZGate(), [PowerModifier(-0.5), ControlModifier(1)]
+        )
+        affected = 0b11
+        phase = -pi / 2
+    else:
+        ctrl_state = int(form == "closed")
+        operation = AnnotatedOperation(
+            base, [square, ControlModifier(1, ctrl_state), root]
+        )
+        affected = 0b10 | ctrl_state
+
+    circuit = QuantumCircuit(operation.num_qubits, int(form == "branch"))
+    if form == "branch":
+        with circuit.if_test((circuit.clbits[0], 1)):
+            circuit.append(operation, circuit.qubits)
+    else:
+        circuit.append(operation, circuit.qubits)
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    if form == "branch":
+        (block,) = translated.data[0].operation.blocks
+        translated = block
+
+    # Squaring gives phase 3π/2, whose principal representative is −π/2.
+    # The principal inverse square root of the eigenvalue −1 is −i.
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    expected[affected, affected] = exp(1j * phase)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,
@@ -2572,6 +2641,96 @@ def test_dense_coupled_projectors_use_their_shared_pauli_bases(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    ("shape", "duration", "ctrl_state"),
+    [("overlap", 1e16, None), ("sectors", 1e308, 1), ("disjoint", -1e16, 0)],
+)
+def test_dense_projector_product_with_noncommuting_pauli_terms(
+    shape: str, duration: float, ctrl_state: int | None
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    width = 4 if shape == "disjoint" else 3
+    prefix = "I" * (width - 2)
+    xx, zi = prefix + "XX", prefix + "ZI"
+    projector = "00II" if shape == "disjoint" else "0ZZ"
+    projector_terms = [(projector, 0.3), ("0" + "I" * (width - 1), 0.0625)]
+    pauli_terms = (
+        [(xx, 2.0), (prefix + "YY", 2.0), (zi, 3.0)]
+        if shape == "sectors"
+        else [(xx, 3.0), (zi, 4.0)]
+    )
+    generator = [
+        SparseObservable.from_list(projector_terms),
+        SparsePauliOp.from_list([*pauli_terms, ("I" * width, -0.125)]),
+    ]
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    def turn(weight: Fraction | int) -> complex:
+        scaled = Fraction(duration) * weight / 8
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        return (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 8
+
+    eigenvalues = []
+    for basis_index in range(1 << width):
+        value = -Fraction(0.125)
+        if basis_index < (1 << (width - 1)):
+            value += Fraction(0.0625)
+        if basis_index < 4:
+            parity = (-1) ** basis_index.bit_count()
+            value += (1 if shape == "disjoint" else parity) * Fraction(0.3)
+        eigenvalues.append(turn(-value))
+
+    identity = np.eye(1 << width)
+    matrix_xx, matrix_zi = Pauli(xx).to_matrix(), Pauli(zi).to_matrix()
+    five = turn(5)
+    if shape == "sectors":
+        # XX+YY cancels in the even sector and adds in the odd sector.
+        parity = Pauli(prefix + "ZZ").to_matrix()
+        even = (identity + parity) / 2
+        odd = (identity - parity) / 2
+        three = turn(3)
+        bare = (three.real * identity - 1j * three.imag * matrix_zi) @ even + (
+            five.real * identity - 1j * five.imag * (4 * matrix_xx + 3 * matrix_zi) / 5
+        ) @ odd
+    else:
+        bare = (
+            five.real * identity - 1j * five.imag * (3 * matrix_xx + 4 * matrix_zi) / 5
+        )
+    unitary = np.diag(eigenvalues) @ bare
+    if ctrl_state is None:
+        expected = unitary
+    else:
+        expected = np.eye(2 << width, dtype=complex)
+        active = list(range(ctrl_state, 2 << width, 2))
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -3033,10 +3192,16 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
         time=1e16,
         synthesis=MatrixExponential(),
     )
+    odd_pauli_parity = PauliEvolutionGate(
+        SparseObservable.from_list([("0ZZ", 1.0), ("IXI", 0.5)]),
+        time=1e16,
+        synthesis=MatrixExponential(),
+    )
     assert _range_reduced_evolution(ordinary) is None
     assert _range_reduced_evolution(nonclique) is None
     assert _range_reduced_evolution(one_bad_sector) is None
     assert _range_reduced_evolution(incompatible_projectors) is None
+    assert _range_reduced_evolution(odd_pauli_parity) is None
 
 
 @pytest.mark.parametrize(

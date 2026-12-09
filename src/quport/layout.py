@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
@@ -315,17 +315,35 @@ def build_initial_layout(
     for logical_index in range(n_logical_value):
         per_qpu[qpu_of_logical[logical_index]].append(logical_index)
 
+    block_of_qpu = arch.block_of_qpu
+    # Use the lazy ranges only for the standard block implementation. A custom
+    # block can choose different wire numbers or port positions.
+    standard_blocks = (
+        getattr(block_of_qpu, "__func__", None) is MultiQPUArchitecture.block_of_qpu
+    )
+
     for qpu_id, logicals in per_qpu.items():
-        if len(logicals) > arch.block:
+        comp_phys: Sequence[int]
+        comm_phys: Sequence[int]
+        if standard_blocks:
+            comp_phys, comm_phys = arch._block_ranges(qpu_id)
+            capacity = arch.block
+            comm_slots = arch.cfg.comm_qubits_per_qpu
+        else:
+            block = block_of_qpu(qpu_id)
+            comp_phys, comm_phys = block.compute, block.comm
+            comm_slots = len(comm_phys)
+            capacity = len(comp_phys) + comm_slots
+
+        if len(logicals) > capacity:
             raise RuntimeError(
                 f"QPU {qpu_id} overflow: {len(logicals)} logicals > "
-                f"{arch.block} qubits"
+                f"{capacity} qubits"
             )
-        comp_phys, comm_phys = arch._block_ranges(qpu_id)
 
         # truncate if needed
         comm_l = [logical for logical in logicals if logical in comm_logicals][
-            : arch.cfg.comm_qubits_per_qpu
+            :comm_slots
         ]
         # ensure the rest are compute logicals
         used_comm = set(comm_l)

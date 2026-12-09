@@ -825,7 +825,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
     Give wide and literal unsigned switch selectors temporaries of their
-    original width. Preserve unsigned widths in arithmetic operands.
+    original width. Preserve unsigned widths in arithmetic operands and selectors.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -945,7 +945,7 @@ def _legacy_phase_exponent(
     return type(value) is float and value != 0.0 and math.isfinite(value)
 
 
-def _phase_exponent_literal(node: ast.expr) -> int | float | None:
+def _phase_numeric_literal(node: ast.expr) -> int | float | None:
     sign = 1
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         sign = -1 if isinstance(node.op, ast.USub) else 1
@@ -955,6 +955,14 @@ def _phase_exponent_literal(node: ast.expr) -> int | float | None:
         if type(value) is int or type(value) is float:
             return sign * value
     return None
+
+
+def _phase_positive_power_base(node: ast.expr) -> bool:
+    """Check a literal base that stays real for every real exponent."""
+    value = _phase_numeric_literal(node)
+    if type(value) is int:
+        return 0 < value < 2**63
+    return type(value) is float and 0 < value and math.isfinite(value)
 
 
 def _phase_replay_expression(
@@ -1074,7 +1082,15 @@ def _phase_replay_expression(
                     )
                 )
                 continue
-            if legacy and name not in {"ADD", "SUB", "RSUB", "MUL", "DIV", "POW"}:
+            if legacy and name not in {
+                "ADD",
+                "SUB",
+                "RSUB",
+                "MUL",
+                "DIV",
+                "POW",
+                "RPOW",
+            }:
                 return None
             operator = _PHASE_REPLAY_BINARY.get(name)
             if operator is None:
@@ -1083,16 +1099,15 @@ def _phase_replay_expression(
             left = operand(lhs, stack)
             if left is None or right is None:
                 return None
-            if (
-                legacy
-                and name == "POW"
-                and not _legacy_phase_exponent(
-                    _phase_exponent_literal(right), upper_integer=2**63 - 1
-                )
-            ):
-                return None
             if name.startswith("R"):
                 left, right = right, left
+            if legacy and name in {"POW", "RPOW"}:
+                exponent = _phase_numeric_literal(right)
+                if exponent is None:
+                    if not _phase_positive_power_base(left):
+                        return None
+                elif not _legacy_phase_exponent(exponent, upper_integer=2**63 - 1):
+                    return None
             stack.append(ast.BinOp(left=left, op=operator(), right=right))
         return stack[0] if len(stack) == 1 else None
 
@@ -1175,7 +1190,9 @@ def _phase_substitution_matches(
             return ast.UnaryOp(op=node.op, operand=polynomial(node.operand))
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Pow):
-                exponent = _phase_exponent_literal(node.right)
+                exponent = _phase_numeric_literal(node.right)
+                if exponent is None and _phase_positive_power_base(node.left):
+                    return scalar_term(node.right)
                 if (
                     exponent is not None
                     and (type(exponent) is float or exponent < 0)
@@ -1196,7 +1213,14 @@ def _phase_substitution_matches(
             term = symbolic(node.operand)
             return -term if isinstance(node.op, ast.USub) else term
         if isinstance(node, ast.BinOp):
-            return operations[type(node.op)](symbolic(node.left), symbolic(node.right))
+            left, right = symbolic(node.left), symbolic(node.right)
+            if (
+                isinstance(node.op, ast.Pow)
+                and _phase_numeric_literal(node.right) is None
+                and not right.free_symbols
+            ):
+                raise ValueError("a symbolic power must keep a free exponent")
+            return operations[type(node.op)](left, right)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             return functions[node.func.id](symbolic(node.args[0]))
         raise ValueError("unsupported scalar expression")
@@ -1626,12 +1650,36 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             )
             return rendered
 
+    class SelectorExprBuilder(ClassicalExprBuilder):
+        def visit_index(self, node: expr.Index, /) -> ast.Index:
+            rendered: ast.Index = super().visit_index(node)
+            target, index = node.target, node.index
+            if (
+                isinstance(target, expr.Var)
+                and isinstance(target.var, ClassicalRegister)
+                and isinstance(index, expr.Value)
+                and type(index.value) is int
+                and 0 <= index.value < target.var.size
+            ):
+                # The bit already exists in the register. Keep the direct read.
+                return rendered
+            rendered.target = self._preserve_width(
+                target, rendered.target, literal=True
+            )
+            rendered.index = self._preserve_width(index, rendered.index)
+            return rendered
+
     class PhaseBuilder(QASM3Builder):
         def build_expression(self, node: expr.Expr) -> ast.Expression:
             rendered: ast.Expression = node.accept(
                 ClassicalExprBuilder(self._lookup_variable_for_expression)
             )
             return rendered
+
+        def _build_selector(self, node: expr.Expr) -> ast.Expression:
+            builder = SelectorExprBuilder(self._lookup_variable_for_expression)
+            rendered: ast.Expression = node.accept(builder)
+            return builder._preserve_width(node, rendered)
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
             with visiting_definition(gate):
@@ -1688,6 +1736,9 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             self, instruction: CircuitInstruction
         ) -> ast.BranchingStatement:
             branch: ast.BranchingStatement = super().build_if_statement(instruction)
+            condition = instruction.operation.condition
+            if isinstance(condition, expr.Expr):
+                branch.condition = self._build_selector(condition)
             otherwise = branch.false_body
             if otherwise is not None and all(
                 isinstance(statement, QuantumGlobalPhase) and not statement.terms
@@ -1700,25 +1751,38 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 )
             return branch
 
+        def build_while_loop(
+            self, instruction: CircuitInstruction
+        ) -> ast.WhileLoopStatement:
+            loop: ast.WhileLoopStatement = super().build_while_loop(instruction)
+            condition = instruction.operation.condition
+            if isinstance(condition, expr.Expr):
+                loop.condition = self._build_selector(condition)
+            return loop
+
         def build_switch_statement(
             self, instruction: CircuitInstruction
         ) -> Iterable[ast.Statement]:
             operation = instruction.operation
             assert isinstance(operation, SwitchCaseOp)
-            target_type = expr.lift(operation.target).type
-            if not isinstance(target_type, types.Uint) or (
-                target_type.width < 32 and not isinstance(operation.target, expr.Value)
-            ):
-                narrow: Iterable[ast.Statement] = super().build_switch_statement(
-                    instruction
-                )
-                return narrow
-
             # Qiskit declares the parent temporary before exporting its cases,
             # which may create additional temporaries in the same global list.
             declarations = self._global_classical_forward_declarations
             first = len(declarations)
             statements = list(super().build_switch_statement(instruction))
+            target = operation.target
+            if (
+                isinstance(target, expr.Expr)
+                and statements
+                and isinstance(statements[0], ast.AssignmentStatement)
+            ):
+                statements[0].rvalue = self._build_selector(target)
+            target_type = expr.lift(target).type
+            if not isinstance(target_type, types.Uint) or (
+                target_type.width < 32 and not isinstance(target, expr.Value)
+            ):
+                return statements
+
             declaration = declarations[first] if first < len(declarations) else None
             if (
                 len(statements) != 2
@@ -1921,7 +1985,7 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
 
     ready = staging / "new"
     previous = staging / "previous"
-    existing: list[Path] = []
+    existing: dict[Path, os.stat_result] = {}
     prepared: dict[str, os.stat_result] = {}
     publishing = False
     remove_staging = True
@@ -1937,17 +2001,22 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
         # Move directory entries, including symlinks and hard links, without
         # changing their referents. Moving stale entries here also makes their
         # removal part of the same rollback as the replacements.
-        for path in existing:
+        for path, observed in existing.items():
+            if not _same_output_entry(observed, _stat_output_entry(path)):
+                raise OSError(f"bundle artifact changed before publication: {path}")
             path.replace(previous / path.name)
         verify_output_directory(requested_directory, observed_directory)
         publishing = True
         for name in files:
-            (ready / name).replace(directory / name)
+            path = directory / name
+            if _stat_output_entry(path) is not None:
+                raise OSError(f"bundle artifact changed before publication: {path}")
+            (ready / name).replace(path)
         verify_output_directory(requested_directory, observed_directory)
     except BaseException:
         remove_staging = False
         _restore_bundle_files(
-            directory, ready, previous, existing, prepared if publishing else {}
+            directory, ready, previous, tuple(existing), prepared if publishing else {}
         )
         remove_staging = True
         raise
@@ -2020,14 +2089,16 @@ def is_bundle_file(name: str) -> bool:
     return bool(_PROGRAM_NAME.fullmatch(name)) or name in BUNDLE_FILES
 
 
-def _existing_bundle_files(directory: Path, files: Mapping[str, str]) -> list[Path]:
-    """List current and stale artifacts while leaving unrelated entries alone."""
+def _existing_bundle_files(
+    directory: Path, files: Mapping[str, str]
+) -> dict[Path, os.stat_result]:
+    """Record current and stale artifacts while leaving unrelated entries alone."""
     paths = {os.path.normcase(name): directory / name for name in files}
     for candidate in sorted(directory.iterdir()):
         if is_bundle_file(candidate.name):
             paths.setdefault(os.path.normcase(candidate.name), candidate)
 
-    existing: list[Path] = []
+    existing = {}
     for path in paths.values():
         try:
             entry = path.lstat()
@@ -2043,7 +2114,7 @@ def _existing_bundle_files(directory: Path, files: Mapping[str, str]) -> list[Pa
             getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY
         ):
             raise PermissionError(f"cannot replace read-only bundle artifact {path}")
-        existing.append(path)
+        existing[path] = entry
     return existing
 
 
@@ -3248,7 +3319,7 @@ def _canonical_selector_record(
             if (
                 isinstance(bits, (list, tuple))
                 and type(target["width"]) is int
-                and target["width"] == len(bits)
+                and target["width"] >= len(bits)
                 and all(type(bit) is int and bit >= 0 for bit in bits)
                 and tuple(bits) in register_layouts
                 and type(slot) is int
@@ -3302,6 +3373,8 @@ def _canonical_selector_record(
             result["implicit"] = False
     elif kind == "index" and "index" in result:
         result["index"] = _canonical_uint_literal(result["index"])
+        if isinstance(target := result.get("target"), Mapping):
+            result["target"] = _canonical_uint_literal_cast(target, target.get("width"))
     elif (
         kind == "unary" and result.get("operator") == "BIT_NOT" and "operand" in result
     ):

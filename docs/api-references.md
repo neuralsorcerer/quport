@@ -227,6 +227,8 @@ bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, bitwise operations, and shifts, including nested expressions.
 An in-range literal index can select a bit from a typed unsigned expression.
+Widened indexed reads and switch selectors keep their declared widths when
+those widths affect the read or the type of the selector.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
 typed loop variables, QuPort reloads exported switches that read the unsigned
@@ -252,7 +254,8 @@ It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. On legacy Qiskit, the loader
 substitutes a custom gate's arguments together in supported symbolic phases
-to preserve grouping, including bases raised to supported real literal powers.
+to preserve grouping, including bases raised to supported real literal powers
+and finite positive literal bases raised to supported symbolic powers.
 Gate calls bind arguments in declaration order.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
@@ -269,6 +272,8 @@ within each such segment and preserves phases introduced by gate decomposition.
 Compilation reports an error if routing changes the order of the exits or moves
 a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
+It preserves the principal branch when evaluating negative or sequential
+fractional powers of a bound gate before synthesizing controls.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -281,10 +286,11 @@ Pauli exponential for each qubit. This covers noncommuting terms and
 single-qubit projectors. The compiler computes each rotation norm before
 rounding the reduced angles to binary64. It also uses this path for ordinary
 values on Qiskit releases that lack a dense matrix conversion for local
-`SparseObservable` input. Sparse projector products also use exact angle
-reduction when all terms share a basis on each qubit. A large, bound diagonal
-`HamiltonianGate` with its native definition reduces each eigenvalue-duration
-product before synthesis.
+`SparseObservable` input. The compiler checks projector axes and Pauli parity
+to identify commuting sparse projector products. It can separate those terms
+from a Pauli sum that admits an exact synthesis and commutes with every
+projector term. A large, bound diagonal `HamiltonianGate` with its native
+definition reduces each eigenvalue-duration product before synthesis.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
 Pauli rotation with the same angle reduction. When such groups commute,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -483,6 +489,8 @@ directory holds one bundle: a consumer finds the programs by name. A circuit who
 classical registers share bits is refused with `ValueError` before anything is
 written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
 a form OpenQASM 3 parsers cannot read back.
+Publication checks for destination changes before moving existing files or
+installing replacements.
 If publication fails and an already published artifact has been edited or
 replaced, rollback preserves that entry and retains its backup in staging
 when available. It still restores other recoverable entries.
@@ -516,6 +524,8 @@ including casts of constant comparisons and Boolean expressions. It also
 includes a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
+In an entanglement schedule, a nonzero delay on a root waits for earlier work
+on its live cat copies and holds those copies until the delay finishes.
 
 When the classical wires of a control block or store are known, scheduling
 tracks the bits it actually reads or writes. A constant register index uses

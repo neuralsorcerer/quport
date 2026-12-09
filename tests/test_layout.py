@@ -12,7 +12,7 @@ from math import inf, nan
 import pytest
 from qiskit import QuantumCircuit
 
-from quport.architecture import MultiQPUArchitecture
+from quport.architecture import MultiQPUArchitecture, QPUBlock
 from quport.config import MultiQPUConfig
 from quport.layout import (
     build_initial_layout,
@@ -143,6 +143,25 @@ def test_layout_hints_only_materialize_used_positions_in_sparse_blocks() -> None
     base = 4 * (compute + 1)
     assert hints.comm_logicals == {0, 2}
     assert hints.initial_layout == [compute, base, base + compute, 0]
+
+
+def test_layout_hints_use_an_architectures_custom_communication_positions() -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            block = super().block_of_qpu(qpu_id)
+            return QPUBlock(compute=block.comm, comm=block.compute)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    qc = QuantumCircuit(2)
+    qc.cx(0, 1)
+
+    hints = compute_layout_hints(qc, arch, [0, 1])
+
+    assert hints.initial_layout == [0, 2]
+    interconnect = arch.build_interconnect_coupling_map()
+    assert tuple(hints.initial_layout) in interconnect.get_edges()
 
 
 def test_initial_layout_uses_spare_ports_from_a_sparse_communication_range() -> None:

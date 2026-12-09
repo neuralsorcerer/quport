@@ -36,7 +36,9 @@ from qiskit.circuit import (
     ControlModifier,
     Gate,
     Instruction,
+    InverseModifier,
     ParameterExpression,
+    PowerModifier,
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
@@ -572,6 +574,7 @@ def _needs_operation_expansion(
         base = operation.base_op
         return (
             in_control_flow
+            or _ordered_principal_powers(operation) is not None
             or _single_scalar_control(operation) is not None
             or _needs_operation_expansion(base)
             or _normalize_annotation_phases(base) is not base
@@ -680,12 +683,25 @@ def _append_expanded(
             operation = operation.replace_blocks(blocks)
             operation.label = label
     elif isinstance(operation, AnnotatedOperation):
-        base = _normalize_annotation_phases(operation.base_op)
-        if _needs_operation_expansion(base):
-            base = _without_namesakes(base)
-        if base is not operation.base_op:
-            operation = AnnotatedOperation(base, operation.modifiers)
-        if (control := _single_scalar_control(operation)) is not None:
+        ordered = _ordered_principal_powers(operation)
+        if ordered is None:
+            base = _normalize_annotation_base(operation.base_op)
+            if base is not operation.base_op:
+                operation = AnnotatedOperation(base, operation.modifiers)
+        else:
+            base, powers, controls = ordered
+            base = _normalize_annotation_base(base)
+            matrix = AnnotatedOperation(base, powers).to_matrix()
+            if base.num_qubits:
+                powered: Gate = UnitaryGate(matrix)
+            else:
+                phase = matrix.data[0, 0]
+                powered = GlobalPhaseGate(atan2(phase.imag, phase.real))
+            operation = AnnotatedOperation(powered, controls) if controls else powered
+        if (
+            isinstance(operation, AnnotatedOperation)
+            and (control := _single_scalar_control(operation)) is not None
+        ):
             # Control changes a scalar into a relative phase. Native synthesis
             # can lose a tiny negative angle while normalizing a circuit phase.
             definition = QuantumCircuit(1)
@@ -695,10 +711,16 @@ def _append_expanded(
                 angle = -angle
             definition.p(angle, 0)
         elif in_control_flow:
-            # Older Qiskit leaves annotations inside control flow unsynthesized.
+            # Older Qiskit also leaves the diagonal gates created by controlled
+            # unitary synthesis inside blocks. Lower these before entering one.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
-            synthesized = PassManager(HighLevelSynthesis()).run(annotated)
+            synthesis = (
+                HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
+                if ordered is not None
+                else HighLevelSynthesis()
+            )
+            synthesized = PassManager(synthesis).run(annotated)
             if any(
                 isinstance(item.operation, AnnotatedOperation)
                 for item in synthesized.data
@@ -1049,6 +1071,7 @@ class _PauliSymmetrySectors:
 class _CommutingProjectorProduct:
     scalar: Fraction
     terms: dict[_PauliWord, Fraction]
+    pauli: _PauliProduct | _PauliSymmetrySectors | None = None
 
 
 def _pauli_exponential_plan(
@@ -1099,27 +1122,77 @@ def _pauli_exponential_plan(
         hasattr(group, "to_matrix") for group in groups
     ):
         return None
-    if any(not _PAULI_PROJECTORS.keys().isdisjoint(label) for label, _ in active):
-        # A projector commutes with a Pauli or projector along its own axis.
-        # A shared eigenbasis on each wire proves all products commute.
-        axes: dict[int, str] = {}
-        for label, indices in active:
-            for symbol, wire in zip(label, indices, strict=True):
-                axis, _ = _PAULI_PROJECTORS.get(symbol, (symbol, 1))
-                if axes.setdefault(wire, axis) != axis:
-                    return None
-        return _CommutingProjectorProduct(scalar, active)
     width = evolution.num_qubits
+    if any(not _PAULI_PROJECTORS.keys().isdisjoint(label) for label, _ in active):
+        return _commuting_projector_product(width, scalar, active)
     product = _pauli_product(width, active)
     if product is not None:
         return scalar, product
     return _pauli_symmetry_sectors(width, scalar, active)
 
 
+def _commuting_projector_product(
+    width: int, scalar: Fraction, active: dict[_PauliWord, Fraction]
+) -> _CommutingProjectorProduct | None:
+    """Separate commuting projector terms from a solvable pure Pauli sum."""
+    axes: dict[int, str] = {}
+    shared_axes = True
+    for label, indices in active:
+        for symbol, wire in zip(label, indices, strict=True):
+            axis, _ = _PAULI_PROJECTORS.get(symbol, (symbol, 1))
+            shared_axes &= axes.setdefault(wire, axis) == axis
+    if shared_axes:
+        return _CommutingProjectorProduct(scalar, active)
+
+    projector_terms: dict[_PauliWord, Fraction] = {}
+    pauli_terms: dict[_PauliWord, Fraction] = {}
+    for word, angle in active.items():
+        target = (
+            pauli_terms
+            if _PAULI_PROJECTORS.keys().isdisjoint(word[0])
+            else projector_terms
+        )
+        target[word] = angle
+    supports = [
+        dict(zip(indices, label, strict=True))
+        for label, indices in (*projector_terms, *pauli_terms)
+    ]
+    if any(
+        not _commutes_on_projector_support(supports[first], supports[second])
+        for first in range(len(projector_terms))
+        for second in range(first + 1, len(supports))
+    ):
+        return None
+    companion: _PauliProduct | _PauliSymmetrySectors | None = _pauli_product(
+        width, pauli_terms
+    )
+    if companion is None:
+        companion = _pauli_symmetry_sectors(width, Fraction(), pauli_terms)
+        if companion is None:
+            return None
+    return _CommutingProjectorProduct(scalar, projector_terms, companion)
+
+
+def _commutes_on_projector_support(
+    first: Mapping[int, str], second: Mapping[int, str]
+) -> bool:
+    """Prove commutation by shared projector axes and Pauli parity."""
+    odd = False
+    for wire in first.keys() & second.keys():
+        left, right = first[wire], second[wire]
+        left_axis, _ = _PAULI_PROJECTORS.get(left, (left, 1))
+        right_axis, _ = _PAULI_PROJECTORS.get(right, (right, 1))
+        if left_axis != right_axis:
+            if left in _PAULI_PROJECTORS or right in _PAULI_PROJECTORS:
+                return False
+            odd = not odd
+    return not odd
+
+
 def _projector_product_exponential(
     width: int, plan: _CommutingProjectorProduct
 ) -> QuantumCircuit:
-    """Exponentiate commuting sparse Pauli and projector atoms separately."""
+    """Compose the projector rotations and any associated Pauli exponential."""
     circuit = QuantumCircuit(width)
     with _decimal_exponential_angles(plan.scalar, tuple(plan.terms.values())) as (
         phase,
@@ -1137,6 +1210,12 @@ def _projector_product_exponential(
                 PauliEvolutionGate(observable, float(angle.remainder_near(turn))),
                 indices,
             )
+    if isinstance(plan.pauli, _PauliSymmetrySectors):
+        circuit.compose(_pauli_symmetry_exponential(width, plan.pauli), inplace=True)
+    elif plan.pauli is not None:
+        circuit.compose(
+            _pauli_component_exponential(width, Fraction(), *plan.pauli), inplace=True
+        )
     return circuit
 
 
@@ -1601,6 +1680,57 @@ def _without_namesakes(operation: Any) -> Any:
     if isinstance(operation, Gate):
         return expanded.to_gate()
     return expanded.to_instruction()
+
+
+def _ordered_principal_powers(
+    operation: AnnotatedOperation,
+) -> tuple[Any, list[InverseModifier | PowerModifier], list[ControlModifier]] | None:
+    """Keep powers that can change when moved across a principal branch cut."""
+    layers: list[Sequence[Any]] = []
+    base: Any = operation
+    while type(base) is AnnotatedOperation:
+        layers.append(base.modifiers)
+        base = base.base_op
+    if isinstance(base, AnnotatedOperation):
+        return None
+
+    powers: list[InverseModifier | PowerModifier] = []
+    controls: list[ControlModifier] = []
+    fractional = False
+    preserve_order = False
+    # A positive integer power after a root can multiply its exponent. A root
+    # after another power or a sign moved across a root can change its branch.
+    for modifiers in reversed(layers):
+        for modifier in modifiers:
+            if isinstance(modifier, ControlModifier):
+                # The inactive block is identity throughout the sequence.
+                controls.append(modifier)
+            elif isinstance(modifier, InverseModifier):
+                preserve_order |= fractional
+                powers.append(modifier)
+            elif isinstance(modifier, PowerModifier):
+                if modifier.power == 1:
+                    continue
+                try:
+                    integer = int(modifier.power) == modifier.power
+                except (OverflowError, TypeError, ValueError):
+                    return None
+                if not integer:
+                    preserve_order |= bool(powers) or modifier.power < 0
+                    fractional = True
+                elif modifier.power < 0:
+                    preserve_order |= fractional
+                powers.append(modifier)
+            else:
+                return None
+    if preserve_order:
+        return base, powers, controls
+    return None
+
+
+def _normalize_annotation_base(base: Any) -> Any:
+    base = _normalize_annotation_phases(base)
+    return _without_namesakes(base) if _needs_operation_expansion(base) else base
 
 
 def _normalize_annotation_phases(
