@@ -264,7 +264,11 @@ class QpuShortestPaths:
     adj: list[list[int]] | None = None
 
     def path(self, src: int, dst: int) -> list[int]:
-        """Return one shortest path from src to dst (inclusive)."""
+        """Return one shortest path from src to dst (inclusive).
+
+        If the graph is supplied, raise when the recorded route no longer
+        agrees with it.
+        """
         next_hop = self.next_hop
         if not _is_nonstring_sequence(next_hop):
             raise ValueError("shortest-path next_hop must be a sequence of rows")
@@ -298,6 +302,8 @@ class QpuShortestPaths:
                     raise ValueError(
                         "shortest-path next_hop does not match the recorded distance"
                     )
+                if adjacency is not None:
+                    _require_no_shorter_graph_path(adjacency, src, dst, len(out) - 1)
                 return out
             row = next_hop[cur]
             if not _is_nonstring_sequence(row):
@@ -315,6 +321,10 @@ class QpuShortestPaths:
                     raise ValueError(
                         "shortest-path next_hop ends before reaching a connected QPU"
                     )
+                if adjacency is not None:
+                    _require_no_shorter_graph_path(
+                        adjacency, src, dst, UNREACHABLE_DISTANCE
+                    )
                 return []
             if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
@@ -329,6 +339,37 @@ class QpuShortestPaths:
             cur = nxt
 
         raise ValueError("shortest-path next_hop contains a cycle")
+
+
+def _require_no_shorter_graph_path(
+    adjacency: Sequence[Sequence[int]], src: int, dst: int, recorded: int
+) -> None:
+    """Check for a shortcut, stopping before the recorded distance."""
+    if recorded <= 1:
+        return
+    n = len(adjacency)
+    seen = {src}
+    frontier = [src]
+    for length in range(1, min(recorded, n)):
+        following: list[int] = []
+        for node in frontier:
+            row = adjacency[node]
+            if not _is_nonstring_sequence(row):
+                raise ValueError("shortest-path adjacency rows must be sequences")
+            for neighbor in row:
+                if type(neighbor) is not int or not 0 <= neighbor < n:
+                    raise ValueError("shortest-path adjacency contains invalid indices")
+                if neighbor == dst:
+                    raise ValueError(
+                        f"shortest-path distance {recorded} between QPU {src} and {dst} "
+                        f"does not match the graph's distance ({length})"
+                    )
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    following.append(neighbor)
+        if not following:
+            break
+        frontier = following
 
 
 def all_pairs_shortest_paths(adj: list[list[int]]) -> QpuShortestPaths:

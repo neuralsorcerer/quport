@@ -4016,6 +4016,58 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
     )
 
 
+def test_persisted_symbolic_divisor_preserves_the_original_pole(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    a, b, c, d, e = map(Parameter, "abcde")
+    source.rx(e, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate((a - (b + c)) / d * (e / e)), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    assert saved["control"]["phase_segments"][0]["rational_expressions"]["0"]
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    restored = reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+    values = {"a": 0.125, "b": 1e16, "c": -1e16, "d": 2.0, "e": 0.0}
+    expected = source.assign_parameters(values).data[-1].operation.blocks[0]
+    actual = restored.assign_parameters(values).data[-1].operation.blocks[0]
+    assert actual.data[0].operation.params[0] == expected.data[0].operation.params[0]
+
+    # A genuine pole stays present, even though Qiskit canceled e / e.
+    with pytest.raises(ZeroDivisionError):
+        restored.assign_parameters(dict(values, a=2.0, b=0.0, c=0.0, d=0.0))
+
+    phase = next(line.strip() for line in original.splitlines() if "gphase(" in line)
+    path.write_text(
+        original.replace(phase, "gphase((a - (b + c)) / d * (e / e));"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+        )
+
+
 def test_persisted_reciprocal_power_preserves_the_phase_pole(tmp_path: Path) -> None:
     import json
     from dataclasses import replace
@@ -4777,6 +4829,80 @@ def test_persisted_remote_conditions_preserve_widened_comparison_operands(
         assert "uint[5](right)" in source
 
     changed = source.replace("uint[5](left)", "uint[5](right)")
+    mapped_path.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(str(mapped_path)), local, [manifest], arch
+        )
+
+
+@pytest.mark.parametrize(
+    "kind", ["logic-widening", "logic-literal", "compare-literals", "switch-boolean"]
+)
+def test_persisted_remote_predicates_preserve_unsigned_conversion_widths(
+    tmp_path: Path, kind: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    register = ClassicalRegister(3, "flags")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), register)
+    bits = 35 if kind == "switch-boolean" else 5
+    width = types.Uint(bits)
+    if kind == "logic-widening":
+        widened = expr.Cast(expr.lift(register), width, implicit=True)
+        condition = expr.logic_and(widened, register[0])
+        expected = "if (uint[5](flags) && flags[0])"
+    elif kind == "logic-literal":
+        condition = expr.logic_not(expr.Value(2, width))
+        expected = "if (!uint[5](2))"
+    elif kind == "switch-boolean":
+        widened = expr.Cast(expr.lift(register), width, implicit=True)
+        condition = expr.Cast(widened, types.Bool(), implicit=True)
+        expected = "switch_dummy = bool(uint[35](flags));"
+    else:
+        condition = expr.less(expr.Value(2, width), expr.Value(3, width))
+        expected = "if (uint[5](2) < 3)"
+    if kind == "switch-boolean":
+        with mapped.switch(condition) as case:
+            with case(1):
+                mapped.cx(0, 3)
+    else:
+        with mapped.if_test(condition):
+            mapped.cx(0, 3)
+
+    mapped_path = tmp_path / "mapped.qasm"
+    source = qasm3_text(mapped)
+    mapped_path.write_text(source, encoding="utf-8")
+    loaded = _load_qasm_circuit(str(mapped_path))
+    original = split_into_qpus(mapped, arch)
+    bundle = write_distributed_program(original, tmp_path / "bundle")
+    (record,) = json.loads(bundle["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        original.remote_ops[0],
+        params=tuple(record["params"]),
+        control=record["control"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(bundle[f"qpu_{qpu}"]))
+        for qpu in original.local_circuits
+    }
+    merged = reassemble_distributed_program(loaded, local, [manifest], arch)
+    assert qasm3_text(loaded) == qasm3_text(merged) == source
+    assert expected in source
+
+    changed = source.replace(f"uint[{bits}]", f"uint[{bits - 1}]")
     mapped_path.write_text(changed, encoding="utf-8")
     with pytest.raises(ValueError, match="different classical control"):
         reassemble_distributed_program(
@@ -7415,6 +7541,8 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "real_divisor",
         "signed_integer_divisor",
         "parallel_quotients",
+        "symbolic_divisor",
+        "grouped_reflected_divisor",
     ],
 )
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
@@ -7494,6 +7622,14 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             a / 3 - (b / 3 + c / 3),
             {"a": 0.125, "b": 1e16, "c": -1e16},
         ),
+        "symbolic_divisor": (
+            (a - (b + c)) / d,
+            {"a": 0.125, "b": 1e16, "c": -1e16, "d": 2.0},
+        ),
+        "grouped_reflected_divisor": (
+            2 / (a - (b + c)),
+            {"a": 0.125, "b": 1e16, "c": -1e16 - 2},
+        ),
     }
     angle, values = cases[case]
     source = QuantumCircuit(1)
@@ -7525,6 +7661,7 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "gate_reflected_power",
         "real_divisor",
         "gate_real_divisor",
+        "gate_reflected_divisor",
     ],
 )
 def test_qasm3_text_preserves_symbolic_phase_substitutions(
@@ -7568,6 +7705,9 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         angle = (2.0 ** ((a - removed) ** 2)).subs({removed: b + c})
     elif form in {"real_divisor", "gate_real_divisor"}:
         angle = ((a - removed) / -0.3).subs({removed: b + c})
+    elif form == "gate_reflected_divisor":
+        angle = (2 / (a - removed)).subs({removed: b + c})
+        values["c"] -= 2
     else:
         angle = (a - removed).subs({removed: b + c})
 
@@ -7579,6 +7719,7 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         "gate_reciprocal_power",
         "gate_reflected_power",
         "gate_real_divisor",
+        "gate_reflected_divisor",
     }
     if has_gate_definition:
         body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)

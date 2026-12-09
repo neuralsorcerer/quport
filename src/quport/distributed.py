@@ -1088,6 +1088,7 @@ def _phase_replay_expression(
                 "RSUB",
                 "MUL",
                 "DIV",
+                "RDIV",
                 "POW",
                 "RPOW",
             }:
@@ -1130,10 +1131,7 @@ def _phase_replay_expression(
     # The snapshot's own spelling can retain that grouping when replay fails.
     if remaining < 0 or remaining_nodes < 0:
         return None
-    snapshot = _legacy_phase_snapshot(phase)
-    if snapshot is not None and _phase_substitution_matches(phase, snapshot):
-        return snapshot
-    return None
+    return _legacy_phase_snapshot(phase)
 
 
 def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
@@ -1203,11 +1201,13 @@ def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
                 right = ast.Constant(value=divisor if numerator > 0 else -divisor)
                 node.left, node.op, node.right = left, ast.Div(), right
                 break
-    return snapshot
+    if _phase_substitution_matches(phase, snapshot, allow_reciprocals=True):
+        return snapshot
+    return None
 
 
 def _phase_substitution_matches(
-    phase: ParameterExpression, expression: ast.expr
+    phase: ParameterExpression, expression: ast.expr, *, allow_reciprocals: bool = False
 ) -> bool:
     """Prove bounded scalar arithmetic preserves Symengine's grouping."""
     import symengine
@@ -1233,7 +1233,9 @@ def _phase_substitution_matches(
         """Require bounded arithmetic before treating an operation as one term."""
         nonlocal scalar_terms
         if (
-            _qasm_phase_coefficients(polynomial(argument), allow_reciprocals=False)
+            _qasm_phase_coefficients(
+                polynomial(argument), allow_reciprocals=allow_reciprocals
+            )
             is None
         ):
             raise ValueError("unsupported scalar phase argument")
@@ -1291,7 +1293,9 @@ def _phase_substitution_matches(
 
     try:
         if (
-            _qasm_phase_coefficients(polynomial(expression), allow_reciprocals=False)
+            _qasm_phase_coefficients(
+                polynomial(expression), allow_reciprocals=allow_reciprocals
+            )
             is None
         ):
             return False
@@ -1317,7 +1321,24 @@ def _qasm_phase_arithmetic_text(
         return source
     if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow}:
         return source
-    expression = _phase_replay_expression(phase, legacy=legacy)
+
+    def has_symbolic_divisor(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and any(isinstance(term, ast.Name) for term in ast.walk(node.right))
+        )
+
+    snapshot_required = legacy and any(
+        has_symbolic_divisor(node) for node in ast.walk(displayed)
+    )
+    # The operation replay can contain quotient factors canceled by Symengine.
+    # Read symbolic divisors from the snapshot so those poles stay absent.
+    expression = (
+        _legacy_phase_snapshot(phase)
+        if snapshot_required
+        else _phase_replay_expression(phase, legacy=legacy)
+    )
     if expression is None:
         return source
     if legacy:
@@ -1327,6 +1348,8 @@ def _qasm_phase_arithmetic_text(
             if not isinstance(quotient, ast.BinOp) or not isinstance(
                 quotient.op, ast.Div
             ):
+                continue
+            if snapshot_required and has_symbolic_divisor(quotient):
                 continue
             divisor = _phase_numeric_literal(quotient.right)
             # A symbolic numerator avoids OpenQASM's integer division.
@@ -1478,6 +1501,14 @@ def _qasm_scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
 
 
 _SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
+_COMPARISON_OPERATORS = (
+    "EQUAL",
+    "NOT_EQUAL",
+    "LESS",
+    "LESS_EQUAL",
+    "GREATER",
+    "GREATER_EQUAL",
+)
 _WIDTH_SENSITIVE_BINARY = (
     "ADD",
     "SUB",
@@ -1734,8 +1765,31 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
         def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
             rendered: ast.Expression = super().visit_cast(node)
+            if node.implicit and isinstance(node.type, types.Bool):
+                # Logical operations supply the Boolean conversion. Give the
+                # importer a typed operand so it can perform that conversion.
+                return self._preserve_width(node.operand, rendered, literal=True)
             if not node.implicit and isinstance(rendered, ast.Cast):
                 rendered.operand = self._preserve_width(node.operand, rendered.operand)
+            return rendered
+
+        def visit_binary(self, node: expr.Binary, /) -> ast.Binary:
+            rendered = super().visit_binary(node)
+            left, right = node.left, node.right
+            if (
+                node.op.name in _COMPARISON_OPERATORS
+                and isinstance(left, expr.Value)
+                and isinstance(right, expr.Value)
+                and isinstance(left.type, types.Uint)
+                and left.type == right.type
+                and type(left.value) is int
+                and type(right.value) is int
+                and min(left.value, right.value) >= 0
+                and max(1, left.value.bit_length(), right.value.bit_length())
+                < left.type.width
+            ):
+                # A single typed literal anchors the width of the comparison.
+                rendered.left = self._preserve_width(left, rendered.left, literal=True)
             return rendered
 
         def visit_index(self, node: expr.Index, /) -> ast.Index:
@@ -1896,7 +1950,16 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 and statements
                 and isinstance(statements[0], ast.AssignmentStatement)
             ):
-                statements[0].rvalue = self._build_value(target, selector=True)
+                selector = self._build_value(target, selector=True)
+                if (
+                    isinstance(target, expr.Cast)
+                    and target.implicit
+                    and isinstance(target.type, types.Bool)
+                    and isinstance(target.operand.type, types.Uint)
+                ):
+                    # The switch's integer temporary has no Boolean context.
+                    selector = ast.Cast(ast.BoolType(), selector)
+                statements[0].rvalue = selector
             target_type = expr.lift(target).type
             if not isinstance(target_type, types.Uint) or (
                 target_type.width < 32 and not isinstance(target, expr.Value)
@@ -3477,7 +3540,19 @@ def _canonical_selector_record(
         and result.get("type") in ("Bool", "Uint")
         and "operand" in result
     ):
-        result["operand"] = _canonical_uint_literal(result["operand"])
+        operand = result["operand"]
+        if (
+            result["type"] == "Bool"
+            and result.get("implicit") is True
+            and isinstance(operand, Mapping)
+            and operand.get("type") == "Uint"
+        ):
+            result["operand"] = _canonical_uint_literal_cast(
+                operand, operand.get("width")
+            )
+            result["implicit"] = False
+        else:
+            result["operand"] = _canonical_uint_literal(operand)
         operand, width = result["operand"], result.get("width")
         if (
             result["type"] == "Uint"
@@ -3517,6 +3592,13 @@ def _canonical_selector_record(
             result["right"] = _canonical_uint_literal(result["right"])
         else:
             result["right"] = _canonical_uint_literal_cast(result["right"], width)
+    elif kind == "binary" and result.get("operator") in _COMPARISON_OPERATORS:
+        for child in ("left", "right"):
+            operand = result.get(child)
+            if isinstance(operand, Mapping):
+                result[child] = _canonical_uint_literal_cast(
+                    operand, operand.get("width")
+                )
     if (
         kind == "unary"
         and result.keys() == {"kind", "type", "operator", "operand"}
@@ -5005,12 +5087,13 @@ def _symbolic_phase_coefficients(
                     )
                     if emitted_parts is None:
                         return None
-                    if hasattr(rebound, "_symbol_expr"):
-                        # Legacy replay can restore an explicit zero constant.
-                        # Only this constant can be dropped from the comparison.
-                        for record in (parsed, emitted_parts):
-                            if record.get(_CONSTANT_PHASE_FACTORS) == 0:
-                                del record[_CONSTANT_PHASE_FACTORS]
+                    # The exporter can leave zero terms for parameters that
+                    # canceled. They do not constrain the domain unless they
+                    # carry a denominator.
+                    for record in (parsed, emitted_parts):
+                        for factors, value in tuple(record.items()):
+                            if not value and not factors.denominator:
+                                del record[factors]
                     if emitted_parts != parsed:
                         # Without a symbolic quotient an inexact rational
                         # must be rounded to a real literal in the file.

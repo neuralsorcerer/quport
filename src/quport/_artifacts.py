@@ -44,7 +44,7 @@ def stage_output(
     *,
     stage_linked_files: bool = False,
     _published: _PublicationObserver | None = None,
-    _recover_partial: _PartialRecovery = None,
+    _recover_partial: _PartialRecovery = True,
 ) -> Iterator[Path]:
     """Yield an output path, then publish a completed regular-file write.
 
@@ -53,7 +53,8 @@ def stage_output(
     writable dangling symlinks until rendering succeeds. If adjacent staging
     or rules in a sticky directory block replacement of an existing writable
     regular file, render first and update that file in place. In-place updates
-    are not atomic.
+    are not atomic. Readable previous contents can be restored if the failed
+    write can be verified.
     """
     windows_null = is_windows_null(path)
     existing = None

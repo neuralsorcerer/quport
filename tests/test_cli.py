@@ -2628,7 +2628,7 @@ def test_bench_reports_an_alias_changed_during_an_in_place_write(
     assert unrelated.read_bytes() == b"unrelated CSV\n"
     assert destination.samefile(previous)
     assert os.path.samestat(identity, destination.stat())
-    assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
+    assert previous.read_bytes() == b"previous CSV\n"
 
 
 def test_bench_refuses_a_dangling_symlink_retargeted_during_rendering(
@@ -3246,6 +3246,71 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
         _run(args)
         assert plot.samefile(target)
         assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize("command", ["bench", "sweep"])
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_single_linked_output_is_restored_after_copy_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, link_kind: str
+) -> None:
+    import shutil
+
+    target = tmp_path / "previous"
+    target.write_bytes(b"prior result")
+    csv = tmp_path / "sweep.csv"
+    if command == "bench":
+        output = tmp_path / "benchmark.csv"
+        args = ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    else:
+        matplotlib = pytest.importorskip("matplotlib")
+        pytest.importorskip("pandas")
+        matplotlib.use("Agg")
+        output = tmp_path / "plot.png"
+        args = [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--trials",
+            "0",
+            "--out",
+            str(csv),
+            "--plot",
+            str(output),
+        ]
+    try:
+        if link_kind == "symlink":
+            output.symlink_to(target.name)
+        else:
+            output.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    identity = target.stat()
+    copy = shutil.copyfileobj
+    interrupted = False
+
+    def partial_copy(source, output, length=0):
+        nonlocal interrupted
+        if not interrupted and os.path.samestat(identity, os.fstat(output.fileno())):
+            interrupted = True
+            output.write(source.read(4))
+            output.flush()
+            raise OSError("output copy failed partway")
+        return copy(source, output, length)
+
+    monkeypatch.setattr(shutil, "copyfileobj", partial_copy)
+    result = CliRunner().invoke(app, args)
+
+    assert interrupted
+    assert result.exit_code == 1, result.output
+    assert target.read_bytes() == b"prior result"
+    assert output.samefile(target)
+    assert "output copy failed partway" in " ".join(result.output.split())
+    assert set(tmp_path.iterdir()) == (
+        {output, target, csv} if command == "sweep" else {output, target}
+    )
+    if command == "sweep":
+        assert csv.read_bytes().startswith(b"intra,inter,")
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])

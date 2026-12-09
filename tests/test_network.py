@@ -959,6 +959,29 @@ def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
         sp.path(0, 2)
 
 
+@pytest.mark.parametrize(
+    ("adjacency", "link", "new_path"),
+    [
+        ([[1], [0, 2], [1, 3], [2, 4], [3]], (1, 4), [0, 1, 4]),
+        ([[1], [0], []], (1, 2), [0, 1, 2]),
+    ],
+)
+def test_path_edges_reject_stale_routes_after_an_interconnect_link_is_added(
+    adjacency: list[list[int]], link: tuple[int, int], new_path: list[int]
+) -> None:
+    paths = all_pairs_shortest_paths(adjacency)
+    assert paths.adj is not None
+    a, b = link
+    paths.adj[a].append(b)
+    paths.adj[b].append(a)
+
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
+        path_edges(paths, new_path[0], new_path[-1])
+
+    refreshed = all_pairs_shortest_paths(paths.adj)
+    assert refreshed.path(new_path[0], new_path[-1]) == new_path
+
+
 def test_qpu_shortest_paths_path_rejects_non_integer_src_dst_indices() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     with pytest.raises(ValueError, match="integer QPU indices"):

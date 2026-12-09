@@ -87,6 +87,10 @@ Important methods:
 - `build_intra_coupling_map(qpu_id) -> CouplingMap`: build local directed coupling map.
 - `qpu_shortest_paths() -> QpuShortestPaths`: compute QPU-level shortest paths.
 
+`QpuShortestPaths.path` and `path_edges` check recorded distances against the
+available adjacency, including when an edit shortens a route or connects a
+previously disconnected pair.
+
 `QPUBlock` has `compute` and `comm` lists. Those lists contain physical qubit indices,
 not logical qubit indices.
 
@@ -260,6 +264,7 @@ substitutes a custom gate's arguments together in supported symbolic phases
 to preserve grouping, including bases raised to supported real literal powers
 and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
+Supported symbolic quotients retain their grouping and denominator constraints.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order.
@@ -280,8 +285,9 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 It preserves the principal branch when evaluating negative or sequential
 fractional powers of a bound gate before synthesizing controls.
-For integer powers of bound one-angle rotations and diagonal Hamiltonians,
-it scales the exact angle products before reducing and rounding them.
+For integer powers of bound one-angle rotations, supported Hamiltonians, and
+supported Pauli matrix exponentials, it scales the exact angle products before
+reducing and rounding them.
 At large scales, it also evaluates ordered fractional and integer powers on
 their eigenphases, applying each principal branch before rounding the result.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
@@ -302,6 +308,8 @@ from a Pauli sum that admits an exact synthesis and commutes with every
 projector term. Projectors on one conserved wire can also select distinct
 solvable Pauli sums in the two sectors. A large, bound diagonal `HamiltonianGate`
 with its native definition reduces each eigenvalue-duration product before synthesis.
+For a one-qubit Hermitian `HamiltonianGate`, the compiler and verifier can
+also use its exact scalar and Pauli coefficients to reduce large angles.
 When a sparse term has a single projector factor, a fallback can expand it
 into two Pauli terms and try the exact Pauli solvers.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
@@ -535,7 +543,8 @@ outputs without re-deriving file names.
 Zero-duration delays add no modeled work or DAG layers. This includes
 constant duration expressions with compatible units whose value is zero,
 including supported constant unsigned bit operations and casts of constant
-comparisons and Boolean expressions. It also
+comparisons, Boolean expressions, and numeric values. The zero check accounts
+for both exact arithmetic and binary64 rounding when a cast can round. It also
 includes a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.

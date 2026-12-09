@@ -494,6 +494,9 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
         "cast_to_float",
         "narrowed_zero",
         "boolean_zero",
+        "uint_to_float_difference",
+        "float_to_uint_difference",
+        "narrow_uint_difference",
         "logical_not",
         "bitwise_not",
         "boolean_xor",
@@ -544,6 +547,19 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
         else:
             target = types.Float() if form == "cast_to_float" else types.Uint(1)
             scalar = expr.cast(expr.lift(0, types.Uint(64)), target)
+        delay = Delay(expr.mul(duration, scalar))
+    elif form in {
+        "uint_to_float_difference",
+        "float_to_uint_difference",
+        "narrow_uint_difference",
+    }:
+        duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        if form == "uint_to_float_difference":
+            scalar = expr.sub(expr.cast(3, types.Float()), 3.0)
+        elif form == "float_to_uint_difference":
+            scalar = expr.sub(expr.cast(3.0, types.Uint(8)), 3)
+        else:
+            scalar = expr.sub(expr.cast(expr.lift(3, types.Uint(64)), types.Uint(8)), 3)
         delay = Delay(expr.mul(duration, scalar))
     elif form in {
         "logical_not",
@@ -927,6 +943,9 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
         "lossy_nonzero_cast",
         "rounded_zero",
         "rounded_residue",
+        "bool_to_float_rounded_residue",
+        "uint_to_float_rounded_residue",
+        "uint_to_float_rounded_zero",
         "true_predicate",
         "stretch_predicate",
         "mixed_unit_predicate",
@@ -957,6 +976,20 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     elif form == "lossy_nonzero_cast":
         scalar = expr.cast(expr.lift(3, types.Uint(64)), types.Uint(1))
         delay = Delay(expr.mul(Duration.dt(1), scalar))
+    elif form == "bool_to_float_rounded_residue":
+        one = expr.cast(True, types.Float())
+        two = expr.add(one, one)
+        large = one
+        for _ in range(53):
+            large = expr.mul(large, two)
+        # Arithmetic on Float operands rounds 2**53 + 1 back to 2**53.
+        lost = expr.sub(expr.add(large, one), large)
+        delay = Delay(expr.mul(Duration.ns(1), expr.sub(one, lost)))
+    elif form in {"uint_to_float_rounded_residue", "uint_to_float_rounded_zero"}:
+        large = expr.cast(2**53 + 1, types.Float())
+        delta = expr.sub(large, float(2**53))
+        scalar = expr.sub(1.0, delta) if form.endswith("residue") else delta
+        delay = Delay(expr.mul(Duration.ns(1), scalar))
     elif form.startswith("uint_"):
         if form == "uint_nonzero":
             scalar = expr.bit_xor(42, 43)

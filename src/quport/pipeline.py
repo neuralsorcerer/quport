@@ -594,10 +594,9 @@ def _needs_operation_expansion(
             or _qdrift_adjustment(operation) is not None
         ):
             return True
-    if (
-        type(operation) is HamiltonianGate
-        and _diagonal_hamiltonian_spectrum(operation, respect_definition=True)
-        is not None
+    if type(operation) is HamiltonianGate and (
+        _diagonal_hamiltonian_spectrum(operation, respect_definition=True) is not None
+        or _one_qubit_hamiltonian_angles(operation, respect_definition=True) is not None
     ):
         return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -781,7 +780,7 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         if definition is None:
             definition = evolution.synthesis.synthesize(evolution)
     elif type(operation) is HamiltonianGate:
-        definition = _range_reduced_diagonal_evolution(
+        definition = _range_reduced_hamiltonian_evolution(
             operation, respect_definition=True
         )
         if definition is None:
@@ -889,18 +888,74 @@ def _range_reduced_diagonal_evolution(
     ).definition
 
 
-def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | None:
+def _one_qubit_hamiltonian_angles(
+    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
+) -> tuple[Fraction, dict[int, tuple[Fraction, ...]]] | None:
+    """Read the exact scalar and Pauli coefficients of a Hermitian 2×2 matrix."""
+    import numpy as np
+
+    if operation.num_qubits != 1 or (
+        respect_definition and operation._definition is not None
+    ):
+        return None
+    time = finite_phase_angle(operation.params[1])
+    matrix = operation.params[0]
+    if time is None or not isinstance(matrix, np.ndarray) or matrix.shape != (2, 2):
+        return None
+    upper = complex(matrix[0, 1])
+    first, second = complex(matrix[0, 0]), complex(matrix[1, 1])
+    if (
+        not upper
+        or upper.conjugate() != complex(matrix[1, 0])
+        or first.imag
+        or second.imag
+        or not all(map(isfinite, (first.real, second.real, upper.real, upper.imag)))
+    ):
+        return None
+    duration = Fraction(time) * power
+    left, right = Fraction(first.real), Fraction(second.real)
+    scalar = (left + right) * duration / 2
+    vector = (
+        Fraction(upper.real) * duration,
+        -Fraction(upper.imag) * duration,
+        (left - right) * duration / 2,
+    )
+    if power == 1 and max(abs(scalar), *map(abs, vector)) < _LARGE_DENSE_ANGLE:
+        return None
+    return scalar, {0: vector} if duration else {}
+
+
+def _range_reduced_hamiltonian_evolution(
+    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
+) -> QuantumCircuit | None:
+    """Use trusted diagonal or one-qubit structure to reduce a matrix evolution."""
+    diagonal = _range_reduced_diagonal_evolution(
+        operation, respect_definition=respect_definition, power=power
+    )
+    if diagonal is not None:
+        return diagonal
+    angles = _one_qubit_hamiltonian_angles(
+        operation, respect_definition=respect_definition, power=power
+    )
+    if angles is None:
+        return None
+    return _local_exponential(1, *angles)
+
+
+def _range_reduced_evolution(
+    operation: PauliEvolutionGate, *, power: int = 1
+) -> QuantumCircuit | None:
     """Return a stable large-angle expansion when one is supported."""
-    angles = _local_exponential_angles(operation)
+    angles = _local_exponential_angles(operation, power=power)
     if angles is not None:
         return _local_exponential(operation.num_qubits, *angles)
-    scale = _pauli_formula_scale(operation)
+    scale = _pauli_formula_scale(operation) if power == 1 else None
     if scale is not None:
         return _range_reduce_pauli_formula(operation, scale)
     # Dense synthesis needs the exact products of time and coefficients even
     # for commuting terms. Rounding those angles before reduction can change
     # the unitary while all the products are still finite.
-    plan = _pauli_exponential_plan(operation)
+    plan = _pauli_exponential_plan(operation, power=power)
     if isinstance(plan, _PauliSymmetrySectors):
         return _pauli_symmetry_exponential(operation.num_qubits, plan)
     if isinstance(plan, _CommutingProjectorProduct):
@@ -941,7 +996,7 @@ def _pauli_formula_scale(operation: PauliEvolutionGate) -> int | None:
 
 
 def _local_exponential_angles(
-    evolution: PauliEvolutionGate,
+    evolution: PauliEvolutionGate, *, power: int = 1
 ) -> tuple[Fraction, dict[int, tuple[Fraction, ...]]] | None:
     """Return time-scaled coefficients when the generator separates by qubit."""
     if (
@@ -983,7 +1038,7 @@ def _local_exponential_angles(
             axes = sites.setdefault(qubits[0], {})
             axes[label] = axes.get(label, Fraction()) + value
 
-    duration = Fraction(time)
+    duration = Fraction(time) * power
     scalar *= duration
     vectors = {
         qubit: tuple(axes.get(axis, Fraction()) * duration for axis in "XYZ")
@@ -995,9 +1050,12 @@ def _local_exponential_angles(
         default=Fraction(),
     )
     # Retain native synthesis at ordinary angles when the SDK has its matrix method.
-    if max(
-        abs(duration) * largest_term, abs(scalar), largest_axis
-    ) < _LARGE_DENSE_ANGLE and all(hasattr(group, "to_matrix") for group in groups):
+    if (
+        power == 1
+        and max(abs(duration) * largest_term, abs(scalar), largest_axis)
+        < _LARGE_DENSE_ANGLE
+        and all(hasattr(group, "to_matrix") for group in groups)
+    ):
         return None
     return scalar, vectors
 
@@ -1087,7 +1145,7 @@ class _CommutingProjectorProduct:
 
 
 def _pauli_exponential_plan(
-    evolution: PauliEvolutionGate,
+    evolution: PauliEvolutionGate, *, power: int = 1
 ) -> (
     tuple[Fraction, _PauliProduct]
     | _PauliSymmetrySectors
@@ -1105,7 +1163,7 @@ def _pauli_exponential_plan(
         return None
     generator = evolution.operator
     groups = generator if isinstance(generator, list) else [generator]
-    duration = Fraction(time)
+    duration = Fraction(time) * power
     scalar = Fraction()
     largest = Fraction()
     terms: dict[_PauliWord, Fraction] = {}
@@ -1130,8 +1188,10 @@ def _pauli_exponential_plan(
                 return None
     active = {word: angle for word, angle in terms.items() if angle}
     total_peak = max(map(abs, active.values()), default=Fraction())
-    if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE and all(
-        hasattr(group, "to_matrix") for group in groups
+    if (
+        power == 1
+        and max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE
+        and all(hasattr(group, "to_matrix") for group in groups)
     ):
         return None
     width = evolution.num_qubits
@@ -1819,6 +1879,11 @@ def _bound_rotation_power_parts(
     if parts is None:
         return None
     base, powers, controls = parts
+    if type(base) is PauliEvolutionGate:
+        if type(base.synthesis) is not MatrixExponential:
+            return None
+        time = finite_phase_angle(base.time)
+        return None if time is None else (base, time, powers, controls)
     if type(base) not in (
         *_PAULI_ROTATIONS,
         *_PHASE_ROTATIONS,
@@ -1866,6 +1931,8 @@ def _large_fractional_rotation(
     if parts is None:
         return None
     base, angle, modifiers, controls = parts
+    if type(base) is PauliEvolutionGate:
+        return None
     powers: list[Fraction] = []
     amplification = Fraction(1)
     fractional = False
@@ -1981,9 +2048,14 @@ def _range_reduce_rotation_annotation(
     else:
         base, angle, exponent, controls = plan
         if type(base) is HamiltonianGate:
-            definition = _range_reduced_diagonal_evolution(
+            definition = _range_reduced_hamiltonian_evolution(
                 base, respect_definition=respect_definition, power=exponent
             )
+            if definition is None:
+                return None
+            powered = definition.to_gate()
+        elif type(base) is PauliEvolutionGate:
+            definition = _range_reduced_evolution(base, power=exponent)
             if definition is None:
                 return None
             powered = definition.to_gate()

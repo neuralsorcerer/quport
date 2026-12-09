@@ -369,23 +369,28 @@ def _constant_duration_value(
         if kind is types.CastKind.NONE:
             return None
         operand = _constant_duration_value(node.operand)
-        scalar_types = (types.Bool, types.Uint, types.Float)
-        if (
-            operand == (0, 0, None)
-            and node.operand.type.kind in scalar_types
-            and node.type.kind in scalar_types
-        ):
-            # Even a narrowing scalar cast preserves a known zero.
-            return Fraction(0), (0.0 if node.type.kind is types.Float else 0), None
-        if (
-            node.type.kind is types.Bool
-            and node.operand.type.kind is types.Uint
-            and operand is not None
-        ):
-            exact, rounded, _ = operand
-            return Fraction(bool(exact)), int(bool(rounded)), None
+        if operand is None:
+            return None
+        exact, rounded, unit = operand
+        if node.type.kind is types.Float:
+            # Track binary64 conversion even when the value is lossless.
+            # Later Float operations must round as floats, including on booleans.
+            return exact, float(rounded), unit
         if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
             return operand
+        if node.type.kind is types.Bool and (
+            node.operand.type.kind is types.Uint or operand == (0, 0, None)
+        ):
+            return Fraction(bool(exact)), int(bool(rounded)), None
+        if (
+            isinstance(node.type, types.Uint)
+            and exact == rounded
+            and exact.denominator == 1
+            and exact >= 0
+            and exact.numerator.bit_length() <= node.type.width
+        ):
+            # An in-range whole value needs neither truncation nor wrapping.
+            return exact, exact.numerator, None
         return None
     if isinstance(node.type, types.Uint) and (
         (isinstance(node, expr.Unary) and node.op is expr.Unary.Op.BIT_NOT)

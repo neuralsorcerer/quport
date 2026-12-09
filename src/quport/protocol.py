@@ -853,41 +853,55 @@ def _lower_matrix_evolution(
     if id(operation) in ancestors:
         return None
     if type(operation) is AnnotatedOperation:
-        from quport.pipeline import _range_reduce_rotation_annotation
+        from quport.pipeline import (
+            _integer_rotation_power,
+            _range_reduce_rotation_annotation,
+        )
 
-        powered = _range_reduce_rotation_annotation(operation)
-        if powered is not None:
-            return powered
+        plan = _integer_rotation_power(operation)
+        if plan is not None and _is_matrix_exponential(plan[0]):
+            evolution, _, exponent, controls = plan
+            powered = _lower_pauli_exponential(evolution, power=exponent)
+            if powered is not None:
+                return AnnotatedOperation(powered, controls) if controls else powered
+        else:
+            powered_rotation = _range_reduce_rotation_annotation(operation)
+            if powered_rotation is not None:
+                return powered_rotation
         base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
     elif type(operation) is HamiltonianGate:
-        from quport.pipeline import _range_reduced_diagonal_evolution
+        from quport.pipeline import _range_reduced_hamiltonian_evolution
 
-        definition = _range_reduced_diagonal_evolution(operation)
+        definition = _range_reduced_hamiltonian_evolution(operation)
         if definition is not None:
             return definition.to_gate()
     elif _is_matrix_exponential(operation):
-        from quport.pipeline import _range_reduced_evolution
-
-        definition = _range_reduced_evolution(operation)
-        if definition is not None and (
-            type(operation).to_matrix is not Gate.to_matrix
-            or operation._definition is None
-            or _matches_default_matrix_definition(operation)
-        ):
-            # The stable synthesis can contain full-width Pauli rotations.
-            # Expand those rotations so simulation does not form their matrices.
-            definition = definition.decompose(gates_to_decompose=PauliEvolutionGate)
-            if any(
-                isinstance(item.operation, AnnotatedOperation)
-                for item in definition.data
-            ):
-                # Symmetry sectors contain controlled subcircuits. Lower the
-                # controls before Statevector turns a whole sector into a matrix.
-                definition = _synthesize_verification_controls(definition)
-            return definition.to_gate()
+        return _lower_pauli_exponential(operation)
     return None
+
+
+def _lower_pauli_exponential(
+    operation: PauliEvolutionGate, *, power: int = 1
+) -> Gate | None:
+    """Use the exact dense evolution plan while preserving legacy gate overrides."""
+    from quport.pipeline import _range_reduced_evolution
+
+    definition = _range_reduced_evolution(operation, power=power)
+    if definition is None or (
+        type(operation).to_matrix is Gate.to_matrix
+        and operation._definition is not None
+        and not _matches_default_matrix_definition(operation)
+    ):
+        return None
+    # Expand full-width Pauli rotations so simulation avoids their matrices.
+    definition = definition.decompose(gates_to_decompose=PauliEvolutionGate)
+    if any(isinstance(item.operation, AnnotatedOperation) for item in definition.data):
+        # Symmetry sectors contain controlled subcircuits. Synthesize those
+        # controls before Statevector turns a whole sector into a matrix.
+        definition = _synthesize_verification_controls(definition)
+    return definition.to_gate()
 
 
 def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:

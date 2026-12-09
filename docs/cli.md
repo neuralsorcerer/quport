@@ -210,6 +210,9 @@ its location.
 
 See [Entanglement model](entanglement.md) for what these numbers mean.
 
+Staged single-file outputs also attempt to restore readable prior contents
+after an interrupted in-place write, when QuPort can verify the partial write.
+
 ## `quport optimal`
 
 This command and `quport migrate` below use a small architecture -- four QPUs of

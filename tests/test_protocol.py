@@ -288,6 +288,34 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution(
     assert not verify_distributed_program(mapped, {0: missing_phase}, [], arch)
 
 
+def test_integer_power_verification_respects_the_sdk_matrix_and_definition_order() -> (
+    None
+):
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    evolution = PauliEvolutionGate(
+        SparsePauliOp(["Z"]), time=0.2, synthesis=MatrixExponential()
+    )
+    replacement = QuantumCircuit(1)
+    replacement.x(0)
+    evolution.definition = replacement
+    operation = AnnotatedOperation(
+        evolution, [ControlModifier(1, 0), PowerModifier(47)]
+    )
+
+    mapped = QuantumCircuit(2)
+    mapped.append(operation, mapped.qubits)
+    expected = mapped.copy_empty_like()
+    expected.unitary(Operator(mapped).data, expected.qubits)
+    arch = _arch(n_qpus=1, compute=2, comm=0)
+    assert verify_distributed_program(mapped, {0: expected}, [], arch)
+
+
 def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
     from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
     from qiskit.circuit.library import PauliEvolutionGate, ZGate
