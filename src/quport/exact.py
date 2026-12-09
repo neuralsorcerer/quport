@@ -80,7 +80,8 @@ class ExactPartition:
     part:
         Logical-qubit-to-QPU assignment, one entry per qubit.
     objective:
-        Its cost under the chosen objective.
+        Its cost under the chosen objective. An exhausted cut search reports
+        infinity if its best feasible cut exceeds the floating-point range.
     proved_optimal:
         True when the search closed, i.e. every remaining branch was bounded
         away. False means ``max_nodes`` ran out first and ``objective`` is an
@@ -563,7 +564,13 @@ def _solve_partition(
 
     if objective == "cut":
         assert weights is not None
-        reported = cut_weight(weights, best_part)
+        if exhausted:
+            try:
+                reported = best_cost / cost.units_per_weight
+            except OverflowError:
+                reported = math.inf
+        else:
+            reported = cut_weight(weights, best_part)
     else:
         assert packets is not None
         reported = float(_ebit_cost_fast(packets, best_part, max_blocks))

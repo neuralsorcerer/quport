@@ -3465,6 +3465,10 @@ def _classical_expression_record(
         value = node.value
         if isinstance(value, Duration):
             value = {"value": value.value(), "unit": value.unit()}
+        elif (
+            isinstance(node.type, types.Bool) and type(value) is int and value in (0, 1)
+        ):
+            value = bool(value)
         return record | {"kind": "value", "value": value}
     elif isinstance(node, expr.Cast):
         return record | {
@@ -3545,6 +3549,11 @@ def _canonical_selector_record(
     if not isinstance(node, Mapping):
         return node
     kind = node.get("kind")
+    if kind == "value" and node.keys() == {"kind", "type", "value"}:
+        value = node["value"]
+        if node["type"] == "Bool" and type(value) is int and value in (0, 1):
+            # Older bundles can contain the SDK's integer representation of Bool.
+            return dict(node) | {"value": bool(value)}
     if kind == "register" and node.keys() == {"kind", "type", "width", "indices"}:
         bits, width = node["indices"], node["width"]
         if (
@@ -3666,6 +3675,19 @@ def _canonical_selector_record(
         else:
             result["right"] = _canonical_uint_literal_cast(result["right"], width)
     elif kind == "binary" and result.get("operator") in _COMPARISON_OPERATORS:
+        left, right = result.get("left"), result.get("right")
+        if (
+            result["operator"] == "EQUAL"
+            and result.get("type") == "Bool"
+            and isinstance(left, Mapping)
+            and isinstance(right, Mapping)
+            and left.get("kind") == "value"
+            and right.get("kind") == "register"
+            and left.get("type") == right.get("type") == "Uint"
+            and left.get("width") == right.get("width")
+        ):
+            # The legacy importer puts the register first in a tuple condition.
+            result["left"], result["right"] = right, left
         for child in ("left", "right"):
             operand = result.get(child)
             if isinstance(operand, Mapping):

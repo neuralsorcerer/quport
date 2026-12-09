@@ -81,9 +81,9 @@ def stage_output(
                 with _stage_regular_output(target, None, _published) as staged:
                     yield staged
                     current = _stat_output_entry(path)
-                    if not _same_output_entry(existing, current) or (
-                        _missing_link_target(path) != target
-                    ):
+                    if not _same_output_entry(
+                        existing, current, check_change_time=True
+                    ) or (_missing_link_target(path) != target):
                         raise OSError(f"output file changed while preparing it: {path}")
                 if not path.samefile(target):
                     raise OSError(f"output file changed during publication: {path}")
@@ -140,7 +140,7 @@ def _stage_regular_output(
         if existing is not None:
             staged.chmod(stat.S_IMODE(existing.st_mode))
         current = _stat_output_entry(destination)
-        if not _same_output_entry(existing, current):
+        if not _same_output_entry(existing, current, check_change_time=True):
             raise OSError(f"output file changed while preparing it: {path}")
         prepared = staged.lstat() if published is not None else None
         verify_output_directory(path.parent, observed_parent)
@@ -232,7 +232,7 @@ def _stage_in_place(
         staged = Path(work) / path.name
         yield staged
         if symlink is not None and not _same_output_entry(
-            symlink, _stat_output_entry(path)
+            symlink, _stat_output_entry(path), check_change_time=True
         ):
             raise OSError(f"output file changed while preparing it: {path}")
         _update_existing_file(
@@ -246,9 +246,12 @@ def _stage_in_place(
 
 
 def _same_output_entry(
-    existing: os.stat_result | None, current: os.stat_result | None
+    existing: os.stat_result | None,
+    current: os.stat_result | None,
+    *,
+    check_change_time: bool = False,
 ) -> bool:
-    """Recognize the same unchanged output, or one that is still absent."""
+    """Match output metadata with an optional comparable change time."""
     if existing is None or current is None:
         return existing is current
     return (
@@ -257,6 +260,7 @@ def _same_output_entry(
         and existing.st_mode == current.st_mode
         and existing.st_mtime_ns == current.st_mtime_ns
         and existing.st_size == current.st_size
+        and (not check_change_time or existing.st_ctime_ns == current.st_ctime_ns)
     )
 
 
@@ -283,7 +287,10 @@ def _open_existing_output(
     if not follow_link:
         flags |= getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags), "wb") as output:
-        if not _same_output_entry(existing, os.fstat(output.fileno())):
+        # Windows path and descriptor stats can report different clocks.
+        if not _same_output_entry(
+            existing, os.fstat(output.fileno()), check_change_time=os.name != "nt"
+        ):
             raise OSError(f"output file changed while preparing it: {path}")
         yield output
 

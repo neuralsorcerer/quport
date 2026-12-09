@@ -888,15 +888,18 @@ def _range_reduced_diagonal_evolution(
     ).definition
 
 
+_HamiltonianPairs: TypeAlias = dict[
+    tuple[int, int], tuple[Fraction, tuple[Fraction, ...]]
+]
+
+
 def _paired_hamiltonian_angles(
-    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
-) -> (
-    tuple[
-        dict[int, Fraction],
-        dict[tuple[int, int], tuple[Fraction, tuple[Fraction, ...]]],
-    ]
-    | None
-):
+    operation: HamiltonianGate,
+    *,
+    respect_definition: bool = False,
+    power: int = 1,
+    large_only: bool = True,
+) -> tuple[dict[int, Fraction], _HamiltonianPairs] | None:
     """Read exact angles for independent pairs and isolated basis states."""
     import numpy as np
 
@@ -907,7 +910,7 @@ def _paired_hamiltonian_angles(
     size = 1 << operation.num_qubits
     if (
         time is None
-        or (power == 1 and not time)
+        or (large_only and power == 1 and not time)
         or not isinstance(matrix, np.ndarray)
         or matrix.shape != (size, size)
     ):
@@ -927,7 +930,7 @@ def _paired_hamiltonian_angles(
         for basis, value in enumerate(diagonal.real)
     }
     peak = Fraction()
-    pairs: dict[tuple[int, int], tuple[Fraction, tuple[Fraction, ...]]] = {}
+    pairs: _HamiltonianPairs = {}
     rows, columns = np.nonzero(matrix)
     for left, right in zip(map(int, rows), map(int, columns), strict=True):
         if left >= right:
@@ -943,7 +946,7 @@ def _paired_hamiltonian_angles(
         pairs[left, right] = (scalar, vector)
         peak = max(peak, abs(scalar), *map(abs, vector))
     singleton_peak = max(map(abs, singletons.values()), default=Fraction())
-    if power == 1 and max(peak, singleton_peak) < _LARGE_DENSE_ANGLE:
+    if large_only and power == 1 and max(peak, singleton_peak) < _LARGE_DENSE_ANGLE:
         return None
     return singletons, pairs
 
@@ -952,8 +955,6 @@ def _range_reduced_hamiltonian_evolution(
     operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
 ) -> QuantumCircuit | None:
     """Reduce matrix evolutions with known diagonal or independent pair structure."""
-    import numpy as np
-
     diagonal = _range_reduced_diagonal_evolution(
         operation, respect_definition=respect_definition, power=power
     )
@@ -968,15 +969,38 @@ def _range_reduced_hamiltonian_evolution(
     if operation.num_qubits == 1:
         scalar, vector = pairs[0, 1]
         return _local_exponential(1, scalar, {0: vector} if any(vector) else {})
+    return _paired_hamiltonian_circuit(operation.num_qubits, singletons, pairs)
 
-    circuit = QuantumCircuit(operation.num_qubits)
-    dimension = 1 << operation.num_qubits
+
+def _paired_hamiltonian_circuit(
+    width: int,
+    singletons: Mapping[int, Fraction],
+    pairs: _HamiltonianPairs,
+    *,
+    powers: Sequence[Fraction] = (),
+    amplification: Fraction = Fraction(1),
+) -> QuantumCircuit:
+    """Build a unitary from independent one- and two-dimensional subspaces."""
+    import numpy as np
+
+    circuit = QuantumCircuit(width)
+    dimension = 1 << width
     unitary = np.zeros((dimension, dimension), dtype=complex)
-    for basis, scalar in singletons.items():
-        with _decimal_exponential_angles(scalar, ()) as (phase, _, _):
+    if powers and singletons:
+        phases = _principal_rotation_phases(
+            tuple(-scalar for scalar in singletons.values()), powers, amplification
+        )
+        for basis, reduced in zip(singletons, phases, strict=True):
+            phase = float(reduced)
             unitary[basis, basis] = complex(cos(phase), sin(phase))
+    else:
+        for basis, scalar in singletons.items():
+            with _decimal_exponential_angles(scalar, ()) as (phase, _, _):
+                unitary[basis, basis] = complex(cos(phase), sin(phase))
     for pair, (scalar, vector) in pairs.items():
-        unitary[np.ix_(pair, pair)] = _pauli_axis_matrix(vector, scalar)
+        unitary[np.ix_(pair, pair)] = _pauli_axis_matrix(
+            vector, scalar, powers=powers, amplification=amplification
+        )
     circuit.unitary(unitary, circuit.qubits)
     return circuit
 
@@ -1123,15 +1147,16 @@ def _decimal_full_turn(precision: int) -> Decimal:
 
 @contextmanager
 def _decimal_exponential_angles(
-    scalar: Fraction, vector: tuple[Fraction, ...]
+    scalar: Fraction, vector: tuple[Fraction, ...], *, precision: int | None = None
 ) -> Iterator[tuple[float, tuple[Decimal, ...], Decimal]]:
     """Supply the phase, coefficients and turn in a high-precision context."""
     # In a large-angle exponential, even the rounding of sqrt(x²+y²+z²)
     # before range reduction would change the answer. Retain extra decimal
     # digits beyond the integer part and round only the reduced angles.
-    peak = max(map(abs, (scalar, *vector)))
-    digits = len(str(peak.numerator)) - len(str(peak.denominator))
-    precision = ((max(64, digits + 48) + 31) // 32) * 32
+    if precision is None:
+        peak = max(map(abs, (scalar, *vector)))
+        digits = len(str(peak.numerator)) - len(str(peak.denominator))
+        precision = ((max(64, digits + 48) + 31) // 32) * 32
     turn = _decimal_full_turn(precision)
     with localcontext(Context(prec=precision)):
         phase = -Decimal(scalar.numerator) / Decimal(scalar.denominator)
@@ -1154,15 +1179,36 @@ def _local_exponential(
 
 
 def _pauli_axis_matrix(
-    vector: tuple[Fraction, ...], scalar: Fraction = Fraction()
+    vector: tuple[Fraction, ...],
+    scalar: Fraction = Fraction(),
+    *,
+    powers: Sequence[Fraction] = (),
+    amplification: Fraction = Fraction(1),
 ) -> tuple[tuple[complex, complex], tuple[complex, complex]]:
-    """Exponentiate a traceless two-level generator and its optional scalar."""
-    with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
+    """Exponentiate a two-level generator, applying any subsequent powers."""
+    precision = None
+    if powers:
+        peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
+        precision = _principal_phase_precision(peak)
+    with _decimal_exponential_angles(scalar, vector, precision=precision) as (
+        phase,
+        axes,
+        turn,
+    ):
         radius = sum((value**2 for value in axes), Decimal()).sqrt()
+        if powers:
+            positive, negative = _principal_rotation_phases(
+                (-scalar - Fraction(radius), -scalar + Fraction(radius)),
+                powers,
+                amplification,
+            )
+            phase = float((positive + negative) / 2)
+            angle = float((negative - positive) / 2)
+        else:
+            angle = float(radius.remainder_near(turn))
         factor = complex(cos(phase), sin(phase))
         if not radius:
             return ((factor, 0j), (0j, factor))
-        angle = float(radius.remainder_near(turn))
         sine = sin(angle)
         x, y, z = (sine * float(value / radius) for value in axes)
         # The SU(2) entries use sin(angle) times the unit rotation axis.
@@ -2097,7 +2143,14 @@ def _fractionally_powered_rotation(
             base, respect_definition=respect_definition, large_only=False
         )
         if spectrum is None:
-            return None
+            paired = _paired_hamiltonian_angles(
+                base, respect_definition=respect_definition, large_only=False
+            )
+            if paired is None:
+                return None
+            return _paired_hamiltonian_circuit(
+                base.num_qubits, *paired, powers=powers, amplification=amplification
+            ).to_gate()
         _, eigenvalues = spectrum
         phases = [-angle_exact * Fraction(value) for value in eigenvalues]
     elif type(base) in _PAULI_ROTATIONS:

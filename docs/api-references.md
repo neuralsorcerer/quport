@@ -252,8 +252,9 @@ and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
 statements retain corrections when wrapping or adding their binary64 angles
 would otherwise erase part of the sum. When a scope has symbolic and numeric
-phase statements, QuPort can accumulate their numeric terms separately. Large
-finite scalar angles retain their unwrapped values through export and reload.
+phase statements, QuPort can accumulate their numeric terms separately while
+preserving the grouping of symbolic terms during later binding. Large finite
+scalar angles retain their unwrapped values through export and reload.
 OpenQASM export writes symbolic phase coefficients with enough digits to
 recover their binary64 values, uses real literals for oversized integer
 spellings of those values, and preserves grouping for supported arithmetic,
@@ -315,8 +316,9 @@ solvable Pauli sums in the two sectors. A large, bound diagonal `HamiltonianGate
 with its native definition reduces each eigenvalue-duration product before synthesis.
 For a one-qubit Hermitian `HamiltonianGate`, the compiler and verifier can
 also use its exact scalar and Pauli coefficients to reduce large angles.
-The compiler applies the same reduction to independent two-state blocks
-of a larger Hamiltonian, including blocks with nonadjacent basis indices.
+The compiler and verifier apply the same reduction to independent two-state
+blocks of a larger Hamiltonian, including blocks with nonadjacent basis indices.
+Each block's eigenphases also support ordered integer and fractional powers.
 When a sparse term has a single projector factor, a fallback can expand it
 into two Pauli terms and try the exact Pauli solvers.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
@@ -680,6 +682,8 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
+  Global barriers separate link-transfer phases. The audit adds each phase's
+  largest required link duration to bound the makespan.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -784,8 +788,9 @@ because both objectives are invariant under relabelling QPUs and the capacity is
 uniform.
 
 - `ExactPartition(part, objective, proved_optimal, nodes)`. `proved_optimal` is
-  false when `max_nodes` ran out first; `objective` is then an upper bound on the
-  optimum, and `part` is still feasible and still the best found.
+  false when `max_nodes` ran out first. The objective is then an upper bound on
+  the optimum, and `part` is the best feasible placement found. The bound is
+  `math.inf` if that placement's cut exceeds the floating-point range.
 - `PartitionGap(heuristic, optimal, proved_optimal)` with `absolute` and `relative`
   properties. `relative` is `0.0` when the heuristic is optimal and `math.inf` when
   the optimum is zero and the heuristic is not. `partition_gap` raises if `part` is

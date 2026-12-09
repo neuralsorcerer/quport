@@ -394,6 +394,85 @@ def test_audit_bounds_makespan_for_indivisible_link_windows(mixed_hops: bool) ->
     )
 
 
+@pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
+@pytest.mark.parametrize(
+    ("gate", "phase_time", "claim", "link_floor"),
+    [("cx", 25.0, 30.0, 40.0), ("swap", 50.0, 50.0, 80.0)],
+)
+def test_audit_adds_channel_work_between_global_barriers(
+    barrier: str, gate: str, phase_time: float, claim: float, link_floor: float
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=5.0, swap=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    apply_gate = getattr(mapped, gate)
+    first_source, first_host, second_source, second_host = (
+        block.compute for block in arch.all_blocks()
+    )
+    for root, target in zip(first_source, first_host, strict=True):
+        apply_gate(root, target)
+    if barrier == "empty":
+        mapped.append(Barrier(0), [])
+    elif barrier == "full":
+        mapped.barrier()
+    else:
+        mapped.barrier(*first_source, *first_host)
+    for root, target in zip(second_source, second_host, strict=True):
+        apply_gate(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == phase_time * (1 if barrier == "scoped" else 2)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if barrier != "scoped":
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but link transfers in phases separated by "
+            f"global barriers need at least {link_floor}",
+        )
+
+
+def test_audit_allows_legacy_subnormal_channel_work_between_barriers() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    tick = ulp(0.0)
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=0.0,
+        epr_gen=tick,
+        epr_success_prob=0.8,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for source in (0, 2):
+        if source:
+            mapped.barrier()
+        for root, target in zip(
+            arch.block_of_qpu(source).compute,
+            arch.block_of_qpu(source + 1).compute,
+            strict=True,
+        ):
+            mapped.cx(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == summary.entanglement_time == 5 * tick
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    # Earlier clocks rounded each transfer to one tick before adding it.
+    legacy = replace(summary, makespan=4 * tick, entanglement_time=4 * tick)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("limited_resource", ["port", "link"])
 def test_audit_checks_the_combined_length_of_unequal_holds(
     limited_resource: str,

@@ -3862,6 +3862,83 @@ def test_large_hamiltonian_with_independent_pairs_preserves_every_phase(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize("form", ["one qubit", "noncontiguous pair", "branch cut"])
+def test_large_fractional_hamiltonian_preserves_each_eigenphase(form: str) -> None:
+    from math import hypot
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import HamiltonianGate
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    # Independent 150-digit spectral reference for the exact binary64
+    # duration, applying the integer power before the shifted principal root.
+    if form == "noncontiguous pair":
+        duration, exponent, control_state = 1e16, 10**12 + 1, 1
+        diagonal, pair = (0.125, -0.25, 0.375, -0.5), (0, 3)
+        plus, minus = 0.5022113197065012 - 0.8647449279172758j, (
+            0.03586261134292384 + 0.9993567296554651j
+        )
+    elif form == "branch cut":
+        duration, exponent, control_state = 6.283185307182728e-15, 10**14, 0
+        diagonal, pair = (0.0, 0.0), (0, 1)
+        # The two phases straddle +π on the same side of the shifted cut.
+        plus, minus = 7.853647966128834e-13 + 1j, -7.853647966128834e-13 + 1j
+    else:
+        duration, exponent, control_state = 0.125, 10**14 + 1, 0
+        diagonal, pair = (0.3, 0.3), (0, 1)
+        plus, minus = 0.8584742840623812 - 0.5128566111532364j, (
+            0.984839156104394 - 0.17346998761625923j
+        )
+
+    size = len(diagonal)
+    generator = np.diag(np.array(diagonal, dtype=complex))
+    left, right = pair
+    generator[left, right], generator[right, left] = 3 - 4j, 3 + 4j
+    indices = np.ix_(pair, pair)
+    identity = np.eye(2)
+    scalar = (diagonal[left] + diagonal[right]) / 2
+    radius = hypot(3, 4, (diagonal[left] - diagonal[right]) / 2)
+    axis = (generator[indices] - scalar * identity) / radius
+    unitary = np.eye(size, dtype=complex)
+    unitary[indices] = (plus + minus) / 2 * identity + (plus - minus) / 2 * axis
+    if size == 4:
+        unitary[1, 1] = 0.7515803715131112 - 0.6596415277680854j
+        unitary[2, 2] = 0.8821992725202107 - 0.47087625079718237j
+    expected = np.eye(2 * size, dtype=complex)
+    expected[control_state::2, control_state::2] = unitary
+
+    evolution = HamiltonianGate(generator, duration)
+    power = PowerModifier(exponent)
+    root = PowerModifier(0.5)
+    control = ControlModifier(1, control_state)
+    if size == 4:
+        operation = AnnotatedOperation(
+            AnnotatedOperation(evolution, [power, control]), root
+        )
+    else:
+        operation = AnnotatedOperation(evolution, [power, root, control])
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=circuit.num_qubits, comm_qubits_per_qpu=0
+        )
+    )
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("width", [1, 2])
 def test_large_off_diagonal_hamiltonian_preserves_a_replaced_definition(
     width: int,

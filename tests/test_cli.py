@@ -298,6 +298,76 @@ def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
     )
 
 
+@pytest.mark.parametrize(
+    "modifier,multiplier", [("pow(3) @ ", 3), ("inv @ pow(3) @ ", -3)]
+)
+@pytest.mark.parametrize("nested_gate", [False, True])
+@pytest.mark.parametrize("embedded_offset", [0.0, 0.25])
+def test_input_qasm_preserves_symbolic_grouping_when_applying_phase_modifiers(
+    tmp_path: Path,
+    modifier: str,
+    multiplier: int,
+    nested_gate: bool,
+    embedded_offset: float,
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    a, b, c = ("f0", "f1", "f2") if nested_gate else ("a", "b", "c")
+    if embedded_offset:
+        b = f"({b} + {embedded_offset})"
+    phases = f"{modifier}gphase({a} - ({b} + {c})); gphase(0.125);"
+    if nested_gate:
+        body = (
+            f"gate inner(f0,f1,f2) target {{ {phases} x target; }}\n"
+            "gate outer(p0,p1,p2) target { inner(p0,p1,p2) target; }\n"
+            "qubit q; outer(a,b,c) q;"
+        )
+    else:
+        body = f"qubit q; {phases} x q;"
+    path = tmp_path / "grouped_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] a; input float[64] b; input float[64] c;\n" + body,
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    values = {"a": 0.0, "b": 1e16, "c": -1e16 - 2}
+    expected = exp((multiplier * (2 - embedded_offset) + 0.125) * 1j)
+    for candidate in (circuit, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters(values)
+        assert Operator(bound).data[1, 0] == pytest.approx(expected, rel=0, abs=1e-15)
+
+
+def test_input_qasm_keeps_grouped_modified_phase_after_possible_break(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    path = tmp_path / "grouped_phase_after_break.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] a; input float[64] b; input float[64] c;\n"
+        "bit flag; qubit q;\n"
+        "for int i in [0:0] {\n"
+        "  if (flag) { break; }\n"
+        "  inv @ pow(3) @ gphase(a - (b + c));\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bound = _load_qasm_circuit(path).assign_parameters(
+        {"a": 0.0, "b": 1e16, "c": -1e16 - 2}
+    )
+    (body,) = bound.data[0].operation.blocks
+    assert float(body.global_phase) == 0
+    assert [item.operation.name for item in body.data] == ["if_else", "global_phase"]
+    assert body.data[1].operation.params == [-6.0]
+
+
 def test_input_qasm_requires_qubits_for_a_nonzero_phase_control(tmp_path: Path) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     path = tmp_path / "controlled_phase.qasm"
@@ -1838,6 +1908,7 @@ def test_persisted_qasm_bundle_preserves_boolean_literal_selectors(
     program = split_into_qpus(original, arch)
     saved = write_distributed_program(program, tmp_path / "qpus")
     (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"][field]["value"] is value
     manifest = replace(
         program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
     )
@@ -1848,12 +1919,19 @@ def test_persisted_qasm_bundle_preserves_boolean_literal_selectors(
     merged = reassemble_distributed_program(mapped, local, [manifest], arch)
     assert qasm3_text(merged) == source
 
-    modified = deepcopy(record["control"])
-    modified[field]["value"] = not value
-    with pytest.raises(ValueError, match="different classical control"):
-        reassemble_distributed_program(
-            mapped, local, [replace(manifest, control=modified)], arch
-        )
+    integer_spelling = deepcopy(record["control"])
+    integer_spelling[field]["value"] = int(value)
+    legacy = replace(manifest, control=integer_spelling)
+    merged = reassemble_distributed_program(mapped, local, [legacy], arch)
+    assert qasm3_text(merged) == source
+
+    for invalid in (not value, 2):
+        modified = deepcopy(record["control"])
+        modified[field]["value"] = invalid
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, local, [replace(manifest, control=modified)], arch
+            )
 
 
 @pytest.mark.parametrize(
@@ -2518,6 +2596,41 @@ def test_staged_output_preserves_a_destination_changed_during_rendering(
     assert path.read_text(encoding="utf-8") == "retried output"
     if change == "linked":
         assert path.samefile(alias)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX change times")
+@pytest.mark.parametrize("link_kind", ["regular", "symlink", "hardlink"])
+def test_bench_preserves_a_timestamped_csv_edit_during_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+) -> None:
+    from csv import DictWriter
+
+    output = tmp_path / "benchmark.csv"
+    previous = output if link_kind == "regular" else tmp_path / "previous.csv"
+    previous.write_bytes(b"previous CSV\n")
+    if link_kind == "symlink":
+        output.symlink_to(previous.name)
+    elif link_kind == "hardlink":
+        output.hardlink_to(previous)
+    before = previous.stat()
+    writerows = DictWriter.writerows
+
+    def edit_previous(self: DictWriter, rows: object) -> None:
+        writerows(self, rows)
+        previous.write_bytes(b"adjusted CSV\n")
+        os.utime(previous, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(DictWriter, "writerows", edit_previous)
+    failed = CliRunner().invoke(
+        app, ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    )
+
+    assert failed.exit_code == 1, failed.output
+    assert "output file changed" in " ".join(failed.output.split())
+    assert output.samefile(previous)
+    assert previous.read_bytes() == b"adjusted CSV\n"
+    assert previous.stat().st_mtime_ns == before.st_mtime_ns
+    assert not list(tmp_path.glob(".quport-*"))
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink", "dangling-symlink"])

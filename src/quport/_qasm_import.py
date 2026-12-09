@@ -905,7 +905,7 @@ class _CompatibilityConverter(ConvertVisitor):
             return context
         group = self._phase_groups.get(id(node)) if self._exact_numeric else None
         addends: tuple[float | ParameterExpression, ...] = (
-            tuple(self._phase_addends(node.argument, angle, context))
+            self._phase_addends(node.argument, angle, context)
             if self._preserve_phases or group is not None
             else (angle,)
         )
@@ -1278,21 +1278,48 @@ class _CompatibilityConverter(ConvertVisitor):
         node: ast.Expression,
         angle: float | ParameterExpression,
         context: State,
-        sign: int = 1,
-    ) -> Iterator[float | ParameterExpression]:
-        if (
-            isinstance(angle, ParameterExpression)
-            and isinstance(node, ast.BinaryExpression)
-            and node.op.name in {"+", "-"}
-        ):
-            # Keep the original evaluation of any purely numeric subexpression.
-            left = self._resolve_scalar_phase_angle(node.lhs, context)
-            right = self._resolve_scalar_phase_angle(node.rhs, context)
-            yield from self._phase_addends(node.lhs, left, context, sign)
-            right_sign = sign if node.op.name == "+" else -sign
-            yield from self._phase_addends(node.rhs, right, context, right_sign)
-        else:
-            yield angle if sign == 1 else -angle
+    ) -> tuple[float | ParameterExpression, ...]:
+        offsets: list[float] = []
+
+        def symbolic_part(
+            expression: ast.Expression,
+            value: float | ParameterExpression,
+            sign: int,
+        ) -> ParameterExpression | None:
+            if not isinstance(value, ParameterExpression):
+                # Keep the original evaluation of a purely numeric subtree.
+                offsets.append(value if sign == 1 else -value)
+                return None
+            if not isinstance(
+                expression, ast.BinaryExpression
+            ) or expression.op.name not in {
+                "+",
+                "-",
+            }:
+                return value
+            before = len(offsets)
+            subtract = expression.op.name == "-"
+            left = symbolic_part(
+                expression.lhs,
+                self._resolve_scalar_phase_angle(expression.lhs, context),
+                sign,
+            )
+            right = symbolic_part(
+                expression.rhs,
+                self._resolve_scalar_phase_angle(expression.rhs, context),
+                -sign if subtract else sign,
+            )
+            if before == len(offsets):
+                # Keep this symbolic grouping through later binding and powers.
+                return value
+            if left is None:
+                return -right if subtract and right is not None else right
+            if right is None:
+                return left
+            return left - right if subtract else left + right
+
+        symbolic = symbolic_part(node, angle, 1)
+        return tuple(offsets) if symbolic is None else (symbolic, *offsets)
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         if id(node) not in self._selected:

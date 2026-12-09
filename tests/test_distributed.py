@@ -4920,6 +4920,68 @@ def test_persisted_remote_predicates_preserve_unsigned_conversion_widths(
         )
 
 
+@pytest.mark.parametrize("form", ["if", "while", "nested-if"])
+def test_persisted_remote_register_equality_accepts_both_operand_orders(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    flags = ClassicalRegister(3, "flags")
+    mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), flags)
+    condition = expr.equal(2, flags)
+    if form == "while":
+        with mapped.while_loop(condition):
+            mapped.cx(0, 3)
+            mapped.break_loop()
+    elif form == "nested-if":
+        with mapped.for_loop(range(2)):
+            with mapped.if_test(condition):
+                mapped.cx(0, 3)
+    else:
+        with mapped.if_test(condition):
+            mapped.cx(0, 3)
+
+    source = qasm3_text(mapped)
+    assert "2 == flags" in source
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    loaded = _load_qasm_circuit(str(mapped_path))
+    assert "flags == 2" in qasm3_text(loaded)
+
+    original = split_into_qpus(mapped, arch)
+    bundle = write_distributed_program(original, tmp_path / "bundle")
+    (record,) = json.loads(bundle["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        original.remote_ops[0],
+        params=tuple(record["params"]),
+        control=record["control"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(bundle[f"qpu_{qpu}"]))
+        for qpu in original.local_circuits
+    }
+    merged = reassemble_distributed_program(loaded, local, [manifest], arch)
+    assert qasm3_text(merged) == qasm3_text(loaded)
+
+    mapped_path.write_text(source.replace("2 == flags", "3 == flags"), encoding="utf-8")
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(str(mapped_path)), local, [manifest], arch
+        )
+
+
 def test_widened_condition_preserves_assignment_targets_in_its_body() -> None:
     from qiskit.circuit.classical import expr, types
 

@@ -2961,7 +2961,8 @@ def audit_entanglement_schedule(
       can overlap only while their instruction spans intersect. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
-      also constrained by its channel capacity;
+      also constrained by its channel capacity. The link work required in
+      phases separated by global barriers adds to the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3367,6 +3368,7 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
+    phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
@@ -3384,10 +3386,18 @@ def _plan_derived_problems(
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
+        phase_windows = None
+        if distribute and edges and gate_work.global_barriers:
+            # Setup advances the root clock through the transfer. A teleport
+            # returns at the same instruction, before any later barrier.
+            phase = bisect_left(gate_work.global_barriers, block.start_index)
+            phase_windows = phase_link_windows.setdefault(phase, {})
         for edge in edges:
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
                 link_windows.setdefault(edge, Counter())[distribute] += trips
+                if phase_windows is not None:
+                    phase_windows.setdefault(edge, Counter())[distribute] += trips
         # A one-edge path can only form a conflict group whose traffic is
         # already included in that link's occupancy.
         if distribute and len(edges) > 1:
@@ -3491,6 +3501,23 @@ def _plan_derived_problems(
             problems.append(
                 f"makespan is {makespan}, but link {edge} needs at least {duration} "
                 f"for its indivisible transfers on {link_cap} channels"
+            )
+
+    if len(phase_link_windows) > 1:
+        # The link that limits a phase can change after a global barrier.
+        phase_bounds = [
+            max(
+                _resource_window_floor(windows, link_cap, clock)
+                for windows in phase.values()
+            )
+            for phase in phase_link_windows.values()
+        ]
+        duration = clock.audit_time(sum(bound for bound, _ in phase_bounds))
+        steps = sum(rounds for _, rounds in phase_bounds)
+        if _below_makespan_floor(makespan, duration, steps):
+            problems.append(
+                f"makespan is {makespan}, but link transfers in phases separated by "
+                f"global barriers need at least {duration}"
             )
 
     if (

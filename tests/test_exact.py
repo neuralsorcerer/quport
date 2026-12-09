@@ -261,6 +261,20 @@ def test_exhausted_budget_still_returns_a_feasible_partition():
     assert cut_weight(weights, list(result.part)) == result.objective
 
 
+def test_exhausted_cut_search_reports_an_overflowing_incumbent_as_an_upper_bound():
+    weights = {(0, 2): 1e308, (1, 3): 1e308, (0, 1): 1.0}
+
+    limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
+    full = optimal_partition(4, 2, 2, weights=weights)
+
+    assert limited.part == (0, 0, 1, 1)
+    assert limited.nodes == 1
+    assert not limited.proved_optimal
+    assert limited.objective == math.inf
+    assert full.proved_optimal
+    assert full.objective == 1.0
+
+
 def test_larger_budget_never_returns_a_worse_answer():
     rng = random.Random(12)
     weights = random_weights(rng, 10, 0.5)
