@@ -9,7 +9,7 @@
 from collections import OrderedDict
 from fractions import Fraction
 from math import ulp
-from sys import float_info
+from sys import float_info, maxsize
 from typing import Any
 
 import pytest
@@ -1276,6 +1276,45 @@ def test_tpccap_variants_penalize_unroutable_cuts_without_crashing(
     assert cut == 1.0
     assert weighted_cut_distance == float(UNREACHABLE_DISTANCE)
     assert congestion_l2 == float(UNREACHABLE_DISTANCE**2)
+
+
+@pytest.mark.parametrize("strategy", ["single_path", "ecmp", "annealing"])
+@pytest.mark.parametrize("congestion_source", ["gates", "ebits"])
+def test_partition_diagnostics_use_the_router_unreachable_distance(
+    strategy: str, congestion_source: str
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.hypergraph import build_distributable_packets
+
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    canonical = _disconnected_two_qpu_paths()
+    distances = [[0, maxsize], [UNREACHABLE_DISTANCE, 0]]
+    custom = QpuShortestPaths(distances, canonical.next_hop, [[], []])
+    options = {
+        "seed": 0,
+        "packets": build_distributable_packets(circuit),
+        "w_ebit": 1.0,
+        "congestion_source": congestion_source,
+    }
+
+    def partition(paths: QpuShortestPaths):
+        args = (2, {(0, 1): 2.0}, 2, 1, 1, paths)
+        if strategy == "annealing":
+            return tpccap_sa_partition(*args, steps=0, **options)
+        return tpccap_partition(*args, congestion_routing=strategy, **options)
+
+    result = partition(custom)
+    assert result == partition(canonical)
+    diagnostics = result[1]
+    disconnected = float(UNREACHABLE_DISTANCE)
+    assert diagnostics.weighted_cut_distance == 2 * disconnected
+    assert diagnostics.weighted_ebit_distance == disconnected
+    demand = disconnected if congestion_source == "ebits" else 2 * disconnected
+    assert diagnostics.congestion_max == demand
+    assert diagnostics.congestion_l2 == demand**2
+    assert custom.dist == [[0, maxsize], [UNREACHABLE_DISTANCE, 0]]
 
 
 @pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])

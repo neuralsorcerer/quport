@@ -439,6 +439,54 @@ def test_audit_adds_channel_work_between_global_barriers(
         )
 
 
+@pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
+@pytest.mark.parametrize("local_first", [False, True])
+def test_audit_combines_gate_and_channel_bounds_in_different_phases(
+    barrier: str, local_first: bool
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=10.0, twoq=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, targets, (local, _) = (block.compute for block in arch.all_blocks())
+
+    def append_work(is_local: bool) -> None:
+        if is_local:
+            for _ in range(4):
+                mapped.h(local)
+        else:
+            for root, target in zip(roots, targets, strict=True):
+                mapped.cx(root, target)
+
+    append_work(local_first)
+    if barrier == "full":
+        mapped.barrier()
+    elif barrier == "empty":
+        mapped.append(Barrier(0), [])
+    else:
+        mapped.barrier(*roots, *targets)
+    append_work(not local_first)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (40.0 if barrier == "scoped" else 65.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if barrier != "scoped":
+        # The 40-unit gate chain and the link's two 10-unit reservations
+        # belong in successive phases. The dependency bound alone is 55.
+        forged = replace(summary, makespan=55.0)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            "makespan is 55.0, but gate dependencies and link transfers in "
+            "phases separated by global barriers need at least 60.0",
+        )
+
+
 def test_audit_allows_legacy_subnormal_channel_work_between_barriers() -> None:
     from dataclasses import replace
 

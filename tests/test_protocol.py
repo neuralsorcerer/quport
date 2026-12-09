@@ -543,6 +543,61 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
     )
 
 
+@pytest.mark.parametrize(
+    ("coefficient", "duration", "integer_power", "phase"),
+    [
+        (8e16, 0.125, None, 0.8544602842014353 - 0.519516720349213j),
+        (1e5, 1.0, 10**4 + 1, 0.9862639310580547 + 0.1651770513537305j),
+    ],
+)
+def test_wide_fractional_pauli_evolution_uses_the_generator_scale(
+    monkeypatch: pytest.MonkeyPatch,
+    coefficient: float,
+    duration: float,
+    integer_power: int | None,
+    phase: complex,
+) -> None:
+    from math import sqrt
+
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=12, comm=0)
+    mapped = QuantumCircuit(12)
+    terms = [("I" * 10 + word, coefficient) for word in ("XX", "ZI")]
+    if integer_power is None:
+        generator = SparsePauliOp.from_list(terms)
+        modifiers = []
+    else:
+        generator = [SparsePauliOp.from_list([term]) for term in terms]
+        modifiers = [PowerModifier(integer_power)]
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    modifiers.append(PowerModifier(0.5))
+    mapped.append(AnnotatedOperation(evolution, modifiers), mapped.qubits)
+
+    # Independent 150-digit references for the ordered powers of the two
+    # eigenvalues of an anticommuting sum, restricted to the active wires.
+    axis = (Pauli("XX").to_matrix() + Pauli("ZI").to_matrix()) / sqrt(2)
+    reference = mapped.copy_empty_like()
+    reference.unitary(phase.real * np.eye(4) + 1j * phase.imag * axis, [0, 1])
+
+    def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("verification formed a full-width evolution matrix")
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(SparsePauliOp, "to_matrix", unexpected_matrix)
+
+    assert verify_distributed_program(mapped, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_expansion_reproduces_the_mapped_circuit(seed: int) -> None:
     """The emitted protocol must compute exactly what the mapped circuit does.

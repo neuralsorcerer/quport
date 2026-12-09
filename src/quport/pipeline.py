@@ -2046,12 +2046,46 @@ def _large_fractional_rotation(
         powers.append(power)
         fractional |= power.denominator != 1
         amplification *= max(Fraction(1), abs(power))
-    if (
-        fractional
-        and amplification * max(Fraction(1), abs(Fraction(angle))) >= _LARGE_DENSE_ANGLE
+    if not fractional:
+        return None
+    phase_scale = amplification * abs(Fraction(angle))
+    if max(amplification, phase_scale) < _LARGE_DENSE_ANGLE and (
+        not phase_scale
+        or phase_scale * _evolution_spectral_bound(base) < _LARGE_DENSE_ANGLE
     ):
-        return base, angle, powers, amplification, controls
-    return None
+        return None
+    return base, angle, powers, amplification, controls
+
+
+def _evolution_spectral_bound(base: Gate) -> Fraction:
+    """Bound the generator's spectral magnitude using its stored representation."""
+    try:
+        if type(base) is PauliEvolutionGate:
+            generator = base.operator
+            groups = generator if isinstance(generator, list) else [generator]
+            # Each Pauli word or projector product has norm at most one.
+            return sum(
+                (
+                    abs(Fraction(complex(value).real))
+                    for group in groups
+                    for value in group.coeffs
+                ),
+                Fraction(),
+            )
+        if type(base) is HamiltonianGate:
+            import numpy as np
+
+            matrix = base.params[0]
+            width = 1 << int(base.num_qubits)
+            if isinstance(matrix, np.ndarray) and matrix.shape == (width, width):
+                # Bound every absolute row sum without overflowing or rounding
+                # the product of its largest entry, dimension, and time.
+                real = Fraction(float(np.max(np.abs(matrix.real))))
+                imag = Fraction(float(np.max(np.abs(matrix.imag))))
+                return width * (real + imag)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return Fraction()
 
 
 def _principal_rotation_phases(

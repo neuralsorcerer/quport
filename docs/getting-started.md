@@ -9,6 +9,10 @@ that the first run is useful rather than just successful.
 QuPort requires Python 3.12 or newer. CI tests Python 3.12 through 3.15 on
 Linux, macOS, and Windows.
 
+QuPort supports Qiskit 2.2 and later in the 2.x series. Python 3.12 and 3.13 also support
+Qiskit 2.0.x. The Qiskit 2.1 series has an intermediate symbolic engine that
+is incompatible with QuPort's OpenQASM phase handling.
+
 From a checked-out repository:
 
 ```bash

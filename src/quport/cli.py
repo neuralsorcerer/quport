@@ -337,6 +337,13 @@ def _load_qasm_circuit(
                 source, required_comparisons=required_comparisons
             )
 
+        has_phase_modifier = "gphase" in source and "@" in source
+        # Some Qiskit versions pass a zero-wire fractional phase to the
+        # native unitary decomposer. Handle supported scalar modifiers first.
+        if has_phase_modifier:
+            if (compatible := parse_compatible(required_comparisons=True)) is not None:
+                return compatible
+
         try:
             circuit = qasm3.loads(source)
         except (QASM3ImporterError, CircuitError, TypeError, ValueError) as exc:
@@ -347,15 +354,13 @@ def _load_qasm_circuit(
                 and "uint" in source
                 and str(exc) == "index must be int, slice or list"
             )
-            # A zero-qubit modifier can also fail before the importer wraps it.
-            if not (
-                isinstance(exc, QASM3ImporterError)
-                or typed_index_error
-                or ("gphase" in source and "@" in source)
-            ):
+            if not (isinstance(exc, QASM3ImporterError) or typed_index_error):
                 raise
-            if (compatible := parse_compatible(required_comparisons=True)) is not None:
-                return compatible
+            if not has_phase_modifier:
+                if (
+                    compatible := parse_compatible(required_comparisons=True)
+                ) is not None:
+                    return compatible
             raise
         compatible = parse_compatible(required_comparisons=False)
         return circuit if compatible is None else compatible

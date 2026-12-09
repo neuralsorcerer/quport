@@ -2727,6 +2727,7 @@ class _GateWork:
     block_delays: list[int]
     global_barriers: list[int]
     scoped_barriers: list[tuple[int, list[int]]]
+    phase_bounds: list[tuple[int, int]]
 
 
 def _gate_work(
@@ -2744,7 +2745,8 @@ def _gate_work(
     The chain includes gate execution, penalties and protocol phases. It
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
-    each block to bound its host port hold.
+    each block to bound its host port hold. Global barriers divide the
+    dependency chain into phases with their own durations and rounding steps.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
@@ -2760,7 +2762,9 @@ def _gate_work(
     block_delays = [0] * len(blocks)
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
+    phase_bounds: list[tuple[int, int]] = []
     steps = 0
+    prior_sync = prior_steps = 0
     copy_starts: dict[int, list[tuple[int, int, int]]] = {}
     copy_ends: dict[int, list[tuple[int, int, int]]] = {}
     copy_operands: dict[int, dict[int, int]] = {}
@@ -2771,9 +2775,6 @@ def _gate_work(
         setup = return_time = 0
         if times is not None:
             setup, return_time = times.setup_floor, times.return_floor
-            steps += _SETUP_ROUNDING_STEPS * int(setup > 0) + (
-                _RETURN_ROUNDING_STEPS * int(return_time > 0)
-            )
         copy_starts.setdefault(block.start_index, []).append((root, copy, setup))
         copy_ends.setdefault(block.end_index, []).append((root, copy, return_time))
         for gate_index in block.gate_indices:
@@ -2786,11 +2787,6 @@ def _gate_work(
             continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
-            if isinstance(operation, Barrier):
-                if not qubits or len(qubits) == mapped.num_qubits:
-                    global_barriers.append(index)
-                else:
-                    scoped_barriers.append((index, qubits))
             targets = qubits if qubits else range(mapped.num_qubits)
             operands = list(targets) + [
                 copy for root in targets for copy in open_copies.get(root, ())
@@ -2798,6 +2794,13 @@ def _gate_work(
             sync = max((ready[qubit] for qubit in operands), default=0)
             for qubit in operands:
                 ready[qubit] = sync
+            if isinstance(operation, Barrier):
+                if len(targets) == mapped.num_qubits:
+                    global_barriers.append(index)
+                    phase_bounds.append((sync - prior_sync, steps - prior_steps))
+                    prior_sync, prior_steps = sync, steps
+                else:
+                    scoped_barriers.append((index, qubits))
             continue
         qpus = {phys_to_qpu[qubit] for qubit in qubits}
         is_remote = len(qpus) > 1
@@ -2819,6 +2822,7 @@ def _gate_work(
         steps += int(duration > 0)
 
         for root, copy, setup in copy_starts.get(index, ()):
+            steps += _SETUP_ROUNDING_STEPS * int(setup > 0)
             ready[root] += setup
             ready[copy] = ready[root]
             open_copies.setdefault(root, set()).add(copy)
@@ -2851,18 +2855,22 @@ def _gate_work(
             work[qpu] += duration
             counts[qpu] += int(duration > 0)
         for root, copy, return_time in copy_ends.get(index, ()):
+            steps += _RETURN_ROUNDING_STEPS * int(return_time > 0)
             ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
+    dependency_floor = max(ready, default=0)
+    phase_bounds.append((dependency_floor - prior_sync, steps - prior_steps))
     return _GateWork(
         load,
         work,
         counts,
         remote,
-        max(ready, default=0),
+        dependency_floor,
         steps,
         block_delays,
         global_barriers,
         scoped_barriers,
+        phase_bounds,
     )
 
 
@@ -2961,8 +2969,9 @@ def audit_entanglement_schedule(
       can overlap only while their instruction spans intersect. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
-      also constrained by its channel capacity. The link work required in
-      phases separated by global barriers adds to the makespan;
+      also constrained by its channel capacity. Each phase separated by a
+      global barrier needs time for both gate dependencies and link transfers.
+      The stronger bound in each phase contributes to the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3323,6 +3332,49 @@ def _barrier_port_peak_bounds(
     return peaks
 
 
+def _phased_link_makespan_problem(
+    makespan: float,
+    gate_bounds: Sequence[tuple[int, int]],
+    link_windows: dict[int, dict[QpuEdge, Counter[int]]],
+    link_cap: int,
+    clock: _EntanglementClock,
+) -> str | None:
+    """Check the serial sum of independent lower bounds on each phase."""
+    link_bounds = {
+        phase: max(
+            _resource_window_floor(windows, link_cap, clock)
+            for windows in edges.values()
+        )
+        for phase, edges in link_windows.items()
+    }
+    link_floor = sum(bound for bound, _ in link_bounds.values())
+    if len(link_bounds) > 1:
+        duration = clock.audit_time(link_floor)
+        steps = sum(rounds for _, rounds in link_bounds.values())
+        if _below_makespan_floor(makespan, duration, steps):
+            return (
+                f"makespan is {makespan}, but link transfers in phases separated by "
+                f"global barriers need at least {duration}"
+            )
+
+    # Gate dependencies and link work within the same phase can overlap.
+    # Pick the stronger bound before adding the successive phases.
+    combined = [
+        max(gate_bound, link_bounds.get(phase, (0, 0)))
+        for phase, gate_bound in enumerate(gate_bounds)
+    ]
+    combined_floor = sum(bound for bound, _ in combined)
+    if combined_floor > max(link_floor, sum(bound for bound, _ in gate_bounds)):
+        duration = clock.audit_time(combined_floor)
+        steps = sum(count for _, count in combined)
+        if _below_makespan_floor(makespan, duration, steps):
+            return (
+                f"makespan is {makespan}, but gate dependencies and link transfers in "
+                f"phases separated by global barriers need at least {duration}"
+            )
+    return None
+
+
 def _plan_derived_problems(
     summary: EntanglementScheduleSummary,
     mapped: QuantumCircuit,
@@ -3503,22 +3555,12 @@ def _plan_derived_problems(
                 f"for its indivisible transfers on {link_cap} channels"
             )
 
-    if len(phase_link_windows) > 1:
-        # The link that limits a phase can change after a global barrier.
-        phase_bounds = [
-            max(
-                _resource_window_floor(windows, link_cap, clock)
-                for windows in phase.values()
-            )
-            for phase in phase_link_windows.values()
-        ]
-        duration = clock.audit_time(sum(bound for bound, _ in phase_bounds))
-        steps = sum(rounds for _, rounds in phase_bounds)
-        if _below_makespan_floor(makespan, duration, steps):
-            problems.append(
-                f"makespan is {makespan}, but link transfers in phases separated by "
-                f"global barriers need at least {duration}"
-            )
+    if phase_link_windows:
+        problem = _phased_link_makespan_problem(
+            makespan, gate_work.phase_bounds, phase_link_windows, link_cap, clock
+        )
+        if problem is not None:
+            problems.append(problem)
 
     if (
         len(route_windows) >= 3

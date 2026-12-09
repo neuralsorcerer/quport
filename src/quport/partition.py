@@ -824,7 +824,7 @@ def _prepare_objective_inputs(
         edges=edges,
         distance_edges=distance_edges,
         distance_scale=distance_scale,
-        distances=[list(map(int, row)) for row in sp.dist],
+        distances=sp.dist,
         n_logical=n,
         tables=prepare_routing_tables(sp, n_qpus, congestion_routing),
         congestion_can_erase_demand=_weight_sums_can_lose_small_terms(
@@ -1046,33 +1046,36 @@ def _objective_tpccap(
     return obj, diag
 
 
-def _validate_sp_dimensions(
+def _normalize_shortest_paths(
     sp: QpuShortestPaths, n_qpus: int, *, check_routes: bool = False
-) -> None:
-    """Validate shortest-path tables for shape and basic metric consistency."""
+) -> QpuShortestPaths:
+    """Validate shortest-path tables and use the router's unreachable distance."""
     if not isinstance(sp, QpuShortestPaths):
         raise ValueError("sp must be a QpuShortestPaths")
     if len(sp.dist) != n_qpus or len(sp.next_hop) != n_qpus:
         raise ValueError("shortest-path dimensions do not match n_qpus")
 
+    distances: list[list[int]] = []
     for row in sp.dist:
         if len(row) != n_qpus:
             raise ValueError("shortest-path dimensions do not match n_qpus")
+        normalized: list[int] = []
         for distance in row:
             if is_boolean(distance) or not isinstance(distance, Integral):
                 raise ValueError("shortest-path distances must contain integers")
-            if distance < 0:
+            value = int(distance)
+            if value < 0:
                 raise ValueError("shortest-path distances must be non-negative")
-            if distance > UNREACHABLE_DISTANCE:
-                raise ValueError("shortest-path distance exceeds the unreachable value")
+            normalized.append(min(value, UNREACHABLE_DISTANCE))
+        distances.append(normalized)
 
     for i in range(n_qpus):
-        if sp.dist[i][i] != 0:
+        if distances[i][i] != 0:
             raise ValueError("shortest-path distance diagonal must be zero")
         for j in range(i + 1, n_qpus):
-            if sp.dist[i][j] != sp.dist[j][i]:
+            if distances[i][j] != distances[j][i]:
                 raise ValueError("shortest-path distances must be symmetric")
-            if sp.dist[i][j] == 0:
+            if distances[i][j] == 0:
                 raise ValueError(
                     "shortest-path distances between distinct QPUs must be positive"
                 )
@@ -1088,22 +1091,24 @@ def _validate_sp_dimensions(
             if i == j and hop not in (-1, i):
                 raise ValueError("shortest-path next_hop diagonal must be -1 or self")
             if check_routes and i != j:
-                distance = sp.dist[i][j]
+                distance = distances[i][j]
                 if distance == UNREACHABLE_DISTANCE:
                     consistent = hop == -1
                 else:
                     consistent = (
                         hop >= 0
-                        and sp.dist[i][hop] == 1
-                        and sp.dist[hop][j] == distance - 1
+                        and distances[i][hop] == 1
+                        and distances[hop][j] == distance - 1
                     )
                 if not consistent:
                     raise ValueError("shortest-path next_hop must agree with distances")
 
+    normalized_paths = QpuShortestPaths(distances, sp.next_hop, sp.adj)
     if check_routes:
         # A next hop can agree with its declared distance while the matrix
         # still hides a shorter path or falsely disconnects part of the graph.
-        prepare_routing_tables(sp, n_qpus, "ecmp")
+        prepare_routing_tables(normalized_paths, n_qpus, "ecmp")
+    return normalized_paths
 
 
 def _tpccap_partition_from_normalized(
@@ -1293,7 +1298,8 @@ def tpccap_partition(
     comm_ports_per_qpu:
         Number of comm qubits (ports) per QPU.
     sp:
-        All-pairs shortest paths on the QPU-level interconnect.
+        All-pairs shortest paths on the QPU-level interconnect. Distances at
+        or above ``UNREACHABLE_DISTANCE`` represent disconnected pairs.
     packets:
         Optional :class:`~quport.hypergraph.PacketDecomposition` of the same
         circuit the weights came from. Supplying it populates the ``ebits``
@@ -1348,7 +1354,7 @@ def tpccap_partition(
         n_qpus=n_qpus,
         capacity=capacity,
     )
-    _validate_sp_dimensions(
+    sp = _normalize_shortest_paths(
         sp, n_qpus, check_routes=congestion_routing == "single_path"
     )
     packets_value = _validate_packets(packets, n=n)
@@ -1504,7 +1510,7 @@ def tpccap_sa_partition(
         n_qpus=n_qpus,
         capacity=capacity,
     )
-    _validate_sp_dimensions(sp, n_qpus)
+    sp = _normalize_shortest_paths(sp, n_qpus)
     packets = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(congestion_source, packets=packets)
     if n == 0:

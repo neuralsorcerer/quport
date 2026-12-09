@@ -245,8 +245,10 @@ unsigned literal selectors through a temporary of the original width. Constant
 classical-register indices refer to the selected bit in both selector and
 access checks.
 Distributed compilation keeps each index local to its owning loop and its
-nested scopes. Qiskit releases that cannot combine a typed inner index with a
-captured typed outer index produce a diagnostic when both bindings are needed.
+nested scopes. A local alias can shadow a loop index without affecting the
+index binding in sibling or enclosing scopes. Qiskit releases that cannot
+combine a typed inner index with a captured typed outer index produce a
+diagnostic when both bindings are needed.
 The QASM loader also keeps small additive offsets to symbolic global phases
 and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
@@ -276,6 +278,8 @@ Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
+Integer modifiers retain numeric correction terms when the powered angle
+requires more than one binary64 value.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -294,6 +298,7 @@ supported Pauli matrix exponentials, it scales the exact angle products before
 reducing and rounding them.
 At large scales, it also evaluates ordered fractional and integer powers on
 their eigenphases, applying each principal branch before rounding the result.
+The scale check includes the generator coefficients, duration, and powers.
 This includes a Pauli matrix exponential of one anticommuting sum and a
 scalar, whose generator has at most two distinct eigenvalues.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
@@ -682,8 +687,8 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
-  Global barriers separate link-transfer phases. The audit adds each phase's
-  largest required link duration to bound the makespan.
+  Global barriers separate phases. The audit adds the stronger of the link
+  and gate-dependency bounds from each phase to bound the makespan.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows

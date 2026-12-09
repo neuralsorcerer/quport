@@ -369,6 +369,17 @@ class _ControlFlowUsage(QASMVisitor):
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
+        self._alias_shadows: list[dict[str, ast.ForInLoop]] = []
+
+    def _visit_local(self, statements: Iterable[ast.Statement]) -> None:
+        shadowed: dict[str, ast.ForInLoop] = {}
+        self._alias_shadows.append(shadowed)
+        try:
+            for statement in statements:
+                self.visit(statement)
+        finally:
+            self._alias_shadows.pop()
+            self._binders.update(shadowed)
 
     def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
         self.visit(node.type)
@@ -381,10 +392,20 @@ class _ControlFlowUsage(QASMVisitor):
         else:
             self._binders[name] = None
         self._loops.append(node)
-        for statement in node.block:
-            self.visit(statement)
-        self._loops.pop()
-        self._binders[name] = previous
+        try:
+            self._visit_local(node.block)
+        finally:
+            self._loops.pop()
+            self._binders[name] = previous
+
+    def visit_AliasStatement(self, node: ast.AliasStatement) -> None:
+        # The right-hand side still sees the outer binding. The name only
+        # shadows it in the remaining statements of this local scope.
+        self.visit(node.value)
+        name = node.target.name
+        if (binder := self._binders.get(name)) is not None:
+            self._alias_shadows[-1][name] = binder
+            self._binders[name] = None
 
     def visit_Identifier(self, node: ast.Identifier) -> None:
         binder = self._binders.get(node.name)
@@ -393,11 +414,22 @@ class _ControlFlowUsage(QASMVisitor):
 
     def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
         self._select(node.condition)
-        self.generic_visit(node)
+        self.visit(node.condition)
+        self._visit_local(node.if_block)
+        self._visit_local(node.else_block)
 
     def visit_WhileLoop(self, node: ast.WhileLoop) -> None:
         self._select(node.while_condition)
-        self.generic_visit(node)
+        self.visit(node.while_condition)
+        self._visit_local(node.block)
+
+    def visit_Box(self, node: ast.Box) -> None:
+        if node.duration is not None:
+            self.visit(node.duration)
+        self._visit_local(node.body)
+
+    def visit_CompoundStatement(self, node: ast.CompoundStatement) -> None:
+        self._visit_local(node.statements)
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement) -> None:
         if (selector := self._switch_selectors.get(id(node))) is not None:
@@ -906,7 +938,9 @@ class _CompatibilityConverter(ConvertVisitor):
         group = self._phase_groups.get(id(node)) if self._exact_numeric else None
         addends: tuple[float | ParameterExpression, ...] = (
             self._phase_addends(node.argument, angle, context)
-            if self._preserve_phases or group is not None
+            if self._preserve_phases
+            or group is not None
+            or (self._exact_numeric and node.modifiers)
             else (angle,)
         )
         if node.modifiers:
@@ -1106,6 +1140,12 @@ class _CompatibilityConverter(ConvertVisitor):
         ordered: bool = False,
     ) -> None:
         circuit = context.circuit
+        if ordered and self._exact_numeric and node.modifiers and len(addends) > 1:
+            # A powered phase can require binary64 corrections. Keep every
+            # term after the same possible exit instead of rounding their sum.
+            self._append_entry_phases(context, addends)
+            self.phase_repaired = True
+            return
         phase = 0.0 if ordered else circuit.global_phase
         residuals: list[float] = []
         numeric_repair = False
@@ -1113,7 +1153,6 @@ class _CompatibilityConverter(ConvertVisitor):
             if (
                 self._exact_numeric
                 and not ordered
-                and len(addends) == 1
                 and isinstance(phase, (int, float))
                 and isinstance(addend, (int, float))
                 and isfinite(phase)
@@ -1201,9 +1240,10 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> tuple[float | ParameterExpression, ...]:
         # Apply modifiers from the gate outwards, matching the ordinary
         # importer. Integer powers preserve angle addition for any binding.
+        terms: tuple[float | Fraction | ParameterExpression, ...] = addends
         for modifier in reversed(node.modifiers):
             if modifier.modifier is ast.GateModifierName.inv:
-                addends = tuple(-addend for addend in addends)
+                terms = tuple(-term for term in terms)
                 continue
             if modifier.modifier in (
                 ast.GateModifierName.ctrl,
@@ -1228,35 +1268,69 @@ class _CompatibilityConverter(ConvertVisitor):
                 if not isfinite(exponent):
                     raise_from_node(modifier, "'pow' requires a finite exponent")
                 if exponent == int(exponent):
-                    addends = tuple(addend * exponent for addend in addends)
+                    # Keep numeric products exact across chained integer powers.
+                    # Symbolic operands retain the SDK's parameter arithmetic.
+                    terms = tuple(
+                        (
+                            Fraction(term) * int(exponent)
+                            if self._exact_numeric
+                            and not isinstance(term, ParameterExpression)
+                            else term * exponent
+                        )
+                        for term in terms
+                    )
                     continue
             # General powers act on the principal angle of the scalar
             # unitary. A symbolic base can cross that branch cut when bound.
             if any(
                 isinstance(term, ParameterExpression) and term.parameters
-                for term in addends
+                for term in terms
             ):
                 raise_from_node(
                     modifier,
                     "nonconstant or fractional power of a symbolic phase is unsupported",
                 )
-            angles = tuple(float(term) for term in addends)
+            angles = tuple(float(term) for term in terms)
             if not all(map(isfinite, angles)):
                 raise_from_node(modifier, "'pow' requires a finite scalar angle")
+            exact = sum(
+                (
+                    term if isinstance(term, Fraction) else Fraction(angle)
+                    for term, angle in zip(terms, angles, strict=True)
+                ),
+                Fraction(),
+            )
             if _has_turn_constant(node.argument):
-                angle = remainder(sum(angles), tau)
-                principal = pi if angle == -pi else angle
+                if self._exact_numeric:
+                    wrapped = exact % Fraction(tau)
+                    principal = float(
+                        wrapped - Fraction(tau) if wrapped > pi else wrapped
+                    )
+                else:
+                    angle = remainder(sum(angles), tau)
+                    principal = pi if angle == -pi else angle
             else:
                 # A binary approximation to a full turn can give the wrong
                 # branch for raw angles. Use the phase of the actual unitary.
-                exact = sum(map(Fraction, angles), Fraction())
                 scalar = math.prod(
                     (cmath.rect(1, term) for term in split_raw_phase(exact)),
                     start=1 + 0j,
                 )
                 principal = cmath.phase(scalar)
-            addends = (exponent * principal,)
-        return addends
+            terms = (exponent * principal,)
+        result: list[float | ParameterExpression] = []
+        for term in terms:
+            if isinstance(term, Fraction):
+                try:
+                    float(term)
+                except OverflowError:
+                    raise_from_node(
+                        node, "'pow' exceeds the supported scalar angle range"
+                    )
+                result.extend(split_raw_phase(term) or (0.0,))
+            else:
+                result.append(term)
+        return tuple(result)
 
     def _resolve_scalar_phase_angle(
         self, node: ast.Expression, context: State

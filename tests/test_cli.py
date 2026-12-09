@@ -298,6 +298,24 @@ def test_input_qasm_loader_applies_scalar_phase_modifiers_in_order(
     )
 
 
+def test_input_qasm_handles_scalar_roots_before_native_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+
+    def unsupported_scalar_root(_source: str) -> QuantumCircuit:
+        raise AssertionError("native parser received a zero-wire fractional phase")
+
+    monkeypatch.setattr(qasm3, "loads", unsupported_scalar_root)
+    path = tmp_path / "root_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; qubit q; pow(0.5) @ gphase(pi / 2);", encoding="utf-8"
+    )
+
+    assert _load_qasm_circuit(str(path)).global_phase == pytest.approx(pi / 4)
+
+
 @pytest.mark.parametrize(
     "modifier,multiplier", [("pow(3) @ ", 3), ("inv @ pow(3) @ ", -3)]
 )
@@ -395,6 +413,85 @@ def test_input_qasm_fractional_power_uses_the_raw_scalar_unitary(
     expected = Operator(source).data[0, 0] ** 0.5
     loaded = _load_qasm_circuit(str(path))
     assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+@pytest.mark.parametrize(
+    ("modifiers", "integer_power", "outer_power"),
+    [
+        ("pow(3) @", 3, 1),
+        ("inv @ pow(5) @ pow(3) @", -15, 1),
+        ("pow(0.5) @ pow(3) @", 3, 0.5),
+    ],
+)
+def test_input_qasm_scales_raw_scalar_phases_before_rounding(
+    tmp_path: Path, modifiers: str, integer_power: int, outer_power: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    angle = 10000000000000002.0
+    path = tmp_path / "powered_phase.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; {modifiers} gphase({angle});", encoding="utf-8"
+    )
+    loaded = _load_qasm_circuit(path)
+    expected = (exp(angle * 1j) ** integer_power) ** outer_power
+    assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=1e-15)
+
+
+def test_input_qasm_scales_raw_offsets_in_symbolic_custom_gate_phases(
+    tmp_path: Path,
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = 10000000000000002.0
+    path = tmp_path / "powered_offset.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta;\n'
+        f"gate inner(f) q {{ pow(3) @ gphase(f + {angle}); x q; }}\n"
+        "gate outer(p) q { inner(p) q; gphase(0.125); }\n"
+        "qubit q; outer(theta) q;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = exp(angle * 1j) ** 3 * exp(1.625j)
+    for candidate in (loaded, _load_qasm_circuit(path)):
+        actual = Operator(candidate.assign_parameters({"theta": 0.5})).data[1, 0]
+        assert actual == pytest.approx(expected, rel=0, abs=1e-15)
+
+
+def test_input_qasm_keeps_raw_power_correction_after_possible_break(
+    tmp_path: Path,
+) -> None:
+    from cmath import exp
+    from math import prod
+
+    pytest.importorskip("qiskit_qasm3_import")
+
+    angle = 10000000000000002.0
+    path = tmp_path / "powered_phase_after_break.qasm"
+    path.write_text(
+        "OPENQASM 3.0; bit flag; qubit q;\n"
+        "for int i in [0:0] {\n"
+        "  if (flag) { break; }\n"
+        f"  pow(3) @ gphase({angle});\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (body,) = _load_qasm_circuit(path).data[0].operation.blocks
+    assert float(body.global_phase) == 0
+    assert body.data[0].operation.name == "if_else"
+    assert all(item.operation.name == "global_phase" for item in body.data[1:])
+    actual = prod(exp(complex(0, item.operation.params[0])) for item in body.data[1:])
+    assert actual == pytest.approx(exp(angle * 1j) ** 3, rel=0, abs=1e-15)
 
 
 @pytest.mark.parametrize("binding", ["header", "gate", "wrapped-gate"])
@@ -2345,6 +2442,51 @@ for uint[8] i in [0:2] {
     register, value = alias_test.condition
     assert list(register) == circuit.clbits
     assert value == 1
+
+
+@pytest.mark.parametrize("scope", ["if", "while", "box", "switch"])
+def test_qasm_loader_keeps_loop_angles_outside_a_shadowing_alias(
+    tmp_path: Path, scope: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.classical import expr
+
+    shadow = "let i = c[0:1]; if (i != 1) { cx q[0], q[3]; }"
+    block = {
+        "if": f"if (c[0]) {{ {shadow} }} else {{ rx(i) q[0]; }}",
+        "while": f"while (c[0]) {{ {shadow} break; }}",
+        "box": f"box {{ {shadow} }}",
+        "switch": (
+            "switch_dummy = c[0]; switch (switch_dummy) { "
+            f"case 0 {{ {shadow} }} default {{ rx(i) q[0]; }} }}"
+        ),
+    }[scope]
+    declarations = "int switch_dummy;\n" if scope == "switch" else ""
+    path = tmp_path / "shadowed-angle.qasm"
+    path.write_text(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[4] q;\nbit[3] c;\n'
+        f"{declarations}for uint[8] i in [0:2] {{ {block} rz(i) q[0]; }}\n",
+        encoding="utf-8",
+    )
+
+    circuit = _load_qasm_circuit(path)
+    indices, loop_index, body = circuit.data[0].operation.params
+    assert indices == range(3)
+    assert isinstance(loop_index, Parameter)
+    scoped, rotation = body.data
+    assert rotation.operation.name == "rz"
+    assert rotation.operation.params == [loop_index]
+    branch = scoped.operation.blocks[0].data[0].operation
+    comparison = branch.condition
+    assert isinstance(comparison, expr.Binary)
+    alias = comparison.left.var
+    assert list(alias) == circuit.clbits[:2]
+    assert comparison == expr.not_equal(alias, 1)
+    if scope in ("if", "switch"):
+        (sibling,) = scoped.operation.blocks[1].data
+        assert sibling.operation.name == "rx"
+        assert sibling.operation.params == [loop_index]
 
 
 @pytest.mark.parametrize(

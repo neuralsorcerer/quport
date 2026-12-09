@@ -2243,6 +2243,7 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     previous = staging / "previous"
     existing: dict[Path, os.stat_result] = {}
     prepared: dict[str, os.stat_result] = {}
+    installed: dict[str, os.stat_result] = {}
     publishing = False
     remove_staging = True
     try:
@@ -2257,26 +2258,50 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
         # Move directory entries, including symlinks and hard links, without
         # changing their referents. Moving stale entries here also makes their
         # removal part of the same rollback as the replacements.
+        moved_links: dict[tuple[int, int], os.stat_result] = {}
         for path, observed in existing.items():
-            if not _same_output_entry(observed, _stat_output_entry(path)):
+            identity = (observed.st_dev, observed.st_ino)
+            observed = moved_links.get(identity, observed)
+            if not _same_output_entry(
+                observed, _stat_output_entry(path), check_change_time=True
+            ):
                 raise OSError(f"bundle artifact changed before publication: {path}")
-            path.replace(previous / path.name)
+            backup = previous / path.name
+            path.replace(backup)
+            # Renaming one hard link changes the inode's change time for all
+            # its names. Use the new observation for later links to this file.
+            if observed.st_nlink > 1:
+                moved = _stat_output_entry(backup)
+                if moved is None or not _same_output_entry(observed, moved):
+                    raise OSError(f"bundle artifact changed during backup: {path}")
+                moved_links[identity] = moved
         verify_output_directory(requested_directory, observed_directory)
         publishing = True
-        for name in files:
+        for name, observed in prepared.items():
             path = directory / name
             if _stat_output_entry(path) is not None:
                 raise OSError(f"bundle artifact changed before publication: {path}")
             (ready / name).replace(path)
-        for name, observed in prepared.items():
+            current = _stat_output_entry(path)
+            if current is None or not _same_output_entry(observed, current):
+                raise OSError(f"bundle artifact changed during publication: {path}")
+            installed[name] = current
+        for name, observed in installed.items():
             path = directory / name
-            if not _same_output_entry(observed, _stat_output_entry(path)):
+            if not _same_output_entry(
+                observed, _stat_output_entry(path), check_change_time=True
+            ):
                 raise OSError(f"bundle artifact changed during publication: {path}")
         verify_output_directory(requested_directory, observed_directory)
     except BaseException:
         remove_staging = False
         _restore_bundle_files(
-            directory, ready, previous, tuple(existing), prepared if publishing else {}
+            directory,
+            ready,
+            previous,
+            tuple(existing),
+            prepared if publishing else {},
+            installed,
         )
         remove_staging = True
         raise
@@ -2291,22 +2316,31 @@ def _restore_bundle_files(
     previous: Path,
     existing: Sequence[Path],
     prepared: Mapping[str, os.stat_result],
+    installed: Mapping[str, os.stat_result],
 ) -> None:
     """Restore every recoverable entry, retaining backups for blocked ones."""
     failure: OSError | None = None
     prepared_entries = {
         os.path.normcase(name): entry for name, entry in prepared.items()
     }
+    installed_entries = {
+        os.path.normcase(name): entry for name, entry in installed.items()
+    }
     # An interrupt can arrive after a rename took effect and before Python
     # resumed. Backups that exist are the originals that actually moved.
+    # A file without a post-rename observation still has its staged identity.
     for path in reversed(existing):
         backup = previous / path.name
         try:
             if _stat_output_entry(backup) is None:
                 continue
             current = _stat_output_entry(path)
+            name = os.path.normcase(path.name)
+            published = installed_entries.get(name)
             if current is not None and not _same_output_entry(
-                prepared_entries.get(os.path.normcase(path.name)), current
+                published or prepared_entries.get(name),
+                current,
+                check_change_time=published is not None,
             ):
                 raise OSError(f"bundle artifact changed before rollback: {path}")
             backup.replace(path)
@@ -2324,7 +2358,12 @@ def _restore_bundle_files(
                 continue
             path = directory / name
             current = _stat_output_entry(path)
-            if current is not None and not _same_output_entry(staged_entry, current):
+            published = installed.get(name)
+            if current is not None and not _same_output_entry(
+                published or staged_entry,
+                current,
+                check_change_time=published is not None,
+            ):
                 raise OSError(f"bundle artifact changed before rollback: {path}")
             path.unlink(missing_ok=True)
         except OSError as exc:

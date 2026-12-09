@@ -2170,7 +2170,9 @@ def test_integer_powers_scale_the_exact_dense_evolution_time(form: str) -> None:
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
-@pytest.mark.parametrize("form", ["word", "cached", "component", "overflow"])
+@pytest.mark.parametrize(
+    "form", ["word", "cached", "component", "weighted", "overflow"]
+)
 def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) -> None:
     from math import hypot, ldexp
 
@@ -2200,6 +2202,13 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
         plus, minus = (
             0.821014346663984 - 0.5709075604438179j,
             -0.20958580834491192 + 0.9777902581537667j,
+        )
+    elif form == "weighted":
+        terms, time, state = [("XX", 8e16), ("ZI", 8e16)], 0.125, 0
+        powers = (10**7 + 1, 0.5)
+        plus, minus = (
+            0.9343199049110068 - 0.35643556961544576j,
+            0.8247456525041466 + 0.5655038538113684j,
         )
     else:
         terms, time, state = [("YX", 0.3), ("ZI", -0.7)], 2.5, 0
@@ -3862,7 +3871,9 @@ def test_large_hamiltonian_with_independent_pairs_preserves_every_phase(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
-@pytest.mark.parametrize("form", ["one qubit", "noncontiguous pair", "branch cut"])
+@pytest.mark.parametrize(
+    "form", ["one qubit", "noncontiguous pair", "branch cut", "weighted"]
+)
 def test_large_fractional_hamiltonian_preserves_each_eigenphase(form: str) -> None:
     from math import hypot
 
@@ -3878,11 +3889,19 @@ def test_large_fractional_hamiltonian_preserves_each_eigenphase(form: str) -> No
 
     # Independent 150-digit spectral reference for the exact binary64
     # duration, applying the integer power before the shifted principal root.
+    upper = 3 - 4j
     if form == "noncontiguous pair":
         duration, exponent, control_state = 1e16, 10**12 + 1, 1
         diagonal, pair = (0.125, -0.25, 0.375, -0.5), (0, 3)
         plus, minus = 0.5022113197065012 - 0.8647449279172758j, (
             0.03586261134292384 + 0.9993567296554651j
+        )
+    elif form == "weighted":
+        duration, exponent, control_state = 0.125, 10**7 + 1, 0
+        diagonal, pair = (8e16, 0.0, 0.0, -8e16), (0, 3)
+        upper = 8e16 + 0j
+        plus, minus = 0.8857230355394556 - 0.46421407164666195j, (
+            0.8857230355394556 + 0.46421407164666195j
         )
     elif form == "branch cut":
         duration, exponent, control_state = 6.283185307182728e-15, 10**14, 0
@@ -3899,15 +3918,15 @@ def test_large_fractional_hamiltonian_preserves_each_eigenphase(form: str) -> No
     size = len(diagonal)
     generator = np.diag(np.array(diagonal, dtype=complex))
     left, right = pair
-    generator[left, right], generator[right, left] = 3 - 4j, 3 + 4j
+    generator[left, right], generator[right, left] = upper, upper.conjugate()
     indices = np.ix_(pair, pair)
     identity = np.eye(2)
     scalar = (diagonal[left] + diagonal[right]) / 2
-    radius = hypot(3, 4, (diagonal[left] - diagonal[right]) / 2)
+    radius = hypot(upper.real, upper.imag, (diagonal[left] - diagonal[right]) / 2)
     axis = (generator[indices] - scalar * identity) / radius
     unitary = np.eye(size, dtype=complex)
     unitary[indices] = (plus + minus) / 2 * identity + (plus - minus) / 2 * axis
-    if size == 4:
+    if form == "noncontiguous pair":
         unitary[1, 1] = 0.7515803715131112 - 0.6596415277680854j
         unitary[2, 2] = 0.8821992725202107 - 0.47087625079718237j
     expected = np.eye(2 * size, dtype=complex)

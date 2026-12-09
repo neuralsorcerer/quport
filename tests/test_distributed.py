@@ -4,6 +4,7 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 from math import pi
 from pathlib import Path
 from typing import Any, cast
@@ -9567,8 +9568,52 @@ def test_bundle_checks_explicit_offsets_against_remote_marker_labels(
     assert json.loads(rewrite["remote_ops"].read_text(encoding="utf-8")) == [record]
 
 
+def _edit_bundle_artifact_preserving_mtime(path: Path) -> bytes:
+    before = path.stat()
+    original = path.read_bytes()
+    edited = original.replace(b" q;", b" r;").replace(b" q[", b" r[")
+    assert edited != original
+    path.write_bytes(edited)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    return edited
+
+
+def test_bundle_can_replace_hard_linked_originals(tmp_path: Path) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    first = tmp_path / "qpu_0.qasm"
+    second = tmp_path / "qpu_1.qasm"
+    external = tmp_path / "saved-program.qasm"
+    before = first.read_bytes()
+    try:
+        second.hardlink_to(first)
+        external.hardlink_to(first)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support hard links: {exc}")
+
+    replacement = DistributedProgram({0: QuantumCircuit(1), 1: QuantumCircuit(1)}, [])
+    write_distributed_program(replacement, tmp_path)
+
+    assert not first.samefile(second)
+    assert first.read_bytes() == second.read_bytes() != before
+    assert external.read_bytes() == before
+    assert not (tmp_path / ".quport-write").exists()
+
+
 @pytest.mark.parametrize(
-    "when", ["edit-during-staging", "create-during-staging", "recreate-after-backup"]
+    "when",
+    [
+        "edit-during-staging",
+        pytest.param(
+            "edit-preserving-mtime",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX change times"),
+        ),
+        "create-during-staging",
+        "recreate-after-backup",
+    ],
 )
 def test_bundle_publication_preserves_an_independent_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
@@ -9599,9 +9644,13 @@ def test_bundle_publication_preserves_an_independent_save(
         write = Path.write_text
 
         def save_during_staging(path: Path, data: str, *args, **kwargs) -> int:
+            nonlocal saved
             result = write(path, data, *args, **kwargs)
             if path.name == "remote_ops.json" and path.parent.name == "new":
-                target.write_bytes(saved)
+                if when == "edit-preserving-mtime":
+                    saved = _edit_bundle_artifact_preserving_mtime(target)
+                else:
+                    target.write_bytes(saved)
             return result
 
         monkeypatch.setattr(Path, "write_text", save_during_staging)
@@ -9622,8 +9671,18 @@ def test_bundle_publication_preserves_an_independent_save(
 
 
 @pytest.mark.parametrize("had_prior_file", [False, True], ids=["new", "existing"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "edit-in-place",
+        pytest.param(
+            "edit-preserving-mtime",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX change times"),
+        ),
+    ],
+)
 def test_bundle_reports_a_save_before_publication_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_prior_file: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_prior_file: bool, change: str
 ) -> None:
     from quport.distributed import write_distributed_program
 
@@ -9637,9 +9696,13 @@ def test_bundle_reports_a_save_before_publication_finishes(
     replace = Path.replace
 
     def save_as_manifest_installs(source: Path, destination: Path) -> Path:
+        nonlocal saved
         result = replace(source, destination)
         if source.parent.name == "new" and destination.name == "remote_ops.json":
-            target.write_bytes(saved)
+            if change == "edit-preserving-mtime":
+                saved = _edit_bundle_artifact_preserving_mtime(target)
+            else:
+                target.write_bytes(saved)
         return result
 
     monkeypatch.setattr(Path, "replace", save_as_manifest_installs)
@@ -9685,7 +9748,17 @@ def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
 
 
 @pytest.mark.parametrize("had_prior_file", [False, True], ids=["new", "existing"])
-@pytest.mark.parametrize("change", ["edit-in-place", "replace-with-same-bytes"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "edit-in-place",
+        "replace-with-same-bytes",
+        pytest.param(
+            "edit-preserving-mtime",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX change times"),
+        ),
+    ],
+)
 def test_bundle_rollback_preserves_an_independent_edit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_prior_file: bool, change: str
 ) -> None:
@@ -9707,6 +9780,8 @@ def test_bundle_rollback_preserves_an_independent_edit(
             if change == "edit-in-place":
                 edited = b"// independently edited program\nOPENQASM 3.0;\nqubit q;\n"
                 target.write_bytes(edited)
+            elif change == "edit-preserving-mtime":
+                edited = _edit_bundle_artifact_preserving_mtime(target)
             else:
                 edited = target.read_bytes()
                 incoming = tmp_path / "edited.qasm"
