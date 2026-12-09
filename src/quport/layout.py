@@ -11,6 +11,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain
 from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
@@ -315,13 +316,16 @@ def build_initial_layout(
         per_qpu[qpu_of_logical[logical_index]].append(logical_index)
 
     for qpu_id, logicals in per_qpu.items():
-        blk = arch.block_of_qpu(qpu_id)
-        comm_phys = blk.comm
-        comp_phys = blk.compute
+        if len(logicals) > arch.block:
+            raise RuntimeError(
+                f"QPU {qpu_id} overflow: {len(logicals)} logicals > "
+                f"{arch.block} qubits"
+            )
+        comp_phys, comm_phys = arch._block_ranges(qpu_id)
 
         # truncate if needed
         comm_l = [logical for logical in logicals if logical in comm_logicals][
-            : len(comm_phys)
+            : arch.cfg.comm_qubits_per_qpu
         ]
         # ensure the rest are compute logicals
         used_comm = set(comm_l)
@@ -334,13 +338,7 @@ def build_initial_layout(
         # fewer comm logicals than there are ports would see a feasible QPU
         # rejected while its ports sat empty.
         spare_comm_phys = comm_phys[len(comm_l) :]
-        available_phys = comp_phys + spare_comm_phys
-
-        if len(comp_l) > len(available_phys):
-            raise RuntimeError(
-                f"QPU {qpu_id} overflow: {len(logicals)} logicals > "
-                f"{len(comp_phys) + len(comm_phys)} qubits"
-            )
+        available_phys = chain(comp_phys, spare_comm_phys)
 
         for logical, physical in zip(comm_l, comm_phys, strict=False):
             layout[logical] = physical

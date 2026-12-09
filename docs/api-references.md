@@ -224,8 +224,8 @@ as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
 It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
-Export and bundle reassembly preserve the result width of explicitly widened
-unsigned shifts, including shifts of register references and literals.
+Export and bundle reassembly preserve explicitly widened unsigned operands in
+arithmetic, bitwise operations, and shifts, including nested expressions.
 An in-range literal index can select a bit from a typed unsigned expression.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
@@ -252,7 +252,7 @@ It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. On legacy Qiskit, the loader
 substitutes a custom gate's arguments together in supported symbolic phases
-to preserve grouping, including bases raised to positive real literal powers.
+to preserve grouping, including bases raised to supported real literal powers.
 Gate calls bind arguments in declaration order.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
@@ -281,8 +281,10 @@ Pauli exponential for each qubit. This covers noncommuting terms and
 single-qubit projectors. The compiler computes each rotation norm before
 rounding the reduced angles to binary64. It also uses this path for ordinary
 values on Qiskit releases that lack a dense matrix conversion for local
-`SparseObservable` input. A large, bound diagonal `HamiltonianGate` with its
-native definition reduces each eigenvalue-duration product before synthesis.
+`SparseObservable` input. Sparse projector products also use exact angle
+reduction when all terms share a basis on each qubit. A large, bound diagonal
+`HamiltonianGate` with its native definition reduces each eigenvalue-duration
+product before synthesis.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
 Pauli rotation with the same angle reduction. When such groups commute,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -481,6 +483,9 @@ directory holds one bundle: a consumer finds the programs by name. A circuit who
 classical registers share bits is refused with `ValueError` before anything is
 written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
 a form OpenQASM 3 parsers cannot read back.
+If publication fails and an already published artifact has been edited or
+replaced, rollback preserves that entry and retains its backup in staging
+when available. It still restores other recoverable entries.
 
 A local program without a routing layout must store loose qubits first, then
 registered qubits in register declaration order. Qiskit emits qubit declarations
@@ -910,6 +915,8 @@ The minimum of `1e-12` allows for floating-point rounding. The verifiers use
 stable angle reduction for supported large matrix-exponential gates and
 diagonal `HamiltonianGate` operations, including ones inside a custom gate
 definition with annotated modifiers, before simulating the resulting rotations.
+If a custom gate supplies a matrix, the verifier uses it. If the matrix method
+defers to a definition, the verifier applies angle reduction inside that definition.
 On definition-driven Qiskit releases, this also applies
 to small cached native definitions whose Hamiltonian and duration match the
 current gate. A wide controlled power can use a matrix for the

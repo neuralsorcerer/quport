@@ -317,6 +317,60 @@ def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
     assert verify_distributed_program(mapped, {0: expected}, [], arch)
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_small_annotation_lowers_a_definition_when_a_custom_matrix_is_unavailable(
+    raises: bool,
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        Gate,
+        InverseModifier,
+    )
+    from qiskit.circuit.library import HamiltonianGate
+    from qiskit.exceptions import QiskitError
+
+    from quport.protocol import verify_distributed_program
+
+    class DefinitionMatrixGate(Gate):
+        def to_matrix(self):
+            if raises:
+                raise QiskitError("use the gate definition")
+            return None
+
+    time = 1e16
+    eigenvalues = [0.3, -0.45]
+    body = QuantumCircuit(1)
+    body.append(HamiltonianGate(np.diag(eigenvalues), time), [0])
+    base = DefinitionMatrixGate("evolution_wrapper", 1, [])
+    base.definition = body
+    mapped = QuantumCircuit(2)
+    mapped.append(
+        AnnotatedOperation(base, [ControlModifier(1, 0), InverseModifier()]),
+        mapped.qubits,
+    )
+
+    phases = []
+    for value in eigenvalues:
+        rounded = time * value
+        residual = float(Fraction(time) * Fraction(value) - Fraction(rounded))
+        phases.append(
+            complex(cos(rounded), sin(rounded)) * complex(cos(residual), sin(residual))
+        )
+    matrix = np.eye(4, dtype=complex)
+    matrix[::2, ::2] = np.diag(phases)
+    expected = QuantumCircuit(2)
+    expected.unitary(matrix, expected.qubits)
+
+    arch = _arch(n_qpus=1, compute=2, comm=0)
+    assert verify_distributed_program(mapped, {0: expected}, [], arch, atol=1e-12)
+    assert not verify_distributed_program(mapped, {0: QuantumCircuit(2)}, [], arch)
+
+
 @pytest.mark.parametrize(
     "control_state, overflow, cached",
     [(None, False, False), (0, False, False), (1, True, False), (0, False, True)],
@@ -1503,6 +1557,63 @@ def test_a_wide_gate_acting_diagonally_on_a_root_keeps_its_cat_copy() -> None:
     target.cx(0, 4)
     assert aggregate_remote_operations(target, arch).epr_pairs == 2
     assert verify_telegate_equivalence(target, arch)
+
+
+@pytest.mark.parametrize(
+    "form, expected_pairs",
+    [
+        ("diagonal", 1),
+        ("acts_diagonally_on_root", 1),
+        ("flips_root", 2),
+        ("replacement", 2),
+    ],
+)
+def test_hamiltonian_generator_controls_cat_copy_lifetime(
+    form: str, expected_pairs: int
+) -> None:
+    import numpy as np
+    from qiskit.circuit.library import HamiltonianGate, XGate, ZGate
+
+    from quport.entanglement import diagonal_positions
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+
+    arch = _arch(compute=2)
+    target = arch.block_of_qpu(1).compute[0]
+    x, z = XGate().to_matrix(), ZGate().to_matrix()
+    if form in ("diagonal", "replacement"):
+        gate = HamiltonianGate(
+            np.diag([2.0, -2.0, 1.0, 0.5]), float.fromhex("0x1p+1023")
+        )
+        positions = {0, 1}
+    elif form == "acts_diagonally_on_root":
+        gate = HamiltonianGate(np.kron(x, z), 0.5)
+        positions = {0}
+    else:
+        gate = HamiltonianGate(np.kron(z, x), 0.5)
+        positions = {1}
+
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, target)
+    mapped.append(gate, [0, 1])
+    mapped.cx(0, target)
+    if form == "replacement":
+        native_plan = aggregate_remote_operations(mapped, arch)
+        assert native_plan.epr_pairs == 1
+        definition = QuantumCircuit(2)
+        definition.x(0)
+        gate.definition = definition
+        mapped.data[2] = mapped.data[2].replace(operation=gate)
+        positions.remove(0)
+        with pytest.raises(ValueError, match="not diagonal"):
+            build_telegate_circuit(mapped, arch, native_plan)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert diagonal_positions(gate) == positions
+    assert plan.epr_pairs == expected_pairs
+    part = [arch.qpu_of_phys(phys) for phys in range(arch.n_phys)]
+    assert ebit_cost(build_distributable_packets(mapped), part, 2) == expected_pairs
+    assert verify_telegate_equivalence(mapped, arch, plan)
 
 
 @pytest.mark.parametrize("flips_root", [False, True])

@@ -52,6 +52,8 @@ which an operation commutes with `Z`. It uses the following rules.
 2. Tables for Qiskit's standard gates identify diagonal operands for operations
    such as `rzz`, `rzx`, `z`, and `p`. For native Pauli strings, `I` and `Z`
    certify the corresponding operands when any cached definition agrees.
+   For `HamiltonianGate`, the generator certifies an operand when it leaves
+   that operand's basis label unchanged and any cached definition agrees.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
    diagonal operands of the base gate.
@@ -228,9 +230,9 @@ explicit resources:
   attempts in expectation, so time scales as `hops * epr_gen / epr_success_prob`.
 
 ```{warning}
-A plan and the schedule that consumes it must agree on the port budget. Passing a
-plan built with a larger `ports_per_qpu` raises rather than silently reporting the
-work as unschedulable.
+The routable blocks of a supplied plan must fit the schedule's port budget.
+An unroutable gate is charged its penalty without reserving its canceled blocks.
+The scheduler reports an error if the surviving blocks exceed the budget.
 ```
 
 ## From plan to circuit

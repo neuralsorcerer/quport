@@ -60,7 +60,12 @@ from qiskit.circuit.controlflow import (
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
-from quport._artifacts import open_text_output, verify_output_directory
+from quport._artifacts import (
+    _same_output_entry,
+    _stat_output_entry,
+    open_text_output,
+    verify_output_directory,
+)
 from quport._classical import iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
@@ -820,7 +825,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
     Give wide and literal unsigned switch selectors temporaries of their
-    original width. Preserve unsigned widths that determine shift results.
+    original width. Preserve unsigned widths in arithmetic operands.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -931,9 +936,25 @@ def _qasm_phase_real_literal(match: re.Match[str]) -> str:
     return digits
 
 
-def _legacy_real_phase_exponent(value: object) -> bool:
-    """Recognize finite positive binary64 exponents in legacy phase replay."""
-    return type(value) is float and 0 < value and math.isfinite(value)
+def _legacy_phase_exponent(
+    value: object, *, upper_integer: int = _MAX_PHASE_POLYNOMIAL_DEGREE
+) -> bool:
+    """Recognize finite real powers and bound exact integer operations."""
+    if type(value) is int:
+        return value != 0 and -_MAX_PHASE_POLYNOMIAL_DEGREE <= value <= upper_integer
+    return type(value) is float and value != 0.0 and math.isfinite(value)
+
+
+def _phase_exponent_literal(node: ast.expr) -> int | float | None:
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        sign = -1 if isinstance(node.op, ast.USub) else 1
+        node = node.operand
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if type(value) is int or type(value) is float:
+            return sign * value
+    return None
 
 
 def _phase_replay_expression(
@@ -1065,13 +1086,8 @@ def _phase_replay_expression(
             if (
                 legacy
                 and name == "POW"
-                and (
-                    not isinstance(right, ast.Constant)
-                    or not (
-                        type(right.value) is int
-                        and 0 < right.value < 2**63
-                        or _legacy_real_phase_exponent(right.value)
-                    )
+                and not _legacy_phase_exponent(
+                    _phase_exponent_literal(right), upper_integer=2**63 - 1
                 )
             ):
                 return None
@@ -1158,12 +1174,14 @@ def _phase_substitution_matches(
         if isinstance(node, ast.UnaryOp):
             return ast.UnaryOp(op=node.op, operand=polynomial(node.operand))
         if isinstance(node, ast.BinOp):
-            if (
-                isinstance(node.op, ast.Pow)
-                and isinstance(node.right, ast.Constant)
-                and _legacy_real_phase_exponent(node.right.value)
-            ):
-                return scalar_term(node.left)
+            if isinstance(node.op, ast.Pow):
+                exponent = _phase_exponent_literal(node.right)
+                if (
+                    exponent is not None
+                    and (type(exponent) is float or exponent < 0)
+                    and _legacy_phase_exponent(exponent)
+                ):
+                    return scalar_term(node.left)
             return ast.BinOp(
                 left=polynomial(node.left), op=node.op, right=polynomial(node.right)
             )
@@ -1364,6 +1382,19 @@ def _qasm_scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
         yield phase
 
 
+_SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
+_WIDTH_SENSITIVE_BINARY = (
+    "ADD",
+    "SUB",
+    "MUL",
+    "DIV",
+    "BIT_AND",
+    "BIT_OR",
+    "BIT_XOR",
+    *_SHIFT_OPERATORS,
+)
+
+
 def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
     """Export circuit phases and instantiated custom gates with Qiskit's builder."""
     from contextlib import contextmanager
@@ -1541,32 +1572,64 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         ) -> None:
             self.terms = tuple(terms)
 
-    class ShiftExprBuilder(_ExprBuilder):
+    class ClassicalExprBuilder(_ExprBuilder):
+        def _preserve_width(
+            self, node: expr.Expr, rendered: ast.Expression, *, literal: bool = False
+        ) -> ast.Expression:
+            if not isinstance(node.type, types.Uint):
+                return rendered
+            width = node.type.width
+            if isinstance(node, expr.Cast) and node.implicit:
+                operand = node.operand
+                if isinstance(operand.type, types.Bool) or (
+                    isinstance(operand.type, types.Uint) and operand.type.width <= width
+                ):
+                    return ast.Cast(
+                        ast.UintType(width), self._preserve_width(operand, rendered)
+                    )
+            if (literal and isinstance(node, expr.Value)) or (
+                isinstance(node, expr.Var)
+                and isinstance(node.var, ClassicalRegister)
+                and node.var.size < width
+            ):
+                return ast.Cast(ast.UintType(width), rendered)
+            return rendered
+
+        def visit_unary(self, node: expr.Unary, /) -> ast.Unary:
+            rendered: ast.Unary = super().visit_unary(node)
+            if node.op is expr.Unary.Op.BIT_NOT:
+                rendered.operand = self._preserve_width(
+                    node.operand, rendered.operand, literal=True
+                )
+            return rendered
+
         def visit_binary(self, node: expr.Binary, /) -> ast.Binary:
             rendered: ast.Binary = super().visit_binary(node)
-            left = node.left
-            if node.op not in (expr.Binary.Op.SHIFT_LEFT, expr.Binary.Op.SHIFT_RIGHT):
+            operator = node.op.name
+            if operator not in _WIDTH_SENSITIVE_BINARY:
                 return rendered
-            if not isinstance(left.type, types.Uint):
-                return rendered
-            if (
-                isinstance(left, expr.Value)
-                or (isinstance(left, expr.Cast) and left.implicit)
-                or (
-                    isinstance(left, expr.Var)
-                    and isinstance(left.var, ClassicalRegister)
-                    and left.type.width > left.var.size
-                )
-            ):
-                # Bare literals, implicit casts and widened register references
-                # do not otherwise carry the width that determines a shift.
-                rendered.left = ast.Cast(ast.UintType(left.type.width), rendered.left)
+            # Widen the inputs before arithmetic, since widening the result
+            # cannot recover bits that overflowed in a narrower calculation.
+            left, right = node.left, node.right
+            shift = operator in _SHIFT_OPERATORS
+            # Constant pairs would otherwise be evaluated as untyped arithmetic.
+            constant_pair = (
+                not shift
+                and isinstance(left, expr.Value)
+                and isinstance(right, expr.Value)
+            )
+            rendered.left = self._preserve_width(
+                left, rendered.left, literal=shift or constant_pair
+            )
+            rendered.right = self._preserve_width(
+                right, rendered.right, literal=constant_pair
+            )
             return rendered
 
     class PhaseBuilder(QASM3Builder):
         def build_expression(self, node: expr.Expr) -> ast.Expression:
             rendered: ast.Expression = node.accept(
-                ShiftExprBuilder(self._lookup_variable_for_expression)
+                ClassicalExprBuilder(self._lookup_variable_for_expression)
             )
             return rendered
 
@@ -1859,6 +1922,7 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     ready = staging / "new"
     previous = staging / "previous"
     existing: list[Path] = []
+    prepared: dict[str, os.stat_result] = {}
     publishing = False
     remove_staging = True
     try:
@@ -1866,7 +1930,9 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
         ready.mkdir()
         previous.mkdir()
         for name, content in files.items():
-            (ready / name).write_text(content, encoding="utf-8")
+            artifact = ready / name
+            artifact.write_text(content, encoding="utf-8")
+            prepared[name] = artifact.lstat()
         verify_output_directory(requested_directory, observed_directory)
         # Move directory entries, including symlinks and hard links, without
         # changing their referents. Moving stale entries here also makes their
@@ -1881,7 +1947,7 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     except BaseException:
         remove_staging = False
         _restore_bundle_files(
-            directory, ready, previous, existing, files if publishing else ()
+            directory, ready, previous, existing, prepared if publishing else {}
         )
         remove_staging = True
         raise
@@ -1895,19 +1961,25 @@ def _restore_bundle_files(
     ready: Path,
     previous: Path,
     existing: Sequence[Path],
-    publishing: Iterable[str],
+    prepared: Mapping[str, os.stat_result],
 ) -> None:
     """Restore every recoverable entry, retaining backups for blocked ones."""
     failure: OSError | None = None
+    prepared_entries = {
+        os.path.normcase(name): entry for name, entry in prepared.items()
+    }
     # An interrupt can arrive after a rename took effect and before Python
     # resumed. Backups that exist are the originals that actually moved.
     for path in reversed(existing):
         backup = previous / path.name
         try:
-            try:
-                backup.lstat()
-            except FileNotFoundError:
+            if _stat_output_entry(backup) is None:
                 continue
+            current = _stat_output_entry(path)
+            if current is not None and not _same_output_entry(
+                prepared_entries.get(os.path.normcase(path.name)), current
+            ):
+                raise OSError(f"bundle artifact changed before rollback: {path}")
             backup.replace(path)
         except OSError as exc:
             failure = failure or exc
@@ -1915,19 +1987,22 @@ def _restore_bundle_files(
     # Restoring an original replaces the newly published entry in one step.
     # Only remove newly published files that never had an original.
     old_names = {os.path.normcase(path.name) for path in existing}
-    for name in publishing:
+    for name, staged_entry in prepared.items():
         if os.path.normcase(name) in old_names:
             continue
         try:
-            try:
-                (ready / name).lstat()
-            except FileNotFoundError:
-                (directory / name).unlink(missing_ok=True)
+            if _stat_output_entry(ready / name) is not None:
+                continue
+            path = directory / name
+            current = _stat_output_entry(path)
+            if current is not None and not _same_output_entry(staged_entry, current):
+                raise OSError(f"bundle artifact changed before rollback: {path}")
+            path.unlink(missing_ok=True)
         except OSError as exc:
             failure = failure or exc
     if failure is not None:
         raise OSError(
-            f"could not restore the previous bundle from {previous}"
+            f"could not restore the previous bundle from {previous}: {failure}"
         ) from failure
 
 
@@ -3106,10 +3181,8 @@ def _canonical_uint_literal(record: object) -> object:
     return dict(record) | {"width": minimum}
 
 
-def _canonical_shift_operand(
-    record: object, width: object, register_layouts: set[tuple[int, ...]]
-) -> object:
-    """Use explicit widening for the equivalent spellings of a shift operand."""
+def _canonical_uint_literal_cast(record: object, width: object) -> object:
+    """Use the cast spelling of a literal in fixed-width arithmetic."""
     if (
         not isinstance(record, Mapping)
         or record.get("type") != "Uint"
@@ -3120,37 +3193,9 @@ def _canonical_shift_operand(
     ):
         return record
 
-    if record.keys() == {"kind", "type", "width", "operand", "implicit"}:
-        operand = record["operand"]
-        if (
-            record["kind"] == "cast"
-            and record["implicit"] is True
-            and isinstance(operand, Mapping)
-            and (
-                operand.get("type") == "Bool"
-                or (
-                    operand.get("type") == "Uint"
-                    and type(operand.get("width")) is int
-                    and 0 < operand["width"] <= width
-                )
-            )
-        ):
-            return dict(record) | {"implicit": False}
-        return record
-
     operand = _canonical_uint_literal(record)
     if operand is record:
-        bits = record.get("indices")
-        if not (
-            record.keys() == {"kind", "type", "width", "indices"}
-            and record["kind"] == "register"
-            and isinstance(bits, (list, tuple))
-            and 0 < len(bits) < width
-            and all(type(bit) is int for bit in bits)
-            and tuple(bits) in register_layouts
-        ):
-            return record
-        operand = dict(record) | {"width": len(bits)}
+        return record
     return {
         "kind": "cast",
         "type": "Uint",
@@ -3169,6 +3214,23 @@ def _canonical_selector_record(
     if not isinstance(node, Mapping):
         return node
     kind = node.get("kind")
+    if kind == "register" and node.keys() == {"kind", "type", "width", "indices"}:
+        bits, width = node["indices"], node["width"]
+        if (
+            node["type"] == "Uint"
+            and type(width) is int
+            and isinstance(bits, (list, tuple))
+            and 0 < len(bits) < width
+            and all(type(bit) is int for bit in bits)
+            and tuple(bits) in register_layouts
+        ):
+            return {
+                "kind": "cast",
+                "type": "Uint",
+                "width": width,
+                "implicit": False,
+                "operand": dict(node) | {"width": len(bits)},
+            }
     if kind == "index" and node.keys() == {"kind", "type", "target", "index"}:
         target, index = node["target"], node["index"]
         if (
@@ -3221,18 +3283,43 @@ def _canonical_selector_record(
         and "operand" in result
     ):
         result["operand"] = _canonical_uint_literal(result["operand"])
+        operand, width = result["operand"], result.get("width")
+        if (
+            result["type"] == "Uint"
+            and result.get("implicit") is True
+            and type(width) is int
+            and width > 0
+            and isinstance(operand, Mapping)
+            and (
+                operand.get("type") == "Bool"
+                or (
+                    operand.get("type") == "Uint"
+                    and type(operand.get("width")) is int
+                    and 0 < operand["width"] <= width
+                )
+            )
+        ):
+            result["implicit"] = False
     elif kind == "index" and "index" in result:
         result["index"] = _canonical_uint_literal(result["index"])
     elif (
+        kind == "unary" and result.get("operator") == "BIT_NOT" and "operand" in result
+    ):
+        result["operand"] = _canonical_uint_literal_cast(
+            result["operand"], result.get("width")
+        )
+    elif (
         kind == "binary"
-        and result.get("operator") in ("SHIFT_LEFT", "SHIFT_RIGHT")
+        and result.get("operator") in _WIDTH_SENSITIVE_BINARY
         and "left" in result
         and "right" in result
     ):
-        result["left"] = _canonical_shift_operand(
-            result["left"], result.get("width"), register_layouts
-        )
-        result["right"] = _canonical_uint_literal(result["right"])
+        width = result.get("width")
+        result["left"] = _canonical_uint_literal_cast(result["left"], width)
+        if result["operator"] in _SHIFT_OPERATORS:
+            result["right"] = _canonical_uint_literal(result["right"])
+        else:
+            result["right"] = _canonical_uint_literal_cast(result["right"], width)
     if (
         kind == "unary"
         and result.keys() == {"kind", "type", "operator", "operand"}

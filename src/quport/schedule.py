@@ -2282,9 +2282,8 @@ def estimate_entanglement_schedule(
     ----------
     plan:
         A pre-computed aggregation plan. When omitted, one is built with the
-        architecture's own port budget. A supplied plan must fit the budget the
-        schedule uses -- as one built with that same budget always does --
-        otherwise it asks for ports that do not exist and the call raises.
+        architecture's own port budget. A supplied plan's routable blocks
+        must fit the budget the schedule uses.
     ports_per_qpu:
         Override the comm-port budget, matching the parameter of
         :func:`quport.aggregation.aggregate_remote_operations`. Passing a large
@@ -2293,7 +2292,7 @@ def estimate_entanglement_schedule(
     Raises
     ------
     ValueError
-        If ``plan`` needs more comm ports on some QPU at once than the
+        If the routable blocks need more comm ports on some QPU at once than the
         schedule's budget allows: more live cat copies than it has ports, or no
         port left over for the entangler of a block rooted there.
 
@@ -2313,6 +2312,7 @@ def estimate_entanglement_schedule(
         getattr(cfg, "link_capacity", 1), label="link_capacity"
     )
 
+    supplied = plan is not None
     if plan is None:
         plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
     else:
@@ -2326,6 +2326,8 @@ def estimate_entanglement_schedule(
     penalty = _PENALTY_TICKS * clock.scale
 
     blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
+    if supplied and (problem := _schedule_plan_port_problem(plan, blocks, ports)):
+        raise ValueError(problem)
     runtime = [_BlockRuntime() for _ in blocks]
     # Blocks established and not yet released, by root. A gate a block serves
     # runs on the cat copy's timeline, not the root's, so a barrier over the
@@ -2938,6 +2940,7 @@ def audit_entanglement_schedule(
                 f"over a {makespan} makespan allow at most {link_budget}"
             )
 
+    supplied = plan is not None
     if plan is None:
         plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=ports)
     else:
@@ -2949,10 +2952,16 @@ def audit_entanglement_schedule(
 
     sp = arch.qpu_shortest_paths()
     blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
+    if supplied and (problem := _schedule_plan_port_problem(plan, blocks, ports)):
+        return (*problems, problem)
     work_problems = _audit_entanglement_work(
         summary, mapped, arch, lat, clock, plan, blocks, sp, link_cap, ports
     )
-    if work_problems and blocks is not plan.blocks:
+    if (
+        work_problems
+        and blocks is not plan.blocks
+        and _schedule_plan_port_problem(plan, plan.blocks, ports) is None
+    ):
         # Older schedules charged traffic for reachable parts of an unroutable
         # gate. Recheck those summaries against the previous execution model.
         legacy = _audit_entanglement_work(
@@ -3556,7 +3565,7 @@ def _require_schedule_plan_for(
     arch: MultiQPUArchitecture,
     ports: Sequence[int],
 ) -> None:
-    """Validate a supplied plan before scheduling or auditing its blocks."""
+    """Validate a supplied plan before resolving its routes and port holds."""
     if not isinstance(plan, AggregationPlan):
         raise ValueError("plan must be an AggregationPlan")
     _require_plan_for(plan, mapped, arch)
@@ -3566,20 +3575,28 @@ def _require_schedule_plan_for(
     ) != len(ports):
         raise ValueError("plan.peak_cat_copies must contain one count per QPU")
     for qpu, peak in enumerate(plan.peak_cat_copies):
-        peak = _validated_nonnegative_int(peak, label=f"plan.peak_cat_copies[{qpu}]")
-        if peak > ports[qpu]:
-            raise ValueError(
-                "aggregation plan exceeds the schedule's comm-port budget "
-                f"(QPU {qpu} holds {peak} cat copies, budget is {ports[qpu]}); "
-                "build the plan with the same ports_per_qpu"
-            )
-    # Aggregation charges the budget for all blocks before routing is resolved.
-    shortfall = _plan_port_shortfall(plan.blocks, ports)
+        _validated_nonnegative_int(peak, label=f"plan.peak_cat_copies[{qpu}]")
+
+
+def _schedule_plan_port_problem(
+    plan: AggregationPlan, blocks: Sequence[RemoteBlock], ports: Sequence[int]
+) -> str | None:
+    """Check the reservations for the chosen execution of a plan."""
+    shortfall = None
+    if blocks is plan.blocks:
+        # The requested plan's peak includes any blocks removed by routing.
+        for qpu, peak in enumerate(plan.peak_cat_copies):
+            if int(peak) > ports[qpu]:
+                shortfall = f"QPU {qpu} holds {peak} cat copies, budget is {ports[qpu]}"
+                break
+    if shortfall is None:
+        shortfall = _plan_port_shortfall(blocks, ports)
     if shortfall is not None:
-        raise ValueError(
+        return (
             "aggregation plan exceeds the schedule's comm-port budget "
             f"({shortfall}); build the plan with the same ports_per_qpu"
         )
+    return None
 
 
 def _peak_overlap(intervals: Sequence[tuple[int, int]]) -> int:

@@ -2502,6 +2502,76 @@ def test_dense_local_projectors_factor_across_separate_wires(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    ("rotated", "duration", "ctrl_state"),
+    [(False, 0.25, None), (False, 1e16, None), (False, 1e308, 0), (True, -1e16, 1)],
+)
+def test_dense_coupled_projectors_use_their_shared_pauli_bases(
+    rotated: bool, duration: float, ctrl_state: int | None
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin, sqrt
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    labels = ("r+", "lX", "YI") if rotated else ("00", "1Z", "ZI")
+    generator = SparseObservable.from_list(
+        [*zip(labels, (0.3, 0.125, -0.1), strict=True), ("II", 0.0625)]
+    )
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    diagonal = []
+    for index in range(4):
+        upper = 1 if index < 2 else -1
+        lower = 1 if index % 2 == 0 else -1
+        eigenvalue = Fraction(0.0625) - upper * Fraction(0.1)
+        if upper == 1 and lower == 1:
+            eigenvalue += Fraction(0.3)
+        if upper == -1:
+            eigenvalue += lower * Fraction(0.125)
+        # Each qubit is diagonal in its shared basis. Use independent libm
+        # reduction of both parts of the exact scaled eigenvalue product.
+        scaled = -Fraction(duration) * eigenvalue / 4
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        diagonal.append(
+            (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 4
+        )
+    unitary = np.diag(diagonal)
+    if rotated:
+        x_basis = np.array([[1, 1], [1, -1]], dtype=complex) / sqrt(2)
+        y_basis = np.diag([1, 1j]) @ x_basis
+        basis = np.kron(y_basis, x_basis)
+        unitary = basis @ unitary @ basis.conj().T
+    if ctrl_state is None:
+        expected = unitary
+    else:
+        expected = np.eye(8, dtype=complex)
+        active = list(range(ctrl_state, 8, 2))
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -2928,7 +2998,7 @@ def test_three_wire_pauli_symmetry_preserves_a_subnormal_sector_phase() -> None:
 
 def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() -> None:
     from qiskit.circuit.library import PauliEvolutionGate
-    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
 
     from quport.pipeline import _range_reduced_evolution
@@ -2958,9 +3028,15 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
         time=1e16,
         synthesis=MatrixExponential(),
     )
+    incompatible_projectors = PauliEvolutionGate(
+        SparseObservable.from_list([("00", 1.0), ("XI", 0.5)]),
+        time=1e16,
+        synthesis=MatrixExponential(),
+    )
     assert _range_reduced_evolution(ordinary) is None
     assert _range_reduced_evolution(nonclique) is None
     assert _range_reduced_evolution(one_bad_sector) is None
+    assert _range_reduced_evolution(incompatible_projectors) is None
 
 
 @pytest.mark.parametrize(

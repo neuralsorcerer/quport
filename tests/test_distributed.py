@@ -3957,6 +3957,50 @@ def test_persisted_remote_rational_phases_keep_denominators_and_loop_bindings(
     )
 
 
+def test_persisted_reciprocal_power_preserves_the_phase_pole(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    a, b, c = map(Parameter, "abc")
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate((a - (b + c)) ** -2), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    assert saved["control"]["phase_segments"][0]["rational_expressions"]["0"]
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    path = tmp_path / "reciprocal.qasm"
+    text = qasm3_text(source)
+    phase = next(line.strip() for line in text.splitlines() if "gphase(" in line)
+    for expression in (phase, "gphase(1/(a-b-c)**2);"):
+        path.write_text(text.replace(phase, expression), encoding="utf-8")
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+        )
+
+    # The extra factor cancels algebraically but introduces a pole at a = 0.
+    path.write_text(
+        text.replace(phase, "gphase((a-(b+c))**(-2) * (a/a));"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+        )
+
+
 @pytest.mark.parametrize("add_offset", [False, True])
 @pytest.mark.parametrize("add_symbolic_term", [False, True])
 def test_persisted_rational_phase_accepts_reduction_that_keeps_its_pole(
@@ -4404,6 +4448,101 @@ def test_persisted_remote_selectors_preserve_the_width_of_a_shift(
         reassemble_distributed_program(
             loaded, local, [replace(manifest, control=modified)], arch
         )
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "left-register",
+        "right-register",
+        "nested-casts",
+        "narrow-literals",
+        "wide-literals",
+        "not-register",
+        "not-literal",
+    ],
+)
+def test_persisted_remote_selectors_preserve_nested_arithmetic_widths(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    (register,) = mapped.cregs
+    width = 3 if form == "narrow-literals" else 5
+    integer = types.Uint(width)
+    value = expr.Value(7, integer)
+    target = register.name
+    if form == "nested-casts":
+        target = f"uint[4]({target})"
+        inner = expr.Cast(expr.lift(register), types.Uint(4), implicit=True)
+        operation = expr.add(expr.Cast(inner, integer, implicit=True), 1)
+    elif form in ("narrow-literals", "wide-literals"):
+        target = "7"
+        operation = expr.add(value, expr.Value(1, integer))
+    elif form == "not-literal":
+        target = "7"
+        operation = expr.bit_not(value)
+    else:
+        operand = expr.lift(register, integer)
+        if form == "not-register":
+            operation = expr.bit_not(operand)
+        else:
+            operation = (
+                expr.add(1, operand)
+                if form == "right-register"
+                else expr.add(operand, 1)
+            )
+    shift = expr.shift_left(operation, 1, type=types.Uint(6))
+    with mapped.if_test(expr.equal(shift, 0)):
+        mapped.cx(0, 3)
+
+    source = qasm3_text(mapped)
+    assert f"uint[{width}]({target})" in source
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    loaded = _load_qasm_circuit(str(mapped_path))
+    loaded_arithmetic = loaded.data[0].operation.condition.left.left.operand
+    assert loaded_arithmetic.type == integer
+    assert qasm3_text(loaded) == source
+
+    original = split_into_qpus(mapped, arch)
+    bundle = write_distributed_program(original, tmp_path / "bundle")
+    (record,) = json.loads(bundle["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        original.remote_ops[0],
+        params=tuple(record["params"]),
+        control=record["control"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(bundle[f"qpu_{qpu}"]))
+        for qpu in original.local_circuits
+    }
+    merged = reassemble_distributed_program(loaded, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    # At c=7 these expressions are nonzero at five bits and zero at three.
+    new_width = 5 if width == 3 else 3
+    changed = source.replace(f"uint[{width}]", f"uint[{new_width}]")
+    mapped_path.write_text(changed, encoding="utf-8")
+    altered = _load_qasm_circuit(str(mapped_path))
+    assert altered.data[0].operation.condition.left.left.operand.type == types.Uint(
+        new_width
+    )
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(altered, local, [manifest], arch)
 
 
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
@@ -7003,6 +7142,7 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "subtract_sum_with_product",
         "power_of_grouped_difference",
         "fractional_power_of_grouped_difference",
+        "reciprocal_power_of_grouped_difference",
         "quotient_of_sum",
         "quotient_of_sum_with_product",
         "sine_of_quotient_of_sum",
@@ -7053,6 +7193,10 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             (a - (b + c)) ** 2.5,
             {"a": 0.125, "b": 1e16, "c": -1e16},
         ),
+        "reciprocal_power_of_grouped_difference": (
+            (a - (b + c)) ** -2,
+            {"a": 0.125, "b": 1e16, "c": -1e16 - 2},
+        ),
         "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
         "quotient_of_sum_with_product": (
             (a + b * c + 1) / 3,
@@ -7091,6 +7235,8 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "gate_function",
         "fractional_power",
         "gate_fractional_power",
+        "reciprocal_power",
+        "gate_reciprocal_power",
     ],
 )
 def test_qasm3_text_preserves_symbolic_phase_substitutions(
@@ -7124,6 +7270,10 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         angle = ((a - removed) ** 0.5000000000000001).subs({removed: b + c})
     elif form == "gate_fractional_power":
         angle = ((a - removed) ** 2.5).sin().subs({removed: b + c})
+    elif form in {"reciprocal_power", "gate_reciprocal_power"}:
+        exponent = -2 if form == "gate_reciprocal_power" else -0.5
+        angle = ((a - removed) ** exponent).subs({removed: b + c})
+        values["c"] -= 2
     else:
         angle = (a - removed).subs({removed: b + c})
 
@@ -7132,6 +7282,7 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         "gate_scope",
         "gate_function",
         "gate_fractional_power",
+        "gate_reciprocal_power",
     }
     if has_gate_definition:
         body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)
@@ -7165,7 +7316,9 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
 
 
 @pytest.mark.parametrize("change", ["different", "equivalent", "removed"])
-@pytest.mark.parametrize("wrapper", ["linear", "function", "fractional_power"])
+@pytest.mark.parametrize(
+    "wrapper", ["linear", "function", "fractional_power", "reciprocal_power"]
+)
 def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
     tmp_path: Path, change: str, wrapper: str
 ) -> None:
@@ -7183,6 +7336,8 @@ def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
         expression = expression.arctan()
     elif wrapper == "fractional_power":
         expression **= 2.5
+    elif wrapper == "reciprocal_power":
+        expression **= -0.5
     angle = expression.subs(bindings)
     if change == "removed":
         del bindings[removed]
@@ -8787,6 +8942,52 @@ def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
         )
 
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("had_prior_file", [False, True], ids=["new", "existing"])
+@pytest.mark.parametrize("change", ["edit-in-place", "replace-with-same-bytes"])
+def test_bundle_rollback_preserves_an_independent_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_prior_file: bool, change: str
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    original = {0: previous, 1: previous} if had_prior_file else {1: previous}
+    write_distributed_program(DistributedProgram(original, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    target = tmp_path / "qpu_0.qasm"
+    replacement = DistributedProgram({qpu: QuantumCircuit(1) for qpu in range(3)}, [])
+    replace = Path.replace
+    edited = b""
+
+    def edit_program_and_fail_manifest(source: Path, destination: Path) -> Path:
+        nonlocal edited
+        if source.parent.name == "new" and destination.name == "remote_ops.json":
+            if change == "edit-in-place":
+                edited = b"// independently edited program\nOPENQASM 3.0;\nqubit q;\n"
+                target.write_bytes(edited)
+            else:
+                edited = target.read_bytes()
+                incoming = tmp_path / "edited.qasm"
+                incoming.write_bytes(edited)
+                replace(incoming, target)
+            raise PermissionError("manifest is busy")
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", edit_program_and_fail_manifest)
+    with pytest.raises(OSError, match="bundle artifact changed before rollback"):
+        write_distributed_program(replacement, tmp_path)
+
+    assert target.read_bytes() == edited
+    for name in ("qpu_1.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    assert not (tmp_path / "qpu_2.qasm").exists()
+    backup = tmp_path / ".quport-write" / "previous" / target.name
+    if had_prior_file:
+        assert backup.read_bytes() == before[target.name]
+    else:
+        assert not backup.exists()
 
 
 def test_bundle_preserves_originals_when_restoration_is_blocked(

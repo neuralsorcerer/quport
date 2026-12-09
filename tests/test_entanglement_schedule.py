@@ -816,6 +816,60 @@ def test_plan_built_for_a_larger_port_budget_is_rejected() -> None:
     assert summary.unschedulable_gates == 0
 
 
+@pytest.mark.parametrize("canceled", ["gather", "cat_copy"])
+def test_supplied_schedule_plan_checks_ports_only_for_routable_blocks(
+    canceled: str,
+) -> None:
+    from dataclasses import replace
+
+    from quport.protocol import build_telegate_circuit
+    from quport.schedule import UNSCHEDULABLE_PENALTY, audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        inter_topology="degree_d",
+        inter_degree=1,
+    )
+    model = LatencyModel(
+        twoq=4.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    if canceled == "gather":
+        # This CCX would need two ports on QPU 0. One of its operands is
+        # disconnected, so only the later one-port CX can start.
+        mapped.ccx(0, 4, 2)
+        mapped.cx(0, 4)
+        expected_overhead = 14.0
+    else:
+        # Both copies would occupy QPU 0, but only the reachable copy is
+        # established and remains live across the canceled gate.
+        mapped.cx(4, 0)
+        mapped.cx(2, 0)
+        mapped.cx(4, 0)
+        expected_overhead = 18.0
+
+    roomy = aggregate_remote_operations(mapped, arch, ports_per_qpu=2)
+    program = build_telegate_circuit(mapped, arch, roomy)
+    assert program.blocks == program.unschedulable_gates == 1
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=roomy)
+    assert summary.unschedulable_gates == program.unschedulable_gates
+    assert summary.makespan == UNSCHEDULABLE_PENALTY + expected_overhead
+    assert summary.link_busy_time == (((0, 2), 10.0),)
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=roomy) == ()
+
+    connected = MultiQPUArchitecture(replace(arch.cfg, inter_degree=2))
+    with pytest.raises(ValueError, match="exceeds the schedule's comm-port budget"):
+        estimate_entanglement_schedule(mapped, connected, model, plan=roomy)
+    assert any(
+        "exceeds the schedule's comm-port budget" in issue
+        for issue in audit_entanglement_schedule(
+            summary, mapped, connected, model, plan=roomy
+        )
+    )
+
+
 def test_schedule_rejects_invalid_arguments() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)

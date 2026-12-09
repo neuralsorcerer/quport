@@ -184,13 +184,17 @@ class MultiQPUArchitecture:
         return phys // self.block
 
     def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+        compute, comm = self._block_ranges(qpu_id)
+        return QPUBlock(list(compute), list(comm))
+
+    def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+        """Return physical positions without allocating storage for every wire."""
         qpu = _coerce_integral(qpu_id, label="qpu_id")
         if qpu < 0 or qpu >= self.cfg.n_qpus:
             raise ValueError("qpu_id out of range")
         base = qpu * self.block
-        comp = list(range(base, base + self.cfg.compute_qubits_per_qpu))
-        comm = list(range(base + self.cfg.compute_qubits_per_qpu, base + self.block))
-        return QPUBlock(comp, comm)
+        first_comm = base + self.cfg.compute_qubits_per_qpu
+        return range(base, first_comm), range(first_comm, base + self.block)
 
     def all_blocks(self) -> list[QPUBlock]:
         return [self.block_of_qpu(i) for i in range(self.cfg.n_qpus)]

@@ -132,6 +132,30 @@ def test_build_initial_layout_places_comm_logicals_on_comm_ports() -> None:
     assert layout == [0, 1, 2, 3]
 
 
+def test_layout_hints_only_materialize_used_positions_in_sparse_blocks() -> None:
+    compute = 10**100
+    arch = _arch(n_qpus=5, compute=compute, comm=1)
+    qc = QuantumCircuit(4)
+    qc.cx(0, 2)
+
+    hints = compute_layout_hints(qc, arch, [0, 4, 4, 0])
+
+    base = 4 * (compute + 1)
+    assert hints.comm_logicals == {0, 2}
+    assert hints.initial_layout == [compute, base, base + compute, 0]
+
+
+def test_initial_layout_uses_spare_ports_from_a_sparse_communication_range() -> None:
+    arch = _arch(n_qpus=2, compute=1, comm=10**100)
+    base = arch.block
+
+    assert build_initial_layout(arch, 3, [1, 1, 1], {2}) == [
+        base,
+        base + 2,
+        base + 1,
+    ]
+
+
 def test_compute_layout_hints_validates_partition_before_indexing() -> None:
     qc = QuantumCircuit(2)
     qc.cx(0, 1)

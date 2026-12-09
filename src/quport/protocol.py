@@ -964,13 +964,20 @@ def _lower_annotated_definition(
     if isinstance(base, AnnotatedOperation):
         replacement = _lower_annotated_definition(base)
     else:
-        # Operator consults a custom matrix before looking at the definition.
+        # Operator consults a custom matrix first, but can fall back to the
+        # definition when the method does not supply one.
         to_matrix = getattr(base, "to_matrix", None)
         if to_matrix is not None and (
             getattr(to_matrix, "__func__", None) is not Gate.to_matrix
             or hasattr(base, "__array__")
         ):
-            return None
+            if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
+                return None
+            try:
+                if to_matrix() is not None:
+                    return None
+            except QiskitError:
+                pass
         replacement = _with_lowered_simulation_definition(base)
     if replacement is None:
         return None

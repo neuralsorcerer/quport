@@ -67,6 +67,7 @@ from qiskit.quantum_info import (
     Clifford,
     Pauli,
     PauliList,
+    SparseObservable,
     SparsePauliOp,
 )
 from qiskit.synthesis import (
@@ -868,6 +869,8 @@ def _range_reduced_evolution(operation: PauliEvolutionGate) -> QuantumCircuit | 
     plan = _pauli_exponential_plan(operation)
     if isinstance(plan, _PauliSymmetrySectors):
         return _pauli_symmetry_exponential(operation.num_qubits, plan)
+    if isinstance(plan, _CommutingProjectorProduct):
+        return _projector_product_exponential(operation.num_qubits, plan)
     if plan is not None:
         scalar, product = plan
         return _pauli_component_exponential(operation.num_qubits, scalar, *product)
@@ -1042,9 +1045,20 @@ class _PauliSymmetrySectors:
     negative: _PauliProduct
 
 
+@dataclass(frozen=True)
+class _CommutingProjectorProduct:
+    scalar: Fraction
+    terms: dict[_PauliWord, Fraction]
+
+
 def _pauli_exponential_plan(
     evolution: PauliEvolutionGate,
-) -> tuple[Fraction, _PauliProduct] | _PauliSymmetrySectors | None:
+) -> (
+    tuple[Fraction, _PauliProduct]
+    | _PauliSymmetrySectors
+    | _CommutingProjectorProduct
+    | None
+):
     """Find an exact product, optionally conditioned on a conserved Pauli."""
     if (
         type(evolution) is not PauliEvolutionGate
@@ -1052,7 +1066,7 @@ def _pauli_exponential_plan(
     ):
         return None
     time = finite_phase_angle(evolution.time)
-    if not time:
+    if time is None:
         return None
     generator = evolution.operator
     groups = generator if isinstance(generator, list) else [generator]
@@ -1074,20 +1088,56 @@ def _pauli_exponential_plan(
             largest = max(largest, abs(angle))
             if label in ("", "I"):
                 scalar += angle
-            elif set(label) <= {"X", "Y", "Z"}:
+            elif set(label) <= {"X", "Y", "Z", *_PAULI_PROJECTORS}:
                 word = (label, tuple(indices))
                 terms[word] = terms.get(word, Fraction()) + angle
             else:
                 return None
     active = {word: angle for word, angle in terms.items() if angle}
     total_peak = max(map(abs, active.values()), default=Fraction())
-    if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE:
+    if max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE and all(
+        hasattr(group, "to_matrix") for group in groups
+    ):
         return None
+    if any(not _PAULI_PROJECTORS.keys().isdisjoint(label) for label, _ in active):
+        # A projector commutes with a Pauli or projector along its own axis.
+        # A shared eigenbasis on each wire proves all products commute.
+        axes: dict[int, str] = {}
+        for label, indices in active:
+            for symbol, wire in zip(label, indices, strict=True):
+                axis, _ = _PAULI_PROJECTORS.get(symbol, (symbol, 1))
+                if axes.setdefault(wire, axis) != axis:
+                    return None
+        return _CommutingProjectorProduct(scalar, active)
     width = evolution.num_qubits
     product = _pauli_product(width, active)
     if product is not None:
         return scalar, product
     return _pauli_symmetry_sectors(width, scalar, active)
+
+
+def _projector_product_exponential(
+    width: int, plan: _CommutingProjectorProduct
+) -> QuantumCircuit:
+    """Exponentiate commuting sparse Pauli and projector atoms separately."""
+    circuit = QuantumCircuit(width)
+    with _decimal_exponential_angles(plan.scalar, tuple(plan.terms.values())) as (
+        phase,
+        angles,
+        turn,
+    ):
+        if phase:
+            circuit.append(GlobalPhaseGate(phase), [])
+        for (label, indices), angle in zip(plan.terms, angles, strict=True):
+            size = len(indices)
+            observable = SparseObservable.from_sparse_list(
+                [(label, list(range(size)), 1.0)], size
+            )
+            circuit.append(
+                PauliEvolutionGate(observable, float(angle.remainder_near(turn))),
+                indices,
+            )
+    return circuit
 
 
 def _pauli_product(

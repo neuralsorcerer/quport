@@ -68,7 +68,7 @@ from qiskit.circuit import (
     PowerModifier,
     QuantumCircuit,
 )
-from qiskit.circuit.library import PauliGate, UnitaryGate
+from qiskit.circuit.library import HamiltonianGate, PauliGate, UnitaryGate
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -248,6 +248,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
     4. :data:`DIAGONAL_1Q_GATES` for Qiskit's own single-qubit operations.
        A native :class:`~qiskit.circuit.library.PauliGate` is diagonal at
        each ``I`` or ``Z`` in its string, subject to any cached definition.
+       A :class:`~qiskit.circuit.library.HamiltonianGate` preserves any
+       operand its generator leaves diagonal, subject to its cached definition.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -313,14 +315,22 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
 
-    if type(operation) is PauliGate:
-        label = operation.params[0]
+    if type(operation) in (PauliGate, HamiltonianGate):
         width = operation.num_qubits
-        if not isinstance(label, str) or len(label) != width:
-            return frozenset()
-        native_positions = frozenset(
-            position for position, axis in enumerate(reversed(label)) if axis in "IZ"
-        )
+        generator = operation.params[0]
+        if type(operation) is PauliGate:
+            if not isinstance(generator, str) or len(generator) != width:
+                return frozenset()
+            native_positions = frozenset(
+                position
+                for position, axis in enumerate(reversed(generator))
+                if axis in "IZ"
+            )
+        else:
+            # If [H, Z_i] is zero, so is [exp(-itH), Z_i] at every duration.
+            native_positions = (
+                _matrix_diagonal_positions(generator, width) or frozenset()
+            )
         definition = operation._definition
         if native_positions and definition is not None:
             # Qiskit can use the native matrix or the circuit definition.
@@ -375,14 +385,19 @@ def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
         unitary = operation.to_matrix() if explicit else Operator(operation).data
     except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
         return None
+    return _matrix_diagonal_positions(unitary, num_qubits)
+
+
+def _matrix_diagonal_positions(matrix: Any, num_qubits: int) -> frozenset[int] | None:
+    """Find the operand labels no nonzero matrix entry changes."""
     width = 2**num_qubits
-    if unitary.shape != (width, width):
+    if not isinstance(matrix, np.ndarray) or matrix.shape != (width, width):
         return None
     # Each nonzero amplitude maps its input column to its output row. XOR
     # identifies the operand labels it changes. Inspect one row at a time
     # so even a wide stored matrix needs only one row of temporary memory.
     disturbed = 0
-    for row_index, row in enumerate(unitary):
+    for row_index, row in enumerate(matrix):
         columns = np.flatnonzero(row)
         disturbed |= int(np.bitwise_or.reduce(columns ^ row_index))
         if disturbed == width - 1:
@@ -402,7 +417,7 @@ def _definition_diagonal_positions(
     it diagonally, since a product of operators that each commute with ``Z``
     commutes with it too.
     """
-    if type(operation) is PauliGate:
+    if type(operation) in (PauliGate, HamiltonianGate):
         return _diagonal_positions(operation, ancestors)
     positions = _unitary_diagonal_positions(operation)
     if positions is not None:
