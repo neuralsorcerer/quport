@@ -964,6 +964,13 @@ def _phase_positive_power_base(value: object) -> bool:
     return type(value) is float and 0 < value and math.isfinite(value)
 
 
+def _phase_finite_power_base(value: object) -> bool:
+    """Recognize finite literals supported as symbolic power operands."""
+    if type(value) is int:
+        return abs(value) < 2**63
+    return type(value) is float and math.isfinite(value)
+
+
 def _phase_replay_expression(
     phase: ParameterExpression, *, legacy: bool
 ) -> ast.expr | None:
@@ -1017,9 +1024,13 @@ def _phase_replay_expression(
             )
         if legacy and isinstance(value, ParameterExpression):
             return decode(value)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return ast.Constant(value=value)
-        if isinstance(value, float) and math.isfinite(value):
+        if (isinstance(value, int) and not isinstance(value, bool)) or (
+            isinstance(value, float) and math.isfinite(value)
+        ):
+            if value < 0 or isinstance(value, float) and math.copysign(1, value) < 0:
+                # The unparser only inserts parentheses around unary nodes
+                # when a signed literal is the base of a power.
+                return ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=-value))
             return ast.Constant(value=value)
         return None
 
@@ -1142,6 +1153,7 @@ def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
         pending = [native]
         remaining = _MAX_PHASE_REPLAY_NODES
         floats: dict[str, float] = {}
+        has_negative_zero = False
         while pending:
             node = pending.pop()
             remaining -= 1
@@ -1151,13 +1163,18 @@ def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
             pending.extend(children)
             if isinstance(node, RealDouble):
                 token = str(node).removeprefix("-")
-                number = abs(float(node))
+                value = float(node)
+                number = abs(value)
+                has_negative_zero |= value == 0 and math.copysign(1, value) < 0
                 if (
                     not math.isfinite(number)
                     or floats.setdefault(token, number) != number
                 ):
                     return None
         source = str(native)
+        if has_negative_zero:
+            # Symengine omits parentheses around a signed zero power base.
+            source = source.replace("-0.0**", "(-0.0)**")
         if len(source) > 32 * _MAX_PHASE_REPLAY_NODES:
             return None
         snapshot = ast.parse(source, mode="eval").body
@@ -1289,7 +1306,10 @@ def _phase_substitution_matches(
                 if not right.free_symbols or not (
                     _phase_positive_power_base(_phase_numeric_literal(node.left))
                     or immutable
-                    and left.free_symbols
+                    and (
+                        left.free_symbols
+                        or _phase_finite_power_base(_phase_numeric_literal(node.left))
+                    )
                 ):
                     raise ValueError("unsupported symbolic power operands")
             return operations[type(node.op)](left, right)
@@ -1322,7 +1342,14 @@ def _qasm_phase_arithmetic_text(
         return source
     binary = [node for node in ast.walk(displayed) if isinstance(node, ast.BinOp)]
     operators = {type(node.op) for node in binary}
-    if len(binary) < 2 or operators == {ast.Pow}:
+    # The display can lose the sign or parentheses of a signed zero base.
+    literal_zero_power = any(
+        isinstance(node.op, ast.Pow)
+        and (base := _phase_numeric_literal(node.left)) == 0
+        and (not legacy or type(base) is float)
+        for node in binary
+    )
+    if (len(binary) < 2 or operators == {ast.Pow}) and not literal_zero_power:
         return source
     if legacy and not operators <= {ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow}:
         return source
@@ -1342,7 +1369,8 @@ def _qasm_phase_arithmetic_text(
         and _phase_numeric_literal(node.right) is None
     ]
     use_snapshot = legacy and (
-        any(has_symbolic_divisor(node) for node in binary)
+        literal_zero_power
+        or any(has_symbolic_divisor(node) for node in binary)
         or any(
             isinstance(term, ast.Name)
             for power in dynamic_powers
@@ -1764,12 +1792,36 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 )
             return rendered
 
+        @staticmethod
+        def _contextual_truth(
+            node: expr.Expr, rendered: ast.Expression
+        ) -> ast.Expression:
+            if (
+                isinstance(node, expr.Cast)
+                and node.implicit
+                and isinstance(node.type, types.Bool)
+                and isinstance(node.operand.type, types.Uint)
+                and isinstance(rendered, ast.Cast)
+            ):
+                operand: ast.Expression = rendered.operand
+                return operand
+            return rendered
+
         def visit_unary(self, node: expr.Unary, /) -> ast.Unary:
             rendered: ast.Unary = super().visit_unary(node)
             if node.op is expr.Unary.Op.BIT_NOT:
                 rendered.operand = self._preserve_width(
                     node.operand, rendered.operand, literal=True
                 )
+            elif node.op is expr.Unary.Op.LOGIC_NOT and isinstance(
+                node.operand, expr.Cast
+            ):
+                value = node.operand.operand
+                if isinstance(value, expr.Var) and value.standalone:
+                    # A declared variable already supplies the type of !'s operand.
+                    rendered.operand = self._contextual_truth(
+                        node.operand, rendered.operand
+                    )
             return rendered
 
         def visit_binary(self, node: expr.Binary, /) -> ast.Binary:
@@ -1852,6 +1904,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 ValueExprBuilder(self._lookup_variable_for_expression)
             )
             return rendered
+
+        def _build_predicate(self, node: expr.Expr) -> ast.Expression:
+            # An if or while supplies the outer truth conversion itself.
+            return ClassicalExprBuilder._contextual_truth(node, self._build_value(node))
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
             with visiting_definition(gate):
@@ -1938,7 +1994,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             branch: ast.BranchingStatement = super().build_if_statement(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                branch.condition = self._build_value(condition)
+                branch.condition = self._build_predicate(condition)
             otherwise = branch.false_body
             if otherwise is not None and all(
                 isinstance(statement, QuantumGlobalPhase) and not statement.terms
@@ -1957,7 +2013,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             loop: ast.WhileLoopStatement = super().build_while_loop(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                loop.condition = self._build_value(condition)
+                loop.condition = self._build_predicate(condition)
             return loop
 
         def build_switch_statement(

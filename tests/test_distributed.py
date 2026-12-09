@@ -7669,6 +7669,96 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
                 circuit.assign_parameters({"a": -1, "b": 0, "c": 0, "d": 0})
 
 
+@pytest.mark.parametrize("base", [0, -0.0, -2, -2.5])
+@pytest.mark.parametrize("custom_gate", [False, True])
+def test_qasm3_text_preserves_bound_nonpositive_power_bases(
+    tmp_path: Path, base: int | float, custom_gate: bool
+) -> None:
+    import math
+
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.exceptions import CircuitError
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c, d, removed = map(Parameter, ("a", "b", "c", "d", "removed"))
+    substitutions = {removed: b + c}
+    angle = (d ** (a - removed)).subs(substitutions).assign(d, base)
+    substitutions[removed] = b - c
+    source = QuantumCircuit(1)
+    if custom_gate:
+        body = QuantumCircuit(1, name="substituted_power", global_phase=angle)
+        body.x(0)
+        source.append(body.to_gate(), [0])
+    else:
+        source.append(GlobalPhaseGate(angle), [])
+
+    path = tmp_path / "nonpositive.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+
+    def evaluate(circuit: QuantumCircuit, values: dict[str, int | float]) -> complex:
+        bound = circuit.assign_parameters(values)
+        if custom_gate:
+            return complex(Operator(bound).data[1, 0])
+        return complex(bound.data[0].operation.params[0])
+
+    for values in (
+        {"a": 0.125, "b": 1e16, "c": -1e16},
+        {"a": 1, "b": 10**16, "c": -(10**16)},
+        {"a": 2, "b": 0, "c": 0},
+        {"a": -1, "b": 0, "c": 0},
+        {"a": 0.5, "b": 0, "c": 0},
+    ):
+        try:
+            expected = evaluate(source, values)
+        except (CircuitError, TypeError, ZeroDivisionError) as exc:
+            with pytest.raises(type(exc)):
+                evaluate(loaded, values)
+        else:
+            actual = evaluate(loaded, values)
+            np.testing.assert_equal(actual, expected)
+            if expected.real == 0.0:
+                assert math.copysign(1, actual.real) == math.copysign(1, expected.real)
+
+
+def test_qasm3_text_preserves_a_signed_zero_base_without_grouping(
+    tmp_path: Path,
+) -> None:
+    import math
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b = map(Parameter, "ab")
+    source = QuantumCircuit(1)
+    source.append(GlobalPhaseGate((b**a).assign(b, -0.0)), [])
+    path = tmp_path / "signed-zero.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    for exponent in (1, 2, -1):
+        try:
+            expected = source.assign_parameters({"a": exponent})
+        except ZeroDivisionError:
+            with pytest.raises(ZeroDivisionError):
+                loaded.assign_parameters({"a": exponent})
+        else:
+            actual = loaded.assign_parameters({"a": exponent})
+            before = expected.data[0].operation.params[0]
+            after = actual.data[0].operation.params[0]
+            assert after == before
+            assert math.copysign(1, after) == math.copysign(1, before)
+
+
 @pytest.mark.parametrize(
     "form",
     [

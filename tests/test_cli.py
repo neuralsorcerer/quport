@@ -1158,6 +1158,7 @@ def test_persisted_qasm_bundle_keeps_ordinary_compound_conditions(
         "bit",
         "register",
         "truth",
+        "widened-truth",
         "uint-comparison",
         "register-order",
         "register-inequality",
@@ -1187,6 +1188,9 @@ def test_input_qasm_loader_preserves_ordinary_classical_conditions(
             return expr.cast(register, types.Bool())
         if form == "truth":
             return expr.Cast(expr.lift(register), types.Bool(), implicit=True)
+        if form == "widened-truth":
+            widened = expr.cast(register, types.Uint(5))
+            return expr.Cast(widened, types.Bool(), implicit=True)
         if form == "register-order":
             return expr.less(register, 1)
         if form == "register-inequality":

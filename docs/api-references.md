@@ -267,6 +267,7 @@ and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
 Supported symbolic quotients and powers retain their grouping. Quotients
 also preserve supported denominator constraints.
+OpenQASM export keeps the sign of literal power bases, including signed zero.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order.

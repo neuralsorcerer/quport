@@ -488,10 +488,15 @@ def test_large_diagonal_hamiltonian_keeps_a_custom_compiler_definition() -> None
 def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
     monkeypatch: pytest.MonkeyPatch, sector_split: bool, wrapped: bool
 ) -> None:
+    from math import cos, sin, sqrt
+
+    import numpy as np
     from qiskit.circuit import AnnotatedOperation, PowerModifier
     from qiskit.circuit.library import PauliEvolutionGate
-    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.quantum_info import Pauli, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
 
     arch = _arch(n_qpus=1, compute=12, comm=0)
     mapped = QuantumCircuit(12)
@@ -518,8 +523,24 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
     mapped.data[0] = mapped.data[0].replace(
         operation=AnnotatedOperation(operation, [PowerModifier(0.5)])
     )
-    with pytest.raises(ValueError, match="without building a dense matrix"):
-        verify_telegate_equivalence(mapped, arch)
+    if sector_split or wrapped:
+        with pytest.raises(ValueError, match="without building a dense matrix"):
+            verify_telegate_equivalence(mapped, arch)
+        return
+
+    # Half the principal argument of exp(i * 10**16 * sqrt(2)), evaluated
+    # independently at 120 decimal digits. The two Pauli terms anticommute.
+    phase = 0.5462852569936038
+    axis = (Pauli("XX").to_matrix() + Pauli("ZI").to_matrix()) / sqrt(2)
+    expected = cos(phase) * np.eye(4) - 1j * sin(phase) * axis
+    reference = mapped.copy_empty_like()
+    reference.unitary(expected, [0, 1])
+
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: reference}, (), arch, atol=1e-12)
+    assert not verify_distributed_program(
+        mapped, {0: reference.inverse()}, (), arch, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("seed", range(6))
