@@ -1218,8 +1218,43 @@ def test_audit_rejects_overlapping_port_holds_separated_by_a_global_barrier(
     )
 
 
-@pytest.mark.parametrize("live_copy", [False, True])
-def test_audit_allows_port_overlap_across_a_barrier(live_copy: bool) -> None:
+@pytest.mark.parametrize("operation", ["cx", "swap"])
+def test_audit_checks_scoped_barriers_over_all_roots_using_a_qpus_ports(
+    operation: str,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, comm_qubits_per_qpu=2, link_capacity=2)
+    first, second, _ = arch.block_of_qpu(1).compute
+    other_roots = arch.block_of_qpu(2).compute
+    other_targets = arch.block_of_qpu(3).compute
+    model = LatencyModel(
+        twoq=5.0, swap=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    getattr(mapped, operation)(0, first)
+    mapped.cx(other_roots[0], other_targets[0])
+    # A CX copy is rooted at its control. A SWAP teleports its second operand.
+    mapped.barrier(*((0, 1) if operation == "cx" else (first, second)))
+    getattr(mapped, operation)(1, second)
+    mapped.cx(other_roots[1], other_targets[1])
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.peak_ports_in_use == (1, 1, 2, 2)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, peak_ports_in_use=(2, 2, 2, 2))
+    assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+        "QPU 0 reports a peak of 2 ports, but barriers over its block roots "
+        "allow at most 1 to overlap",
+        "QPU 1 reports a peak of 2 ports, but barriers over its block roots "
+        "allow at most 1 to overlap",
+    )
+
+
+@pytest.mark.parametrize("mode", ["partial", "scoped_live_copy", "global_live_copy"])
+def test_audit_allows_port_overlap_across_a_barrier(mode: str) -> None:
     from quport.schedule import audit_entanglement_schedule
 
     arch = _arch(comm_qubits_per_qpu=2, link_capacity=2)
@@ -1229,11 +1264,14 @@ def test_audit_allows_port_overlap_across_a_barrier(live_copy: bool) -> None:
     )
     mapped = QuantumCircuit(arch.n_phys)
     mapped.cx(0, first)
-    if live_copy:
+    if mode == "global_live_copy":
         mapped.barrier()
+    elif mode == "scoped_live_copy":
+        mapped.barrier(0, 1)
     else:
-        mapped.barrier(2)
+        mapped.barrier(0, 2)
     mapped.cx(1, second)
+    live_copy = mode != "partial"
     if live_copy:
         mapped.cx(0, third)
 

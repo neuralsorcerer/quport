@@ -4837,10 +4837,21 @@ def test_persisted_remote_conditions_preserve_widened_comparison_operands(
 
 
 @pytest.mark.parametrize(
-    "kind", ["logic-widening", "logic-literal", "compare-literals", "switch-boolean"]
+    ("kind", "expected"),
+    [
+        ("logic-widening", "if (bool(uint[5](flags)) && flags[0])"),
+        ("logic-literal", "if (!bool(uint[5](2)))"),
+        ("compare-literals", "if (uint[5](2) < 3)"),
+        ("compare-widening", "if (uint[5](flags) == 2)"),
+        ("compare-booleans", "if (bool(uint[5](flags)) == true)"),
+        ("bit-not", "if (~bool(uint[5](flags)))"),
+        ("bit-and", "if (bool(uint[5](flags)) & flags[0])"),
+        ("switch-boolean", "switch_dummy = bool(uint[35](flags));"),
+        ("switch-recast", "switch_dummy = uint[3](bool(uint[5](flags)));"),
+    ],
 )
 def test_persisted_remote_predicates_preserve_unsigned_conversion_widths(
-    tmp_path: Path, kind: str
+    tmp_path: Path, kind: str, expected: str
 ) -> None:
     import json
     from dataclasses import replace
@@ -4860,21 +4871,20 @@ def test_persisted_remote_predicates_preserve_unsigned_conversion_widths(
     mapped = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), register)
     bits = 35 if kind == "switch-boolean" else 5
     width = types.Uint(bits)
-    if kind == "logic-widening":
-        widened = expr.Cast(expr.lift(register), width, implicit=True)
-        condition = expr.logic_and(widened, register[0])
-        expected = "if (uint[5](flags) && flags[0])"
-    elif kind == "logic-literal":
-        condition = expr.logic_not(expr.Value(2, width))
-        expected = "if (!uint[5](2))"
-    elif kind == "switch-boolean":
-        widened = expr.Cast(expr.lift(register), width, implicit=True)
-        condition = expr.Cast(widened, types.Bool(), implicit=True)
-        expected = "switch_dummy = bool(uint[35](flags));"
-    else:
-        condition = expr.less(expr.Value(2, width), expr.Value(3, width))
-        expected = "if (uint[5](2) < 3)"
-    if kind == "switch-boolean":
+    widened = expr.Cast(expr.lift(register), width, implicit=True)
+    converted = expr.Cast(widened, types.Bool(), implicit=True)
+    condition = {
+        "logic-widening": expr.logic_and(widened, register[0]),
+        "logic-literal": expr.logic_not(expr.Value(2, width)),
+        "compare-literals": expr.less(expr.Value(2, width), expr.Value(3, width)),
+        "compare-widening": expr.equal(widened, 2),
+        "compare-booleans": expr.equal(converted, True),
+        "bit-not": expr.bit_not(converted),
+        "bit-and": expr.bit_and(converted, register[0]),
+        "switch-boolean": converted,
+        "switch-recast": expr.cast(converted, types.Uint(3)),
+    }[kind]
+    if kind.startswith("switch"):
         with mapped.switch(condition) as case:
             with case(1):
                 mapped.cx(0, 3)
@@ -7534,6 +7544,8 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "fractional_power_of_grouped_difference",
         "reciprocal_power_of_grouped_difference",
         "grouped_symbolic_exponent",
+        "symbolic_power_base",
+        "partially_bound_symbolic_power",
         "quotient_of_sum",
         "quotient_of_sum_with_product",
         "sine_of_quotient_of_sum",
@@ -7548,6 +7560,7 @@ def test_qasm3_text_keeps_phase_power_evaluation(
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
+    from qiskit.circuit.exceptions import CircuitError
     from qiskit.circuit.library import GlobalPhaseGate
 
     from quport.cli import _load_qasm_circuit
@@ -7597,6 +7610,14 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             2 ** (a - (b + c)),
             {"a": 0.125, "b": 1e16, "c": -1e16},
         ),
+        "symbolic_power_base": (
+            d ** (a - (b + c)),
+            {"a": 0.125, "b": 1e16, "c": -1e16, "d": 2.5},
+        ),
+        "partially_bound_symbolic_power": (
+            ((d + 1) ** (a - (b + c))).assign(d, 2.5),
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
         "quotient_of_sum": ((a + b + 1) / 3, {"a": 1e16, "b": 2}),
         "quotient_of_sum_with_product": (
             (a + b * c + 1) / 3,
@@ -7640,6 +7661,12 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
     expected = source.assign_parameters(values).data[0].operation.params[0]
     actual = loaded.assign_parameters(values).data[0].operation.params[0]
     assert actual == expected
+    if case == "symbolic_power_base":
+        for circuit in (source, loaded):
+            with pytest.raises(CircuitError):
+                circuit.assign_parameters({"a": 0.5, "b": 0, "c": 0, "d": -2})
+            with pytest.raises(ZeroDivisionError):
+                circuit.assign_parameters({"a": -1, "b": 0, "c": 0, "d": 0})
 
 
 @pytest.mark.parametrize(
@@ -7659,6 +7686,7 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "gate_reciprocal_power",
         "reflected_power",
         "gate_reflected_power",
+        "gate_symbolic_power",
         "real_divisor",
         "gate_real_divisor",
         "gate_reflected_divisor",
@@ -7703,6 +7731,9 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         angle = (2.0 ** -(a - removed)).subs({removed: b + c})
     elif form == "gate_reflected_power":
         angle = (2.0 ** ((a - removed) ** 2)).subs({removed: b + c})
+    elif form == "gate_symbolic_power":
+        angle = ((1 + carried) ** (a - removed)).subs({removed: b + c})
+        values["carried"] = 2.5
     elif form in {"real_divisor", "gate_real_divisor"}:
         angle = ((a - removed) / -0.3).subs({removed: b + c})
     elif form == "gate_reflected_divisor":
@@ -7718,6 +7749,7 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         "gate_fractional_power",
         "gate_reciprocal_power",
         "gate_reflected_power",
+        "gate_symbolic_power",
         "gate_real_divisor",
         "gate_reflected_divisor",
     }
@@ -7761,6 +7793,7 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         "fractional_power",
         "reciprocal_power",
         "reflected_power",
+        "symbolic_power_base",
         "real_divisor",
         "rational_factor",
         "gate_real_divisor",
@@ -7789,6 +7822,8 @@ def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
         expression **= -0.5
     elif wrapper == "reflected_power":
         expression = 2.0**expression
+    elif wrapper == "symbolic_power_base":
+        expression = d**expression
     elif wrapper in {"real_divisor", "gate_real_divisor"}:
         expression /= -0.3
     elif wrapper == "rational_factor":

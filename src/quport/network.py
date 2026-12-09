@@ -682,6 +682,11 @@ def _round_link_loads(
     return rounded
 
 
+def _rounded_traffic_midpoint(forward: float, backward: float) -> float:
+    """Average mirrored loads with one rounding, including float extremes."""
+    return float((Fraction(forward) + Fraction(backward)) / 2)
+
+
 def route_link_loads(
     traffic: list[list[float]],
     sp: QpuShortestPaths,
@@ -728,10 +733,8 @@ def route_link_loads(
                     raise ValueError("traffic matrix must be symmetric")
                 if w == 0.0:
                     continue
-                # Equal entries are common. For a near match the rounded
-                # midpoint must also work at the subnormal and overflow edges.
                 if w != w_back:
-                    w = float((Fraction(w) + Fraction(w_back)) / 2)
+                    w = _rounded_traffic_midpoint(w, w_back)
                 yield a, b, w
 
     tables = prepare_routing_tables(sp, n, mode)
@@ -898,10 +901,8 @@ def route_prepared_link_loads(
     """Route an already-valid traffic matrix over prepared shortest-path tables.
 
     Skips the per-call validation of :func:`route_link_loads`, so the caller
-    owns the guarantee that ``traffic`` is square, symmetric, non-negative and
-    zero on the diagonal -- which holds by construction for a matrix built by
-    :func:`accumulate_traffic`. Pair selection and load accumulation happen in
-    the same order as the validating path, so the two agree exactly.
+    owns the guarantee that ``traffic`` meets its input contract. Both functions
+    round near-equal mirrored traffic to the same midpoint before routing.
     """
     n = tables.n
 
@@ -909,9 +910,12 @@ def route_prepared_link_loads(
         for a in range(n):
             row_a = traffic[a]
             for b in range(a + 1, n):
-                w = row_a[b]
+                w = float(row_a[b])
                 if w == 0.0:
                     continue
+                w_back = float(traffic[b][a])
+                if w != w_back:
+                    w = _rounded_traffic_midpoint(w, w_back)
                 yield a, b, w
 
     return _route_link_pairs(iter_routed_pairs(), tables)

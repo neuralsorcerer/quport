@@ -2726,6 +2726,7 @@ class _GateWork:
     rounding_steps: int
     block_delays: list[int]
     global_barriers: list[int]
+    scoped_barriers: list[tuple[int, list[int]]]
 
 
 def _gate_work(
@@ -2758,6 +2759,7 @@ def _gate_work(
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
     global_barriers: list[int] = []
+    scoped_barriers: list[tuple[int, list[int]]] = []
     steps = 0
     copy_starts: dict[int, list[tuple[int, int, int]]] = {}
     copy_ends: dict[int, list[tuple[int, int, int]]] = {}
@@ -2784,10 +2786,11 @@ def _gate_work(
             continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
-            if isinstance(operation, Barrier) and (
-                not qubits or len(qubits) == mapped.num_qubits
-            ):
-                global_barriers.append(index)
+            if isinstance(operation, Barrier):
+                if not qubits or len(qubits) == mapped.num_qubits:
+                    global_barriers.append(index)
+                else:
+                    scoped_barriers.append((index, qubits))
             targets = qubits if qubits else range(mapped.num_qubits)
             operands = list(targets) + [
                 copy for root in targets for copy in open_copies.get(root, ())
@@ -2859,6 +2862,7 @@ def _gate_work(
         steps,
         block_delays,
         global_barriers,
+        scoped_barriers,
     )
 
 
@@ -2954,9 +2958,10 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. Only host
-      holds that span a global barrier can stay active across it. Routes
-      sharing a link are also constrained by its channel capacity;
+      can overlap only while their instruction spans intersect. When a
+      barrier synchronises every root using a QPU's ports, only host holds
+      that span it can stay active across it. Routes sharing a link are
+      also constrained by its channel capacity;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3256,20 +3261,47 @@ def _entanglement_field_problems(
     return problems
 
 
+def _scoped_port_barriers(
+    barriers: Sequence[tuple[int, list[int]]],
+    port_roots: Sequence[set[int]],
+) -> dict[int, list[int]]:
+    """Find scoped barriers that order every root using a QPU's ports."""
+    qpus_by_root: dict[int, list[int]] = {}
+    for qpu, roots in enumerate(port_roots):
+        for root in roots:
+            qpus_by_root.setdefault(root, []).append(qpu)
+    by_qpu: dict[int, list[int]] = {}
+    for index, qubits in barriers:
+        touched = Counter(
+            qpu for qubit in qubits for qpu in qpus_by_root.get(qubit, ())
+        )
+        for qpu, count in touched.items():
+            if count == len(port_roots[qpu]):
+                by_qpu.setdefault(qpu, []).append(index)
+    return by_qpu
+
+
 def _barrier_port_peak_bounds(
     blocks: Sequence[RemoteBlock],
     block_times: Sequence[_AuditBlockTimes | None],
     global_barriers: Sequence[int],
+    scoped_barriers: dict[int, list[int]],
     n_qpus: int,
 ) -> list[int]:
-    """Bound port overlap between barriers that synchronise every root."""
+    """Bound port overlap using barriers that synchronise the relevant roots."""
+
+    def phase_at(index: int, qpu: int) -> int:
+        return bisect_left(global_barriers, index) + bisect_left(
+            scoped_barriers.get(qpu, ()), index
+        )
+
     host_changes: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     source_roots: list[dict[int, set[int]]] = [{} for _ in range(n_qpus)]
     for block, times in zip(blocks, block_times):
         if times is None:
             continue
-        first = bisect_left(global_barriers, block.start_index)
-        last = bisect_left(global_barriers, block.end_index)
+        first = phase_at(block.start_index, block.remote_qpu)
+        last = phase_at(block.end_index, block.remote_qpu)
         # The root clock advances through the host hold at release. It allows
         # the hold to cross a barrier only if the block is still open there.
         changes = host_changes[block.remote_qpu]
@@ -3278,7 +3310,8 @@ def _barrier_port_peak_bounds(
         # Setup and any teleport return belong to the same phase. Each
         # advances the root clock and so can occupy only one port at a time.
         if times.setup or (block.protocol == "teleport" and times.return_time):
-            source_roots[block.root_qpu].setdefault(first, set()).add(block.root_phys)
+            phase = phase_at(block.start_index, block.root_qpu)
+            source_roots[block.root_qpu].setdefault(phase, set()).add(block.root_phys)
 
     peaks = [0] * n_qpus
     for qpu, (hosts, sources) in enumerate(zip(host_changes, source_roots)):
@@ -3499,11 +3532,19 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} gate time, its gates take {duration}"
             )
 
+    scoped_barriers = (
+        _scoped_port_barriers(
+            gate_work.scoped_barriers,
+            [roots | spans.keys() for roots, spans in zip(source_roots, host_spans)],
+        )
+        if gate_work.scoped_barriers
+        else {}
+    )
     barrier_limits = (
         _barrier_port_peak_bounds(
-            blocks, block_times, gate_work.global_barriers, n_qpus
+            blocks, block_times, gate_work.global_barriers, scoped_barriers, n_qpus
         )
-        if gate_work.global_barriers
+        if gate_work.global_barriers or scoped_barriers
         else None
     )
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
@@ -3532,8 +3573,13 @@ def _plan_derived_problems(
                 )
                 continue
         if barrier_limits is not None and peak > barrier_limits[qpu]:
+            barriers = (
+                "barriers over its block roots"
+                if qpu in scoped_barriers
+                else "its global barriers"
+            )
             problems.append(
-                f"QPU {qpu} reports a peak of {peak} ports, but its global barriers "
+                f"QPU {qpu} reports a peak of {peak} ports, but {barriers} "
                 f"allow at most {barrier_limits[qpu]} to overlap"
             )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):

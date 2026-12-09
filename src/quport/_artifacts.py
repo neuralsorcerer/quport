@@ -309,7 +309,9 @@ def _update_existing_file(
             recovery.enter_context(_restore_on_error(path, receipt, lambda: False))
         # Keep the verified output location available if its name is redirected
         # while the original file is still open for writing.
-        destination = path.resolve() if receipt is not None else path
+        destination = (
+            Path(os.path.realpath(path, strict=True)) if receipt is not None else path
+        )
         try:
             with (
                 source.open("rb") as ready,
@@ -471,8 +473,13 @@ def _restore_on_error(
     """Keep the prior bytes and only restore over this writer's publication."""
     # An alias of the parent can change after publication. Verify the same
     # physical entry, including any symlink at the output name, during recovery.
-    entry_path = path.parent.resolve() / path.name
-    destination = entry_path.resolve()
+    entry_path = Path(os.path.realpath(path.parent, strict=True)) / path.name
+    try:
+        destination = entry_path.resolve()
+    except RuntimeError as exc:
+        # Python <= 3.12 reports a symlink loop during non-strict resolution
+        # as a RuntimeError rather than an ordinary filesystem error.
+        raise OSError(f"cannot resolve output file {path}: {exc}") from exc
     entry = _stat_output_entry(entry_path)
     previous = _stat_output_entry(destination)
     if previous is not None and not stat.S_ISREG(previous.st_mode):

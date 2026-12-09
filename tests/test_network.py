@@ -514,14 +514,22 @@ def test_routing_rejects_asymmetric_positive_traffic_at_small_scales() -> None:
 
 
 @pytest.mark.parametrize("weight", [1.0, 1e308])
-def test_routing_uses_the_same_load_for_nearly_symmetric_entries(weight: float) -> None:
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+def test_routing_uses_the_same_load_for_nearly_symmetric_entries(
+    weight: float, mode: Literal["single_path", "ecmp"]
+) -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
+    tables = prepare_routing_tables(sp, 2, mode)
     neighbor = math.nextafter(weight, math.inf)
-    forward = route_link_loads([[0.0, weight], [neighbor, 0.0]], sp)
-    backward = route_link_loads([[0.0, neighbor], [weight, 0.0]], sp)
+    traffic = [[0.0, weight], [neighbor, 0.0]]
+    reversed_traffic = [[0.0, neighbor], [weight, 0.0]]
+    forward = route_link_loads(traffic, sp, mode)
+    backward = route_link_loads(reversed_traffic, sp, mode)
 
     assert forward == backward
     assert weight <= forward[(0, 1)] <= neighbor
+    assert route_prepared_link_loads(traffic, tables) == forward
+    assert route_prepared_link_loads(reversed_traffic, tables) == backward
 
 
 def test_routing_rounds_a_subnormal_midpoint_to_the_even_neighbor() -> None:
@@ -529,7 +537,10 @@ def test_routing_rounds_a_subnormal_midpoint_to_the_even_neighbor() -> None:
     smallest_float = math.ulp(0.0)
     lower = smallest_float * (2**45 + 1)
     upper = lower + smallest_float
-    assert route_link_loads([[0.0, lower], [upper, 0.0]], sp) == {(0, 1): upper}
+    traffic = [[0.0, lower], [upper, 0.0]]
+    expected = {(0, 1): upper}
+    assert route_link_loads(traffic, sp) == expected
+    assert route_prepared_link_loads(traffic, prepare_routing_tables(sp, 2)) == expected
 
 
 def test_ecmp_preserves_subnormal_traffic_on_a_shared_edge() -> None:

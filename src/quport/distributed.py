@@ -957,9 +957,8 @@ def _phase_numeric_literal(node: ast.expr) -> int | float | None:
     return None
 
 
-def _phase_positive_power_base(node: ast.expr) -> bool:
+def _phase_positive_power_base(value: object) -> bool:
     """Check a literal base that stays real for every real exponent."""
-    value = _phase_numeric_literal(node)
     if type(value) is int:
         return 0 < value < 2**63
     return type(value) is float and 0 < value and math.isfinite(value)
@@ -1105,7 +1104,7 @@ def _phase_replay_expression(
             if legacy and name in {"POW", "RPOW"}:
                 exponent = _phase_numeric_literal(right)
                 if exponent is None:
-                    if not _phase_positive_power_base(left):
+                    if not _phase_positive_power_base(_phase_numeric_literal(left)):
                         return None
                 elif not _legacy_phase_exponent(exponent, upper_integer=2**63 - 1):
                     return None
@@ -1201,13 +1200,13 @@ def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
                 right = ast.Constant(value=divisor if numerator > 0 else -divisor)
                 node.left, node.op, node.right = left, ast.Div(), right
                 break
-    if _phase_substitution_matches(phase, snapshot, allow_reciprocals=True):
+    if _phase_substitution_matches(phase, snapshot, immutable=True):
         return snapshot
     return None
 
 
 def _phase_substitution_matches(
-    phase: ParameterExpression, expression: ast.expr, *, allow_reciprocals: bool = False
+    phase: ParameterExpression, expression: ast.expr, *, immutable: bool = False
 ) -> bool:
     """Prove bounded scalar arithmetic preserves Symengine's grouping."""
     import symengine
@@ -1233,9 +1232,7 @@ def _phase_substitution_matches(
         """Require bounded arithmetic before treating an operation as one term."""
         nonlocal scalar_terms
         if (
-            _qasm_phase_coefficients(
-                polynomial(argument), allow_reciprocals=allow_reciprocals
-            )
+            _qasm_phase_coefficients(polynomial(argument), allow_reciprocals=immutable)
             is None
         ):
             raise ValueError("unsupported scalar phase argument")
@@ -1257,8 +1254,12 @@ def _phase_substitution_matches(
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Pow):
                 exponent = _phase_numeric_literal(node.right)
-                if exponent is None and _phase_positive_power_base(node.left):
-                    return scalar_term(node.right)
+                if exponent is None:
+                    if _phase_positive_power_base(_phase_numeric_literal(node.left)):
+                        return scalar_term(node.right)
+                    if immutable:
+                        scalar_term(node.left)
+                        return scalar_term(node.right)
                 if (
                     exponent is not None
                     and (type(exponent) is float or exponent < 0)
@@ -1283,9 +1284,14 @@ def _phase_substitution_matches(
             if (
                 isinstance(node.op, ast.Pow)
                 and _phase_numeric_literal(node.right) is None
-                and not right.free_symbols
             ):
-                raise ValueError("a symbolic power must keep a free exponent")
+                # A visibly symbolic exponent can simplify to a large integer.
+                if not right.free_symbols or not (
+                    _phase_positive_power_base(_phase_numeric_literal(node.left))
+                    or immutable
+                    and left.free_symbols
+                ):
+                    raise ValueError("unsupported symbolic power operands")
             return operations[type(node.op)](left, right)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             return functions[node.func.id](symbolic(node.args[0]))
@@ -1294,7 +1300,7 @@ def _phase_substitution_matches(
     try:
         if (
             _qasm_phase_coefficients(
-                polynomial(expression), allow_reciprocals=allow_reciprocals
+                polynomial(expression), allow_reciprocals=immutable
             )
             is None
         ):
@@ -1314,12 +1320,11 @@ def _qasm_phase_arithmetic_text(
         displayed = ast.parse(source, mode="eval").body
     except (SyntaxError, RecursionError):
         return source
-    operators = [
-        type(node.op) for node in ast.walk(displayed) if isinstance(node, ast.BinOp)
-    ]
-    if len(operators) < 2 or all(operator is ast.Pow for operator in operators):
+    binary = [node for node in ast.walk(displayed) if isinstance(node, ast.BinOp)]
+    operators = {type(node.op) for node in binary}
+    if len(binary) < 2 or operators == {ast.Pow}:
         return source
-    if legacy and not set(operators) <= {ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow}:
+    if legacy and not operators <= {ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow}:
         return source
 
     def has_symbolic_divisor(node: ast.AST) -> bool:
@@ -1329,16 +1334,32 @@ def _qasm_phase_arithmetic_text(
             and any(isinstance(term, ast.Name) for term in ast.walk(node.right))
         )
 
-    snapshot_required = legacy and any(
-        has_symbolic_divisor(node) for node in ast.walk(displayed)
+    dynamic_powers = [
+        node
+        for node in binary
+        if legacy
+        and isinstance(node.op, ast.Pow)
+        and _phase_numeric_literal(node.right) is None
+    ]
+    use_snapshot = legacy and (
+        any(has_symbolic_divisor(node) for node in binary)
+        or any(
+            isinstance(term, ast.Name)
+            for power in dynamic_powers
+            for term in ast.walk(power.left)
+        )
     )
-    # The operation replay can contain quotient factors canceled by Symengine.
-    # Read symbolic divisors from the snapshot so those poles stay absent.
+    # Read symbolic divisors and bases from the snapshot. Replay may contain
+    # canceled quotient factors or a legacy power that it cannot verify.
     expression = (
         _legacy_phase_snapshot(phase)
-        if snapshot_required
+        if use_snapshot
         else _phase_replay_expression(phase, legacy=legacy)
     )
+    if expression is None and dynamic_powers and not use_snapshot:
+        # A prior numeric binding can leave the power without a replay.
+        expression = _legacy_phase_snapshot(phase)
+        use_snapshot = True
     if expression is None:
         return source
     if legacy:
@@ -1349,7 +1370,7 @@ def _qasm_phase_arithmetic_text(
                 quotient.op, ast.Div
             ):
                 continue
-            if snapshot_required and has_symbolic_divisor(quotient):
+            if use_snapshot and has_symbolic_divisor(quotient):
                 continue
             divisor = _phase_numeric_literal(quotient.right)
             # A symbolic numerator avoids OpenQASM's integer division.
@@ -1705,14 +1726,6 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             if not isinstance(node.type, types.Uint):
                 return rendered
             width = node.type.width
-            if isinstance(node, expr.Cast) and node.implicit:
-                operand = node.operand
-                if isinstance(operand.type, types.Bool) or (
-                    isinstance(operand.type, types.Uint) and operand.type.width <= width
-                ):
-                    return ast.Cast(
-                        ast.UintType(width), self._preserve_width(operand, rendered)
-                    )
             if (literal and isinstance(node, expr.Value)) or (
                 isinstance(node, expr.Var)
                 and isinstance(node.var, ClassicalRegister)
@@ -1725,6 +1738,30 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 ):
                     return rendered
                 return ast.Cast(ast.UintType(width), rendered)
+            return rendered
+
+        def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
+            rendered: ast.Expression = super().visit_cast(node)
+            if not node.implicit:
+                return rendered
+            operand, destination = node.operand, node.type
+            source = operand.type
+            # The surrounding OpenQASM operator can interpret a bare operand
+            # in its original type. Spell safe implicit conversions explicitly.
+            if isinstance(destination, types.Bool) and isinstance(source, types.Uint):
+                return ast.Cast(
+                    ast.BoolType(),
+                    self._preserve_width(operand, rendered, literal=True),
+                )
+            if isinstance(destination, types.Uint) and (
+                isinstance(source, types.Bool)
+                or isinstance(source, types.Uint)
+                and source.width <= destination.width
+            ):
+                return ast.Cast(
+                    ast.UintType(destination.width),
+                    self._preserve_width(operand, rendered),
+                )
             return rendered
 
         def visit_unary(self, node: expr.Unary, /) -> ast.Unary:
@@ -1762,16 +1799,6 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         def visit_var(self, node: expr.Var, /) -> ast.Expression:
             rendered: ast.Expression = super().visit_var(node)
             return self._preserve_width(node, rendered)
-
-        def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
-            rendered: ast.Expression = super().visit_cast(node)
-            if node.implicit and isinstance(node.type, types.Bool):
-                # Logical operations supply the Boolean conversion. Give the
-                # importer a typed operand so it can perform that conversion.
-                return self._preserve_width(node.operand, rendered, literal=True)
-            if not node.implicit and isinstance(rendered, ast.Cast):
-                rendered.operand = self._preserve_width(node.operand, rendered.operand)
-            return rendered
 
         def visit_binary(self, node: expr.Binary, /) -> ast.Binary:
             rendered = super().visit_binary(node)
@@ -1820,12 +1847,11 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             )
             return rendered
 
-        def _build_value(
-            self, node: expr.Expr, *, selector: bool = False
-        ) -> ast.Expression:
-            builder = ValueExprBuilder(self._lookup_variable_for_expression)
-            rendered: ast.Expression = node.accept(builder)
-            return builder._preserve_width(node, rendered) if selector else rendered
+        def _build_value(self, node: expr.Expr) -> ast.Expression:
+            rendered: ast.Expression = node.accept(
+                ValueExprBuilder(self._lookup_variable_for_expression)
+            )
+            return rendered
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
             with visiting_definition(gate):
@@ -1912,7 +1938,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             branch: ast.BranchingStatement = super().build_if_statement(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                branch.condition = self._build_value(condition, selector=True)
+                branch.condition = self._build_value(condition)
             otherwise = branch.false_body
             if otherwise is not None and all(
                 isinstance(statement, QuantumGlobalPhase) and not statement.terms
@@ -1931,7 +1957,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             loop: ast.WhileLoopStatement = super().build_while_loop(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                loop.condition = self._build_value(condition, selector=True)
+                loop.condition = self._build_value(condition)
             return loop
 
         def build_switch_statement(
@@ -1950,16 +1976,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 and statements
                 and isinstance(statements[0], ast.AssignmentStatement)
             ):
-                selector = self._build_value(target, selector=True)
-                if (
-                    isinstance(target, expr.Cast)
-                    and target.implicit
-                    and isinstance(target.type, types.Bool)
-                    and isinstance(target.operand.type, types.Uint)
-                ):
-                    # The switch's integer temporary has no Boolean context.
-                    selector = ast.Cast(ast.BoolType(), selector)
-                statements[0].rvalue = selector
+                statements[0].rvalue = self._build_value(target)
             target_type = expr.lift(target).type
             if not isinstance(target_type, types.Uint) or (
                 target_type.width < 32 and not isinstance(target, expr.Value)

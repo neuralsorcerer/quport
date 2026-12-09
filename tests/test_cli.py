@@ -2662,6 +2662,64 @@ def test_bench_refuses_a_dangling_symlink_retargeted_during_rendering(
     assert not new.exists()
 
 
+@pytest.mark.parametrize("when", ["render", "backup"])
+def test_bench_reports_an_output_link_cycle_during_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    import shutil
+    from csv import DictWriter
+
+    previous = tmp_path / "previous.csv"
+    previous.write_bytes(b"previous CSV\n")
+    intermediate = tmp_path / "intermediate.csv"
+    output = tmp_path / "benchmark.csv"
+    try:
+        intermediate.symlink_to(previous.name)
+        output.symlink_to(intermediate.name)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support symlinks: {exc}")
+
+    redirected = False
+
+    def redirect_to_cycle() -> None:
+        nonlocal redirected
+        intermediate.unlink()
+        intermediate.symlink_to(intermediate.name)
+        redirected = True
+
+    if when == "render":
+        writerows = DictWriter.writerows
+
+        def redirect_after_render(self: DictWriter, rows):
+            result = writerows(self, rows)
+            redirect_to_cycle()
+            return result
+
+        monkeypatch.setattr(DictWriter, "writerows", redirect_after_render)
+    else:
+        copy = shutil.copyfileobj
+        identity = previous.stat()
+
+        def redirect_after_backup(source, target, length=0):
+            result = copy(source, target, length)
+            if not redirected and os.path.samestat(identity, os.fstat(source.fileno())):
+                redirect_to_cycle()
+            return result
+
+        monkeypatch.setattr(shutil, "copyfileobj", redirect_after_backup)
+
+    result = CliRunner().invoke(
+        app, ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    )
+
+    assert redirected
+    assert isinstance(result.exception, SystemExit), (result.exception, result.output)
+    assert result.exit_code == 1, result.output
+    assert "Error:" in result.output
+    assert previous.read_bytes() == b"previous CSV\n"
+    assert set(tmp_path.iterdir()) == {previous, intermediate, output}
+
+
 @pytest.mark.parametrize("initial_kind", ["absent", "regular", "dangling-symlink"])
 def test_bench_reports_an_alias_retargeted_during_atomic_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_kind: str

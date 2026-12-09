@@ -588,11 +588,14 @@ class _LegacyGatePhases:
     ) -> float | ParameterExpression:
         from quport.distributed import (
             _legacy_phase_exponent,
+            _legacy_phase_snapshot,
             _phase_positive_power_base,
             _phase_replay_expression,
         )
 
         expression = _phase_replay_expression(phase, legacy=True)
+        if expression is None:
+            expression = _legacy_phase_snapshot(phase)
         names = {key.name: bindings.get(key, key) for key in phase.parameters}
         arithmetic = {
             python_ast.Add: operator.add,
@@ -617,9 +620,13 @@ class _LegacyGatePhases:
                 left, right = evaluate(node.left), evaluate(node.right)
                 if isinstance(node.op, python_ast.Pow) and not (
                     _legacy_phase_exponent(right)
-                    or _phase_positive_power_base(node.left)
-                    and isinstance(right, ParameterExpression)
+                    or isinstance(right, ParameterExpression)
                     and right.sympify().free_symbols
+                    and (
+                        _phase_positive_power_base(left)
+                        or isinstance(left, ParameterExpression)
+                        and left.sympify().free_symbols
+                    )
                 ):
                     raise ValueError("unsupported legacy replay power")
                 if (

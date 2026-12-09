@@ -596,7 +596,7 @@ def _needs_operation_expansion(
             return True
     if type(operation) is HamiltonianGate and (
         _diagonal_hamiltonian_spectrum(operation, respect_definition=True) is not None
-        or _one_qubit_hamiltonian_angles(operation, respect_definition=True) is not None
+        or _paired_hamiltonian_angles(operation, respect_definition=True) is not None
     ):
         return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -888,58 +888,97 @@ def _range_reduced_diagonal_evolution(
     ).definition
 
 
-def _one_qubit_hamiltonian_angles(
+def _paired_hamiltonian_angles(
     operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
-) -> tuple[Fraction, dict[int, tuple[Fraction, ...]]] | None:
-    """Read the exact scalar and Pauli coefficients of a Hermitian 2×2 matrix."""
+) -> (
+    tuple[
+        dict[int, Fraction],
+        dict[tuple[int, int], tuple[Fraction, tuple[Fraction, ...]]],
+    ]
+    | None
+):
+    """Read exact angles for independent pairs and isolated basis states."""
     import numpy as np
 
-    if operation.num_qubits != 1 or (
-        respect_definition and operation._definition is not None
-    ):
+    if respect_definition and operation._definition is not None:
         return None
     time = finite_phase_angle(operation.params[1])
     matrix = operation.params[0]
-    if time is None or not isinstance(matrix, np.ndarray) or matrix.shape != (2, 2):
-        return None
-    upper = complex(matrix[0, 1])
-    first, second = complex(matrix[0, 0]), complex(matrix[1, 1])
+    size = 1 << operation.num_qubits
     if (
-        not upper
-        or upper.conjugate() != complex(matrix[1, 0])
-        or first.imag
-        or second.imag
-        or not all(map(isfinite, (first.real, second.real, upper.real, upper.imag)))
+        time is None
+        or (power == 1 and not time)
+        or not isinstance(matrix, np.ndarray)
+        or matrix.shape != (size, size)
+    ):
+        return None
+    diagonal = matrix.diagonal()
+    off_diagonal_counts = np.count_nonzero(matrix, axis=1) - (diagonal != 0)
+    if (
+        not np.any(off_diagonal_counts)
+        or np.any(off_diagonal_counts > 1)
+        or not np.all(np.isfinite(matrix))
+        or not np.array_equal(matrix, matrix.conj().T)
     ):
         return None
     duration = Fraction(time) * power
-    left, right = Fraction(first.real), Fraction(second.real)
-    scalar = (left + right) * duration / 2
-    vector = (
-        Fraction(upper.real) * duration,
-        -Fraction(upper.imag) * duration,
-        (left - right) * duration / 2,
-    )
-    if power == 1 and max(abs(scalar), *map(abs, vector)) < _LARGE_DENSE_ANGLE:
+    singletons = {
+        basis: Fraction(float(value)) * duration
+        for basis, value in enumerate(diagonal.real)
+    }
+    peak = Fraction()
+    pairs: dict[tuple[int, int], tuple[Fraction, tuple[Fraction, ...]]] = {}
+    rows, columns = np.nonzero(matrix)
+    for left, right in zip(map(int, rows), map(int, columns), strict=True):
+        if left >= right:
+            continue
+        first, second = singletons.pop(left), singletons.pop(right)
+        upper = complex(matrix[left, right])
+        scalar = (first + second) / 2
+        vector = (
+            Fraction(upper.real) * duration,
+            -Fraction(upper.imag) * duration,
+            (first - second) / 2,
+        )
+        pairs[left, right] = (scalar, vector)
+        peak = max(peak, abs(scalar), *map(abs, vector))
+    singleton_peak = max(map(abs, singletons.values()), default=Fraction())
+    if power == 1 and max(peak, singleton_peak) < _LARGE_DENSE_ANGLE:
         return None
-    return scalar, {0: vector} if duration else {}
+    return singletons, pairs
 
 
 def _range_reduced_hamiltonian_evolution(
     operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
 ) -> QuantumCircuit | None:
-    """Use trusted diagonal or one-qubit structure to reduce a matrix evolution."""
+    """Reduce matrix evolutions with known diagonal or independent pair structure."""
+    import numpy as np
+
     diagonal = _range_reduced_diagonal_evolution(
         operation, respect_definition=respect_definition, power=power
     )
     if diagonal is not None:
         return diagonal
-    angles = _one_qubit_hamiltonian_angles(
+    angles = _paired_hamiltonian_angles(
         operation, respect_definition=respect_definition, power=power
     )
     if angles is None:
         return None
-    return _local_exponential(1, *angles)
+    singletons, pairs = angles
+    if operation.num_qubits == 1:
+        scalar, vector = pairs[0, 1]
+        return _local_exponential(1, scalar, {0: vector} if any(vector) else {})
+
+    circuit = QuantumCircuit(operation.num_qubits)
+    dimension = 1 << operation.num_qubits
+    unitary = np.zeros((dimension, dimension), dtype=complex)
+    for basis, scalar in singletons.items():
+        with _decimal_exponential_angles(scalar, ()) as (phase, _, _):
+            unitary[basis, basis] = complex(cos(phase), sin(phase))
+    for pair, (scalar, vector) in pairs.items():
+        unitary[np.ix_(pair, pair)] = _pauli_axis_matrix(vector, scalar)
+    circuit.unitary(unitary, circuit.qubits)
+    return circuit
 
 
 def _range_reduced_evolution(
@@ -1110,15 +1149,28 @@ def _local_exponential(
             if phase:
                 body.append(GlobalPhaseGate(phase), [])
     for target, vector in vectors.items():
-        with _decimal_exponential_angles(Fraction(), vector) as (_, axes, turn):
-            radius = sum((value**2 for value in axes), Decimal()).sqrt()
-            angle = float(radius.remainder_near(turn))
-            sine = sin(angle)
-            x, y, z = (sine * float(value / radius) for value in axes)
-            # The SU(2) entries use sin(angle) times the unit rotation axis.
-            a, b = complex(cos(angle), -z), complex(-y, -x)
-            body.unitary([[a, b], [-b.conjugate(), a.conjugate()]], [target])
+        body.unitary(_pauli_axis_matrix(vector), [target])
     return body
+
+
+def _pauli_axis_matrix(
+    vector: tuple[Fraction, ...], scalar: Fraction = Fraction()
+) -> tuple[tuple[complex, complex], tuple[complex, complex]]:
+    """Exponentiate a traceless two-level generator and its optional scalar."""
+    with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
+        radius = sum((value**2 for value in axes), Decimal()).sqrt()
+        factor = complex(cos(phase), sin(phase))
+        if not radius:
+            return ((factor, 0j), (0j, factor))
+        angle = float(radius.remainder_near(turn))
+        sine = sin(angle)
+        x, y, z = (sine * float(value / radius) for value in axes)
+        # The SU(2) entries use sin(angle) times the unit rotation axis.
+        a, b = complex(cos(angle), -z), complex(-y, -x)
+        return (
+            (factor * a, factor * b),
+            (-factor * b.conjugate(), factor * a.conjugate()),
+        )
 
 
 _PauliWord: TypeAlias = tuple[str, tuple[int, ...]]
@@ -1145,7 +1197,7 @@ class _CommutingProjectorProduct:
 
 
 def _pauli_exponential_plan(
-    evolution: PauliEvolutionGate, *, power: int = 1
+    evolution: PauliEvolutionGate, *, power: int = 1, large_only: bool = True
 ) -> (
     tuple[Fraction, _PauliProduct]
     | _PauliSymmetrySectors
@@ -1189,7 +1241,8 @@ def _pauli_exponential_plan(
     active = {word: angle for word, angle in terms.items() if angle}
     total_peak = max(map(abs, active.values()), default=Fraction())
     if (
-        power == 1
+        large_only
+        and power == 1
         and max(largest, abs(scalar), total_peak) < _LARGE_DENSE_ANGLE
         and all(hasattr(group, "to_matrix") for group in groups)
     ):
@@ -1582,6 +1635,8 @@ def _append_anticommuting_evolution(
     axes: tuple[Decimal, ...],
     turn: Decimal,
     component: Sequence[int],
+    *,
+    central_angle: float | None = None,
 ) -> None:
     """Conjugate a single Pauli rotation into an anticommuting exponential."""
     pivot = paulis[component[0]]
@@ -1599,7 +1654,8 @@ def _append_anticommuting_evolution(
         generator = paulis[index].dot(pivot)
         generator.phase = (generator.phase - 1) % 4
         rotations.append((generator, angle))
-    central_angle = float(radius.remainder_near(turn))
+    if central_angle is None:
+        central_angle = float(radius.remainder_near(turn))
     for generator, angle in rotations:
         body.append(PauliEvolutionGate(generator, time=-angle), body.qubits)
     body.append(PauliEvolutionGate(pivot, time=central_angle), body.qubits)
@@ -1931,8 +1987,6 @@ def _large_fractional_rotation(
     if parts is None:
         return None
     base, angle, modifiers, controls = parts
-    if type(base) is PauliEvolutionGate:
-        return None
     powers: list[Fraction] = []
     amplification = Fraction(1)
     fractional = False
@@ -1959,10 +2013,7 @@ def _principal_rotation_phases(
 ) -> list[Fraction]:
     """Propagate eigenphases through each Qiskit principal power in order."""
     peak = max(Fraction(8), max(map(abs, phases))) * amplification
-    bits = peak.numerator.bit_length() - peak.denominator.bit_length() + 1
-    # Round the context size in bands to reuse the cached high-precision turn.
-    digits = (bits * 30103 + 99999) // 100000
-    turn = Fraction(_decimal_full_turn(((digits + 95) // 32) * 32))
+    turn = Fraction(_decimal_full_turn(_principal_phase_precision(peak)))
     half = turn / 2
     # Operator.power rotates the cut by π * 1e-12 before finding principal roots.
     cut = Fraction((tau / 2) * 1e-12)
@@ -1974,6 +2025,61 @@ def _principal_rotation_phases(
             phase *= power
         result.append((phase + half) % turn - half)
     return result
+
+
+def _principal_phase_precision(peak: Fraction) -> int:
+    """Choose precision from the angle bound before principal reductions."""
+    bits = peak.numerator.bit_length() - peak.denominator.bit_length() + 1
+    # Round the context size in bands to reuse the cached high-precision turn.
+    digits = (bits * 30103 + 99999) // 100000
+    return ((digits + 95) // 32) * 32
+
+
+def _fractionally_powered_pauli_evolution(
+    evolution: PauliEvolutionGate, powers: Sequence[Fraction], amplification: Fraction
+) -> QuantumCircuit | None:
+    """Power the two eigenvalues of one anticommuting Pauli sum and a scalar."""
+    plan = _pauli_exponential_plan(evolution, large_only=False)
+    if not isinstance(plan, tuple):
+        return None
+    scalar, (paulis, vector, components) = plan
+    if len(components) > 1:
+        # Independent components have joint eigenphases. Taking a principal
+        # power of each one separately can choose the wrong branch.
+        return None
+
+    body = QuantumCircuit(evolution.num_qubits)
+    if not components:
+        (phase,) = _principal_rotation_phases((-scalar,), powers, amplification)
+        body.append(GlobalPhaseGate(float(phase)), [])
+        return body
+
+    peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
+    precision = _principal_phase_precision(peak)
+    with localcontext(Context(prec=precision)):
+        axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
+        # A lone word uses its signed coefficient. For a larger component,
+        # the conjugation already absorbs the sign of every coefficient.
+        radius = (
+            vector[0]
+            if len(vector) == 1
+            else Fraction(sum((axis**2 for axis in axes), Decimal()).sqrt())
+        )
+        first, second = _principal_rotation_phases(
+            (-scalar - radius, -scalar + radius), powers, amplification
+        )
+        phase = (first + second) / 2
+        if phase:
+            body.append(GlobalPhaseGate(float(phase)), [])
+        _append_anticommuting_evolution(
+            body,
+            paulis,
+            axes,
+            _decimal_full_turn(precision),
+            components[0],
+            central_angle=float((second - first) / 2),
+        )
+    return body
 
 
 def _fractionally_powered_rotation(
@@ -2040,11 +2146,23 @@ def _range_reduce_rotation_annotation(
         if fractional is None:
             return None
         base, angle, powers, amplification, controls = fractional
-        powered = _fractionally_powered_rotation(
-            base, angle, powers, amplification, respect_definition=respect_definition
-        )
-        if powered is None:
-            return None
+        if type(base) is PauliEvolutionGate:
+            definition = _fractionally_powered_pauli_evolution(
+                base, powers, amplification
+            )
+            if definition is None:
+                return None
+            powered = definition.to_gate()
+        else:
+            powered = _fractionally_powered_rotation(
+                base,
+                angle,
+                powers,
+                amplification,
+                respect_definition=respect_definition,
+            )
+            if powered is None:
+                return None
     else:
         base, angle, exponent, controls = plan
         if type(base) is HamiltonianGate:

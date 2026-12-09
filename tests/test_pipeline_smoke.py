@@ -2170,6 +2170,84 @@ def test_integer_powers_scale_the_exact_dense_evolution_time(form: str) -> None:
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize("form", ["word", "cached", "component", "overflow"])
+def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) -> None:
+    from math import hypot, ldexp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    # The independent spectral reference snaps each phase only after every
+    # principal reduction, using 1,100 decimal digits throughout the powers.
+    if form in {"word", "cached"}:
+        terms, time, state = [("XX", -0.3)], 0.125, 0
+        powers = (1e16, 0.5)
+        plus, minus = (
+            0.3241596402010583 - 0.9460023930544365j,
+            0.9486094160190668 + 0.31644932586429236j,
+        )
+    elif form == "component":
+        terms, time, state = [("XY", 0.3), ("ZI", 0.4)], 0.2, 1
+        powers = (0.5, 1e16, -0.5, 1e16)
+        plus, minus = (
+            0.821014346663984 - 0.5709075604438179j,
+            -0.20958580834491192 + 0.9777902581537667j,
+        )
+    else:
+        terms, time, state = [("YX", 0.3), ("ZI", -0.7)], 2.5, 0
+        powers = (ldexp(1.0, 1023), 0.5, 3.0)
+        plus, minus = (
+            -0.41750517708455503 - 0.9086745441067414j,
+            -0.7139539456781944 + 0.7001926616657289j,
+        )
+
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([*terms, ("II", 0.125)]),
+        time=time,
+        synthesis=MatrixExponential(),
+    )
+    if form == "cached":
+        assert evolution.definition.data[0].operation.name == "hamiltonian"
+    control = ControlModifier(1, state)
+    if form == "component":
+        inner = AnnotatedOperation(evolution, [PowerModifier(powers[0]), control])
+        operation = AnnotatedOperation(
+            inner, [PowerModifier(power) for power in powers[1:]]
+        )
+    else:
+        operation = AnnotatedOperation(
+            evolution, [control, *(PowerModifier(power) for power in powers)]
+        )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    radius = hypot(*(weight for _, weight in terms))
+    normalized = sum(
+        weight / radius * Pauli(label).to_matrix() for label, weight in terms
+    )
+    expected = np.eye(8, dtype=complex)
+    expected[state::2, state::2] = (plus + minus) / 2 * np.eye(4) + (
+        plus - minus
+    ) / 2 * normalized
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=3, comm_qubits_per_qpu=0)
+    )
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,
@@ -3702,7 +3780,92 @@ def test_large_off_diagonal_hamiltonian_matches_the_exact_one_qubit_exponential(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
-def test_large_off_diagonal_hamiltonian_preserves_a_replaced_definition() -> None:
+@pytest.mark.parametrize(
+    ("width", "pairs", "duration", "ctrl_state", "power"),
+    [
+        (2, ((0, 2), (1, 3)), 1e16, None, None),
+        (3, ((0, 7), (2, 4)), 1e308, 0, None),
+        (2, ((0, 3),), -0.125, 1, 10**17 + 1),
+        (2, ((0, 1),), 1e308, None, 0),
+    ],
+)
+def test_large_hamiltonian_with_independent_pairs_preserves_every_phase(
+    width: int,
+    pairs: tuple[tuple[int, int], ...],
+    duration: float,
+    ctrl_state: int | None,
+    power: int | None,
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import HamiltonianGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import (
+        _range_reduced_hamiltonian_evolution,
+        _translate_to_basis,
+    )
+
+    evolution_time = Fraction(duration) * (1 if power is None else power)
+
+    def turn(weight: float) -> complex:
+        scaled = evolution_time * Fraction(weight) / 16
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        return (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 16
+
+    size = 1 << width
+    weights = [(-1) ** basis * (basis + 1) / 8 for basis in range(size)]
+    generator = np.diag(np.array(weights, dtype=complex))
+    expected = np.diag([turn(-weight) for weight in weights])
+    identity = np.eye(2)
+    blocks = (
+        (0.125, np.array([[12, 3 + 4j], [3 - 4j, -12]]), 13.0),
+        (0.3, np.array([[0, 3 - 4j], [3 + 4j, 0]]), 5.0),
+    )
+    for pair, (scalar, axis, radius) in zip(pairs, blocks):
+        indices = np.ix_(pair, pair)
+        generator[indices] = scalar * identity + axis
+        angle = turn(radius)
+        expected[indices] = turn(-scalar) * (
+            angle.real * identity - 1j * angle.imag * axis / radius
+        )
+
+    evolution = HamiltonianGate(generator, duration)
+    modifiers = []
+    if power is not None:
+        # Check that synthesis has an analytic plan before asking it to power
+        # the circuit. The native fallback can repeat the circuit per exponent.
+        assert _range_reduced_hamiltonian_evolution(evolution, power=power) is not None
+        modifiers.append(PowerModifier(power))
+    if ctrl_state is not None:
+        modifiers.extend((InverseModifier(), ControlModifier(1, ctrl_state)))
+        active = range(ctrl_state, 2 * size, 2)
+        controlled = np.eye(2 * size, dtype=complex)
+        controlled[np.ix_(active, active)] = expected.conj().T
+        expected = controlled
+    operation = AnnotatedOperation(evolution, modifiers) if modifiers else evolution
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_large_off_diagonal_hamiltonian_preserves_a_replaced_definition(
+    width: int,
+) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
     from qiskit.circuit.library import HamiltonianGate
@@ -3710,11 +3873,11 @@ def test_large_off_diagonal_hamiltonian_preserves_a_replaced_definition() -> Non
 
     from quport.pipeline import _translate_to_basis
 
-    evolution = HamiltonianGate(Pauli("X").to_matrix(), 1e16)
-    replacement = QuantumCircuit(1, global_phase=0.125)
+    evolution = HamiltonianGate(Pauli("I" * (width - 1) + "X").to_matrix(), 1e16)
+    replacement = QuantumCircuit(width, global_phase=0.125)
     replacement.y(0)
     evolution.definition = replacement
-    circuit = QuantumCircuit(1)
+    circuit = QuantumCircuit(width)
     circuit.append(evolution, circuit.qubits)
 
     translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)

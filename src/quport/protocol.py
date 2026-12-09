@@ -854,7 +854,9 @@ def _lower_matrix_evolution(
         return None
     if type(operation) is AnnotatedOperation:
         from quport.pipeline import (
+            _fractionally_powered_pauli_evolution,
             _integer_rotation_power,
+            _large_fractional_rotation,
             _range_reduce_rotation_annotation,
         )
 
@@ -865,9 +867,21 @@ def _lower_matrix_evolution(
             if powered is not None:
                 return AnnotatedOperation(powered, controls) if controls else powered
         else:
-            powered_rotation = _range_reduce_rotation_annotation(operation)
-            if powered_rotation is not None:
-                return powered_rotation
+            fractional = _large_fractional_rotation(operation) if plan is None else None
+            if fractional is not None and _is_matrix_exponential(fractional[0]):
+                evolution, _, powers, amplification, controls = fractional
+                definition = _fractionally_powered_pauli_evolution(
+                    evolution, powers, amplification
+                )
+                powered = _verified_pauli_definition(evolution, definition)
+                if powered is not None:
+                    return (
+                        AnnotatedOperation(powered, controls) if controls else powered
+                    )
+            else:
+                powered_rotation = _range_reduce_rotation_annotation(operation)
+                if powered_rotation is not None:
+                    return powered_rotation
         base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
@@ -888,7 +902,15 @@ def _lower_pauli_exponential(
     """Use the exact dense evolution plan while preserving legacy gate overrides."""
     from quport.pipeline import _range_reduced_evolution
 
-    definition = _range_reduced_evolution(operation, power=power)
+    return _verified_pauli_definition(
+        operation, _range_reduced_evolution(operation, power=power)
+    )
+
+
+def _verified_pauli_definition(
+    operation: PauliEvolutionGate, definition: QuantumCircuit | None
+) -> Gate | None:
+    """Lower analytic rotations while honoring legacy matrix definitions."""
     if definition is None or (
         type(operation).to_matrix is Gate.to_matrix
         and operation._definition is not None

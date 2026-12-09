@@ -230,7 +230,8 @@ It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,
-including nested expressions.
+including nested expressions. Value expressions retain implicit conversions
+when their width or Boolean type affects the result.
 An in-range literal index can select a bit from a typed unsigned expression.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
@@ -264,7 +265,8 @@ substitutes a custom gate's arguments together in supported symbolic phases
 to preserve grouping, including bases raised to supported real literal powers
 and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
-Supported symbolic quotients retain their grouping and denominator constraints.
+Supported symbolic quotients and powers retain their grouping. Quotients
+also preserve supported denominator constraints.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order.
@@ -290,6 +292,8 @@ supported Pauli matrix exponentials, it scales the exact angle products before
 reducing and rounding them.
 At large scales, it also evaluates ordered fractional and integer powers on
 their eigenphases, applying each principal branch before rounding the result.
+This includes a Pauli matrix exponential of one anticommuting sum and a
+scalar, whose generator has at most two distinct eigenvalues.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -310,6 +314,8 @@ solvable Pauli sums in the two sectors. A large, bound diagonal `HamiltonianGate
 with its native definition reduces each eigenvalue-duration product before synthesis.
 For a one-qubit Hermitian `HamiltonianGate`, the compiler and verifier can
 also use its exact scalar and Pauli coefficients to reduce large angles.
+The compiler applies the same reduction to independent two-state blocks
+of a larger Hamiltonian, including blocks with nonadjacent basis indices.
 When a sparse term has a single projector factor, a fallback can expand it
 into two Pauli terms and try the exact Pauli solvers.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
@@ -695,8 +701,8 @@ satisfy whatever the timing:
   Host holds, source setups, and returns must also fit as uninterrupted
   reservations within the reported peak. Source reservations on one physical
   qubit cannot overlap. Host reservations for a root must also account for
-  the order in which that root releases its copies. Global barriers also bound
-  overlap between reservations that finish on different sides of the barrier.
+  the order in which that root releases its copies. Barriers also bound the
+  overlap of reservations when their scope covers the relevant roots.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -1059,5 +1065,7 @@ users may import from submodules directly:
 - `quport.interaction.extract_twoq_weights` and `extract_temporal_twoq_weights` for partition diagnostics;
 - `quport.network.build_qpu_graph` for QPU-level topology inspection;
 - `quport.network.prepare_routing_tables` and `route_prepared_link_loads` to route many traffic matrices over one interconnect without re-validating the shortest-path tables each time, and `accumulate_traffic` / `accumulate_boundary_counts` for the same reason on edge weights. These reproduce their validating counterparts exactly; the caller takes on the input contract;
+  Both routing entry points use the rounded midpoint when mirrored traffic
+  values differ within the allowed symmetry tolerance.
 - `quport.entanglement.acts_diagonally` and `breaks_cat_copy` for custom cat-copy analyses;
 - `quport.hypergraph.DistributablePacket` for inspecting individual packets.
