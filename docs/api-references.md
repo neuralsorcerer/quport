@@ -225,7 +225,8 @@ also preserves the declared width of unused indices when their scope allows it.
 It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
-arithmetic, bitwise operations, and shifts, including nested expressions.
+arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,
+including nested expressions.
 An in-range literal index can select a bit from a typed unsigned expression.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
@@ -259,6 +260,8 @@ substitutes a custom gate's arguments together in supported symbolic phases
 to preserve grouping, including bases raised to supported real literal powers
 and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
+For supported phases, export can recover grouping and exact coefficients
+from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
@@ -279,6 +282,8 @@ It preserves the principal branch when evaluating negative or sequential
 fractional powers of a bound gate before synthesizing controls.
 For integer powers of bound one-angle rotations and diagonal Hamiltonians,
 it scales the exact angle products before reducing and rounding them.
+At large scales, it also evaluates ordered fractional and integer powers on
+their eigenphases, applying each principal branch before rounding the result.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -297,6 +302,8 @@ from a Pauli sum that admits an exact synthesis and commutes with every
 projector term. Projectors on one conserved wire can also select distinct
 solvable Pauli sums in the two sectors. A large, bound diagonal `HamiltonianGate`
 with its native definition reduces each eigenvalue-duration product before synthesis.
+When a sparse term has a single projector factor, a fallback can expand it
+into two Pauli terms and try the exact Pauli solvers.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
 Pauli rotation with the same angle reduction. When such groups commute,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -679,7 +686,8 @@ satisfy whatever the timing:
   Host holds, source setups, and returns must also fit as uninterrupted
   reservations within the reported peak. Source reservations on one physical
   qubit cannot overlap. Host reservations for a root must also account for
-  the order in which that root releases its copies.
+  the order in which that root releases its copies. Global barriers also bound
+  overlap between reservations that finish on different sides of the barrier.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the

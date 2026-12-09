@@ -1991,6 +1991,108 @@ def test_large_integer_rotation_powers_reduce_exact_products(form: str) -> None:
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    "form",
+    ["leading", "trailing", "chained", "scalar", "hamiltonian", "cut", "inner_control"],
+)
+def test_large_mixed_rotation_powers_keep_principal_eigenphases(form: str) -> None:
+    from cmath import sqrt
+    from fractions import Fraction
+    from math import cos, pi, sin, tau
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import (
+        CRZGate,
+        GlobalPhaseGate,
+        HamiltonianGate,
+        PhaseGate,
+        RZGate,
+    )
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    def phase(angle: Fraction) -> complex:
+        value = complex(1)
+        # Products with a duration and an eigenvalue can contain more than
+        # two binary64 significands. Reduce every part independently.
+        while angle:
+            component = float(angle)
+            if not component:
+                break
+            value *= complex(cos(component), sin(component))
+            angle -= Fraction(component)
+        return value
+
+    state = 0
+    if form == "leading":
+        gate = PhaseGate(0.3)
+        powers = (1e16, 0.5)
+        diagonal = (1, sqrt(phase(Fraction(0.3) * 10**16)))
+    elif form == "trailing":
+        gate = PhaseGate(2.5)
+        powers = (1.5, 1e16)
+        diagonal = (1, phase(Fraction(2.5) * Fraction(1.5) * 10**16))
+    elif form == "chained":
+        gate = RZGate(0.3)
+        powers = (0.5, 1e16, 0.5)
+        diagonal = tuple(
+            sqrt(phase(sign * Fraction(0.3) * 10**16 / 4)) for sign in (-1, 1)
+        )
+    elif form == "scalar":
+        gate = GlobalPhaseGate(0.3)
+        powers = (1e16, -0.5, 1e16)
+        # Independent 900-digit reference with reduction before the inverse root.
+        diagonal = (-0.6558213788173419 - 0.7549161006933952j,)
+    elif form == "hamiltonian":
+        gate = HamiltonianGate(np.diag([-0.3, 0.7]), 0.2)
+        powers = (1e308, 0.5, 3.0)
+        state = 1
+        scale = Fraction(0.2) * Fraction(1e308)
+        diagonal = tuple(
+            sqrt(phase(scale * Fraction(value))) ** 3 for value in (0.3, -0.7)
+        )
+    elif form == "cut":
+        angle = pi + 1e-12
+        gate = PhaseGate(angle)
+        powers = (0.5, 1000000000000001.0)
+        # Qiskit's shifted cut keeps this phase on the positive branch.
+        diagonal = (1, phase(Fraction(angle) * 1000000000000001 / 2))
+    else:
+        gate = CRZGate(tau, ctrl_state=0)
+        powers = (0.5, 1000000000000001.0)
+        # The same high-precision reference, with the intrinsic open control.
+        diagonal = (
+            -0.0611940830463998 + 0.9981258859483157j,
+            1,
+            0.0611940830463998 + 0.9981258859483157j,
+            1,
+        )
+    operation = AnnotatedOperation(
+        gate, [ControlModifier(1, state), *(PowerModifier(power) for power in powers)]
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    expected[state::2, state::2] = np.diag(diagonal)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=operation.num_qubits, comm_qubits_per_qpu=0
+        )
+    )
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,
@@ -2915,6 +3017,74 @@ def test_dense_projector_conditions_select_exact_pauli_sectors(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    ("projector", "active_axis", "duration", "ctrl_state"),
+    [("0", "X", 1e16, None), ("l", "Z", 1e308, 0), ("1", "Y", -1e16, 1)],
+)
+def test_dense_projector_expansion_reveals_another_conserved_wire(
+    projector: str, active_axis: str, duration: float, ctrl_state: int | None
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    terms = [(projector + active_axis, 8.0), ("XI", 3.0)]
+    if ctrl_state == 1:
+        # An equivalent generator has projector factors on two distinct wires.
+        terms += [("Ir", 0.6), ("II", -0.425)]
+    else:
+        terms += [("I" + active_axis, 0.3), ("II", -0.125)]
+    evolution = PauliEvolutionGate(
+        SparseObservable.from_list(terms), time=duration, synthesis=MatrixExponential()
+    )
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    def turn(weight: Fraction | int) -> complex:
+        scaled = Fraction(duration) * weight / 8
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        return (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 8
+
+    basis, sign = {"0": ("Z", 1), "1": ("Z", -1), "l": ("Y", -1)}[projector]
+    identity = np.eye(2)
+    x = Pauli("X").to_matrix()
+    projector_axis = Pauli(basis).to_matrix()
+    conserved = Pauli(active_axis).to_matrix()
+    radius = turn(5)
+    unitary = np.zeros((4, 4), dtype=complex)
+    for sector in (1, -1):
+        # Fix the lower Pauli's eigenvalue. The upper generator has axes 3 and ±4.
+        scalar = -Fraction(0.125) + sector * (4 + Fraction(0.3))
+        direction = (3 * x + sign * sector * 4 * projector_axis) / 5
+        block = turn(-scalar) * (radius.real * identity - 1j * radius.imag * direction)
+        unitary += np.kron(block, (identity + sector * conserved) / 2)
+    if ctrl_state is None:
+        expected = unitary
+    else:
+        expected = np.eye(8, dtype=complex)
+        active = list(range(ctrl_state, 8, 2))
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -3377,7 +3547,7 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
         synthesis=MatrixExponential(),
     )
     off_axis_projector = PauliEvolutionGate(
-        SparseObservable.from_list([("0X", 1.0), ("XI", 0.5)]),
+        SparseObservable.from_list([("0X", 1.0), ("XI", 0.5), ("IY", 0.25)]),
         time=1e16,
         synthesis=MatrixExponential(),
     )

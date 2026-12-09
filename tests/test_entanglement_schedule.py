@@ -1183,6 +1183,65 @@ def test_audit_checks_busy_time_against_the_reported_port_peak() -> None:
     assert any("only 2 port acquisitions" in problem for problem in problems)
 
 
+@pytest.mark.parametrize("operation", ["cx", "swap"])
+@pytest.mark.parametrize("empty_barrier", [False, True])
+def test_audit_rejects_overlapping_port_holds_separated_by_a_global_barrier(
+    operation: str, empty_barrier: bool
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=2, link_capacity=2)
+    first, second, _ = arch.block_of_qpu(1).compute
+    model = LatencyModel(
+        twoq=5.0, swap=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    getattr(mapped, operation)(0, first)
+    if empty_barrier:
+        mapped.append(Barrier(0), [])
+    else:
+        mapped.barrier()
+    getattr(mapped, operation)(1, second)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (30.0 if operation == "cx" else 50.0)
+    assert summary.peak_ports_in_use == (1, 1)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(summary, peak_ports_in_use=(2, 2))
+    assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+        "QPU 0 reports a peak of 2 ports, but its global barriers allow at most 1 to overlap",
+        "QPU 1 reports a peak of 2 ports, but its global barriers allow at most 1 to overlap",
+    )
+
+
+@pytest.mark.parametrize("live_copy", [False, True])
+def test_audit_allows_port_overlap_across_a_barrier(live_copy: bool) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(comm_qubits_per_qpu=2, link_capacity=2)
+    first, second, third = arch.block_of_qpu(1).compute
+    model = LatencyModel(
+        twoq=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, first)
+    if live_copy:
+        mapped.barrier()
+    else:
+        mapped.barrier(2)
+    mapped.cx(1, second)
+    if live_copy:
+        mapped.cx(0, third)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.peak_ports_in_use == ((1, 2) if live_copy else (2, 2))
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize(("operation", "trips"), [("cx", 1), ("swap", 2)])
 @pytest.mark.parametrize("epr_gen", [0.0, 10.0])
 def test_audit_rejects_excess_busy_time_on_source_only_ports(

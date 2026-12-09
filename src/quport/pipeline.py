@@ -575,6 +575,7 @@ def _needs_operation_expansion(
         return (
             in_control_flow
             or _integer_rotation_power(operation) is not None
+            or _large_fractional_rotation(operation) is not None
             or _ordered_principal_powers(operation) is not None
             or _single_scalar_control(operation) is not None
             or _needs_operation_expansion(base)
@@ -595,7 +596,8 @@ def _needs_operation_expansion(
             return True
     if (
         type(operation) is HamiltonianGate
-        and _large_diagonal_hamiltonian(operation, respect_definition=True) is not None
+        and _diagonal_hamiltonian_spectrum(operation, respect_definition=True)
+        is not None
     ):
         return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -794,14 +796,17 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
     return definition
 
 
-def _large_diagonal_hamiltonian(
-    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
+def _diagonal_hamiltonian_spectrum(
+    operation: HamiltonianGate,
+    *,
+    respect_definition: bool = False,
+    large_only: bool = True,
 ) -> tuple[float, tuple[float, ...]] | None:
     """Read finite eigenvalues for a large or explicitly powered evolution."""
     import numpy as np
 
     time = finite_phase_angle(operation.params[1])
-    if time is None or (power == 1 and not time):
+    if time is None or (large_only and not time):
         return None
     matrix = operation.params[0]
     size = 1 << operation.num_qubits
@@ -812,7 +817,7 @@ def _large_diagonal_hamiltonian(
         np.any(diagonal.imag)
         or not np.all(np.isfinite(diagonal.real))
         or (
-            power == 1
+            large_only
             and abs(time) * float(np.max(np.abs(diagonal.real))) < _LARGE_DENSE_ANGLE
         )
         or np.count_nonzero(matrix) != np.count_nonzero(diagonal)
@@ -857,8 +862,8 @@ def _range_reduced_diagonal_evolution(
     operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
 ) -> QuantumCircuit | None:
     """Exponentiate diagonal entries without rounding their large products."""
-    spectrum = _large_diagonal_hamiltonian(
-        operation, respect_definition=respect_definition, power=power
+    spectrum = _diagonal_hamiltonian_spectrum(
+        operation, respect_definition=respect_definition, large_only=power == 1
     )
     if spectrum is None:
         return None
@@ -1134,11 +1139,51 @@ def _pauli_exponential_plan(
         projector_product = _commuting_projector_product(width, scalar, active)
         if projector_product is not None:
             return projector_product
-    else:
-        product = _pauli_product(width, active)
-        if product is not None:
-            return scalar, product
+        projector_sectors = _pauli_symmetry_sectors(width, scalar, active)
+        if projector_sectors is not None:
+            return projector_sectors
+        expanded = _expand_single_projector_terms(scalar, active)
+        if expanded is None:
+            return None
+        scalar, active = expanded
+    product = _pauli_product(width, active)
+    if product is not None:
+        return scalar, product
     return _pauli_symmetry_sectors(width, scalar, active)
+
+
+def _expand_single_projector_terms(
+    scalar: Fraction, terms: Mapping[_PauliWord, Fraction]
+) -> tuple[Fraction, dict[_PauliWord, Fraction]] | None:
+    """Use the exact two-term Pauli expansion of one projector per word."""
+    expanded: dict[_PauliWord, Fraction] = {}
+    for word, angle in terms.items():
+        label, indices = word
+        projectors = [
+            position
+            for position, symbol in enumerate(label)
+            if symbol in _PAULI_PROJECTORS
+        ]
+        if not projectors:
+            expanded[word] = expanded.get(word, Fraction()) + angle
+            continue
+        if len(projectors) != 1:
+            return None
+        (position,) = projectors
+        axis, sign = _PAULI_PROJECTORS[label[position]]
+        before, after = label[:position], label[position + 1 :]
+        half = angle / 2
+        if before or after:
+            identity_word = (
+                before + after,
+                indices[:position] + indices[position + 1 :],
+            )
+            expanded[identity_word] = expanded.get(identity_word, Fraction()) + half
+        else:
+            scalar += half
+        pauli_word = (before + axis + after, indices)
+        expanded[pauli_word] = expanded.get(pauli_word, Fraction()) + sign * half
+    return scalar, {word: angle for word, angle in expanded.items() if angle}
 
 
 def _commuting_projector_product(
@@ -1763,10 +1808,13 @@ def _ordered_principal_powers(
     return None
 
 
-def _integer_rotation_power(
+def _bound_rotation_power_parts(
     operation: AnnotatedOperation,
-) -> tuple[Any, int, list[ControlModifier]] | None:
-    """Find a bound rotation with a nontrivial exact integer power."""
+) -> (
+    tuple[Any, float, list[InverseModifier | PowerModifier], list[ControlModifier]]
+    | None
+):
+    """Read power modifiers of rotations whose eigenphases we can prove."""
     parts = _annotation_power_parts(operation)
     if parts is None:
         return None
@@ -1779,8 +1827,20 @@ def _integer_rotation_power(
     ):
         return None
     angle_param = 1 if type(base) is HamiltonianGate else 0
-    if finite_phase_angle(base.params[angle_param]) is None:
+    angle = finite_phase_angle(base.params[angle_param])
+    if angle is None:
         return None
+    return base, angle, powers, controls
+
+
+def _integer_rotation_power(
+    operation: AnnotatedOperation,
+) -> tuple[Any, float, int, list[ControlModifier]] | None:
+    """Find a bound rotation with a nontrivial exact integer power."""
+    parts = _bound_rotation_power_parts(operation)
+    if parts is None:
+        return None
+    base, angle, powers, controls = parts
     exponent = 1
     for modifier in powers:
         if isinstance(modifier, InverseModifier):
@@ -1795,7 +1855,112 @@ def _integer_rotation_power(
         exponent *= factor
     if abs(exponent) == 1:
         return None
-    return base, exponent, controls
+    return base, angle, exponent, controls
+
+
+def _large_fractional_rotation(
+    operation: AnnotatedOperation,
+) -> tuple[Any, float, list[Fraction], Fraction, list[ControlModifier]] | None:
+    """Find fractional powers that need more than binary64 phase precision."""
+    parts = _bound_rotation_power_parts(operation)
+    if parts is None:
+        return None
+    base, angle, modifiers, controls = parts
+    powers: list[Fraction] = []
+    amplification = Fraction(1)
+    fractional = False
+    for modifier in modifiers:
+        try:
+            power = Fraction(
+                -1 if isinstance(modifier, InverseModifier) else modifier.power
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
+        powers.append(power)
+        fractional |= power.denominator != 1
+        amplification *= max(Fraction(1), abs(power))
+    if (
+        fractional
+        and amplification * max(Fraction(1), abs(Fraction(angle))) >= _LARGE_DENSE_ANGLE
+    ):
+        return base, angle, powers, amplification, controls
+    return None
+
+
+def _principal_rotation_phases(
+    phases: Sequence[Fraction], powers: Sequence[Fraction], amplification: Fraction
+) -> list[Fraction]:
+    """Propagate eigenphases through each Qiskit principal power in order."""
+    peak = max(Fraction(8), max(map(abs, phases))) * amplification
+    bits = peak.numerator.bit_length() - peak.denominator.bit_length() + 1
+    # Round the context size in bands to reuse the cached high-precision turn.
+    digits = (bits * 30103 + 99999) // 100000
+    turn = Fraction(_decimal_full_turn(((digits + 95) // 32) * 32))
+    half = turn / 2
+    # Operator.power rotates the cut by π * 1e-12 before finding principal roots.
+    cut = Fraction((tau / 2) * 1e-12)
+    result = []
+    for phase in phases:
+        for power in powers:
+            if power.denominator != 1:
+                phase = (phase - cut + half) % turn - half + cut
+            phase *= power
+        result.append((phase + half) % turn - half)
+    return result
+
+
+def _fractionally_powered_rotation(
+    base: Any,
+    angle: float,
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    *,
+    respect_definition: bool,
+) -> Gate | None:
+    """Rebuild a native rotation from its accurately powered eigenphases."""
+    angle_exact = Fraction(angle)
+    if type(base) is HamiltonianGate:
+        spectrum = _diagonal_hamiltonian_spectrum(
+            base, respect_definition=respect_definition, large_only=False
+        )
+        if spectrum is None:
+            return None
+        _, eigenvalues = spectrum
+        phases = [-angle_exact * Fraction(value) for value in eigenvalues]
+    elif type(base) in _PAULI_ROTATIONS:
+        phases = [-angle_exact / 2, angle_exact / 2]
+    else:
+        phases = [angle_exact]
+
+    reduced = _principal_rotation_phases(phases, powers, amplification)
+    if type(base) in _PHASE_ROTATIONS or type(base) is GlobalPhaseGate:
+        return _rotation_with_angle(base, float(reduced[0]))
+
+    body = QuantumCircuit(base.num_qubits)
+    if type(base) is HamiltonianGate:
+        if all(phase == reduced[0] for phase in reduced):
+            body.append(GlobalPhaseGate(float(reduced[0])), [])
+        else:
+            angles = map(float, reduced)
+            diagonal = DiagonalGate(
+                [complex(cos(value), sin(value)) for value in angles]
+            )
+            body.compose(diagonal.definition, inplace=True)
+    else:
+        first, second = reduced
+        rotation = _rotation_with_angle(base, float(second - first))
+        phase = float((first + second) / 2)
+        if not phase:
+            return rotation
+        if isinstance(base, ControlledGate):
+            if base.ctrl_state == 0:
+                body.append(GlobalPhaseGate(phase), [])
+                phase = -phase
+            body.p(phase, 0)
+        else:
+            body.append(GlobalPhaseGate(phase), [])
+        body.append(rotation, body.qubits)
+    return body.to_gate()
 
 
 def _range_reduce_rotation_annotation(
@@ -1804,26 +1969,33 @@ def _range_reduce_rotation_annotation(
     """Power a rotation before rounding its angle or adding controls."""
     plan = _integer_rotation_power(operation)
     if plan is None:
-        return None
-    base, exponent, controls = plan
-    if type(base) is HamiltonianGate:
-        definition = _range_reduced_diagonal_evolution(
-            base, respect_definition=respect_definition, power=exponent
-        )
-        if definition is None:
+        fractional = _large_fractional_rotation(operation)
+        if fractional is None:
             return None
-        powered: Gate = definition.to_gate()
+        base, angle, powers, amplification, controls = fractional
+        powered = _fractionally_powered_rotation(
+            base, angle, powers, amplification, respect_definition=respect_definition
+        )
+        if powered is None:
+            return None
     else:
-        angle = finite_phase_angle(base.params[0])
-        assert angle is not None
-        factor = 2 if type(base) in _PAULI_ROTATIONS else 1
-        scaled = Fraction(angle) * exponent
-        if abs(scaled) >= factor * tau:
-            with _decimal_exponential_angles(-scaled / factor, ()) as (phase, _, _):
-                scaled_angle = factor * phase
+        base, angle, exponent, controls = plan
+        if type(base) is HamiltonianGate:
+            definition = _range_reduced_diagonal_evolution(
+                base, respect_definition=respect_definition, power=exponent
+            )
+            if definition is None:
+                return None
+            powered = definition.to_gate()
         else:
-            scaled_angle = float(scaled)
-        powered = _rotation_with_angle(base, scaled_angle)
+            factor = 2 if type(base) in _PAULI_ROTATIONS else 1
+            scaled = Fraction(angle) * exponent
+            if abs(scaled) >= factor * tau:
+                with _decimal_exponential_angles(-scaled / factor, ()) as (phase, _, _):
+                    scaled_angle = factor * phase
+            else:
+                scaled_angle = float(scaled)
+            powered = _rotation_with_angle(base, scaled_angle)
     return AnnotatedOperation(powered, controls) if controls else powered
 
 

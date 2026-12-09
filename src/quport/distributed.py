@@ -1130,16 +1130,80 @@ def _phase_replay_expression(
     # The snapshot's own spelling can retain that grouping when replay fails.
     if remaining < 0 or remaining_nodes < 0:
         return None
+    snapshot = _legacy_phase_snapshot(phase)
+    if snapshot is not None and _phase_substitution_matches(phase, snapshot):
+        return snapshot
+    return None
+
+
+def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
+    """Recover grouped arithmetic from a bounded, immutable Symengine tree."""
+    from symengine import RealDouble
+
     try:
-        source = str(phase.sympify())
+        native = phase.sympify()
+        pending = [native]
+        remaining = _MAX_PHASE_REPLAY_NODES
+        floats: dict[str, float] = {}
+        while pending:
+            node = pending.pop()
+            remaining -= 1
+            children = node.args
+            if len(pending) + len(children) > remaining:
+                return None
+            pending.extend(children)
+            if isinstance(node, RealDouble):
+                token = str(node).removeprefix("-")
+                number = abs(float(node))
+                if (
+                    not math.isfinite(number)
+                    or floats.setdefault(token, number) != number
+                ):
+                    return None
+        source = str(native)
         if len(source) > 32 * _MAX_PHASE_REPLAY_NODES:
             return None
         snapshot = ast.parse(source, mode="eval").body
-    except (RecursionError, SyntaxError, ValueError):
+    except (ArithmeticError, RecursionError, RuntimeError, SyntaxError, ValueError):
         return None
     if sum(1 for _ in ast.walk(snapshot)) > _MAX_PHASE_REPLAY_NODES:
         return None
-    return snapshot if _phase_substitution_matches(phase, snapshot) else None
+    for node in ast.walk(snapshot):
+        if isinstance(node, ast.Constant) and type(node.value) is float:
+            spelling = ast.get_source_segment(source, node)
+            if spelling is not None and spelling in floats:
+                node.value = floats[spelling]
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            for factor, term in ((node.left, node.right), (node.right, node.left)):
+                if not isinstance(factor, ast.BinOp) or not isinstance(
+                    factor.op, ast.Div
+                ):
+                    continue
+                numerator = _phase_numeric_literal(factor.left)
+                divisor = _phase_numeric_literal(factor.right)
+                if (
+                    type(numerator) is not int
+                    or type(divisor) is not int
+                    or not 0 < abs(numerator) < 2**63
+                    or not 1 < divisor < 2**63
+                    or not any(isinstance(leaf, ast.Name) for leaf in ast.walk(term))
+                ):
+                    continue
+                # OpenQASM truncates a free-standing integer ratio. Fold it
+                # into the grouped symbolic product before it is printed.
+                left = (
+                    term
+                    if abs(numerator) == 1
+                    else ast.BinOp(
+                        left=ast.Constant(value=abs(numerator)),
+                        op=ast.Mult(),
+                        right=term,
+                    )
+                )
+                right = ast.Constant(value=divisor if numerator > 0 else -divisor)
+                node.left, node.op, node.right = left, ast.Div(), right
+                break
+    return snapshot
 
 
 def _phase_substitution_matches(
@@ -1623,6 +1687,12 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 and isinstance(node.var, ClassicalRegister)
                 and node.var.size < width
             ):
+                if (
+                    isinstance(rendered, ast.Cast)
+                    and isinstance(rendered.type, ast.UintType)
+                    and rendered.type.size == width
+                ):
+                    return rendered
                 return ast.Cast(ast.UintType(width), rendered)
             return rendered
 
@@ -1658,6 +1728,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return rendered
 
     class ValueExprBuilder(ClassicalExprBuilder):
+        def visit_var(self, node: expr.Var, /) -> ast.Expression:
+            rendered: ast.Expression = super().visit_var(node)
+            return self._preserve_width(node, rendered)
+
         def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
             rendered: ast.Expression = super().visit_cast(node)
             if not node.implicit and isinstance(rendered, ast.Cast):
@@ -1665,7 +1739,6 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return rendered
 
         def visit_index(self, node: expr.Index, /) -> ast.Index:
-            rendered: ast.Index = super().visit_index(node)
             target, index = node.target, node.index
             if (
                 isinstance(target, expr.Var)
@@ -1675,7 +1748,11 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 and 0 <= index.value < target.var.size
             ):
                 # The bit already exists in the register. Keep the direct read.
-                return rendered
+                direct: ast.Index = ast.Index(
+                    super().visit_var(target), index.accept(self)
+                )
+                return direct
+            rendered: ast.Index = super().visit_index(node)
             rendered.target = self._preserve_width(
                 target, rendered.target, literal=True
             )

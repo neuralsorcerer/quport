@@ -7,6 +7,7 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
+from enum import IntEnum
 from sys import float_info
 from typing import Literal, get_args
 
@@ -266,6 +267,26 @@ def test_partition_validation_rejects_bool_logical_index() -> None:
     part = [0, 0]
     with pytest.raises(ValueError, match="integer logical indices"):
         compute_boundary_counts(weights, part, n_qpus=1)
+
+
+class _LogicalIndex(IntEnum):
+    FIRST = 0
+    SECOND = 1
+    THIRD = 2
+
+
+@pytest.mark.parametrize("index", [_LogicalIndex, np.int64])
+def test_network_diagnostics_accept_integral_logical_and_qpu_indices(
+    index: type[_LogicalIndex] | type[np.int64],
+) -> None:
+    from quport.interaction import cut_weight
+
+    weights = {(index(0), index(1)): 1.25, (index(0), index(2)): 0.75}
+    part = [index(0), index(1), index(1)]
+
+    assert cut_weight(weights, part) == 2.0
+    assert compute_traffic_matrix(weights, part, index(2)) == [[0.0, 2.0], [2.0, 0.0]]
+    assert compute_boundary_counts(weights, part, index(2)) == [1, 2]
 
 
 def test_compute_traffic_matrix_merges_mirrored_edges_once() -> None:

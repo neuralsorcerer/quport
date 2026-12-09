@@ -187,20 +187,25 @@ def build_qpu_graph(cfg: MultiQPUConfig) -> list[list[int]]:
     return [sorted(neighbors) for neighbors in adj_sets]
 
 
-def _validate_partition_assignments(part: list[int], n_qpus: int) -> int:
+def _normalize_partition_assignments(
+    part: list[int], n_qpus: int
+) -> tuple[list[int], int]:
     n_qpus = _coerce_int(n_qpus, label="n_qpus")
     if n_qpus <= 0:
         raise ValueError("n_qpus must be positive")
+    assignments: list[int] = []
     for idx, qpu in enumerate(part):
-        if type(qpu) is not int:
+        if type(qpu) is bool or not isinstance(qpu, Integral):
             raise ValueError(
                 f"partition assignment must be an integer at logical qubit {idx}: {qpu}"
             )
-        if qpu < 0 or qpu >= n_qpus:
+        index = int(qpu)
+        if index < 0 or index >= n_qpus:
             raise ValueError(
                 f"partition assignment out of range at logical qubit {idx}: {qpu}"
             )
-    return n_qpus
+        assignments.append(index)
+    return assignments, n_qpus
 
 
 def _iter_validated_positive_weight_edges(
@@ -222,9 +227,15 @@ def _iter_validated_positive_weight_edges(
     for edge, w_raw in weights.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("weights keys must be 2-tuples of logical indices")
-        i, j = edge
-        if type(i) is not int or type(j) is not int:
+        i_raw, j_raw = edge
+        if (
+            type(i_raw) is bool
+            or type(j_raw) is bool
+            or not isinstance(i_raw, Integral)
+            or not isinstance(j_raw, Integral)
+        ):
             raise ValueError("weights keys must contain integer logical indices")
+        i, j = int(i_raw), int(j_raw)
         if i < 0 or j < 0:
             raise ValueError("weights contain negative logical index")
         if i >= part_len or j >= part_len:
@@ -436,7 +447,7 @@ def compute_traffic_matrix(
     traffic[a][b] is the total 2Q interaction weight between logical qubits
     assigned to QPU a and those assigned to QPU b (a != b). Diagonal is 0.
     """
-    n_qpus = _validate_partition_assignments(part, n_qpus)
+    part, n_qpus = _normalize_partition_assignments(part, n_qpus)
     traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
     if not weights:
         return traffic
@@ -520,7 +531,7 @@ def compute_boundary_counts(
     A logical qubit is a boundary qubit for its QPU if it has at least one
     interaction edge to a qubit in another QPU.
     """
-    n_qpus = _validate_partition_assignments(part, n_qpus)
+    part, n_qpus = _normalize_partition_assignments(part, n_qpus)
     if not weights:
         return [0] * n_qpus
 

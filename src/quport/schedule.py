@@ -2720,6 +2720,7 @@ class _GateWork:
     dependency_floor: int
     rounding_steps: int
     block_delays: list[int]
+    global_barriers: list[int]
 
 
 def _gate_work(
@@ -2751,6 +2752,7 @@ def _gate_work(
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
+    global_barriers: list[int] = []
     steps = 0
     copy_starts: dict[int, list[tuple[int, int, int]]] = {}
     copy_ends: dict[int, list[tuple[int, int, int]]] = {}
@@ -2777,6 +2779,10 @@ def _gate_work(
             continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
+            if isinstance(operation, Barrier) and (
+                not qubits or len(qubits) == mapped.num_qubits
+            ):
+                global_barriers.append(index)
             targets = qubits if qubits else range(mapped.num_qubits)
             operands = list(targets) + [
                 copy for root in targets for copy in open_copies.get(root, ())
@@ -2840,7 +2846,14 @@ def _gate_work(
             ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
     return _GateWork(
-        load, work, counts, remote, max(ready, default=0), steps, block_delays
+        load,
+        work,
+        counts,
+        remote,
+        max(ready, default=0),
+        steps,
+        block_delays,
+        global_barriers,
     )
 
 
@@ -2936,8 +2949,9 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. Routes sharing
-      a link are also constrained by its channel capacity;
+      can overlap only while their instruction spans intersect. Only host
+      holds that span a global barrier can stay active across it. Routes
+      sharing a link are also constrained by its channel capacity;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3237,6 +3251,39 @@ def _entanglement_field_problems(
     return problems
 
 
+def _barrier_port_peak_bounds(
+    blocks: Sequence[RemoteBlock],
+    block_times: Sequence[_AuditBlockTimes | None],
+    global_barriers: Sequence[int],
+    n_qpus: int,
+) -> list[int]:
+    """Bound port overlap between barriers that synchronise every root."""
+    host_changes: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
+    source_roots: list[dict[int, set[int]]] = [{} for _ in range(n_qpus)]
+    for block, times in zip(blocks, block_times):
+        if times is None:
+            continue
+        first = bisect_left(global_barriers, block.start_index)
+        last = bisect_left(global_barriers, block.end_index)
+        # The root clock advances through the host hold at release. It allows
+        # the hold to cross a barrier only if the block is still open there.
+        changes = host_changes[block.remote_qpu]
+        changes[first] += 1
+        changes[last + 1] -= 1
+        # Setup and any teleport return belong to the same phase. Each
+        # advances the root clock and so can occupy only one port at a time.
+        if times.setup or (block.protocol == "teleport" and times.return_time):
+            source_roots[block.root_qpu].setdefault(first, set()).add(block.root_phys)
+
+    peaks = [0] * n_qpus
+    for qpu, (hosts, sources) in enumerate(zip(host_changes, source_roots)):
+        active_hosts = 0
+        for phase in sorted(hosts.keys() | sources.keys()):
+            active_hosts += hosts[phase]
+            peaks[qpu] = max(peaks[qpu], active_hosts + len(sources.get(phase, ())))
+    return peaks
+
+
 def _plan_derived_problems(
     summary: EntanglementScheduleSummary,
     mapped: QuantumCircuit,
@@ -3447,6 +3494,13 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} gate time, its gates take {duration}"
             )
 
+    barrier_limits = (
+        _barrier_port_peak_bounds(
+            blocks, block_times, gate_work.global_barriers, n_qpus
+        )
+        if gate_work.global_barriers
+        else None
+    )
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
         acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
         if peak > acquisitions:
@@ -3463,14 +3517,19 @@ def _plan_derived_problems(
         # because setups precede releases at a shared instruction.
         source_peak = len(source_roots[qpu])
         spans_by_root = host_spans[qpu]
-        if peak <= source_peak + len(spans_by_root):
-            continue
-        host_peak = sum(_peak_overlap(spans) for spans in spans_by_root.values())
-        simultaneous = source_peak + host_peak
-        if peak > simultaneous:
+        if peak > source_peak + len(spans_by_root):
+            host_peak = sum(_peak_overlap(spans) for spans in spans_by_root.values())
+            simultaneous = source_peak + host_peak
+            if peak > simultaneous:
+                problems.append(
+                    f"QPU {qpu} reports a peak of {peak} ports, but only {simultaneous} "
+                    f"can overlap given its host holds and distinct source qubits"
+                )
+                continue
+        if barrier_limits is not None and peak > barrier_limits[qpu]:
             problems.append(
-                f"QPU {qpu} reports a peak of {peak} ports, but only {simultaneous} "
-                f"can overlap given its host holds and distinct source qubits"
+                f"QPU {qpu} reports a peak of {peak} ports, but its global barriers "
+                f"allow at most {barrier_limits[qpu]} to overlap"
             )
     for qpu, (busy, held) in enumerate(zip(summary.port_busy_time, port_floor)):
         duration = clock.audit_time(held)

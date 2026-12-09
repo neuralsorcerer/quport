@@ -3248,6 +3248,65 @@ def test_sweep_preserves_previous_plot_if_saving_fails(
         assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_sweep_checks_plot_alias_when_it_is_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+) -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    matplotlib.use("Agg")
+
+    from quport import cli
+
+    csv = tmp_path / "sweep.csv"
+    previous = tmp_path / "previous.png"
+    plot = tmp_path / "plot.png"
+    previous.write_bytes(b"previous plot")
+    link = plot.symlink_to if link_kind == "symlink" else plot.hardlink_to
+    try:
+        link(previous)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support {link_kind}: {exc}")
+
+    original_stage = cli.stage_output
+    expected = None
+
+    def retarget_before_staging(path: Path, **options):
+        nonlocal expected
+        if path == plot:
+            expected = csv.read_bytes()
+            plot.unlink()
+            link(csv)
+        return original_stage(path, **options)
+
+    monkeypatch.setattr(cli, "stage_output", retarget_before_staging)
+    result = CliRunner().invoke(
+        app,
+        [
+            "sweep",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--trials",
+            "1",
+            "--strategies",
+            "baseline",
+            "--out",
+            str(csv),
+            "--plot",
+            str(plot),
+        ],
+    )
+
+    assert expected is not None
+    assert csv.read_bytes() == expected
+    assert result.exit_code == 1, result.output
+    assert "just written" in " ".join(result.output.split())
+    assert plot.samefile(csv)
+    assert previous.read_bytes() == b"previous plot"
+
+
 def test_module_entry_point_runs_the_cli() -> None:
     """`python -m quport` is a shipped entry point that nothing exercised.
 

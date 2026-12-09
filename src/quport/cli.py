@@ -1127,6 +1127,7 @@ def sweep(
                 plt.legend()
             _refuse_a_directory(plot)
             with stage_output(Path(plot), stage_linked_files=True) as staged:
+                _refuse_replacing("--out", out, plot)
                 try:
                     fig.savefig(
                         staged, format=plot_format, dpi=180, bbox_inches="tight"
