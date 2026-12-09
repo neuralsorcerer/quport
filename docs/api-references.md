@@ -224,6 +224,7 @@ as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
 It accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
+An in-range literal index can select a bit from a typed unsigned expression.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
 typed loop variables, QuPort reloads exported switches that read the unsigned
@@ -264,9 +265,12 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
-the synthesis algorithm's order and step count. For large, bound angles and
-commuting Pauli terms, built-in matrix-exponential synthesis reduces each
-coefficient-times-duration product before rounding its rotation angle. A large,
+the synthesis algorithm's order and step count. Lie–Trotter and second-order
+Suzuki–Trotter use exact coefficient and duration products for large atoms.
+For higher Suzuki orders, basis translation reduces the angles from Qiskit's
+expansion. For large, bound angles and commuting Pauli terms, built-in
+matrix-exponential synthesis reduces each coefficient-times-duration product
+before rounding its rotation angle. A large,
 bound matrix exponential whose nonidentity terms act on one qubit uses the
 closed-form Pauli exponential, including noncommuting terms and single-qubit
 projectors. The compiler computes the rotation norm before rounding the
@@ -641,7 +645,8 @@ satisfy whatever the timing:
   ports, the audit checks its total busy time against setup and return times.
   Host holds, source setups, and returns must also fit as uninterrupted
   reservations within the reported peak. Source reservations on one physical
-  qubit cannot overlap.
+  qubit cannot overlap. Host reservations for a root must also account for
+  the order in which that root releases its copies.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -883,7 +888,9 @@ A supplied plan must name instructions between each block's root and remote
 QPU, gather all operands of every served gate onto one QPU, and account for
 its blocks' EPR pairs. `build_telegate_circuit` also requires every operation
 on a live cat copy's root to be diagonal on that root.
-A cross-QPU gate with no serving blocks counts toward `unschedulable_gates`.
+A cross-QPU gate with a missing block or an unavailable network route counts
+toward `unschedulable_gates` and is emitted verbatim. When a gate requires
+several blocks, its protocol is emitted only if every block can reach its host.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.

@@ -6902,6 +6902,96 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
     assert actual == expected
 
 
+@pytest.mark.parametrize("form", ["single", "chained", "simultaneous", "gate_scope"])
+def test_qasm3_text_preserves_symbolic_phase_substitutions(
+    tmp_path: Path, form: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c, removed, carried = map(Parameter, ("a", "b", "c", "removed", "carried"))
+    values = {"a": 0.125, "b": 1e16, "c": -1e16}
+    if form == "chained":
+        angle = (a - removed).subs({removed: carried + c}).subs({carried: b})
+    elif form == "simultaneous":
+        angle = (a - (removed + carried)).subs({removed: carried + c, carried: b})
+        values["carried"] = 0.0
+    else:
+        angle = (a - removed).subs({removed: b + c})
+
+    source = QuantumCircuit(1)
+    if form == "gate_scope":
+        body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)
+        body.x(0)
+        source.append(body.to_gate(), [0])
+    else:
+        source.append(GlobalPhaseGate(angle), [])
+    path = tmp_path / "substituted.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    expected = source.assign_parameters(values)
+    actual = _load_qasm_circuit(path).assign_parameters(values)
+    if form == "gate_scope":
+        np.testing.assert_allclose(Operator(actual).data, Operator(expected).data)
+    else:
+        assert (
+            actual.data[0].operation.params[0] == expected.data[0].operation.params[0]
+        )
+
+
+@pytest.mark.parametrize("change", ["different", "equivalent", "removed"])
+def test_qasm3_text_uses_the_symbolic_snapshot_after_substitution_map_changes(
+    tmp_path: Path, change: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    a, b, c, d, removed = map(Parameter, ("a", "b", "c", "d", "removed"))
+    bindings = {removed: a - (b + c)}
+    angle = (d + removed).subs(bindings)
+    if change == "removed":
+        del bindings[removed]
+    elif change == "equivalent":
+        bindings[removed] = a - b - c
+    else:
+        bindings[removed] = a - (b - c)
+    source = QuantumCircuit(1)
+    source.append(GlobalPhaseGate(angle), [])
+    path = tmp_path / "substituted.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    values = {"a": 0.125, "b": 1e16, "c": -1e16, "d": 0.5}
+    expected = source.assign_parameters(values).data[0].operation.params[0]
+    actual = (
+        _load_qasm_circuit(path).assign_parameters(values).data[0].operation.params[0]
+    )
+    assert actual == expected
+
+
+def test_legacy_phase_replay_bounds_substitution_expansion() -> None:
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import _phase_replay_expression
+
+    a, previous = map(Parameter, ("a", "p0"))
+    angle = a - previous
+    if not hasattr(angle, "_symbol_expr"):
+        pytest.skip("only legacy Qiskit replays nested substitution records")
+    for index in range(1, 24):
+        following = Parameter(f"p{index}")
+        angle = angle.subs({previous: following + following})
+        previous = following
+    assert _phase_replay_expression(angle, legacy=True) is None
+
+
 def test_qasm3_text_preserves_grouped_subtraction_in_a_gate_definition(
     tmp_path: Path,
 ) -> None:

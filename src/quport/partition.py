@@ -525,13 +525,19 @@ def refine_local_moves(
     max_passes: int = 8,
     seed: int | None = None,
 ) -> tuple[list[int], list[int]]:
-    """Greedy refinement: try moving a vertex to another QPU if it reduces cut."""
+    """Greedily relocate vertices when their cut decreases.
+
+    Self-loops never cross a partition boundary and contribute no affinity.
+    """
     rng = _seeded_rng(seed)
     exact_nbrs = []
-    for neighbors in nbrs:
-        _, units = _binary_weight_units(float(weight) for _, weight in neighbors)
+    for vertex, neighbors in enumerate(nbrs):
+        edges = [
+            (neighbor, weight) for neighbor, weight in neighbors if neighbor != vertex
+        ]
+        _, units = _binary_weight_units(float(weight) for _, weight in edges)
         exact_nbrs.append(
-            tuple((u, unit) for (u, _), unit in zip(neighbors, units, strict=True))
+            tuple((u, unit) for (u, _), unit in zip(edges, units, strict=True))
         )
     return _refine_local_moves_with_units(
         part, loads, exact_nbrs, capacity, max_passes, rng

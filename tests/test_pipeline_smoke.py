@@ -2054,6 +2054,80 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
     np.testing.assert_allclose(Operator(mapped).data, step @ step, rtol=0, atol=1e-14)
 
 
+@pytest.mark.parametrize("formula", ["Lie", "projector Suzuki", "overflow"])
+def test_pauli_product_formula_reduces_exact_atom_angles(formula: str) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
+    from qiskit.synthesis import LieTrotter, SuzukiTrotter
+
+    from quport.pipeline import _translate_to_basis
+
+    reps = 1 if formula == "overflow" else 3
+    if formula == "projector Suzuki":
+        first = [("ZI", 0.125), ("0X", 0.3)]
+        second = [("YX", -0.1)]
+        operators = [SparseObservable.from_list(group) for group in (first, second)]
+        steps = ((first, 2), (second, 1), (first, 2))
+        synthesis = SuzukiTrotter(
+            order=2,
+            reps=reps,
+            cx_structure="fountain",
+            wrap=True,
+            insert_barriers=True,
+            preserve_order=False,
+        )
+        duration = -1e16
+        circuit = QuantumCircuit(2)
+    else:
+        terms = (
+            [("X", 2.0), ("Z", -0.5)]
+            if formula == "overflow"
+            else [("X", 0.3), ("Z", -0.1)]
+        )
+        operators = SparsePauliOp.from_list(terms)
+        steps = ((terms, 1),)
+        synthesis = LieTrotter(reps=reps)
+        duration = 1e308 if formula == "overflow" else 1e16
+        circuit = QuantumCircuit(1)
+    evolution = PauliEvolutionGate(operators, time=duration, synthesis=synthesis)
+    circuit.append(evolution, circuit.qubits)
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    if synthesis.insert_barriers:
+        assert translated.count_ops()["barrier"] == 5 * reps - 1
+
+    identity = np.eye(2**circuit.num_qubits)
+    expected = identity
+    for _ in range(reps):
+        for terms, divisor in steps:
+            for label, coefficient in terms:
+                # Quartering makes even the overflowing exponent finite.
+                # Compute that phase with separate high and low parts.
+                quarter = (
+                    Fraction(duration) * Fraction(coefficient) / (4 * reps * divisor)
+                )
+                high = float(quarter)
+                low = float(quarter - Fraction(high))
+                phase = (
+                    complex(cos(high), -sin(high)) * complex(cos(low), -sin(low))
+                ) ** 4
+                pauli = SparsePauliOp.from_sparse_observable(
+                    SparseObservable.from_list([(label, 1)])
+                ).to_matrix()
+                # Projector atoms also have eigenvalue zero.
+                atom = (
+                    identity
+                    + (phase.real - 1) * (pauli @ pauli)
+                    + 1j * phase.imag * pauli
+                )
+                expected = atom @ expected
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 @pytest.mark.parametrize(
     ("terms", "observable", "time"),
     [

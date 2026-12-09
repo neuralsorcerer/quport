@@ -2782,8 +2782,9 @@ def audit_entanglement_schedule(
       ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
-      the same physical qubit cannot overlap. Routes sharing a link are also
-      constrained by its channel capacity;
+      the same physical qubit cannot overlap. Host holds for the same root
+      can overlap only while their instruction spans intersect. Routes sharing
+      a link are also constrained by its channel capacity;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3096,6 +3097,7 @@ def _plan_derived_problems(
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
     source_roots: list[set[int]] = [set() for _ in range(n_qpus)]
+    host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
     for block, times in zip(plan.blocks, block_times):
@@ -3143,6 +3145,9 @@ def _plan_derived_problems(
             teleport and return_time > 0
         )
         host_acquisitions[block.remote_qpu] += 1
+        host_spans[block.remote_qpu].setdefault(block.root_phys, []).append(
+            (block.start_index, block.end_index + 1)
+        )
         if source_hold:
             source_roots[block.root_qpu].add(block.root_phys)
         port_floor[block.root_qpu] += source_hold
@@ -3250,16 +3255,25 @@ def _plan_derived_problems(
 
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
         acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
-        # The setup advances the root's clock, and a teleport returns its
-        # state before the next operation on that root can start.
-        simultaneous = len(source_roots[qpu]) + host_acquisitions[qpu]
         if peak > acquisitions:
             label = "acquisition" if acquisitions == 1 else "acquisitions"
             problems.append(
                 f"QPU {qpu} reports a peak of {peak} ports, but its plan has "
                 f"only {acquisitions} port {label}"
             )
-        elif peak > simultaneous:
+            continue
+        # The setup advances the root's clock, so its source holds are serial.
+        # Releasing a block advances that clock through its host hold. A later
+        # block on the same root can overlap it only if setup was encountered
+        # before that release. Both endpoints of the instruction span are live
+        # because setups precede releases at a shared instruction.
+        source_peak = len(source_roots[qpu])
+        spans_by_root = host_spans[qpu]
+        if peak <= source_peak + len(spans_by_root):
+            continue
+        host_peak = sum(_peak_overlap(spans) for spans in spans_by_root.values())
+        simultaneous = source_peak + host_peak
+        if peak > simultaneous:
             problems.append(
                 f"QPU {qpu} reports a peak of {peak} ports, but only {simultaneous} "
                 f"can overlap given its host holds and distinct source qubits"

@@ -350,7 +350,9 @@ def _update_existing_file(
                         except OSError:
                             pass
                     raise
-            if written is not None and not os.path.samestat(written, path.stat()):
+            # The opened descriptor was checked against this inode even when
+            # the caller does not need publication or recovery metadata.
+            if not os.path.samestat(existing, path.stat()):
                 raise OSError(f"output file changed while writing it: {path}")
         except BaseException as failure:
             if receipt is not None and attempted:

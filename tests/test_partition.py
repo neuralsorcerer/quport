@@ -1549,6 +1549,19 @@ def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:
     assert loads == [5, 2]
 
 
+def test_refinement_ignores_self_loops_when_scoring_a_move() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    weights = {(0, 0): 2.0, (1, 1): 2.0, (0, 1): 1.0}
+    part, loads = refine_local_moves(
+        [0, 1], [1, 1], [[(0, 2.0), (1, 1.0)], [(1, 2.0), (0, 1.0)]], 2, seed=0
+    )
+
+    assert cut_weight(weights, part) == 0.0
+    assert sorted(loads) == [0, 2]
+
+
 def test_refinement_compares_close_gains_before_filling_a_destination() -> None:
     from quport.interaction import cut_weight
     from quport.partition import refine_local_moves

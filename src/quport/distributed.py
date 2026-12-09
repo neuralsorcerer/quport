@@ -10,6 +10,7 @@ import ast
 import base64
 import json
 import math
+import operator
 import os
 import re
 import shutil
@@ -894,6 +895,7 @@ _PhaseCoefficientRecord: TypeAlias = list[
 ]
 _QASM_PHASE_INTEGER_TOKEN = re.compile(r"(?<![\w.])[0-9]+(?![\w.])")
 _MAX_PHASE_REPLAY_STEPS = 128
+_MAX_PHASE_REPLAY_NODES = 8 * _MAX_PHASE_REPLAY_STEPS
 _PHASE_REPLAY_BINARY = {
     "ADD": ast.Add,
     "SUB": ast.Sub,
@@ -932,16 +934,48 @@ def _phase_replay_expression(
     phase: ParameterExpression, *, legacy: bool
 ) -> ast.expr | None:
     remaining = _MAX_PHASE_REPLAY_STEPS
+    remaining_nodes = _MAX_PHASE_REPLAY_NODES
+    saw_substitution = False
+    user_substitution = False
     parameters = phase.parameters if legacy else ()
-    scoped_names = {parameter.uuid: parameter.name for parameter in parameters}
-    if len(scoped_names) != len(parameters):
+    if len({parameter.uuid for parameter in parameters}) != len(parameters):
         return None
+    labels: dict[Parameter, str] = {}
+
+    def label(parameter: Parameter) -> str:
+        # Earlier replay operands can have been removed or renamed by a
+        # substitution. Use their tracked identities until replay is complete.
+        return labels.setdefault(parameter, f"p{len(labels)}")
+
+    def replace_names(
+        node: ast.expr, bindings: Mapping[str, ast.expr], *, final: bool = False
+    ) -> ast.expr | None:
+        # Substitution can duplicate an already-expanded tree. Bound the work
+        # before unparse, including when the duplicates share AST nodes.
+        nonlocal remaining_nodes
+        remaining_nodes -= 1
+        if remaining_nodes < 0:
+            return None
+        if isinstance(node, ast.Name):
+            return bindings.get(node.id) if final else bindings.get(node.id, node)
+        if isinstance(node, ast.BinOp):
+            left = replace_names(node.left, bindings, final=final)
+            right = replace_names(node.right, bindings, final=final)
+            if left is None or right is None:
+                return None
+            return ast.BinOp(left=left, op=node.op, right=right)
+        if isinstance(node, ast.Call):
+            argument = replace_names(node.args[0], bindings, final=final)
+            if argument is None:
+                return None
+            return ast.Call(func=node.func, args=[argument], keywords=[])
+        return node
 
     def operand(value: object, stack: list[ast.expr]) -> ast.expr | None:
         if value is None:
             return stack.pop() if stack else None
         if isinstance(value, Parameter):
-            name = scoped_names.get(value.uuid) if legacy else value.name
+            name = label(value) if legacy else value.name
             return (
                 ast.Name(id=name, ctx=ast.Load())
                 if name and name.isidentifier()
@@ -956,11 +990,14 @@ def _phase_replay_expression(
         return None
 
     def decode(expression: ParameterExpression) -> ast.expr | None:
-        nonlocal remaining
+        nonlocal remaining, saw_substitution, user_substitution
         # QPY records operations in stack order. Legacy records can also
         # reference a nested expression as an operand.
         replay = getattr(expression, "_qpy_replay", ())
-        if not isinstance(replay, (list, tuple)) or len(replay) > remaining:
+        if not isinstance(replay, (list, tuple)):
+            return None
+        if len(replay) > remaining:
+            remaining = -1
             return None
         remaining -= len(replay)
         stack: list[ast.expr] = []
@@ -968,16 +1005,31 @@ def _phase_replay_expression(
             opcode = getattr(instruction, "op", "")
             name = getattr(opcode, "name", None) or str(opcode).rpartition(".")[2]
             if legacy and name == "SUBSTITUTE":
-                # Exporter scope aliases preserve UUIDs. Look those names up
-                # on the final expression and decline arbitrary substitutions.
+                saw_substitution = True
                 binds = getattr(instruction, "binds", None)
-                if not isinstance(binds, Mapping) or any(
-                    not isinstance(before, Parameter)
-                    or not isinstance(after, Parameter)
-                    or before.uuid != after.uuid
-                    for before, after in binds.items()
-                ):
+                if not isinstance(binds, Mapping) or len(stack) != 1:
                     return None
+                if len(binds) > _MAX_PHASE_REPLAY_STEPS:
+                    remaining = -1
+                    return None
+                replacements = {}
+                for before, after in binds.items():
+                    if not isinstance(before, Parameter) or not isinstance(
+                        after, ParameterExpression
+                    ):
+                        return None
+                    if not isinstance(after, Parameter) or before.uuid != after.uuid:
+                        user_substitution = True
+                    replacement = operand(after, stack)
+                    if replacement is None:
+                        return None
+                    replacements[label(before)] = replacement
+                # A single map is simultaneous. Do not revisit a replacement
+                # until a later substitution record is replayed.
+                updated = replace_names(stack[0], replacements)
+                if updated is None:
+                    return None
+                stack[0] = updated
                 continue
             rhs = getattr(instruction, "rhs", ...)
             lhs = getattr(instruction, "lhs", ...)
@@ -1019,7 +1071,69 @@ def _phase_replay_expression(
             stack.append(ast.BinOp(left=left, op=operator(), right=right))
         return stack[0] if len(stack) == 1 else None
 
-    return decode(phase)
+    expression = decode(phase)
+    if not legacy:
+        return expression
+    if expression is not None:
+        names = {
+            label(parameter): ast.Name(id=parameter.name, ctx=ast.Load())
+            for parameter in parameters
+            if parameter.name.isidentifier()
+        }
+        expression = replace_names(expression, names, final=True)
+    if not user_substitution and (expression is not None or not saw_substitution):
+        return expression
+    # Legacy QPY retains the caller's substitution dictionaries by reference.
+    # Check their replay against the immutable, grouped symbolic expression.
+    if expression is not None and _phase_substitution_matches(phase, expression):
+        return expression
+    # The snapshot's own spelling can retain that grouping when replay fails.
+    if remaining < 0 or remaining_nodes < 0:
+        return None
+    try:
+        source = str(phase.sympify())
+        if len(source) > 32 * _MAX_PHASE_REPLAY_NODES:
+            return None
+        snapshot = ast.parse(source, mode="eval").body
+    except (RecursionError, SyntaxError, ValueError):
+        return None
+    if sum(1 for _ in ast.walk(snapshot)) > _MAX_PHASE_REPLAY_NODES:
+        return None
+    return snapshot if _phase_substitution_matches(phase, snapshot) else None
+
+
+def _phase_substitution_matches(
+    phase: ParameterExpression, expression: ast.expr
+) -> bool:
+    """Prove a bounded polynomial spelling preserves Symengine's grouping."""
+    from symengine import Symbol, sympify
+
+    operations = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Pow: operator.pow,
+    }
+
+    def symbolic(node: ast.expr) -> Any:
+        if isinstance(node, ast.Name):
+            return Symbol(node.id)
+        if isinstance(node, ast.Constant):
+            return sympify(node.value)
+        if isinstance(node, ast.UnaryOp):
+            term = symbolic(node.operand)
+            return -term if isinstance(node.op, ast.USub) else term
+        if isinstance(node, ast.BinOp):
+            return operations[type(node.op)](symbolic(node.left), symbolic(node.right))
+        raise ValueError("not a polynomial expression")
+
+    try:
+        if _qasm_phase_coefficients(expression, allow_reciprocals=False) is None:
+            return False
+        return bool(symbolic(expression) == phase.sympify())
+    except (ArithmeticError, RecursionError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _qasm_phase_arithmetic_text(

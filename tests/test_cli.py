@@ -1523,18 +1523,94 @@ def test_persisted_qasm_bundle_preserves_runtime_classical_index(
             )
 
 
-def test_qasm_loader_preserves_a_loop_index_read_through_a_register(
-    tmp_path: Path,
+@pytest.mark.parametrize("form", ["if", "while", "switch"])
+@pytest.mark.parametrize("target", ["cast", "addition"])
+def test_persisted_qasm_bundle_preserves_literal_index_of_a_typed_expression(
+    tmp_path: Path, form: str, target: str
 ) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    original = QuantumCircuit(arch.n_phys, 2)
+    original.measure(0, 0)
+    original.measure(1, 1)
+
+    def selector(circuit: QuantumCircuit) -> expr.Expr:
+        (bits,) = circuit.cregs
+        value = (
+            expr.cast(bits, types.Uint(2)) if target == "cast" else expr.add(bits, 1)
+        )
+        return expr.index(value, 1)
+
+    if form == "switch":
+        with original.switch(selector(original)) as case:
+            with case(1):
+                original.cx(0, 3)
+    elif form == "while":
+        with original.while_loop(selector(original)):
+            original.cx(0, 3)
+            original.break_loop()
+    else:
+        with original.if_test(selector(original)):
+            original.cx(0, 3)
+
+    mapped_path = tmp_path / "mapped.qasm"
+    source = qasm3_text(original)
+    mapped_path.write_text(source, encoding="utf-8")
+    mapped = _load_qasm_circuit(str(mapped_path))
+    field = "target" if form == "switch" else "condition"
+    assert getattr(mapped.data[-1].operation, field) == selector(mapped)
+
+    program = split_into_qpus(original, arch)
+    saved = write_distributed_program(program, tmp_path / "qpus")
+    (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == [0, 1]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(saved[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+    if target == "addition" and form == "if":
+        modified = deepcopy(record["control"])
+        modified["condition"]["index"]["value"] = 0
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, local, [replace(manifest, control=modified)], arch
+            )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_qasm_loader_preserves_loop_index_reads(tmp_path: Path, dynamic: bool) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr, types
 
     from quport._qasm_import import _supports_uint_loop_variables
 
+    width = 1 if dynamic else 2
+    condition = "flags[offset]" if dynamic else "offset[1]"
     path = tmp_path / "indexed-loop.qasm"
     path.write_text(
         'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit q;\nbit[2] flags;\n'
-        "for uint[1] offset in {0, 1} { if (flags[offset]) { x q; } }\n",
+        f"for uint[{width}] offset in {{0, 1}} {{ if ({condition}) {{ x q; }} }}\n",
         encoding="utf-8",
     )
     if not _supports_uint_loop_variables():
@@ -1546,8 +1622,9 @@ def test_qasm_loader_preserves_a_loop_index_read_through_a_register(
 
     loaded = _load_qasm_circuit(str(path))
     _, offset, body = loaded.data[0].operation.params
-    assert isinstance(offset, expr.Var) and offset.type == types.Uint(1)
-    assert body.data[0].operation.condition == expr.index(loaded.cregs[0], offset)
+    assert isinstance(offset, expr.Var) and offset.type == types.Uint(width)
+    expected = expr.index(loaded.cregs[0], offset) if dynamic else expr.index(offset, 1)
+    assert body.data[0].operation.condition == expected
 
 
 def test_qasm_loader_preserves_an_unhandled_index_error(
@@ -2348,6 +2425,58 @@ def test_bench_preserves_a_linked_csv_when_rendering_fails(
 
     _run(args)
     assert output.samefile(previous)
+    assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_bench_reports_an_alias_changed_during_a_linked_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+) -> None:
+    import shutil
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    name = "benchmark.csv"
+    destination = first / name
+    previous = tmp_path / "previous.csv"
+    previous.write_bytes(b"previous CSV\n")
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+        if link_kind == "symlink":
+            destination.symlink_to(previous)
+        else:
+            destination.hardlink_to(previous)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support the links: {exc}")
+
+    unrelated = second / name
+    unrelated.write_bytes(b"unrelated CSV\n")
+    identity = previous.stat()
+    copy = shutil.copyfileobj
+    redirected = False
+
+    def retarget_after_copy(source, target, length=0):
+        nonlocal redirected
+        copy(source, target, length)
+        if not redirected and os.path.samestat(identity, os.fstat(target.fileno())):
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+            redirected = True
+
+    monkeypatch.setattr(shutil, "copyfileobj", retarget_after_copy)
+    output = directory / name
+    result = CliRunner().invoke(
+        app, ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "output file changed while writing it" in result.output
+    assert redirected and output.samefile(unrelated)
+    assert unrelated.read_bytes() == b"unrelated CSV\n"
+    assert destination.samefile(previous)
     assert previous.read_text(encoding="utf-8").startswith("trial,seed,")
 
 

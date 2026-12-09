@@ -1204,8 +1204,14 @@ class _CompatibilityConverter(ConvertVisitor):
                 target = self._resolve_operand(node.collection, context)
                 if isinstance(target, (ClassicalRegister, expr.Expr)):
                     offset = self._resolve_operand(index, context)
-                    # Leave literal register indices as direct bits.
-                    if isinstance(offset, (ClassicalRegister, expr.Expr)):
+                    # Leave literal register indices as direct bits. A typed
+                    # value has no direct bit to look up through the importer.
+                    if isinstance(offset, (ClassicalRegister, expr.Expr)) or (
+                        isinstance(target, expr.Expr)
+                        and isinstance(target.type, types.Uint)
+                        and type(offset) is int
+                        and 0 <= offset < target.type.width
+                    ):
                         return expr.index(target, offset)
         if isinstance(node, ast.UnaryExpression):
             if node.op.name == "!":

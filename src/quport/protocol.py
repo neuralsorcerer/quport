@@ -62,7 +62,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Any, SupportsFloat, SupportsIndex, cast
 
@@ -96,9 +96,10 @@ from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 from qiskit.synthesis import MatrixExponential
 
-from quport._validation import is_boolean
+from quport._validation import is_boolean, validate_nonnegative_integral
 from quport.aggregation import (
     AggregationPlan,
+    RemoteBlock,
     _require_cat_copy_semantics,
     _require_plan_for,
     aggregate_remote_operations,
@@ -149,10 +150,10 @@ class TelegateProgram:
     ancillas:
         Qubit indices of the protocol ancillas within ``circuit``.
     blocks / epr_pairs:
-        Blocks expanded and EPR pairs they consume, copied from the plan.
+        Blocks expanded and the EPR pairs they consume.
     unschedulable_gates:
-        Cross-QPU gates the plan leaves unserved, including gates added after
-        the plan was built. They are emitted verbatim.
+        Cross-QPU gates with missing blocks or unavailable network routes.
+        They are emitted verbatim.
     measured:
         True when the circuit uses mid-circuit measurement and classical
         feedforward instead of the coherent form.
@@ -211,6 +212,50 @@ def _validate_plan(
     return plan
 
 
+def _routable_blocks(
+    blocks: Sequence[RemoteBlock], arch: MultiQPUArchitecture
+) -> Sequence[RemoteBlock]:
+    """Keep only transactions for gates whose every block can reach its host."""
+    if not blocks or not validate_nonnegative_integral(
+        arch.cfg.link_capacity, label="link_capacity"
+    ):
+        return ()
+    if (
+        type(arch) is MultiQPUArchitecture
+        and arch.cfg.comm_qubits_per_qpu
+        and arch.cfg.inter_topology in ("switch", "mesh")
+    ):
+        # These built-in fabrics connect every QPU pair. Skip their dense graph.
+        return blocks
+
+    graph = arch.qpu_graph()
+    components: dict[int, int] = {}
+    unavailable: set[int] = set()
+    for block in blocks:
+        source = block.root_qpu
+        if source not in components:
+            components[source] = source
+            pending = [source]
+            while pending:
+                for neighbor in graph[pending.pop()]:
+                    if neighbor not in components:
+                        components[neighbor] = source
+                        pending.append(neighbor)
+        if components.get(block.remote_qpu) != components[source]:
+            unavailable.update(block.gate_indices)
+
+    if not unavailable:
+        return blocks
+    reachable: list[RemoteBlock] = []
+    for block in blocks:
+        indices = tuple(
+            index for index in block.gate_indices if index not in unavailable
+        )
+        if indices:
+            reachable.append(replace(block, gate_indices=indices))
+    return tuple(reachable)
+
+
 def build_telegate_circuit(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
@@ -249,6 +294,7 @@ def build_telegate_circuit(
     return every ancilla to the ground state, in the coherent form by an ``h``
     (each ancilla provably ends in :math:`|+\\rangle`) and in the measured form
     by an explicit ``reset``.
+    When any required block lacks a network route, the gate is left unserved.
     """
     return _build_telegate_circuit(
         mapped,
@@ -289,7 +335,7 @@ def _build_telegate_circuit(
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     cindex = {clbit: index for index, clbit in enumerate(mapped.clbits)}
 
-    blocks = resolved.blocks
+    blocks = _routable_blocks(resolved.blocks, arch)
     starts: dict[int, list[int]] = {}
     ends: dict[int, list[int]] = {}
     members: dict[int, list[int]] = {}
@@ -443,7 +489,7 @@ def _build_telegate_circuit(
         n_data=n_data,
         ancillas=tuple(range(n_data, n_data + pool.allocated)),
         blocks=len(blocks),
-        epr_pairs=resolved.epr_pairs,
+        epr_pairs=sum(block.epr_pairs for block in blocks),
         unschedulable_gates=unserved,
         measured=not coherent,
     )
@@ -506,8 +552,8 @@ def verify_telegate_equivalence(
     )
     if program.unschedulable_gates:
         raise ValueError(
-            "cannot verify a plan with unschedulable gates; give the "
-            "architecture enough comm ports first"
+            "cannot verify a plan with unschedulable gates. Each remote gate "
+            "needs communication ports and a network route."
         )
 
     unitary_program = _unitary_part(program.circuit, label="the emitted protocol")

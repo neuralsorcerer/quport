@@ -18,6 +18,7 @@ from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from functools import cache, partial
 from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, sqrt, tau
+from operator import index
 from pathlib import Path
 from sys import float_info
 from traceback import walk_tb
@@ -1211,25 +1212,30 @@ def _range_reduce_pauli_formula(
 ) -> QuantumCircuit | None:
     """Keep the vendor's atom sequence and range-reduce each exponent."""
     synthesis = evolution.synthesis
-    scaled_evolution = evolution
-    if scale:
-        scaled_evolution = evolution.copy()
-        scaled_evolution.time = ldexp(float(evolution.time), -scale)
-    rotations: list[tuple[str, list[int], float]] = []
-    for pauli, qubits, value in synthesis.expand(scaled_evolution):
-        scaled_angle = finite_phase_angle(value)
-        if scaled_angle is None:
-            return None
-        try:
-            # Qiskit's rotation angle is twice the exponent's angle.
-            angle = ldexp(scaled_angle, scale - 1)
-        except OverflowError:
-            return None
-        # A Pauli atom has eigenvalues ±1, or also 0 if it has projector
-        # factors. Use libm's argument reduction for its 2π-periodic exponent.
-        if abs(angle) >= tau:
-            angle = atan2(sin(angle), cos(angle))
-        rotations.append((pauli, qubits, 2 * angle))
+    exact_rotations = (
+        _exact_pauli_formula_rotations(evolution) if synthesis.order in (1, 2) else None
+    )
+    if exact_rotations is not None:
+        rotations = exact_rotations
+    else:
+        scaled_evolution = evolution
+        if scale:
+            scaled_evolution = evolution.copy()
+            scaled_evolution.time = ldexp(float(evolution.time), -scale)
+        rotations = []
+        for pauli, qubits, value in synthesis.expand(scaled_evolution):
+            scaled_angle = finite_phase_angle(value)
+            if scaled_angle is None:
+                return None
+            try:
+                # Qiskit's rotation angle is twice the exponent's angle.
+                angle = ldexp(scaled_angle, scale - 1)
+            except OverflowError:
+                return None
+            # A Pauli atom has eigenvalues ±1, or also 0 with projector factors.
+            if abs(angle) >= tau:
+                angle = atan2(sin(angle), cos(angle))
+            rotations.append((pauli, qubits, 2 * angle))
 
     class ExpandedFormula(ProductFormula):
         def expand(self, _: PauliEvolutionGate) -> list[tuple[str, list[int], float]]:
@@ -1237,6 +1243,58 @@ def _range_reduce_pauli_formula(
 
     options = synthesis.settings | {"order": synthesis.order}
     return ExpandedFormula(**options).synthesize(evolution)
+
+
+def _exact_pauli_formula_rotations(
+    evolution: PauliEvolutionGate,
+) -> list[tuple[str, list[int], float]] | None:
+    """Reduce the rational Lie or second-order Suzuki atoms before rounding."""
+    from qiskit.synthesis.evolution.product_formula import reorder_paulis
+
+    synthesis = evolution.synthesis
+    time = finite_phase_angle(evolution.time)
+    if time is None:
+        return None
+    try:
+        repetitions = index(synthesis.reps)
+    except TypeError:
+        return None
+    duration = Fraction(time) / repetitions
+    operator = evolution.operator
+    grouped = isinstance(operator, list)
+    groups: list[list[tuple[str, list[int], Fraction]]] = []
+    for item in operator if grouped else [operator]:
+        terms: list[tuple[str, list[int], Fraction]] = []
+        for label, qubits, coefficient in item.to_sparse_list():
+            value = complex(coefficient)
+            if value.imag or not isfinite(value.real):
+                return None
+            terms.append((label, qubits, Fraction(value.real) * duration))
+        if not synthesis.preserve_order:
+            terms = reorder_paulis(terms)
+        if grouped:
+            groups.append(terms)
+        else:
+            groups.extend([term] for term in terms)
+
+    if synthesis.order == 2:
+        # The final group is full size, with the earlier half steps mirrored.
+        halves = [
+            [(label, qubits, angle / 2) for label, qubits, angle in group]
+            for group in groups[:-1]
+        ]
+        groups = [*halves, *groups[-1:], *reversed(halves)]
+    atoms = [term for group in groups for term in group]
+    with _decimal_exponential_angles(Fraction(), tuple(term[2] for term in atoms)) as (
+        _,
+        angles,
+        turn,
+    ):
+        rotations = [
+            (label, qubits, float(2 * angle.remainder_near(turn)))
+            for (label, qubits, _), angle in zip(atoms, angles, strict=True)
+        ]
+    return rotations * repetitions
 
 
 def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:

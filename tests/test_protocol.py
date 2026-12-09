@@ -1635,6 +1635,76 @@ def test_a_cross_qpu_gate_the_plan_never_serves_counts_as_unschedulable() -> Non
         verify_telegate_equivalence(mapped, arch, plan)
 
 
+@pytest.mark.parametrize(("degree", "capacity"), [(0, 1), (2, 0), (2, 1)])
+def test_protocol_requires_a_network_route_for_each_remote_gate(
+    degree: int, capacity: int
+) -> None:
+    from quport.config import LatencyModel
+    from quport.schedule import estimate_entanglement_schedule
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="degree_d",
+            inter_degree=degree,
+            link_capacity=capacity,
+        )
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    # On the ring the gate can use a multi-hop route.
+    mapped.cx(0, 2 * arch.block)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert len(plan.blocks) == 1
+    schedule = estimate_entanglement_schedule(mapped, arch, LatencyModel(), plan=plan)
+    for supplied in (None, plan):
+        program = build_telegate_circuit(mapped, arch, supplied)
+        assert program.unschedulable_gates == schedule.unschedulable_gates
+        if degree and capacity:
+            assert program.blocks == program.epr_pairs == 1
+            assert verify_telegate_equivalence(mapped, arch, supplied)
+        else:
+            assert program.blocks == program.epr_pairs == program.n_ancillas == 0
+            assert program.circuit == mapped
+            with pytest.raises(ValueError, match="unschedulable gates"):
+                verify_telegate_equivalence(mapped, arch, supplied)
+
+
+def test_unreachable_operand_drops_all_blocks_for_only_that_gate() -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=2,
+            inter_topology="degree_d",
+            inter_degree=1,
+        )
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cp(0.25, 0, 6)
+    mapped.ccz(0, 3, 6)
+    mapped.cp(0.5, 0, 6)
+    plan = _plan_with(
+        _cat(0, 0, 1, 2, remote_qpu=2),
+        _cat(3, 1, root_qpu=1, remote_qpu=2),
+    )
+    program = build_telegate_circuit(mapped, arch, plan)
+    assert program.blocks == program.epr_pairs == program.unschedulable_gates == 1
+    gate_operands = [
+        (
+            item.operation.name,
+            tuple(program.circuit.find_bit(bit).index for bit in item.qubits),
+        )
+        for item in program.circuit.data
+        if item.operation.name in ("cp", "ccz")
+    ]
+    copy = program.ancillas[0]
+    assert gate_operands == [("cp", (copy, 6)), ("ccz", (0, 3, 6)), ("cp", (copy, 6))]
+    with pytest.raises(ValueError, match="unschedulable gates"):
+        verify_telegate_equivalence(mapped, arch, plan)
+
+
 def _plan_with(*blocks: RemoteBlock) -> AggregationPlan:
     epr_pairs = sum(block.epr_pairs for block in blocks)
     return AggregationPlan(

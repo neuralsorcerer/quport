@@ -684,8 +684,12 @@ def test_entanglement_audit_ignores_untimed_operations_in_legacy_clock_tolerance
     assert audit_entanglement_schedule(forged, padded, arch, model) == problems
 
 
-@pytest.mark.parametrize("protocol", ["teleport", "cat"])
-def test_entanglement_audit_checks_peak_on_one_physical_source(protocol: str) -> None:
+@pytest.mark.parametrize(
+    ("protocol", "side"), [("teleport", "root"), ("cat", "root"), ("cat", "host")]
+)
+def test_entanglement_audit_checks_peak_on_one_physical_source(
+    protocol: str, side: str
+) -> None:
     from dataclasses import replace
 
     from quport.aggregation import aggregate_remote_operations
@@ -710,21 +714,55 @@ def test_entanglement_audit_checks_peak_on_one_physical_source(protocol: str) ->
     assert [block.protocol for block in plan.blocks] == [protocol] * (
         1 if protocol == "teleport" else 2
     )
-    root = plan.blocks[0].root_qpu
+    block = plan.blocks[0]
+    qpu = block.root_qpu if side == "root" else block.remote_qpu
     summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
-    assert summary.peak_ports_in_use[root] == 1
-    assert summary.port_busy_time[root] == 20.0
+    assert summary.peak_ports_in_use[qpu] == 1
+    assert summary.port_busy_time[qpu] == (20.0 if side == "root" else 40.0)
     assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
 
-    # There are two positive source holds, but they use the same root.
+    # Two positive holds use the same physical root and must run in sequence.
     peak = list(summary.peak_ports_in_use)
-    peak[root] = 2
+    peak[qpu] = 2
     forged = replace(summary, peak_ports_in_use=tuple(peak))
     problems = audit_entanglement_schedule(forged, mapped, arch, model, plan=plan)
     assert problems == (
-        f"QPU {root} reports a peak of 2 ports, but only 1 can overlap given "
+        f"QPU {qpu} reports a peak of 2 ports, but only 1 can overlap given "
         "its host holds and distinct source qubits",
     )
+
+
+def test_entanglement_audit_accepts_overlapping_cat_holds_from_one_root() -> None:
+    from dataclasses import replace
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2)
+    )
+    model = LatencyModel(epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0)
+    mapped = QuantumCircuit(arch.n_phys)
+    root = arch.block_of_qpu(0).compute[0]
+    for target in arch.block_of_qpu(1).compute:
+        mapped.cx(root, target)
+    aggregate = aggregate_remote_operations(mapped, arch)
+    (block,) = aggregate.blocks
+    plan = replace(
+        aggregate,
+        blocks=(
+            replace(block, gate_indices=(0, 2)),
+            replace(block, gate_indices=(1,)),
+        ),
+        epr_pairs=2,
+        peak_cat_copies=(0, 2),
+    )
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    assert summary.peak_ports_in_use == (1, 2)
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
 
 
 def test_entanglement_audit_bounds_port_windows_at_the_reported_peak() -> None:
