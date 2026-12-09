@@ -12,7 +12,7 @@ QuPort is a research software framework developed in Python using the Qiskit too
 
 [![Qiskit Ecosystem](https://qisk.it/e-390ee704)](https://qisk.it/e)
 [![Current Release](https://img.shields.io/github/release/neuralsorcerer/quport.svg)](https://github.com/neuralsorcerer/quport/releases)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10+-fcbc2c.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12+-fcbc2c.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![Qiskit](https://img.shields.io/badge/Qiskit-2.0%2B-purple?logo=qiskit&logoColor=white)](https://www.ibm.com/quantum/qiskit/)
 [![Test Linux](https://github.com/neuralsorcerer/quport/actions/workflows/ubuntu.yml/badge.svg)](https://github.com/neuralsorcerer/quport/actions/workflows/ubuntu.yml?query=branch%3Amain)
 [![Test Windows](https://github.com/neuralsorcerer/quport/actions/workflows/windows.yml/badge.svg)](https://github.com/neuralsorcerer/quport/actions/workflows/windows.yml?query=branch%3Amain)
@@ -1184,7 +1184,8 @@ $$
 
 ## Installation
 
-QuPort requires Python $\ge 3.10$.
+QuPort requires Python 3.12 or newer. CI tests Python 3.12 through 3.15 on
+Linux, macOS, and Windows.
 
 ### Runtime install
 

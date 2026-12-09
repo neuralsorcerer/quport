@@ -6,6 +6,9 @@ that the first run is useful rather than just successful.
 
 ## Install
 
+QuPort requires Python 3.12 or newer. CI tests Python 3.12 through 3.15 on
+Linux, macOS, and Windows.
+
 From a checked-out repository:
 
 ```bash
