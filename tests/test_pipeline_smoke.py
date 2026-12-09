@@ -1889,6 +1889,108 @@ def test_basis_translation_preserves_principal_power_branches(form: str) -> None
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    "form",
+    [
+        "phase",
+        "nested_rz",
+        "scalar",
+        "hamiltonian",
+        "overflow",
+        "integer",
+        "uncontrolled",
+    ],
+)
+def test_large_integer_rotation_powers_reduce_exact_products(form: str) -> None:
+    from fractions import Fraction
+    from math import cos, ldexp, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import (
+        GlobalPhaseGate,
+        HamiltonianGate,
+        PhaseGate,
+        RZGate,
+    )
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    duration: int | float = 1e16
+    state, controls = 0, 1
+    if form == "nested_rz":
+        rotation = RZGate(0.3)
+        phases = (-Fraction(0.3) / 2, Fraction(0.3) / 2)
+        inner = AnnotatedOperation(
+            rotation, [PowerModifier(1e8), ControlModifier(1, 0)]
+        )
+        operation = AnnotatedOperation(
+            inner, [ControlModifier(1, 1), InverseModifier(), PowerModifier(1e8)]
+        )
+        duration, state, controls = -duration, 1, 2
+    else:
+        if form == "scalar":
+            rotation = GlobalPhaseGate(0.3)
+            phases = (Fraction(0.3),)
+            state = 1
+        elif form == "hamiltonian":
+            rotation = HamiltonianGate(np.diag([-0.3, 0.7]), 0.2)
+            assert rotation.definition.data[0].operation.name == "unitary"
+            phases = (Fraction(0.3) * Fraction(0.2), -Fraction(0.7) * Fraction(0.2))
+        else:
+            angle = 2.5 if form == "overflow" else 0.3
+            rotation = PhaseGate(angle)
+            phases = (Fraction(), Fraction(angle))
+            if form == "overflow":
+                duration = ldexp(1.0, 1023)
+            elif form == "integer":
+                duration = 10**16 + 1
+        if form == "uncontrolled":
+            controls = 0
+            operation = AnnotatedOperation(rotation, PowerModifier(duration))
+        else:
+            operation = AnnotatedOperation(
+                rotation, [ControlModifier(1, state), PowerModifier(duration)]
+            )
+
+    diagonal = []
+    for phase in phases:
+        # Quartering keeps even the overflowing product in binary64 range.
+        # Libm reduces both the rounded value and the exact residual.
+        quarter = phase * Fraction(duration) / 4
+        high = float(quarter)
+        low = float(quarter - Fraction(high))
+        diagonal.append(
+            (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 4
+        )
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    active = slice(state, None, 1 << controls)
+    expected[active, active] = np.diag(diagonal)
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=operation.num_qubits, comm_qubits_per_qpu=0
+        )
+    )
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,
@@ -2731,6 +2833,88 @@ def test_dense_projector_product_with_noncommuting_pauli_terms(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize(
+    ("axis", "duration", "ctrl_state"),
+    [("Z", 1e16, None), ("Y", 1e308, 0), ("X", -1e16, 1)],
+)
+def test_dense_projector_conditions_select_exact_pauli_sectors(
+    axis: str, duration: float, ctrl_state: int | None
+) -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    plus, minus = {"Z": "01", "Y": "rl", "X": "+-"}[axis]
+    generator = SparseObservable.from_list(
+        [
+            (f"I{plus}X", 3.0),
+            (f"I{minus}Y", 5.0),
+            ("IIZ", 4.0),
+            (f"I{minus}Z", 8.0),
+            (f"I{plus}I", 0.3),
+            (f"I{minus}I", -0.125),
+            (f"I{axis}I", 0.1),
+            ("III", 0.0625),
+        ]
+    )
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    operation = (
+        evolution
+        if ctrl_state is None
+        else AnnotatedOperation(
+            evolution, [InverseModifier(), ControlModifier(1, ctrl_state)]
+        )
+    )
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    def turn(factor: Fraction | int) -> complex:
+        scaled = Fraction(duration) * factor / 32
+        high = float(scaled)
+        low = float(scaled - Fraction(high))
+        return (complex(cos(high), sin(high)) * complex(cos(low), sin(low))) ** 32
+
+    identity = np.eye(2)
+    x, y, z = (Pauli(symbol).to_matrix() for symbol in "XYZ")
+    spectator = Pauli(axis).to_matrix()
+    plus_projector, minus_projector = (identity + spectator) / 2, (
+        identity - spectator
+    ) / 2
+    plus_angle, minus_angle = turn(5), turn(13)
+    plus_phase = turn(-Fraction(0.3) - Fraction(0.1) - Fraction(0.0625))
+    minus_phase = turn(Fraction(0.125) + Fraction(0.1) - Fraction(0.0625))
+    # The two sectors have different axes and exact norms 5 and 13.
+    plus_block = plus_phase * (
+        plus_angle.real * identity - 1j * plus_angle.imag * (3 * x + 4 * z) / 5
+    )
+    minus_block = minus_phase * (
+        minus_angle.real * identity - 1j * minus_angle.imag * (5 * y + 12 * z) / 13
+    )
+    unitary = np.kron(
+        identity,
+        np.kron(plus_projector, plus_block) + np.kron(minus_projector, minus_block),
+    )
+    if ctrl_state is None:
+        expected = unitary
+    else:
+        expected = np.eye(16, dtype=complex)
+        active = list(range(ctrl_state, 16, 2))
+        expected[np.ix_(active, active)] = unitary.conj().T
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+
+
 def test_dense_anticommuting_evolution_reduces_an_irrational_norm() -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -3192,8 +3376,13 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
         time=1e16,
         synthesis=MatrixExponential(),
     )
+    off_axis_projector = PauliEvolutionGate(
+        SparseObservable.from_list([("0X", 1.0), ("XI", 0.5)]),
+        time=1e16,
+        synthesis=MatrixExponential(),
+    )
     odd_pauli_parity = PauliEvolutionGate(
-        SparseObservable.from_list([("0ZZ", 1.0), ("IXI", 0.5)]),
+        SparseObservable.from_list([("00Z", 1.0), ("IIX", 0.5)]),
         time=1e16,
         synthesis=MatrixExponential(),
     )
@@ -3201,6 +3390,7 @@ def test_dense_pauli_fallback_keeps_ordinary_and_unsupported_sectors_native() ->
     assert _range_reduced_evolution(nonclique) is None
     assert _range_reduced_evolution(one_bad_sector) is None
     assert _range_reduced_evolution(incompatible_projectors) is None
+    assert _range_reduced_evolution(off_axis_projector) is None
     assert _range_reduced_evolution(odd_pauli_parity) is None
 
 

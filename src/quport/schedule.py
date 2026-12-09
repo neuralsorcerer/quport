@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from numbers import Integral, Real
+from sys import float_info
 from typing import Any, SupportsFloat, SupportsIndex, TypeAlias, cast
 
 from qiskit import ClassicalRegister, QuantumCircuit
@@ -279,6 +280,61 @@ _DURATION_BOOLEAN_LOGIC = {
     expr.Binary.Op.LOGIC_AND: operator.and_,
     expr.Binary.Op.LOGIC_OR: operator.or_,
 }
+_DURATION_UINT_BITWISE = {
+    expr.Binary.Op.BIT_AND: operator.and_,
+    expr.Binary.Op.BIT_OR: operator.or_,
+    expr.Binary.Op.BIT_XOR: operator.xor,
+    expr.Binary.Op.SHIFT_LEFT: operator.lshift,
+    expr.Binary.Op.SHIFT_RIGHT: operator.rshift,
+}
+
+
+def _constant_duration_uint(node: expr.Expr) -> int | None:
+    """Find an unsigned integer agreed on by exact and rounded evaluation."""
+    if not isinstance(node.type, types.Uint):
+        return None
+    value = _constant_duration_value(node)
+    if value is None:
+        return None
+    exact, rounded, unit = value
+    if (
+        unit is None
+        and exact == rounded
+        and exact.denominator == 1
+        and exact >= 0
+        and exact.numerator.bit_length() <= node.type.width
+    ):
+        return exact.numerator
+    return None
+
+
+def _constant_duration_bitwise(
+    node: expr.Binary | expr.Unary, width: int
+) -> int | None:
+    """Evaluate fixed-width bit operations without materializing huge integers."""
+    if isinstance(node, expr.Unary):
+        if node.operand.type != node.type:
+            return None
+        operand = _constant_duration_uint(node.operand)
+        if operand is None or width > max(float_info.max_exp, operand.bit_length()):
+            return None
+        return ((1 << width) - 1) ^ operand
+
+    if node.left.type != node.type:
+        return None
+    left = _constant_duration_uint(node.left)
+    right = _constant_duration_uint(node.right)
+    if left is None or right is None:
+        return None
+    if node.op is expr.Binary.Op.SHIFT_LEFT:
+        bits = left.bit_length()
+        if not left:
+            return 0
+        if bits + right > min(width, max(float_info.max_exp, bits)):
+            # Leave overflow and large expansions to Qiskit.
+            return None
+    result = _DURATION_UINT_BITWISE[node.op](left, right)
+    return result if result.bit_length() <= width else None
 
 
 def _constant_duration_value(
@@ -331,6 +387,12 @@ def _constant_duration_value(
         if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
             return operand
         return None
+    if isinstance(node.type, types.Uint) and (
+        (isinstance(node, expr.Unary) and node.op is expr.Unary.Op.BIT_NOT)
+        or (isinstance(node, expr.Binary) and node.op in _DURATION_UINT_BITWISE)
+    ):
+        integer = _constant_duration_bitwise(node, node.type.width)
+        return None if integer is None else (Fraction(integer), integer, None)
     if isinstance(node, expr.Unary) and node.op.name == "NEGATE":
         operand = _constant_duration_value(node.operand)
         if operand is not None:

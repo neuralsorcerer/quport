@@ -853,6 +853,11 @@ def _lower_matrix_evolution(
     if id(operation) in ancestors:
         return None
     if type(operation) is AnnotatedOperation:
+        from quport.pipeline import _range_reduce_rotation_annotation
+
+        powered = _range_reduce_rotation_annotation(operation)
+        if powered is not None:
+            return powered
         base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
@@ -892,7 +897,9 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
         operation = instruction.operation
         wide = operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
         replacement = _lower_matrix_evolution(operation)
-        if isinstance(operation, AnnotatedOperation):
+        if isinstance(operation, AnnotatedOperation) and (
+            replacement is None or isinstance(replacement, AnnotatedOperation)
+        ):
             if wide:
                 annotation = (
                     replacement

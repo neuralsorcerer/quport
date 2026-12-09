@@ -574,6 +574,7 @@ def _needs_operation_expansion(
         base = operation.base_op
         return (
             in_control_flow
+            or _integer_rotation_power(operation) is not None
             or _ordered_principal_powers(operation) is not None
             or _single_scalar_control(operation) is not None
             or _needs_operation_expansion(base)
@@ -683,8 +684,11 @@ def _append_expanded(
             operation = operation.replace_blocks(blocks)
             operation.label = label
     elif isinstance(operation, AnnotatedOperation):
-        ordered = _ordered_principal_powers(operation)
-        if ordered is None:
+        scaled = _range_reduce_rotation_annotation(operation, respect_definition=True)
+        ordered = _ordered_principal_powers(operation) if scaled is None else None
+        if scaled is not None:
+            operation = scaled
+        elif ordered is None:
             base = _normalize_annotation_base(operation.base_op)
             if base is not operation.base_op:
                 operation = AnnotatedOperation(base, operation.modifiers)
@@ -717,7 +721,7 @@ def _append_expanded(
             annotated.append(operation, annotated.qubits, annotated.clbits)
             synthesis = (
                 HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
-                if ordered is not None
+                if ordered is not None or scaled is not None
                 else HighLevelSynthesis()
             )
             synthesized = PassManager(synthesis).run(annotated)
@@ -791,13 +795,13 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
 
 
 def _large_diagonal_hamiltonian(
-    operation: HamiltonianGate, *, respect_definition: bool = False
+    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
 ) -> tuple[float, tuple[float, ...]] | None:
-    """Read the finite eigenvalues of a large, exactly diagonal generator."""
+    """Read finite eigenvalues for a large or explicitly powered evolution."""
     import numpy as np
 
     time = finite_phase_angle(operation.params[1])
-    if not time:
+    if time is None or (power == 1 and not time):
         return None
     matrix = operation.params[0]
     size = 1 << operation.num_qubits
@@ -807,7 +811,10 @@ def _large_diagonal_hamiltonian(
     if (
         np.any(diagonal.imag)
         or not np.all(np.isfinite(diagonal.real))
-        or abs(time) * float(np.max(np.abs(diagonal.real))) < _LARGE_DENSE_ANGLE
+        or (
+            power == 1
+            and abs(time) * float(np.max(np.abs(diagonal.real))) < _LARGE_DENSE_ANGLE
+        )
         or np.count_nonzero(matrix) != np.count_nonzero(diagonal)
     ):
         return None
@@ -847,16 +854,16 @@ def _matches_native_diagonal_definition(
 
 
 def _range_reduced_diagonal_evolution(
-    operation: HamiltonianGate, *, respect_definition: bool = False
+    operation: HamiltonianGate, *, respect_definition: bool = False, power: int = 1
 ) -> QuantumCircuit | None:
     """Exponentiate diagonal entries without rounding their large products."""
     spectrum = _large_diagonal_hamiltonian(
-        operation, respect_definition=respect_definition
+        operation, respect_definition=respect_definition, power=power
     )
     if spectrum is None:
         return None
     time, eigenvalues = spectrum
-    duration = Fraction(time)
+    duration = Fraction(time) * power
     first = eigenvalues[0]
     if all(value == first for value in eigenvalues):
         # Keeping this scalar explicit also preserves it under an annotation.
@@ -1124,10 +1131,13 @@ def _pauli_exponential_plan(
         return None
     width = evolution.num_qubits
     if any(not _PAULI_PROJECTORS.keys().isdisjoint(label) for label, _ in active):
-        return _commuting_projector_product(width, scalar, active)
-    product = _pauli_product(width, active)
-    if product is not None:
-        return scalar, product
+        projector_product = _commuting_projector_product(width, scalar, active)
+        if projector_product is not None:
+            return projector_product
+    else:
+        product = _pauli_product(width, active)
+        if product is not None:
+            return scalar, product
     return _pauli_symmetry_sectors(width, scalar, active)
 
 
@@ -1279,18 +1289,26 @@ def _pauli_symmetry_sectors(
     width: int, scalar: Fraction, angles: Mapping[_PauliWord, Fraction]
 ) -> _PauliSymmetrySectors | None:
     axes: dict[int, set[str]] = {}
+    projector_wires: set[int] = set()
     for label, indices in angles:
-        for axis, index in zip(label, indices, strict=True):
+        for symbol, index in zip(label, indices, strict=True):
+            axis = symbol
+            if symbol in _PAULI_PROJECTORS:
+                axis, _ = _PAULI_PROJECTORS[symbol]
+                projector_wires.add(index)
             axes.setdefault(index, set()).add(axis)
     for wire, on_wire in sorted(axes.items()):
-        if len(on_wire) != 1:
+        if len(on_wire) != 1 or (projector_wires and projector_wires != {wire}):
             continue
-        # Each term has identity or the same Pauli on this wire. In a sector
-        # that Pauli can be replaced by its eigenvalue before coalescing terms.
+        # Restriction to the shared eigenbasis fixes both Pauli eigenvalues
+        # and projector values. All projector factors must disappear so the
+        # restricted sectors can use the pure Pauli solver.
         basis = _pauli_symmetry_basis(width, wire, {wire: next(iter(on_wire))})
         sectors = _pauli_sectors_in_basis(basis, wire, scalar, angles)
         if sectors is not None:
             return sectors
+    if projector_wires:
+        return None
     return _pauli_multiwire_sectors(width, scalar, angles)
 
 
@@ -1390,8 +1408,12 @@ def _pauli_sector_angles(
     for (label, indices), angle in angles.items():
         if wire in indices:
             position = indices.index(wire)
+            projector = _PAULI_PROJECTORS.get(label[position])
             label = label[:position] + label[position + 1 :]
-            angle *= eigenvalue
+            if projector is None:
+                angle *= eigenvalue
+            elif projector[1] != eigenvalue:
+                continue
         if label:
             reduced = tuple(
                 index - (index > wire) for index in indices if index != wire
@@ -1682,10 +1704,10 @@ def _without_namesakes(operation: Any) -> Any:
     return expanded.to_instruction()
 
 
-def _ordered_principal_powers(
+def _annotation_power_parts(
     operation: AnnotatedOperation,
 ) -> tuple[Any, list[InverseModifier | PowerModifier], list[ControlModifier]] | None:
-    """Keep powers that can change when moved across a principal branch cut."""
+    """Read native modifiers in the order they act on the base."""
     layers: list[Sequence[Any]] = []
     base: Any = operation
     while type(base) is AnnotatedOperation:
@@ -1696,36 +1718,113 @@ def _ordered_principal_powers(
 
     powers: list[InverseModifier | PowerModifier] = []
     controls: list[ControlModifier] = []
-    fractional = False
-    preserve_order = False
-    # A positive integer power after a root can multiply its exponent. A root
-    # after another power or a sign moved across a root can change its branch.
     for modifiers in reversed(layers):
         for modifier in modifiers:
             if isinstance(modifier, ControlModifier):
                 # The inactive block is identity throughout the sequence.
                 controls.append(modifier)
             elif isinstance(modifier, InverseModifier):
-                preserve_order |= fractional
                 powers.append(modifier)
             elif isinstance(modifier, PowerModifier):
-                if modifier.power == 1:
-                    continue
-                try:
-                    integer = int(modifier.power) == modifier.power
-                except (OverflowError, TypeError, ValueError):
-                    return None
-                if not integer:
-                    preserve_order |= bool(powers) or modifier.power < 0
-                    fractional = True
-                elif modifier.power < 0:
-                    preserve_order |= fractional
-                powers.append(modifier)
+                if modifier.power != 1:
+                    powers.append(modifier)
             else:
                 return None
+    return base, powers, controls
+
+
+def _ordered_principal_powers(
+    operation: AnnotatedOperation,
+) -> tuple[Any, list[InverseModifier | PowerModifier], list[ControlModifier]] | None:
+    """Keep powers that can change when moved across a principal branch cut."""
+    parts = _annotation_power_parts(operation)
+    if parts is None:
+        return None
+    _, powers, _ = parts
+    fractional = previous = preserve_order = False
+    # A positive integer power after a root can multiply its exponent. A root
+    # after another power or a sign moved across a root can change its branch.
+    for modifier in powers:
+        if isinstance(modifier, InverseModifier):
+            preserve_order |= fractional
+        else:
+            try:
+                integer = int(modifier.power) == modifier.power
+            except (OverflowError, TypeError, ValueError):
+                return None
+            if not integer:
+                preserve_order |= previous or modifier.power < 0
+                fractional = True
+            elif modifier.power < 0:
+                preserve_order |= fractional
+        previous = True
     if preserve_order:
-        return base, powers, controls
+        return parts
     return None
+
+
+def _integer_rotation_power(
+    operation: AnnotatedOperation,
+) -> tuple[Any, int, list[ControlModifier]] | None:
+    """Find a bound rotation with a nontrivial exact integer power."""
+    parts = _annotation_power_parts(operation)
+    if parts is None:
+        return None
+    base, powers, controls = parts
+    if type(base) not in (
+        *_PAULI_ROTATIONS,
+        *_PHASE_ROTATIONS,
+        GlobalPhaseGate,
+        HamiltonianGate,
+    ):
+        return None
+    angle_param = 1 if type(base) is HamiltonianGate else 0
+    if finite_phase_angle(base.params[angle_param]) is None:
+        return None
+    exponent = 1
+    for modifier in powers:
+        if isinstance(modifier, InverseModifier):
+            exponent = -exponent
+            continue
+        try:
+            factor = int(modifier.power)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        if factor != modifier.power:
+            return None
+        exponent *= factor
+    if abs(exponent) == 1:
+        return None
+    return base, exponent, controls
+
+
+def _range_reduce_rotation_annotation(
+    operation: AnnotatedOperation, *, respect_definition: bool = False
+) -> Gate | AnnotatedOperation | None:
+    """Power a rotation before rounding its angle or adding controls."""
+    plan = _integer_rotation_power(operation)
+    if plan is None:
+        return None
+    base, exponent, controls = plan
+    if type(base) is HamiltonianGate:
+        definition = _range_reduced_diagonal_evolution(
+            base, respect_definition=respect_definition, power=exponent
+        )
+        if definition is None:
+            return None
+        powered: Gate = definition.to_gate()
+    else:
+        angle = finite_phase_angle(base.params[0])
+        assert angle is not None
+        factor = 2 if type(base) in _PAULI_ROTATIONS else 1
+        scaled = Fraction(angle) * exponent
+        if abs(scaled) >= factor * tau:
+            with _decimal_exponential_angles(-scaled / factor, ()) as (phase, _, _):
+                scaled_angle = factor * phase
+        else:
+            scaled_angle = float(scaled)
+        powered = _rotation_with_angle(base, scaled_angle)
+    return AnnotatedOperation(powered, controls) if controls else powered
 
 
 def _normalize_annotation_base(base: Any) -> Any:
@@ -1802,11 +1901,18 @@ def _bounded_rotation(operation: Any) -> Any:
         return operation
     angle /= factor
     principal = factor * atan2(sin(angle), cos(angle))
+    return _rotation_with_angle(operation, principal)
+
+
+def _rotation_with_angle(operation: Any, angle: float) -> Gate:
+    """Retain the rotation class, label, and any intrinsic control state."""
     if isinstance(operation, ControlledGate):
-        return type(operation)(
-            principal, label=operation.label, ctrl_state=operation.ctrl_state
+        result: Gate = type(operation)(
+            angle, label=operation.label, ctrl_state=operation.ctrl_state
         )
-    return type(operation)(principal, label=operation.label)
+    else:
+        result = type(operation)(angle, label=operation.label)
+    return result
 
 
 def _single_scalar_control(operation: AnnotatedOperation) -> ControlModifier | None:

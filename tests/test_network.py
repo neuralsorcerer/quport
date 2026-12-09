@@ -1630,6 +1630,20 @@ def test_accumulate_traffic_is_additive_into_an_existing_matrix() -> None:
     assert traffic == [[0.0, 4.0], [4.0, 0.0]]
 
 
+def test_accumulate_traffic_keeps_a_matrix_with_shared_rows_routable() -> None:
+    from quport.network import accumulate_traffic
+
+    traffic = [[0.0] * 3] * 3
+    part = [0, 1, 2]
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+
+    accumulate_traffic([(0, 1, 2.0)], part, traffic)
+    accumulate_traffic([(1, 2, 3.0)], part, traffic)
+
+    assert traffic == [[0.0, 2.0, 0.0], [2.0, 0.0, 3.0], [0.0, 3.0, 0.0]]
+    assert route_link_loads(traffic, paths) == {(0, 1): 2.0, (1, 2): 3.0}
+
+
 def test_accumulate_traffic_leaves_the_matrix_unchanged_on_overflow() -> None:
     from quport.network import accumulate_traffic
 

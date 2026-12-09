@@ -825,7 +825,7 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
     Give wide and literal unsigned switch selectors temporaries of their
-    original width. Preserve unsigned widths in arithmetic operands and selectors.
+    original width. Preserve unsigned widths in classical value expressions.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -1257,27 +1257,34 @@ def _qasm_phase_arithmetic_text(
     if expression is None:
         return source
     if legacy:
-        # Integer division has different semantics in OpenQASM. Replay only
-        # one quotient with a positive integer divisor and a symbolic numerator.
-        quotients = [
-            node
-            for node in ast.walk(expression)
-            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
-        ]
-        if len(quotients) > 1:
-            return source
-        if quotients:
-            (quotient,) = quotients
-            denominator = quotient.right
-            if (
-                not isinstance(denominator, ast.Constant)
-                or type(denominator.value) is not int
-                or not 0 < denominator.value < 2**63
-                or not any(
-                    isinstance(node, ast.Name) for node in ast.walk(quotient.left)
-                )
+        from symengine import RealDouble
+
+        for quotient in ast.walk(expression):
+            if not isinstance(quotient, ast.BinOp) or not isinstance(
+                quotient.op, ast.Div
+            ):
+                continue
+            divisor = _phase_numeric_literal(quotient.right)
+            # A symbolic numerator avoids OpenQASM's integer division.
+            if not divisor or not any(
+                isinstance(node, ast.Name) for node in ast.walk(quotient.left)
             ):
                 return source
+            if type(divisor) is int:
+                if abs(divisor) >= 2**63:
+                    return source
+            else:
+                # Symengine represents division by a real literal as a rounded
+                # reciprocal product. Keep that coefficient and the original
+                # grouping of its symbolic operand.
+                reciprocal = float(RealDouble(divisor) ** -1)
+                if not math.isfinite(reciprocal):
+                    return source
+                quotient.left, quotient.op, quotient.right = (
+                    ast.Constant(value=reciprocal),
+                    ast.Mult(),
+                    quotient.left,
+                )
     try:
         rebuilt = ast.unparse(expression)
         parsed = ast.parse(rebuilt, mode="eval").body
@@ -1650,7 +1657,13 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             )
             return rendered
 
-    class SelectorExprBuilder(ClassicalExprBuilder):
+    class ValueExprBuilder(ClassicalExprBuilder):
+        def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
+            rendered: ast.Expression = super().visit_cast(node)
+            if not node.implicit and isinstance(rendered, ast.Cast):
+                rendered.operand = self._preserve_width(node.operand, rendered.operand)
+            return rendered
+
         def visit_index(self, node: expr.Index, /) -> ast.Index:
             rendered: ast.Index = super().visit_index(node)
             target, index = node.target, node.index
@@ -1676,10 +1689,12 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             )
             return rendered
 
-        def _build_selector(self, node: expr.Expr) -> ast.Expression:
-            builder = SelectorExprBuilder(self._lookup_variable_for_expression)
+        def _build_value(
+            self, node: expr.Expr, *, selector: bool = False
+        ) -> ast.Expression:
+            builder = ValueExprBuilder(self._lookup_variable_for_expression)
             rendered: ast.Expression = node.accept(builder)
-            return builder._preserve_width(node, rendered)
+            return builder._preserve_width(node, rendered) if selector else rendered
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
             with visiting_definition(gate):
@@ -1724,6 +1739,34 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         def build_current_scope(self) -> list[ast.Statement]:
             body = self.scope.circuit
             statements: list[ast.Statement] = super().build_current_scope()
+            stores = [
+                item.operation
+                for item in body.data
+                if isinstance(item.operation, Store)
+            ]
+            if stores:
+                # Switch temporaries are also assignments. Only the Store
+                # statements use writable circuit expressions as their targets.
+                switch_temporaries = {
+                    id(declaration.identifier)
+                    for declaration in self._global_classical_forward_declarations
+                }
+                assignments = [
+                    statement
+                    for statement in statements
+                    if isinstance(statement, ast.AssignmentStatement)
+                    and id(statement.lvalue) not in switch_temporaries
+                ]
+                if len(stores) != len(assignments):
+                    raise QASM3ExporterError(
+                        "cannot identify OpenQASM store assignments"
+                    )
+                for store, statement in zip(stores, assignments, strict=True):
+                    statement.rvalue = self._build_value(store.rvalue)
+                    if isinstance(store.lvalue, expr.Index) and isinstance(
+                        statement.lvalue, ast.Index
+                    ):
+                        statement.lvalue.index = self._build_value(store.lvalue.index)
             if _has_qasm3_phase(body):
                 # An early break or continue must carry the body's phase too.
                 statements.insert(
@@ -1738,7 +1781,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             branch: ast.BranchingStatement = super().build_if_statement(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                branch.condition = self._build_selector(condition)
+                branch.condition = self._build_value(condition, selector=True)
             otherwise = branch.false_body
             if otherwise is not None and all(
                 isinstance(statement, QuantumGlobalPhase) and not statement.terms
@@ -1757,7 +1800,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             loop: ast.WhileLoopStatement = super().build_while_loop(instruction)
             condition = instruction.operation.condition
             if isinstance(condition, expr.Expr):
-                loop.condition = self._build_selector(condition)
+                loop.condition = self._build_value(condition, selector=True)
             return loop
 
         def build_switch_statement(
@@ -1776,7 +1819,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 and statements
                 and isinstance(statements[0], ast.AssignmentStatement)
             ):
-                statements[0].rvalue = self._build_selector(target)
+                statements[0].rvalue = self._build_value(target, selector=True)
             target_type = expr.lift(target).type
             if not isinstance(target_type, types.Uint) or (
                 target_type.width < 32 and not isinstance(target, expr.Value)
@@ -2012,6 +2055,10 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
             if _stat_output_entry(path) is not None:
                 raise OSError(f"bundle artifact changed before publication: {path}")
             (ready / name).replace(path)
+        for name, observed in prepared.items():
+            path = directory / name
+            if not _same_output_entry(observed, _stat_output_entry(path)):
+                raise OSError(f"bundle artifact changed during publication: {path}")
         verify_output_directory(requested_directory, observed_directory)
     except BaseException:
         remove_staging = False

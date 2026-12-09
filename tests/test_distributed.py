@@ -3406,6 +3406,57 @@ def test_persisted_remote_entry_checks_symbolic_phase_binding(tmp_path: Path) ->
             )
 
 
+def test_persisted_remote_real_divisor_phase_keeps_its_coefficient_proof(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 2)
+    source = QuantumCircuit(arch.n_phys, 1)
+    a, b, c = map(Parameter, "abc")
+    angle = (a - (b + c)) / 0.3
+    with source.if_test((source.clbits[0], True)):
+        source.append(GlobalPhaseGate(angle), [])
+        source.cx(0, 3)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    segment = saved["control"]["phase_segments"][0]
+    assert segment["expressions"]["0"]
+    assert segment["symbolic_bindings"]["0"]["gate"][1]
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    path = tmp_path / "mapped.qasm"
+    original = qasm3_text(source)
+    path.write_text(original, encoding="utf-8")
+    loaded = reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+    values = {"a": 0.125, "b": 1e16, "c": -1e16}
+    expected = source.assign_parameters(values).data[0].operation.blocks[0]
+    actual = loaded.assign_parameters(values).data[0].operation.blocks[0]
+    assert actual.data[0].operation.params[0] == expected.data[0].operation.params[0]
+
+    phase = next(line.strip() for line in original.splitlines() if "gphase(" in line)
+    path.write_text(
+        original.replace(phase, "gphase(4.0 * (a - (b + c)));"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="different classical control or scalar phase"):
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+        )
+
+
 def test_persisted_remote_entry_checks_absence_of_symbolic_phases(
     tmp_path: Path,
 ) -> None:
@@ -4556,6 +4607,8 @@ def test_persisted_remote_selectors_preserve_nested_arithmetic_widths(
         "if-in-range",
         "switch-narrow",
         "switch-wide",
+        "switch-nested-casts",
+        "if-nested-cast-index",
     ],
 )
 def test_persisted_remote_selectors_keep_widened_index_and_switch_targets(
@@ -4580,8 +4633,10 @@ def test_persisted_remote_selectors_keep_widened_index_and_switch_targets(
         QuantumRegister(arch.n_phys, "q"), ClassicalRegister(3, "flags")
     )
     (flags,) = mapped.cregs
-    width = 40 if form == "switch-wide" else 5
+    width = 40 if form in ("switch-wide", "switch-nested-casts") else 5
     value = expr.lift(flags, types.Uint(width))
+    if form in ("switch-nested-casts", "if-nested-cast-index"):
+        value = expr.cast(expr.lift(flags, types.Uint(4)), types.Uint(width))
     offset = 1 if form == "if-in-range" else 4
     if form == "if-literal":
         value = expr.Value(7, types.Uint(width))
@@ -4589,7 +4644,7 @@ def test_persisted_remote_selectors_keep_widened_index_and_switch_targets(
         selector = ClassicalRegister(2, "selector")
         mapped.add_register(selector)
         condition = expr.index(value, expr.lift(selector, types.Uint(4)))
-    elif form in ("switch-narrow", "switch-wide"):
+    elif form in ("switch-narrow", "switch-wide", "switch-nested-casts"):
         condition = value
     else:
         condition = expr.index(value, offset)
@@ -4611,6 +4666,8 @@ def test_persisted_remote_selectors_keep_widened_index_and_switch_targets(
         assert "if (flags[1])" in source
     elif form == "if-literal":
         assert "uint[5](7)[4]" in source
+    elif form in ("switch-nested-casts", "if-nested-cast-index"):
+        assert f"uint[{width}](uint[4](flags))" in source
     else:
         assert f"uint[{width}](flags)" in source
         if form == "if-dynamic":
@@ -4636,7 +4693,7 @@ def test_persisted_remote_selectors_keep_widened_index_and_switch_targets(
     assert qasm3_text(merged) == source
 
     changed = deepcopy(record["control"])
-    if form in ("switch-narrow", "switch-wide"):
+    if form in ("switch-narrow", "switch-wide", "switch-nested-casts"):
         changed["target"]["width"] = width - 1
     elif form == "switch-index":
         changed["target"]["index"]["value"] = 0
@@ -4658,12 +4715,21 @@ def test_widened_condition_preserves_assignment_targets_in_its_body() -> None:
     circuit = QuantumCircuit(1, 3)
     (register,) = circuit.cregs
     widened = expr.lift(register, types.Uint(5))
-    with circuit.if_test(expr.index(widened, 4)):
+    high_bit = expr.index(widened, 4)
+    with circuit.if_test(high_bit):
         circuit.store(expr.index(widened, 1), True)
+        with circuit.switch(widened) as case:
+            with case(1):
+                circuit.x(0)
+        circuit.store(register[0], high_bit)
+        circuit.store(expr.index(register, expr.cast(high_bit, types.Uint(1))), False)
 
     source = qasm3_text(circuit)
     assert "if (uint[5](c)[4])" in source
     assert "  c[1] = true;" in source
+    assert "  switch_dummy = uint[5](c);" in source
+    assert "  c[0] = uint[5](c)[4];" in source
+    assert "  c[uint[1](uint[5](c)[4])] = false;" in source
 
 
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
@@ -7269,6 +7335,9 @@ def test_qasm3_text_keeps_phase_power_evaluation(
         "quotient_of_sum_with_product",
         "sine_of_quotient_of_sum",
         "embedded_quotient_of_sum",
+        "real_divisor",
+        "signed_integer_divisor",
+        "parallel_quotients",
     ],
 )
 def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -> None:
@@ -7336,6 +7405,18 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
             a + (b + c + 1) / 3,
             {"a": -3333333333333334, "b": 1e16, "c": 2},
         ),
+        "real_divisor": (
+            (a - (b + c)) / 2.5180624551723756e62,
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
+        "signed_integer_divisor": (
+            (a - (b + c)) / -3,
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
+        "parallel_quotients": (
+            a / 3 - (b / 3 + c / 3),
+            {"a": 0.125, "b": 1e16, "c": -1e16},
+        ),
     }
     angle, values = cases[case]
     source = QuantumCircuit(1)
@@ -7365,6 +7446,8 @@ def test_qasm3_text_preserves_bound_symbolic_scalar(tmp_path: Path, case: str) -
         "gate_reciprocal_power",
         "reflected_power",
         "gate_reflected_power",
+        "real_divisor",
+        "gate_real_divisor",
     ],
 )
 def test_qasm3_text_preserves_symbolic_phase_substitutions(
@@ -7406,6 +7489,8 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         angle = (2.0 ** -(a - removed)).subs({removed: b + c})
     elif form == "gate_reflected_power":
         angle = (2.0 ** ((a - removed) ** 2)).subs({removed: b + c})
+    elif form in {"real_divisor", "gate_real_divisor"}:
+        angle = ((a - removed) / -0.3).subs({removed: b + c})
     else:
         angle = (a - removed).subs({removed: b + c})
 
@@ -7416,6 +7501,7 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         "gate_fractional_power",
         "gate_reciprocal_power",
         "gate_reflected_power",
+        "gate_real_divisor",
     }
     if has_gate_definition:
         body = QuantumCircuit(1, name="substituted_phase", global_phase=angle)
@@ -9105,6 +9191,42 @@ def test_bundle_publication_preserves_an_independent_save(
         assert backup.read_bytes() == before[target.name]
     else:
         assert not staging.exists()
+
+
+@pytest.mark.parametrize("had_prior_file", [False, True], ids=["new", "existing"])
+def test_bundle_reports_a_save_before_publication_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_prior_file: bool
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    originals = {0: previous, 1: previous} if had_prior_file else {1: previous}
+    write_distributed_program(DistributedProgram(originals, []), tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    target = tmp_path / "qpu_0.qasm"
+    saved = b'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nh q[0];\n'
+    replace = Path.replace
+
+    def save_as_manifest_installs(source: Path, destination: Path) -> Path:
+        result = replace(source, destination)
+        if source.parent.name == "new" and destination.name == "remote_ops.json":
+            target.write_bytes(saved)
+        return result
+
+    monkeypatch.setattr(Path, "replace", save_as_manifest_installs)
+    replacement = DistributedProgram({0: QuantumCircuit(1), 1: QuantumCircuit(1)}, [])
+    with pytest.raises(OSError, match="bundle artifact changed"):
+        write_distributed_program(replacement, tmp_path)
+
+    assert target.read_bytes() == saved
+    for name in ("qpu_1.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    backup = tmp_path / ".quport-write" / "previous" / target.name
+    if had_prior_file:
+        assert backup.read_bytes() == before[target.name]
+    else:
+        assert not backup.exists()
 
 
 def test_bundle_restores_replaced_and_stale_files_after_publish_failure(

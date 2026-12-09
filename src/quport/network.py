@@ -460,7 +460,8 @@ def accumulate_traffic(
     search evaluates thousands of candidates against one fixed edge set -- can
     reuse them instead of re-validating every edge on every evaluation. Each
     QPU pair's weights are summed together before rounding into the matrix.
-    If any sum overflows, the matrix is left unchanged.
+    If any sum overflows, the matrix is left unchanged. Repeated references to
+    the same row are copied before a successful update.
     """
     by_source: list[dict[int, list[float]]] = [{} for _ in traffic]
     for i, j, w in edges:
@@ -491,6 +492,21 @@ def accumulate_traffic(
             if not math.isfinite(forward) or not math.isfinite(backward):
                 raise ValueError(f"traffic between QPU {a} and {b} must be finite")
             updates.append((a, b, forward, backward))
+
+    if not updates:
+        return
+
+    # A matrix built by repeating one list can be valid until the first
+    # write. Separate repeated row references before changing any cells.
+    row_ids: set[int] = set()
+    copies: list[tuple[int, list[float]]] = []
+    for index, row in enumerate(traffic):
+        identity = id(row)
+        if identity in row_ids:
+            copies.append((index, row.copy()))
+        row_ids.add(identity)
+    for index, row in copies:
+        traffic[index] = row
 
     for a, b, forward, backward in updates:
         traffic[a][b], traffic[b][a] = forward, backward

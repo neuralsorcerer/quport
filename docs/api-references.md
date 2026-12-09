@@ -229,6 +229,8 @@ arithmetic, bitwise operations, and shifts, including nested expressions.
 An in-range literal index can select a bit from a typed unsigned expression.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
+Nested casts and assignment values retain the width of each read. Assignment
+targets retain their writable register or bit form.
 It also reloads switches on Boolean literals, bits, and register selectors,
 including grouped labels and default branches. On Qiskit releases that support
 typed loop variables, QuPort reloads exported switches that read the unsigned
@@ -255,7 +257,8 @@ comments so the QuPort loader can restore how circuit phases and explicit scalar
 gates respond to later parameter binding. On legacy Qiskit, the loader
 substitutes a custom gate's arguments together in supported symbolic phases
 to preserve grouping, including bases raised to supported real literal powers
-and finite positive literal bases raised to supported symbolic powers.
+and finite positive literal bases raised to supported symbolic powers. It
+also preserves grouped phases divided by finite nonzero literals.
 Gate calls bind arguments in declaration order.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
@@ -274,6 +277,8 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 It preserves the principal branch when evaluating negative or sequential
 fractional powers of a bound gate before synthesizing controls.
+For integer powers of bound one-angle rotations and diagonal Hamiltonians,
+it scales the exact angle products before reducing and rounding them.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -289,8 +294,9 @@ values on Qiskit releases that lack a dense matrix conversion for local
 `SparseObservable` input. The compiler checks projector axes and Pauli parity
 to identify commuting sparse projector products. It can separate those terms
 from a Pauli sum that admits an exact synthesis and commutes with every
-projector term. A large, bound diagonal `HamiltonianGate` with its native
-definition reduces each eigenvalue-duration product before synthesis.
+projector term. Projectors on one conserved wire can also select distinct
+solvable Pauli sums in the two sectors. A large, bound diagonal `HamiltonianGate`
+with its native definition reduces each eigenvalue-duration product before synthesis.
 A group of pairwise anticommuting Pauli terms can be conjugated to a single
 Pauli rotation with the same angle reduction. When such groups commute,
 the compiler multiplies their exact evolutions. If both eigenspaces of a
@@ -490,7 +496,8 @@ classical registers share bits is refused with `ValueError` before anything is
 written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
 a form OpenQASM 3 parsers cannot read back.
 Publication checks for destination changes before moving existing files or
-installing replacements.
+installing replacements. It also checks the installed artifacts before
+discarding the backups.
 If publication fails and an already published artifact has been edited or
 replaced, rollback preserves that entry and retains its backup in staging
 when available. It still restores other recoverable entries.
@@ -520,7 +527,8 @@ outputs without re-deriving file names.
 
 Zero-duration delays add no modeled work or DAG layers. This includes
 constant duration expressions with compatible units whose value is zero,
-including casts of constant comparisons and Boolean expressions. It also
+including supported constant unsigned bit operations and casts of constant
+comparisons and Boolean expressions. It also
 includes a stretch subtracted from itself or multiplied by a constant zero.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
