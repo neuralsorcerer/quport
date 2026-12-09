@@ -248,7 +248,10 @@ spellings of those values, and preserves grouping for supported arithmetic,
 including inside supported unary functions.
 It annotates symbolic `gphase` statements with
 comments so the QuPort loader can restore how circuit phases and explicit scalar
-gates respond to later parameter binding. Other OpenQASM readers can parse the
+gates respond to later parameter binding. On legacy Qiskit, the loader
+substitutes a custom gate's arguments together in supported symbolic phases
+to preserve grouping. Gate calls bind arguments in declaration order.
+Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
@@ -282,7 +285,9 @@ separately and preserves their relative phase. It checks single-qubit Paulis
 and multi-qubit symmetries formed from products of terms in the generator.
 Large bound angles in standard rotation and phase gates are reduced before
 basis translation. Built-in QDrift can balance very small or large weights
-against the evolution time while keeping its sampling settings.
+against the evolution time while keeping its sampling settings. It preserves
+a representable single-sample rotation when the positive sample count
+underflows and emits no rotations for an exactly zero evolution.
 
 On Qiskit 2.0.0–2.0.2, SABRE can fail while rebuilding control-flow blocks with
 nested classical variables. QuPort reports that case as a routing diagnostic.
@@ -898,7 +903,9 @@ tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
 The minimum of `1e-12` allows for floating-point rounding. The verifiers use
 stable angle reduction for supported large matrix-exponential gates, including
 ones inside a custom gate definition with annotated modifiers, before simulating
-the resulting rotations. A wide controlled power can use a matrix for the
+the resulting rotations. On definition-driven Qiskit releases, this also applies
+to small cached native definitions whose Hamiltonian and duration match the
+current gate. A wide controlled power can use a matrix for the
 small, angle-reduced base and synthesize the controls separately.
 
 ### Schedule dataclasses

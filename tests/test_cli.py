@@ -399,6 +399,50 @@ def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
     assert actual == pytest.approx(expected, rel=0, abs=1e-18)
 
 
+@pytest.mark.parametrize("binding", ["header", "gate", "wrapped gate"])
+@pytest.mark.parametrize("arguments", ["a,b,c", "a,b,-1.0e16", "0.125,1.0e16,-1.0e16"])
+def test_qasm_load_restores_grouped_phases_in_legacy_nested_gates(
+    tmp_path: Path, binding: str, arguments: str
+) -> None:
+    from math import sin
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    if not hasattr(Parameter("phase_probe"), "_symbol_expr"):
+        pytest.skip("the legacy parameter backend binds gate formals sequentially")
+
+    path = tmp_path / "nested_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] a; input float[64] b; input float[64] c;\n"
+        "gate inner(f0,f1,f2,f3) target {\n"
+        f"// quport: phase binding {binding}\n"
+        "gphase(sin(f0 - (f1 + f2))); rx(f3) target;\n"
+        "}\n"
+        "gate outer(g0,g1,g2,g3) target { inner(g0,g1,g2,g3) target; }\n"
+        f"qubit q; outer({arguments},0.37) q;\n",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(str(path))
+    values = {"a": 0.125, "b": 1e16, "c": -1e16}
+    actual = loaded.assign_parameters({p: values[p.name] for p in loaded.parameters})
+    expected = QuantumCircuit(1, global_phase=sin(0.125))
+    expected.rx(0.37, 0)
+    expected_matrix = Operator(expected).data
+    assert Operator(actual).data == pytest.approx(expected_matrix, abs=1e-15)
+    if arguments == "a,b,-1.0e16":
+        path.write_text(qasm3_text(loaded), encoding="utf-8")
+        reloaded = _load_qasm_circuit(str(path))
+        rebound = reloaded.assign_parameters(
+            {p: values[p.name] for p in reloaded.parameters}
+        )
+        assert Operator(rebound).data == pytest.approx(expected_matrix, abs=1e-15)
+
+
 @pytest.mark.parametrize("command", ["split", "compile-dist"])
 @pytest.mark.parametrize("optimization_level", range(4))
 @pytest.mark.parametrize("form", ["top-level", "custom", "loop", "empty-branch"])
@@ -2618,6 +2662,52 @@ def test_bench_refuses_a_dangling_symlink_retargeted_during_rendering(
     assert not new.exists()
 
 
+@pytest.mark.parametrize("initial_kind", ["absent", "regular", "dangling-symlink"])
+def test_bench_reports_an_alias_retargeted_during_atomic_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_kind: str
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    directory = tmp_path / "current"
+    name = "benchmark.csv"
+    entry = first / name
+    target = first / "new.csv" if initial_kind == "dangling-symlink" else entry
+    try:
+        directory.symlink_to(first, target_is_directory=True)
+        if initial_kind == "dangling-symlink":
+            entry.symlink_to(target.name)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support the links: {exc}")
+
+    unrelated = second / name
+    if initial_kind == "regular":
+        target.write_bytes(b"previous CSV\n")
+    unrelated.write_bytes(b"unrelated CSV\n")
+    original_replace = Path.replace
+
+    def redirect_before_replace(source: Path, destination: Path) -> Path:
+        if destination == target:
+            directory.unlink()
+            directory.symlink_to(second, target_is_directory=True)
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", redirect_before_replace)
+    output = directory / name
+    result = CliRunner().invoke(
+        app, ["bench", "--n-logical", "0", "--trials", "0", "--out", str(output)]
+    )
+
+    assert result.exit_code == 1, result.output
+    object_name = "file" if initial_kind == "dangling-symlink" else "directory"
+    assert f"output {object_name} changed" in result.output
+    assert output.samefile(unrelated)
+    assert unrelated.read_bytes() == b"unrelated CSV\n"
+    assert target.read_text(encoding="utf-8").startswith("trial,seed,")
+    assert set(first.iterdir()) == {entry, target}
+
+
 def test_written_paths_are_reported_on_a_single_line(tmp_path: Path) -> None:
     """Rich wraps at 80 columns when stdout is not a terminal, which used to
     split long output paths across lines and break copy/paste.
@@ -4030,6 +4120,33 @@ def test_transpiler_settings_qiskit_accepts_load(tmp_path: Path, contents: str) 
         optimization_level=0,
         seed_transpiler=0,
     )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_qasm3_gate_arguments_follow_declaration_order(
+    tmp_path: Path, nested: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    source = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "gate arrange(z, spare, a) operand { rx(z) operand; rz(a) operand; }\n"
+    )
+    if nested:
+        source += (
+            "gate nested(v, b, spare) operand { arrange(v, spare, b) operand; }\n"
+            "qubit q;\nnested(0.25, 0.75, 0.9) q;\n"
+        )
+    else:
+        source += "qubit q;\narrange(0.25, 0.9, 0.75) q;\n"
+    path = tmp_path / "gate-order.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    expected = QuantumCircuit(1)
+    expected.rx(0.25, 0)
+    expected.rz(0.75, 0)
+    assert Operator(_load_qasm_circuit(str(path))).equiv(Operator(expected))
 
 
 @pytest.mark.parametrize("in_include", [False, True])

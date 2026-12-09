@@ -159,6 +159,74 @@ def test_verification_respects_sdk_semantics_for_a_replaced_evolution_definition
     )
 
 
+def test_verification_keeps_stable_angles_after_the_sdk_caches_a_definition() -> None:
+    from fractions import Fraction
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=2, comm=0)
+    time, weight = 1e16, 0.3
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([("ZZ", weight)]), time, synthesis=MatrixExponential()
+    )
+    assert evolution.definition.data[0].operation.name == "hamiltonian"
+    mapped = QuantumCircuit(2)
+    mapped.append(evolution, mapped.qubits)
+
+    rounded = time * weight
+    correction = float(Fraction(time) * Fraction(weight) - Fraction(rounded))
+    phase = complex(cos(rounded), -sin(rounded)) * complex(
+        cos(correction), -sin(correction)
+    )
+    expected = QuantumCircuit(2)
+    expected.unitary(
+        np.diag([phase, phase.conjugate(), phase.conjugate(), phase]), expected.qubits
+    )
+    assert verify_distributed_program(mapped, {0: expected}, [], arch, atol=1e-12)
+
+
+@pytest.mark.parametrize("change", ["generator", "time"])
+def test_verification_checks_that_a_cached_hamiltonian_matches_the_evolution(
+    change: str,
+) -> None:
+    from math import nextafter
+
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import HamiltonianGate, PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=2, comm=0)
+    time, weight = 1e16, 0.3
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([("ZZ", weight)]), time, synthesis=MatrixExponential()
+    )
+    shifted = nextafter(weight, 1.0) if change == "generator" else weight
+    new_time = time if change == "generator" else nextafter(time, 0.0)
+    actual = QuantumCircuit(2)
+    actual.append(
+        HamiltonianGate(
+            SparsePauliOp.from_list([("ZZ", shifted)]).to_matrix(), new_time
+        ),
+        actual.qubits,
+    )
+    evolution.definition = actual
+    mapped = QuantumCircuit(2)
+    mapped.append(evolution, mapped.qubits)
+
+    assert verify_distributed_program(mapped, {0: actual}, [], arch, atol=1e-12) is (
+        PauliEvolutionGate.to_matrix is Gate.to_matrix
+    )
+
+
 @pytest.mark.parametrize("form", ["direct", "gate_definition", "nested_annotation"])
 def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution(
     form: str,

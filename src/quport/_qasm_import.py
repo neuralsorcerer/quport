@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast as python_ast
 import cmath
 import math
+import operator
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -34,6 +35,7 @@ from qiskit.circuit import (
     ClassicalRegister,
     Clbit,
     ForLoopOp,
+    Gate,
     Parameter,
     ParameterExpression,
 )
@@ -42,7 +44,7 @@ from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
 from qiskit_qasm3_import import types as import_types
-from qiskit_qasm3_import.converter import ConvertVisitor
+from qiskit_qasm3_import.converter import ConvertVisitor, GateBuilder
 from qiskit_qasm3_import.data import Scope, Symbol
 from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.expression import ValueResolver
@@ -526,6 +528,188 @@ def _fits_uint(value: int, width: int) -> bool:
     return value >= 0 and value.bit_length() <= width
 
 
+@dataclass(frozen=True)
+class _LegacyGatePhases:
+    """Remember symbolic phases grouped in a custom gate definition."""
+
+    header: ParameterExpression | None
+    instructions: tuple[tuple[int, ParameterExpression | _LegacyGatePhases], ...]
+
+    @classmethod
+    def collect(
+        cls, circuit: QuantumCircuit, phase_gates: set[str]
+    ) -> _LegacyGatePhases | None:
+        header = cls._phase(circuit.global_phase)
+        instructions: list[tuple[int, ParameterExpression | _LegacyGatePhases]] = []
+        for index, item in enumerate(circuit.data):
+            operation = item.operation
+            if type(operation) is GlobalPhaseGate:
+                if (angle := cls._phase(operation.params[0])) is not None:
+                    instructions.append((index, angle))
+            elif type(operation) is Gate and (
+                not operation.num_qubits or operation.name in phase_gates
+            ):
+                if (
+                    child := cls.collect(operation.definition, phase_gates)
+                ) is not None:
+                    instructions.append((index, child))
+        return (
+            cls(header, tuple(instructions))
+            if header is not None or instructions
+            else None
+        )
+
+    @staticmethod
+    def _phase(value: object) -> ParameterExpression | None:
+        if (
+            isinstance(value, ParameterExpression)
+            and not isinstance(value, Parameter)
+            and hasattr(value, "_symbol_expr")
+        ):
+            return value
+        return None
+
+    @staticmethod
+    def _same_phase(left: float | ParameterExpression, right: object) -> bool:
+        if isinstance(left, ParameterExpression) and isinstance(
+            right, ParameterExpression
+        ):
+            # Legacy ParameterExpression equality can expand grouped terms.
+            return bool(
+                left.parameters == right.parameters
+                and left.sympify() == right.sympify()
+            )
+        return bool(left == right)
+
+    @staticmethod
+    def _rebind(
+        phase: ParameterExpression,
+        bindings: dict[Parameter, float | ParameterExpression],
+    ) -> float | ParameterExpression:
+        from quport.distributed import _phase_replay_expression
+
+        expression = _phase_replay_expression(phase, legacy=True)
+        names = {key.name: bindings.get(key, key) for key in phase.parameters}
+        arithmetic = {
+            python_ast.Add: operator.add,
+            python_ast.Sub: operator.sub,
+            python_ast.Mult: operator.mul,
+            python_ast.Div: operator.truediv,
+            python_ast.Pow: operator.pow,
+        }
+
+        def evaluate(node: python_ast.expr) -> float | int | ParameterExpression:
+            if isinstance(node, python_ast.Name):
+                return names[node.id]
+            if isinstance(node, python_ast.Constant) and type(node.value) in (
+                float,
+                int,
+            ):
+                return node.value
+            if isinstance(node, python_ast.UnaryOp):
+                value = evaluate(node.operand)
+                return -value if isinstance(node.op, python_ast.USub) else value
+            if isinstance(node, python_ast.BinOp):
+                left, right = evaluate(node.left), evaluate(node.right)
+                if isinstance(node.op, python_ast.Pow) and (
+                    type(right) is not int or not 0 < right <= 8
+                ):
+                    raise ValueError("unsupported legacy replay power")
+                if (
+                    isinstance(node.op, python_ast.Div)
+                    and type(left) is int
+                    and type(right) is int
+                ):
+                    raise ValueError("division of numeric angle literals")
+                return arithmetic[type(node.op)](left, right)
+            if isinstance(node, python_ast.Call) and isinstance(
+                node.func, python_ast.Name
+            ):
+                name = _PHASE_FUNCTION_ALIASES.get(node.func.id, node.func.id)
+                argument = evaluate(node.args[0])
+                if isinstance(argument, ParameterExpression):
+                    return getattr(argument, name)()
+                return _PHASE_FUNCTIONS[name](argument)
+            raise ValueError("unsupported legacy phase expression")
+
+        if expression is not None:
+            try:
+                restored = evaluate(expression)
+                return restored
+            except (
+                ArithmeticError,
+                AttributeError,
+                CircuitError,
+                KeyError,
+                RecursionError,
+                TypeError,
+                ValueError,
+            ):
+                pass
+        # The legacy substitution API also expects expressions for literals.
+        return phase.subs(
+            {
+                key: (
+                    value
+                    if isinstance(value, ParameterExpression)
+                    else key.assign(key, value)
+                )
+                for key, value in bindings.items()
+            }
+        )
+
+    def restore(
+        self,
+        circuit: QuantumCircuit,
+        bindings: dict[Parameter, float | ParameterExpression],
+    ) -> QuantumCircuit | None:
+        """Apply one simultaneous binding to the legacy phases that need it."""
+
+        def rebound(phase: ParameterExpression) -> float | ParameterExpression | None:
+            relevant = {
+                key: bindings[key] for key in phase.parameters & bindings.keys()
+            }
+            if not relevant:
+                return None
+            replacement = self._rebind(phase, relevant)
+            if isinstance(replacement, ParameterExpression):
+                if replacement.parameters:
+                    return replacement
+                number = replacement.numeric()
+            else:
+                number = replacement
+            return (
+                float(number)
+                if isinstance(number, (int, float)) and isfinite(number)
+                else None
+            )
+
+        corrected = None
+        if self.header is not None:
+            angle = rebound(self.header)
+            if angle is not None and not self._same_phase(angle, circuit.global_phase):
+                corrected = circuit.copy()
+                corrected.global_phase = angle
+        for index, phase in self.instructions:
+            item = circuit.data[index]
+            operation = item.operation
+            if isinstance(phase, _LegacyGatePhases):
+                definition = phase.restore(operation.definition, bindings)
+                if definition is None:
+                    continue
+                replacement_gate = operation.copy()
+                replacement_gate.definition = definition
+            else:
+                angle = rebound(phase)
+                if angle is None or self._same_phase(angle, operation.params[0]):
+                    continue
+                replacement_gate = GlobalPhaseGate(angle, label=operation.label)
+            if corrected is None:
+                corrected = circuit.copy()
+            corrected.data[index] = item.replace(operation=replacement_gate)
+        return corrected
+
+
 class _CompatibilityConverter(ConvertVisitor):
     def __init__(
         self,
@@ -563,11 +747,13 @@ class _CompatibilityConverter(ConvertVisitor):
         ] = {}
         self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
+        self._legacy_phase_gates: set[str] = set()
         self._phase_divisor_sources: dict[str, tuple[_QasmPhaseDivisorSource, ...]] = {}
         self._phase_divisor_marker = uuid4().hex
         self.phase_repaired = False
         self.numeric_phase_repaired = False
         self.compound_condition_repaired = False
+        self.gate_order_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
         converted: State = super().visit(node, context)
@@ -595,6 +781,56 @@ class _CompatibilityConverter(ConvertVisitor):
             return converted
         finally:
             self._last_gate_statement = None
+
+    def _define_gate(
+        self,
+        name: str,
+        definition: Callable[..., Gate],
+        n_parameters: int,
+        n_qubits: int,
+        definer: ast.QASMNode,
+        context: State,
+    ) -> State:
+        if isinstance(definition, GateBuilder) and isinstance(
+            definer, ast.QuantumGateDefinition
+        ):
+            by_name = {parameter.name: parameter for parameter in definition._order}
+            formals = tuple(argument.name for argument in definer.arguments)
+            if formals != tuple(by_name) and set(formals) == by_name.keys():
+                definition = GateBuilder(
+                    name,
+                    definition._definition,
+                    tuple(by_name[formal] for formal in formals),
+                )
+                self.gate_order_repaired = True
+        if self._exact_numeric and isinstance(definition, GateBuilder):
+            template = definition._definition
+            if any(
+                hasattr(parameter, "_symbol_expr") for parameter in definition._order
+            ):
+                phases = _LegacyGatePhases.collect(template, self._legacy_phase_gates)
+                if phases is not None:
+                    stock_builder = definition
+
+                    def instantiate(*arguments: float | ParameterExpression) -> Gate:
+                        gate: Gate = stock_builder(*arguments)
+                        # Legacy CircuitData binds each formal individually.
+                        # Reconstruct the grouped phases with the call values.
+                        bindings = dict(
+                            zip(stock_builder._order, arguments, strict=True)
+                        )
+                        repaired = phases.restore(gate.definition, bindings)
+                        if repaired is not None:
+                            gate.definition = repaired
+                            self.phase_repaired = True
+                        return gate
+
+                    definition = instantiate
+                    self._legacy_phase_gates.add(name)
+        converted: State = super()._define_gate(
+            name, definition, n_parameters, n_qubits, definer, context
+        )
+        return converted
 
     @staticmethod
     def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
@@ -1379,6 +1615,12 @@ def load_compatible_qasm3(
             unused.difference_update(collector.capturing)
         selected.update(unused)
     has_phases = "gphase" in source
+    has_reordered_gate = any(
+        isinstance(statement, ast.QuantumGateDefinition)
+        and (formals := [argument.name for argument in statement.arguments])
+        != sorted(formals)
+        for statement in program.statements
+    )
     preserve_phases = has_phases and _loses_small_symbolic_phases()
     ordered_phases, phase_groups, phase_bindings = (
         _phase_positions(program, source) if has_phases else (set(), {}, {})
@@ -1386,6 +1628,7 @@ def load_compatible_qasm3(
     if (
         not selected
         and not has_phases
+        and not has_reordered_gate
         and not compound_conditions
         and not switches.selectors
     ):
@@ -1432,6 +1675,7 @@ def load_compatible_qasm3(
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired
+        or converter.gate_order_repaired
         or switches.selectors
     )
     return state.circuit if repaired else None

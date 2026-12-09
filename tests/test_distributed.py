@@ -4235,6 +4235,90 @@ def test_persisted_remote_control_matches_classical_accesses(kind: str) -> None:
             reassemble_distributed_program(reloaded, local, [legacy], arch)
 
 
+@pytest.mark.parametrize(
+    "form",
+    ["bool-cast", "uint-cast", "wide-cast", "index", "left-shift", "right-shift"],
+)
+def test_persisted_remote_selectors_accept_width_independent_literals(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    (register,) = mapped.cregs
+    literal = expr.Value(2, types.Uint(5))
+    if form in ("uint-cast", "wide-cast"):
+        width = 40 if form == "wide-cast" else 4
+        with mapped.switch(expr.cast(literal, types.Uint(width))) as case:
+            with case(2):
+                mapped.cx(0, 3)
+            with case(case.DEFAULT):
+                mapped.z(0)
+        fields = ("target", "operand")
+    else:
+        if form == "bool-cast":
+            condition = expr.cast(literal, types.Bool())
+            fields = ("condition", "operand")
+        elif form == "index":
+            condition = expr.index(expr.cast(register, types.Uint(3)), literal)
+            fields = ("condition", "index")
+        else:
+            shift = expr.shift_left if form == "left-shift" else expr.shift_right
+            condition = expr.equal(shift(register, literal), 1)
+            fields = ("condition", "left", "right")
+        with mapped.if_test(condition):
+            mapped.cx(0, 3)
+
+    source = qasm3_text(mapped)
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(mapped_path))
+    program = split_into_qpus(mapped, arch)
+    bundle = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(bundle["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(str(bundle[f"qpu_{qpu}"]))
+        for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+    for change in ({"value": 0}, {"width": 1}):
+        modified = deepcopy(record["control"])
+        operand = modified
+        for field in fields:
+            operand = operand[field]
+        assert operand == {"kind": "value", "type": "Uint", "width": 5, "value": 2}
+        operand.update(change)
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                reloaded, local, [replace(manifest, control=modified)], arch
+            )
+    if form == "left-shift":
+        modified = deepcopy(record["control"])
+        modified["condition"]["left"]["width"] += 1
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                reloaded, local, [replace(manifest, control=modified)], arch
+            )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 
@@ -6967,7 +7051,6 @@ def test_qasm3_text_preserves_symbolic_phase_substitutions(
         assert isinstance(argument.right, ast.BinOp) and isinstance(
             argument.right.op, ast.Add
         )
-        return
     path.write_text(written, encoding="utf-8")
     expected = source.assign_parameters(values)
     actual = _load_qasm_circuit(path).assign_parameters(values)

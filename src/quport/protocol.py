@@ -85,6 +85,7 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.library import (
+    HamiltonianGate,
     Initialize,
     PauliEvolutionGate,
     PauliGate,
@@ -735,12 +736,19 @@ def _unsupported_simulation_work(
         return "store", "store"
     if isinstance(operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)):
         return "controlled", operation.name
-    # A stored unitary runs directly from its matrix. Reading its definition
-    # would synthesize a decomposition that the simulator does not use.
+    # Stored unitary and Hamiltonian gates run from their matrices. Reading
+    # their definitions would synthesize decompositions the simulator ignores.
     if (
         isinstance(operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS))
+        or type(operation) is HamiltonianGate
         or is_standard_gate(operation)
-        or _uses_native_matrix_exponential(operation)
+        or (
+            _is_matrix_exponential(operation)
+            and (
+                type(operation).to_matrix is not Gate.to_matrix
+                or operation._definition is None
+            )
+        )
     ):
         # MatrixExponential has no classical work in its native form.
         # Leave synthesis until the stable angle reduction can be selected.
@@ -809,16 +817,42 @@ def _permutation_power(pattern: Sequence[int], exponent: int) -> list[int]:
     return powered
 
 
-def _uses_native_matrix_exponential(operation: Any) -> bool:
-    """Identify a built-in evolution that uses its Hamiltonian in Statevector."""
+def _is_matrix_exponential(operation: Any) -> bool:
+    """Identify a built-in matrix-exponential evolution."""
     return (
         type(operation) is PauliEvolutionGate
         and type(operation.synthesis) is MatrixExponential
-        # Definition-driven SDKs can execute a caller's replacement circuit.
-        and (
-            type(operation).to_matrix is not Gate.to_matrix
-            or operation._definition is None
-        )
+    )
+
+
+def _matches_default_matrix_definition(evolution: PauliEvolutionGate) -> bool:
+    """Recognize the generator in a legacy cached definition without exponentiating."""
+    import numpy as np
+
+    definition = evolution._definition
+    if (
+        definition is None
+        or evolution.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
+        or definition.num_qubits != evolution.num_qubits
+        or definition.num_clbits
+        or definition.global_phase
+        or len(definition.data) != 1
+    ):
+        return False
+    (item,) = definition.data
+    gate = item.operation
+    if (
+        type(gate) is not HamiltonianGate
+        or item.qubits != tuple(definition.qubits)
+        or gate.params[1] != evolution.time
+    ):
+        return False
+    try:
+        (native,) = evolution.synthesis.synthesize(evolution).data
+    except (AttributeError, QiskitError, TypeError, ValueError):
+        return False
+    return type(native.operation) is HamiltonianGate and np.array_equal(
+        native.operation.params[0], gate.params[0]
     )
 
 
@@ -832,11 +866,15 @@ def _lower_matrix_evolution(
         base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
-    elif _uses_native_matrix_exponential(operation):
+    elif _is_matrix_exponential(operation):
         from quport.pipeline import _range_reduced_evolution
 
         definition = _range_reduced_evolution(operation)
-        if definition is not None:
+        if definition is not None and (
+            type(operation).to_matrix is not Gate.to_matrix
+            or operation._definition is None
+            or _matches_default_matrix_definition(operation)
+        ):
             # The stable synthesis can contain full-width Pauli rotations.
             # Expand those rotations so simulation does not form their matrices.
             definition = definition.decompose(gates_to_decompose=PauliEvolutionGate)
@@ -898,7 +936,11 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
 
 def _with_lowered_simulation_definition(operation: Any) -> Any:
     """Copy an operation only when a child needs stable simulation."""
-    if isinstance(operation, UnitaryGate) or is_standard_gate(operation):
+    if (
+        isinstance(operation, UnitaryGate)
+        or type(operation) is HamiltonianGate
+        or is_standard_gate(operation)
+    ):
         return None
     definition = getattr(operation, "definition", None)
     if not isinstance(definition, QuantumCircuit):

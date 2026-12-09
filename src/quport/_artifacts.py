@@ -35,7 +35,7 @@ def verify_output_directory(path: Path, observed: os.stat_result) -> None:
             return
     except OSError:
         pass
-    raise OSError(f"output directory changed while preparing it: {path}")
+    raise OSError(f"output directory changed during publication: {path}")
 
 
 @contextmanager
@@ -84,6 +84,8 @@ def stage_output(
                         _missing_link_target(path) != target
                     ):
                         raise OSError(f"output file changed while preparing it: {path}")
+                if not path.samefile(target):
+                    raise OSError(f"output file changed during publication: {path}")
         else:
             symlink = existing if stat.S_ISLNK(existing.st_mode) else None
             with _stage_in_place(
@@ -157,6 +159,8 @@ def _stage_regular_output(
                 published=published,
                 recover_partial=recover_partial,
             )
+        else:
+            verify_output_directory(path.parent, observed_parent)
         finally:
             if published is not None and prepared is not None:
                 try:

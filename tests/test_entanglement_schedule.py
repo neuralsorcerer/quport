@@ -394,6 +394,49 @@ def test_audit_bounds_makespan_for_indivisible_link_windows(mixed_hops: bool) ->
     )
 
 
+@pytest.mark.parametrize("limited_resource", ["port", "link"])
+def test_audit_checks_the_combined_length_of_unequal_holds(
+    limited_resource: str,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    link_limited = limited_resource == "link"
+    arch = _arch(
+        n_qpus=9,
+        inter_topology="ring",
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=3 if link_limited else 2,
+        link_capacity=2 if link_limited else 3,
+    )
+    model = LatencyModel(
+        twoq=0.0 if link_limited else 50.0,
+        epr_gen=10.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    circuit = QuantumCircuit(arch.n_phys)
+    source_qpus = (4, 3, 2) if link_limited else (3, 2, 1)
+    for source, target in zip(source_qpus, arch.block_of_qpu(0).compute, strict=True):
+        circuit.cx(arch.block_of_qpu(source).compute[0], target)
+
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == (50.0 if link_limited else 130.0)
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+
+    # One channel must take two transfers from (40, 30, 20), or one port must
+    # take two holds from (80, 70, 60). Even the two shortest exceed this time.
+    forged = replace(summary, makespan=47.5 if link_limited else 125.0)
+    problems = audit_entanglement_schedule(forged, circuit, arch, model)
+    expected = (
+        "link (0, 1) needs at least 50.0 for its indivisible transfers"
+        if link_limited
+        else "QPU 0 needs at least 130.0 for its port holds"
+    )
+    assert any(expected in problem for problem in problems)
+
+
 def test_audit_allows_legacy_rounding_in_indivisible_link_windows() -> None:
     from dataclasses import replace
 

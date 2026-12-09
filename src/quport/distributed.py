@@ -3037,6 +3037,24 @@ def _classical_expression_record(
     raise ValueError(f"unsupported expression in remote control: {type(node).__name__}")
 
 
+def _canonical_uint_literal(record: object) -> object:
+    """Use the smallest exact width for an explicitly width-independent operand."""
+    if (
+        not isinstance(record, Mapping)
+        or record.keys() != {"kind", "type", "value", "width"}
+        or record["kind"] != "value"
+        or record["type"] != "Uint"
+    ):
+        return record
+    value, width = record["value"], record["width"]
+    if type(value) is not int or value < 0 or type(width) is not int:
+        return record
+    minimum = max(1, value.bit_length())
+    if width < minimum:
+        return record
+    return dict(record) | {"width": minimum}
+
+
 def _canonical_selector_record(
     node: object,
     register_layouts: set[tuple[int, ...]],
@@ -3090,6 +3108,22 @@ def _canonical_selector_record(
         for child in children
         if child in node
     }
+    # OpenQASM spells these literals as bare numbers. Casts use their
+    # destination type, and indexing and shifts use only the count's value.
+    if (
+        kind == "cast"
+        and result.get("type") in ("Bool", "Uint")
+        and "operand" in result
+    ):
+        result["operand"] = _canonical_uint_literal(result["operand"])
+    elif kind == "index" and "index" in result:
+        result["index"] = _canonical_uint_literal(result["index"])
+    elif (
+        kind == "binary"
+        and result.get("operator") in ("SHIFT_LEFT", "SHIFT_RIGHT")
+        and "right" in result
+    ):
+        result["right"] = _canonical_uint_literal(result["right"])
     if (
         kind == "unary"
         and result.keys() == {"kind", "type", "operator", "operand"}

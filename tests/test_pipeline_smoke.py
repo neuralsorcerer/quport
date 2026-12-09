@@ -3021,6 +3021,79 @@ def test_qdrift_reciprocal_scaling_preserves_the_seeded_samples(exponent: int) -
     assert qasm3.dumps(translated(exponent)) == qasm3.dumps(translated(0))
 
 
+@pytest.mark.parametrize(
+    ("duration", "weight"), [(1e-200, 1.0), (1.0, 1e-200), (-1e-100, 1e-100)]
+)
+def test_qdrift_samples_when_the_squared_count_underflows(
+    duration: float, weight: float
+) -> None:
+    from fractions import Fraction
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import QDrift
+
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1)
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list([("X", weight)]), duration, synthesis=QDrift(seed=1)
+    )
+    circuit.append(evolution, [0])
+
+    compiled = _translate_to_basis(circuit, ("rx", "rz", "cx"), seed=0)
+
+    # A nonzero time and generator give a positive exact sample count.
+    angle = float(Fraction(duration) * Fraction(weight))
+    assert Operator(compiled).data[1, 0] == -1j * angle
+
+
+def test_qdrift_underflow_and_identity_preserve_later_seeded_samples() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import QDrift
+
+    from quport.pipeline import _translate_to_basis
+
+    circuit = QuantumCircuit(1)
+    seed = 2
+    synthesis = QDrift(seed=seed)
+    operator = SparsePauliOp.from_list([("X", 0.5), ("Z", -0.5)])
+    zero = SparsePauliOp.from_list([("X", 0.0)])
+    for hamiltonian, duration in (
+        (zero, 1.0),
+        (operator, 1e-200),
+        (operator, 0.25),
+        (operator, 0.0),
+        (operator, -1e-200),
+        (operator, 0.25),
+    ):
+        circuit.append(
+            PauliEvolutionGate(hamiltonian, duration, synthesis=synthesis), [0]
+        )
+
+    compiled = _translate_to_basis(circuit, ("rx", "rz", "cx"), seed=0)
+
+    reference = QuantumCircuit(1)
+    reference_synthesis = QDrift(seed=seed)
+    for duration in (0.125, 0.25, -0.125, 0.25):
+        # A safe duration uses the same one sample. Compare to the SDK's
+        # normal synthesis path, which may evaluate more than one candidate.
+        reference.append(
+            PauliEvolutionGate(operator, duration, synthesis=reference_synthesis), [0]
+        )
+    reference = _translate_to_basis(reference, ("rx", "rz", "cx"), seed=0)
+    expected = [
+        (item.operation.name, item.operation.params[0] * scale)
+        for item, scale in zip(reference.data, (8e-200, 1.0, 8e-200, 1.0), strict=True)
+    ]
+    assert [
+        (item.operation.name, item.operation.params[0]) for item in compiled.data
+    ] == expected
+
+
 def test_basis_translation_preserves_a_changed_pauli_evolution_time() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import Parameter

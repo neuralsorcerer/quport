@@ -609,7 +609,20 @@ def optimize_temporal_partition(
             stationary_cost=0,
             passes=0,
         )
-    loads = [0] * n_qpus_value
+    # Every omitted label would be empty across all windows. The prefix has
+    # more labels than qubit slots across the windows, so it always includes
+    # an empty QPU with a lower label and the same score as an omitted one.
+    # Compact the labels in order to preserve first-improvement tie breaks.
+    prefix_size = n_qubits * len(windows) + 1
+    qpu_labels: Sequence[int] = range(n_qpus_value)
+    if n_qpus_value > prefix_size:
+        qpu_labels = sorted(occupied.keys() | set(range(prefix_size)))
+        search_index = {qpu: index for index, qpu in enumerate(qpu_labels)}
+        seed_assignment = tuple(search_index[qpu] for qpu in seed_assignment)
+        occupied = {search_index[qpu]: count for qpu, count in occupied.items()}
+
+    n_search_qpus = len(qpu_labels)
+    loads = [0] * n_search_qpus
     for qpu, count in occupied.items():
         loads[qpu] = count
     touched = _qubits_per_window(decomposition, starts, last_stop, len(windows))
@@ -628,7 +641,7 @@ def optimize_temporal_partition(
         last_stop=last_stop,
         touched=[set().union(*touched) if touched else set()],
         loads=[loads],
-        n_qpus=n_qpus_value,
+        n_qpus=n_search_qpus,
         capacity=capacity_value,
         migration=migration,
         max_passes=passes_allowed,
@@ -655,7 +668,7 @@ def optimize_temporal_partition(
         best = stationary_cost
         passes = stationary_passes
     else:
-        window_loads = [0] * n_qpus_value
+        window_loads = [0] * n_search_qpus
         for qpu in base:
             window_loads[qpu] += 1
         assignments, best, passes = _descend(
@@ -665,7 +678,7 @@ def optimize_temporal_partition(
             last_stop=last_stop,
             touched=touched,
             loads=[list(window_loads) for _ in windows],
-            n_qpus=n_qpus_value,
+            n_qpus=n_search_qpus,
             capacity=capacity_value,
             migration=migration,
             max_passes=passes_allowed,
@@ -682,7 +695,9 @@ def optimize_temporal_partition(
 
     partition = TemporalPartition(
         windows=tuple(windows),
-        assignments=tuple(tuple(assignment) for assignment in assignments),
+        assignments=tuple(
+            tuple(qpu_labels[qpu] for qpu in assignment) for assignment in assignments
+        ),
     )
     return TemporalResult(
         partition=partition,

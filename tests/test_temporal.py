@@ -740,6 +740,26 @@ def test_a_zero_search_budget_scores_a_static_placement_with_sparse_qpus() -> No
     assert result.passes == 0
 
 
+def test_refinement_keeps_sparse_qpu_labels_in_the_result() -> None:
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.swap(1, 2)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    windows = split_windows(packets, 3)
+    n_qpus = 10**100
+    part = [n_qpus - 1, 0, n_qpus - 2]
+
+    result = optimize_temporal_partition(packets, part, n_qpus, 2, windows, seed=0)
+
+    assert result.static_cost == 3
+    assert result.stationary_cost == result.cost.total == 1
+    assert result.partition == static_temporal_partition(
+        [0, n_qpus - 2, n_qpus - 2], windows
+    )
+    assert result.cost == temporal_ebit_cost(packets, result.partition, n_qpus)
+
+
 def test_a_plan_never_loses_to_a_window_assignment_it_contains() -> None:
     """Phase two re-places qubits too; its windows are stationary placements.
 

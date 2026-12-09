@@ -131,7 +131,43 @@ _MAPPING_STRATEGIES = tuple(
     name for name in _BENCHMARK_METHOD_IDS if name != "baseline"
 )
 _TOPOLOGY_AWARE_STRATEGIES = ("tpccap", "tpccap_sa", "ebit")
-_BUILTIN_EVOLUTION_SYNTHESIS = (LieTrotter, MatrixExponential, QDrift, SuzukiTrotter)
+
+
+class _SmallQDrift(ProductFormula):
+    """Defer sampling an exactly zero- or one-step QDrift evolution."""
+
+    def __init__(self, synthesis: QDrift, angle: Fraction) -> None:
+        super().__init__(**synthesis.settings)
+        self._angle = angle
+        self._rng = synthesis.rng
+
+    def expand(
+        self, evolution: PauliEvolutionGate
+    ) -> list[tuple[str, list[int], float]]:
+        if not self._angle:
+            return []
+        operator = evolution.operator
+        groups = operator if isinstance(operator, list) else [operator]
+        atoms = [atom for group in groups for atom in group.to_sparse_list()]
+        weights = [Fraction(abs(complex(coeff).real)) for _, _, coeff in atoms]
+        total = sum(weights)
+        sample = self._rng.choice(
+            len(atoms), p=[float(weight / total) for weight in weights]
+        )
+        label, qubits, coefficient = atoms[sample]
+        rotation = float(2 * self._angle)
+        return [
+            (label, qubits, rotation if complex(coefficient).real > 0 else -rotation)
+        ]
+
+
+_BUILTIN_EVOLUTION_SYNTHESIS = (
+    LieTrotter,
+    MatrixExponential,
+    QDrift,
+    SuzukiTrotter,
+    _SmallQDrift,
+)
 _LARGE_DENSE_ANGLE = 1 / sqrt(float_info.epsilon)
 _PAULI_PROJECTORS = {
     "+": ("X", 1),
@@ -547,7 +583,7 @@ def _needs_operation_expansion(
             or _pauli_formula_scale(operation) is not None
             or _single_site_exponential_angles(operation) is not None
             or _pauli_exponential_plan(operation) is not None
-            or _qdrift_scale(operation) is not None
+            or _qdrift_adjustment(operation) is not None
         ):
             return True
     # Qiskit's transpiler also reserves instruction and control-flow names
@@ -1304,8 +1340,8 @@ def _exact_pauli_formula_rotations(
     return rotations * repetitions
 
 
-def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
-    """Balance QDrift's weights and time before it squares them separately."""
+def _qdrift_adjustment(evolution: PauliEvolutionGate) -> int | Fraction | None:
+    """Find a reciprocal scale or an exact angle with zero or one sample."""
     synthesis = evolution.synthesis
     if (
         type(evolution) is not PauliEvolutionGate
@@ -1315,7 +1351,7 @@ def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
     ):
         return None
     time = finite_phase_angle(evolution.time)
-    if not time:
+    if time is None:
         return None
     operator = evolution.operator
     groups = operator if isinstance(operator, list) else [operator]
@@ -1326,8 +1362,10 @@ def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     peak = max(weights, default=0.0)
-    if not peak or not all(map(isfinite, weights)):
+    if not all(map(isfinite, weights)):
         return None
+    if not peak or not time:
+        return Fraction()
     peak_exponent = frexp(peak)[1]
     scaled_total = fsum(ldexp(weight, -peak_exponent) for weight in weights)
     weight_exponent = frexp(scaled_total)[1] + peak_exponent
@@ -1336,6 +1374,16 @@ def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
     # individual squares. Leave inputs with normal intermediates untouched.
     minimum = (float_info.min_exp - 1) // 2 + 1
     maximum = float_info.max_exp // 2
+    if weight_exponent + time_exponent <= minimum:
+        # Reciprocal scaling cannot prevent the product of two squares from
+        # underflowing. A positive sample count below one still rounds up to one.
+        angle = Fraction(time) * sum(map(Fraction, weights))
+        try:
+            samples = 2 * angle**2 * Fraction(synthesis.reps)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if samples <= 1:
+            return angle
     if minimum <= weight_exponent < maximum and minimum <= time_exponent <= maximum:
         return None
     shift = (time_exponent - weight_exponent) // 2
@@ -1351,9 +1399,14 @@ def _qdrift_scale(evolution: PauliEvolutionGate) -> int | None:
 
 
 def _balance_qdrift(evolution: PauliEvolutionGate) -> PauliEvolutionGate:
-    shift = _qdrift_scale(evolution)
-    if shift is None:
+    adjustment = _qdrift_adjustment(evolution)
+    if adjustment is None:
         return evolution
+    if isinstance(adjustment, Fraction):
+        adjusted = evolution.copy()
+        adjusted.synthesis = _SmallQDrift(evolution.synthesis, adjustment)
+        return adjusted
+    shift = adjustment
     factor = ldexp(1.0, shift)
     operator = evolution.operator
     scaled = (

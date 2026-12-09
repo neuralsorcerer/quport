@@ -9,6 +9,7 @@ from __future__ import annotations
 import heapq
 import math
 import operator
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -3397,15 +3398,29 @@ def _resource_window_floor(
     windows: Counter[int], capacity: int, clock: _EntanglementClock
 ) -> tuple[int, int]:
     """Bound how long one channel or port must hold whole intervals."""
-    seen = 0
-    floor = (0, 0)
+    counts = [0]
+    workloads = [0]
+    durations: list[int] = []
     for duration, count in sorted(windows.items(), reverse=True):
-        seen += count
-        # One channel or port must serve at least this many intervals of
-        # this duration or longer, one after another.
-        rounds = (seen + capacity - 1) // capacity
         duration = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
-        floor = max(floor, (duration * rounds, rounds))
+        durations.append(duration)
+        counts.append(counts[-1] + count)
+        workloads.append(workloads[-1] + count * duration)
+
+    def prefix_duration(count: int) -> int:
+        if count == 0:
+            return 0
+        group = bisect_left(counts, count)
+        return workloads[group] - (counts[group] - count) * durations[group - 1]
+
+    floor = (0, 0)
+    for seen in counts[1:]:
+        rounds = (seen + capacity - 1) // capacity
+        # This many of the longest windows already force one resource to
+        # hold `rounds` of them. Sum the shortest `rounds` of that group.
+        selected = (rounds - 1) * capacity + 1
+        work = prefix_duration(selected) - prefix_duration(selected - rounds)
+        floor = max(floor, (work, rounds))
     return floor
 
 

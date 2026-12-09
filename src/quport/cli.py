@@ -322,7 +322,12 @@ def _load_qasm_circuit(
             may_have_control = required_comparisons and (
                 re.search(r"\b(?:if|while|switch)\b", source) is not None
             )
-            if "uint" not in source and "gphase" not in source and not may_have_control:
+            if (
+                "uint" not in source
+                and "gphase" not in source
+                and not may_have_control
+                and re.search(r"\bgate\b", source) is None
+            ):
                 return None
             try:
                 from quport._qasm_import import load_compatible_qasm3
