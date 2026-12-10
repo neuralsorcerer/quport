@@ -821,6 +821,7 @@ def test_qasm_rejects_a_fractional_power_in_deferred_phase_binding(
     ("statement", "angle", "head", "correction"),
     [
         ("pow(1e308) @ gphase(theta);", 2.5e-309, 0.2500000000000002, 0.0),
+        ("pow(1e308) @ gphase(sin(theta));", 5e-309, 5e-309 * 1e308, 0.0),
         ("pow(1e9) @ pow(1e9) @ gphase(theta);", 1e-18, 1.0, 0.0),
         ("pow(100000000000000000001) @ gphase(theta);", 0.125, 1.25e19, 0.125),
         ("pow(2) @ gphase(theta * 1e308);", 2.5e-309, 0.5000000000000004, 0.0),
@@ -859,6 +860,55 @@ def test_input_qasm_defers_large_integer_scales_for_a_single_phase_input(
             assert Operator(compiled).data[0, 0] == pytest.approx(
                 expected, rel=0, abs=5e-16
             )
+
+
+@pytest.mark.parametrize("after_break", [False, True])
+@pytest.mark.parametrize(
+    ("statement", "theta", "scaled"),
+    [
+        ("pow(1e308) @ gphase(theta);", 5e-309, 5e-309 * 1e308),
+        ("pow(1e18) @ gphase(theta);", -5e-324, -5e-324 * 1e18),
+        ("pow(2) @ gphase(1e308 * theta);", 2.5e-309, (2.5e-309 * 1e308) * 2),
+    ],
+)
+def test_input_qasm_defers_large_integer_phase_scales_in_control_flow(
+    tmp_path: Path, after_break: bool, statement: str, theta: float, scaled: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    body = (
+        f"for int i in [0:1] {{ x q; if (flag) {{ break; }} {statement} }}"
+        if after_break
+        else f"if (flag) {{ {statement} x q; }}"
+    )
+    path = tmp_path / "local_finite_phase_scale.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta;'
+        "bit flag; qubit q; " + body,
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    exported = qasm3_text(before)
+    if after_break:
+        assert exported.index("break;") < exported.rindex("gphase(")
+    path.write_text(exported, encoding="utf-8")
+
+    expected = exp(1j * scaled)
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"theta": theta})
+        block = bound.data[0].operation.blocks[0]
+        actual = (
+            Operator(block.data[-1].operation).data[0, 0]
+            if after_break
+            else Operator(block).data[1, 0]
+        )
+        assert actual.real == pytest.approx(expected.real, abs=5e-16, rel=0)
+        assert actual.imag == pytest.approx(expected.imag, abs=0, rel=1e-15)
 
 
 def test_input_qasm_compilation_keeps_tiny_negative_deferred_phase(
@@ -1869,6 +1919,80 @@ def test_transpilation_validates_that_a_scoped_phase_marker_survived(
 
     with pytest.raises(ValueError, match="transpilation .*phase offset's scope"):
         _transpile_preserving_residual_phases(circuit, invalid_transpilation)
+
+
+@pytest.mark.parametrize(
+    ("kind", "values", "body"),
+    [
+        ("uint", "{4}", "x q;"),
+        ("uint", "{3, 4}", "rx(i) q;"),
+        ("uint", "{-1, 2}", "rx(i) q;"),
+        ("uint", "[2:2:4]", "rx(i) q;"),
+        ("uint", "[4:-2:0]", "rx(i) q;"),
+        ("uint", "{4}", "if (i == 0) { x q; }"),
+        ("int", "{2}", "rx(i) q;"),
+        ("int", "{-3}", "x q;"),
+    ],
+    ids=[
+        "unused",
+        "angle",
+        "negative",
+        "ascending",
+        "descending",
+        "predicate",
+        "signed-upper",
+        "signed-lower",
+    ],
+)
+def test_qasm_loader_rejects_values_outside_a_sized_loop_domain(
+    tmp_path: Path, kind: str, values: str, body: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "sized-loop.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        f"for /* declaration */ {kind}[2] i in {values} {{ {body} }}",
+        encoding="utf-8",
+    )
+    signedness = "signed" if kind == "int" else "unsigned"
+    with pytest.raises(
+        typer.BadParameter,
+        match=f"loop value does not fit its declared {signedness} width",
+    ):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("kind", "values", "expected"),
+    [
+        ("uint", "[3:2:4]", (3,)),
+        ("uint", "[0:3]", (0, 1, 2, 3)),
+        ("int", "[1:-3:-3]", (1, -2)),
+        ("uint", "[6:5]", ()),
+    ],
+    ids=["unreached-upper-end", "unsigned-boundaries", "unreached-lower-end", "empty"],
+)
+def test_qasm_loader_validates_only_reached_sized_loop_values(
+    tmp_path: Path, kind: str, values: str, expected: tuple[int, ...]
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "sized-loop.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        f"for {kind}[2] i in {values} {{ rx(i) q; }}",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+    for circuit in (original, _load_qasm_circuit(path)):
+        indexset, parameter, body = circuit.data[0].operation.params
+        assert tuple(indexset) == expected
+        assert body.data[0].operation.params == [parameter]
+        for value in indexset:
+            bound = body.assign_parameters({parameter: value})
+            assert bound.data[0].operation.params == [value]
 
 
 def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:

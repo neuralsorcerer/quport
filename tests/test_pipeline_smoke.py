@@ -2731,6 +2731,84 @@ def test_controlled_integer_powered_pauli_product_matches_its_matrix(
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("terms", "duration", "powers", "controls", "projectors"),
+    [
+        pytest.param(
+            [("XYX", 1.25), ("ZII", -4.0), ("IZX", 0.125)],
+            -0.25,
+            (),
+            (0, 0, 1),
+            False,
+            id="multiwire",
+        ),
+        pytest.param(
+            [("IIIZ", -2.5), ("IIYX", -4.0), ("IIYZ", 0.125), ("-0YI", 1.25)],
+            0.125,
+            (2, -3),
+            (0, 0),
+            True,
+            id="projector-companion",
+        ),
+    ],
+)
+def test_controlled_integer_pauli_symmetry_sectors_match_their_matrices(
+    terms: list[tuple[str, float]],
+    duration: float,
+    powers: tuple[int, ...],
+    controls: tuple[int, ...],
+    projectors: bool,
+) -> None:
+    from math import prod
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    if projectors:
+        generator = SparseObservable.from_list(terms)
+        dense = SparsePauliOp.from_sparse_observable(generator).to_matrix()
+    else:
+        generator = SparsePauliOp.from_list(terms)
+        dense = generator.to_matrix()
+    evolution = PauliEvolutionGate(
+        generator, time=duration, synthesis=MatrixExponential()
+    )
+    modifiers = [
+        *(PowerModifier(power) for power in powers),
+        *(ControlModifier(1, bit) for bit in controls),
+    ]
+    operation = AnnotatedOperation(evolution, modifiers)
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+
+    eigenvalues, basis = np.linalg.eigh(dense)
+    active = (
+        basis * np.exp(-1j * duration * prod(powers) * eigenvalues)
+    ) @ basis.conj().T
+    expected = np.eye(1 << circuit.num_qubits, dtype=complex)
+    state = sum(bit << index for index, bit in enumerate(reversed(controls)))
+    stride = 1 << len(controls)
+    expected[state::stride, state::stride] = active
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=circuit.num_qubits, comm_qubits_per_qpu=0
+        )
+    )
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("power", [0, 1, -1, -4])
 @pytest.mark.parametrize("anticommuting", [False, True])
 def test_controlled_projector_evolution_with_a_pauli_companion(

@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 import numpy as np
-from qiskit.circuit import Gate, Operation, Parameter, QuantumCircuit
+from qiskit.circuit import Gate, Instruction, Operation, Parameter, QuantumCircuit
 from qiskit.circuit.library import (
     CCXGate,
     CCZGate,
@@ -631,6 +631,184 @@ def test_annotated_standard_subclasses_use_their_own_matrix(
     assert diagonal_positions(standalone.data[0].operation) == {0}
     np.testing.assert_allclose(
         Operator(compiled_standalone).data, Operator(SGate()).data
+    )
+
+
+@pytest.mark.parametrize("flips_instruction", [False, True])
+@pytest.mark.parametrize("representation", ["instruction", "definition", "annotation"])
+def test_custom_gate_matrix_lookup_matches_circuit_and_cat_plan(
+    flips_instruction: bool, representation: str
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_telegate_equivalence
+
+    instruction_gate, array_gate = (
+        (XGate(), ZGate()) if flips_instruction else (ZGate(), XGate())
+    )
+
+    class MatrixGate(Gate):
+        def __init__(self) -> None:
+            super().__init__("matrix_priority", 1, [])
+            definition = QuantumCircuit(1)
+            definition.append(array_gate, [0])
+            self.definition = definition
+
+        def to_matrix(self):
+            return instruction_gate.to_matrix()
+
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(array_gate, dtype=dtype)
+
+    gate = MatrixGate()
+    operation: Operation = gate
+    if representation == "definition":
+        body = QuantumCircuit(1)
+        body.append(gate, [0])
+        operation = body.to_gate()
+    elif representation == "annotation":
+        operation = AnnotatedOperation(gate, InverseModifier())
+
+    expected = array_gate if representation == "annotation" else instruction_gate
+    flips = isinstance(expected, XGate)
+    circuit = QuantumCircuit(1)
+    circuit.append(operation, [0])
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    np.testing.assert_allclose(Operator(circuit).data, expected.to_matrix())
+    np.testing.assert_allclose(
+        Operator(translated).data, expected.to_matrix(), atol=1e-13, rtol=0
+    )
+    assert diagonal_positions(operation) == (set() if flips else {0})
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 3)
+    mapped.append(operation, [0])
+    mapped.cx(0, 4)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert plan.epr_pairs == (2 if flips else 1)
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+
+def test_wide_custom_gate_with_matrix_cannot_be_certified_by_its_definition() -> None:
+    class MatrixGate(Gate):
+        def to_matrix(self):
+            return np.kron(np.eye(64), XGate().to_matrix())
+
+    gate = MatrixGate("wide_matrix_override", 7, [])
+    gate.definition = QuantumCircuit(7)
+    assert diagonal_positions(gate) == frozenset()
+
+
+@pytest.mark.parametrize("with_definition", [False, True])
+def test_custom_instruction_with_matrix_uses_it_for_basis_translation(
+    with_definition: bool,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    class MatrixInstruction(Instruction):
+        def to_matrix(self):
+            return ZGate().to_matrix()
+
+    operation = MatrixInstruction("matrix_instruction", 1, 0, [])
+    if with_definition:
+        body = QuantumCircuit(1)
+        body.x(0)
+        operation.definition = body
+    circuit = QuantumCircuit(1)
+    circuit.append(operation, [0])
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    assert diagonal_positions(operation) == {0}
+    np.testing.assert_allclose(
+        Operator(translated).data, Operator(circuit).data, atol=1e-13, rtol=0
+    )
+
+
+@pytest.mark.parametrize("controlled", [False, True])
+def test_custom_zero_qubit_matrix_translates_as_its_scalar_phase(
+    controlled: bool,
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+
+    from quport.pipeline import _translate_to_basis
+
+    class MatrixPhase(Gate):
+        def to_matrix(self):
+            return np.array([[np.exp(0.5j)]])
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([[np.exp(0.75j)]], dtype=dtype)
+
+    phase = MatrixPhase("matrix_scalar", 0, [])
+    phase.definition = QuantumCircuit(global_phase=0.125)
+    circuit = QuantumCircuit(int(controlled))
+    if controlled:
+        circuit.append(AnnotatedOperation(phase, ControlModifier(1, 0)), [0])
+    else:
+        circuit.append(phase, [])
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    np.testing.assert_allclose(
+        Operator(translated).data, Operator(circuit).data, atol=1e-13, rtol=0
+    )
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+@pytest.mark.parametrize("stored_flip", [False, True])
+@pytest.mark.parametrize("renamed", [False, True])
+def test_unitary_subclass_uses_stored_matrix_as_instruction(
+    annotated: bool, stored_flip: bool, renamed: bool
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+
+    from quport.pipeline import _translate_to_basis
+
+    stored, override = (XGate(), ZGate()) if stored_flip else (ZGate(), XGate())
+
+    class MatrixOverride(UnitaryGate):
+        def to_matrix(self):
+            return override.to_matrix()
+
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(override, dtype=dtype)
+
+    unitary = MatrixOverride(stored.to_matrix())
+    if renamed:
+        unitary.name = "custom_unitary"
+    operation: Operation = unitary
+    if annotated:
+        operation = AnnotatedOperation(operation, InverseModifier())
+    expected = override if annotated or renamed else stored
+    circuit = QuantumCircuit(1)
+    circuit.append(operation, [0])
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    np.testing.assert_allclose(Operator(circuit).data, expected.to_matrix())
+    np.testing.assert_allclose(
+        Operator(translated).data, expected.to_matrix(), atol=1e-13, rtol=0
+    )
+    assert diagonal_positions(operation) == (
+        set() if isinstance(expected, XGate) else {0}
+    )
+
+
+def test_renamed_unitary_keeps_matrix_when_definition_is_replaced() -> None:
+    from quport.pipeline import _translate_to_basis
+
+    gate = UnitaryGate(XGate().to_matrix())
+    gate.name = "rz"
+    gate.definition = QuantumCircuit(1)
+    gate.definition.z(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(gate, [0])
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    assert diagonal_positions(gate) == frozenset()
+    np.testing.assert_allclose(
+        Operator(translated).data, Operator(circuit).data, atol=1e-13, rtol=0
     )
 
 

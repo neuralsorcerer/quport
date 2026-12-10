@@ -779,6 +779,33 @@ def test_zero_objective_closes_the_proof_at_the_node_limit(
     assert gap.relative == math.inf
 
 
+@pytest.mark.parametrize("objective", ["cut", "ebits"])
+def test_improved_incumbent_closes_an_already_bounded_branch(
+    objective: Literal["cut", "ebits"],
+) -> None:
+    weights = {(0, 1): 3, (1, 2): 3, (1, 3): 5, (2, 3): 5}
+    circuit = QuantumCircuit(4)
+    for (first, second), count in weights.items():
+        for _ in range(count):
+            circuit.cx(first, second)
+            circuit.h(first)
+    packets = build_distributable_packets(circuit)
+    inputs = dict(objective=objective, weights=weights, packets=packets)
+
+    # The 11th node improves the incumbent from 11 to 8. The open branch's
+    # prefix already costs 8, so its remaining child needs no visit.
+    limited = optimal_partition(4, 3, 2, max_nodes=11, **inputs)
+    assert limited.objective == 8.0
+    assert not limited.proved_optimal
+
+    exact = optimal_partition(4, 3, 2, max_nodes=12, **inputs)
+    assert exact.objective == 8.0
+    assert exact.proved_optimal
+    assert exact.nodes == 12
+    gap = partition_gap([1, 0, 1, 0], 3, 2, max_nodes=12, **inputs)
+    assert gap == PartitionGap(heuristic=11.0, optimal=8.0, proved_optimal=True)
+
+
 def test_budgeted_cut_search_keeps_exact_degree_ordering() -> None:
     large = 2.0**53
     weights = {(0, 2): large, (1, 3): large, (2, 4): 1.0}

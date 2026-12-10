@@ -110,7 +110,7 @@ from quport.distributed import (
 )
 from quport.entanglement import (
     _MAX_UNITARY_QUBITS,
-    _is_qiskit_operation,
+    _has_custom_matrix,
     _standard_gate_array_overridden,
     is_standard_gate,
     is_standard_namesake,
@@ -556,6 +556,10 @@ def _needs_basis_normalization(
             and circuit.num_qubits > 0
         )
         or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
+        or (
+            not isinstance(instruction.operation, PauliEvolutionGate)
+            and _reads_custom_matrix(instruction.operation, bare=False)
+        )
         or _needs_operation_expansion(
             instruction.operation,
             in_control_flow=in_control_flow,
@@ -596,7 +600,7 @@ def _needs_operation_expansion(
             in_control_flow
             or (
                 type(operation) is AnnotatedOperation
-                and _annotation_reads_custom_matrix(base, bare=True)
+                and _reads_custom_matrix(base, bare=True)
             )
             or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
@@ -701,6 +705,10 @@ def _append_expanded(
     operation = _bounded_rotation(operation)
     if isinstance(operation, PauliEvolutionGate):
         operation = _balance_qdrift(operation)
+    else:
+        stored = _custom_gate_unitary(operation, bare=False)
+        if stored is not None:
+            operation = stored
     definition = None
     if isinstance(operation, ControlFlowOp):
         original_blocks = operation.blocks
@@ -2142,17 +2150,30 @@ def _integer_powered_pauli_evolution(
     """Synthesize integer powers with controls on the sparse rotations."""
     if controls:
         plan = _pauli_exponential_plan(evolution, power=exponent, large_only=False)
-        if isinstance(plan, _CommutingProjectorProduct) and not isinstance(
-            plan.pauli, _PauliSymmetrySectors
-        ):
-            definition = _projector_exponential_with_controls(
-                evolution.num_qubits,
-                plan.scalar,
-                plan.terms,
-                controls,
-                companion=plan.pauli,
-            )
-            return definition, []
+        if isinstance(plan, _PauliSymmetrySectors):
+            definition = _powered_pauli_sectors(plan, (), Fraction(1), controls)
+            if definition is not None:
+                return definition, []
+        if isinstance(plan, _CommutingProjectorProduct):
+            if isinstance(plan.pauli, _PauliSymmetrySectors):
+                companion = _projectors_in_pauli_sector_basis(
+                    plan.pauli, plan.scalar, plan.terms
+                )
+                if companion is not None:
+                    definition = _powered_pauli_sectors(
+                        plan.pauli, (), Fraction(1), controls, companion=companion
+                    )
+                    if definition is not None:
+                        return definition, []
+            else:
+                definition = _projector_exponential_with_controls(
+                    evolution.num_qubits,
+                    plan.scalar,
+                    plan.terms,
+                    controls,
+                    companion=plan.pauli,
+                )
+                return definition, []
         if isinstance(plan, tuple):
             scalar, product = plan
             definition = _projector_exponential_with_controls(
@@ -2486,7 +2507,7 @@ def _projectors_in_pauli_sector_basis(
     return scalar, transformed
 
 
-def _fractionally_powered_pauli_sectors(
+def _powered_pauli_sectors(
     sectors: _PauliSymmetrySectors,
     powers: Sequence[Fraction],
     amplification: Fraction,
@@ -2494,7 +2515,7 @@ def _fractionally_powered_pauli_sectors(
     *,
     companion: tuple[Fraction, Mapping[_PauliWord, Fraction]] | None = None,
 ) -> QuantumCircuit | None:
-    """Apply the principal powers within each invariant Pauli sector."""
+    """Synthesize each invariant sector, optionally applying principal powers."""
     width = sectors.basis.num_qubits
     num_controls = sum(modifier.num_ctrl_qubits for modifier in controls)
     targets = list(range(num_controls, num_controls + width))
@@ -2504,34 +2525,46 @@ def _fractionally_powered_pauli_sectors(
         sector_wire,
         *(wire for wire in targets if wire != sector_wire),
     ]
-    circuit = QuantumCircuit(num_controls + width)
-    circuit.compose(sectors.basis, targets, inplace=True)
     branches = (
         (sectors.scalar, sectors.positive),
         (sectors.scalar + sectors.relative_scalar, sectors.negative),
     )
     offset, companion_terms = (Fraction(), None) if companion is None else companion
+    branch_plans: list[tuple[Fraction, _PauliProduct, dict[_PauliWord, Fraction]]] = []
     for state, (scalar, product) in enumerate(branches):
-        projected = None
-        scalar += offset
-        if companion_terms is not None:
-            shift, projected = _pauli_sector_angles(
-                companion_terms, sectors.wire, 1 - 2 * state
-            )
-            scalar += shift
-        # The sector bit follows the outer controls. Restrict the scalar
-        # phase and all joint rotations to the full control state.
-        definition = _fractionally_powered_pauli_components(
-            width - 1,
-            scalar,
-            product,
-            powers,
-            amplification,
-            [ControlModifier(1, state), *controls],
-            projectors=projected or None,
+        shift, projected = (
+            (Fraction(), {})
+            if companion_terms is None
+            else _pauli_sector_angles(companion_terms, sectors.wire, 1 - 2 * state)
         )
-        if definition is None:
-            return None
+        branch_plans.append((scalar + offset + shift, product, projected))
+    # Integer powers already scale every coefficient. Separate the common
+    # scalar before reducing either branch to retain tiny relative phases.
+    common = Fraction() if powers else branch_plans[0][0]
+    circuit = _projector_exponential_with_controls(width, common, {}, controls)
+    circuit.compose(sectors.basis, targets, inplace=True)
+    for state, (scalar, product, projected) in enumerate(branch_plans):
+        joint_controls = [ControlModifier(1, state), *controls]
+        if powers:
+            definition = _fractionally_powered_pauli_components(
+                width - 1,
+                scalar,
+                product,
+                powers,
+                amplification,
+                joint_controls,
+                projectors=projected or None,
+            )
+            if definition is None:
+                return None
+        else:
+            definition = _projector_exponential_with_controls(
+                width - 1,
+                scalar - common,
+                projected,
+                joint_controls,
+                companion=product,
+            )
         circuit.compose(definition, operands, inplace=True)
     circuit.compose(sectors.basis.inverse(), targets, inplace=True)
     return circuit
@@ -2546,9 +2579,7 @@ def _fractionally_powered_pauli_evolution(
     """Power a sparse exponential and return any remaining outer controls."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
     if isinstance(plan, _PauliSymmetrySectors):
-        definition = _fractionally_powered_pauli_sectors(
-            plan, powers, amplification, controls
-        )
+        definition = _powered_pauli_sectors(plan, powers, amplification, controls)
         return None if definition is None else (definition, [])
     if isinstance(plan, _CommutingProjectorProduct):
         if isinstance(plan.pauli, _PauliSymmetrySectors):
@@ -2557,7 +2588,7 @@ def _fractionally_powered_pauli_evolution(
             )
             if companion is None:
                 return None
-            definition = _fractionally_powered_pauli_sectors(
+            definition = _powered_pauli_sectors(
                 plan.pauli, powers, amplification, controls, companion=companion
             )
             return None if definition is None else (definition, [])
@@ -2878,16 +2909,32 @@ def _range_reduce_rotation_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
-def _annotation_reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
-    """Identify bound Python gates whose matrix can supersede the definition."""
-    if not isinstance(operation, Gate) or operation.is_parameterized():
+def _reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
+    """Identify bound Python instructions whose matrix can supersede the definition."""
+    if not isinstance(operation, Instruction) or operation.is_parameterized():
         return False
-    if _is_qiskit_operation(operation):
-        return bare and _standard_gate_array_overridden(operation)
-    return (
-        hasattr(operation, "__array__")
-        or type(operation).to_matrix is not Gate.to_matrix
+    return _has_custom_matrix(operation, bare=bare) or (
+        bare and _standard_gate_array_overridden(operation)
     )
+
+
+def _custom_gate_unitary(operation: Any, *, bare: bool) -> Gate | None:
+    if not _reads_custom_matrix(operation, bare=bare):
+        return None
+    if bare and hasattr(operation, "__array__"):
+        matrix = Operator(operation).data
+    else:
+        try:
+            matrix = operation.to_matrix()
+        except QiskitError:
+            return None
+    if matrix is None:
+        return None
+    unitary = UnitaryGate(matrix, label=operation.label)
+    if operation.num_qubits:
+        return unitary
+    phase = unitary.to_matrix()[0, 0]
+    return GlobalPhaseGate(atan2(phase.imag, phase.real), label=operation.label)
 
 
 def _normalize_annotation_base(base: Any, *, annotation_base: bool = True) -> Any:
@@ -2904,19 +2951,10 @@ def _normalize_annotation_phases(
     matrix_context: Literal["base", "instruction"] | None = None,
 ) -> Any:
     """Keep matrix and scalar-phase semantics before adding modifiers."""
-    bare = matrix_context == "base"
-    if matrix_context is not None and _annotation_reads_custom_matrix(
-        operation, bare=bare
-    ):
-        if bare and hasattr(operation, "__array__"):
-            matrix = Operator(operation).data
-        else:
-            try:
-                matrix = operation.to_matrix()
-            except QiskitError:
-                matrix = None
-        if matrix is not None:
-            return UnitaryGate(matrix, label=operation.label)
+    if matrix_context is not None:
+        stored = _custom_gate_unitary(operation, bare=matrix_context == "base")
+        if stored is not None:
+            return stored
     if type(operation) is GlobalPhaseGate:
         angle = finite_phase_angle(operation.params[0])
         if angle is not None and abs(angle) >= tau:

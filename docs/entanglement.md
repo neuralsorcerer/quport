@@ -47,8 +47,8 @@ which an operation commutes with `Z`. It uses the following rules.
 
 1. For Qiskit's standard annotation class, control modifiers add diagonal
    operands. Inverse and power modifiers preserve established diagonal operands.
-   When the base is a standard-gate subclass with a custom array matrix, the
-   annotation reads that matrix and QuPort analyzes it directly.
+   When the bare base provides a custom array matrix, the annotation reads
+   that matrix and QuPort analyzes it directly.
    For annotation subclasses, QuPort uses the actual matrix when it can build
    one for at most six qubits.
 2. Tables for Qiskit's standard gates identify diagonal operands for operations
@@ -74,11 +74,12 @@ which an operation commutes with `Z`. It uses the following rules.
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
    diagonal operands of the base gate. A native multi-target controlled gate
    with a diagonal single-qubit base preserves each target before synthesis.
-4. For custom gates, including custom controlled gates, QuPort inspects the unitary
-   when it can build a matrix of at most six qubits. Otherwise it analyzes their
-   definitions recursively. An operand is diagonal if each gate acting on it in
-   the definition is diagonal there. When a gate stores its unitary explicitly,
-   QuPort checks that matrix directly at any width.
+4. For custom gates and unitary instructions, QuPort inspects the instruction's
+   unitary when it can build a matrix of at most six qubits.
+   For a definition-driven gate it can also prove an operand diagonal by
+   checking each gate acting on that operand in the definition. When a gate
+   stores its unitary explicitly, QuPort checks that matrix directly at any
+   width.
 
 An operand whose diagonality remains unproven closes a cat copy on that operand.
 A cyclic gate definition raises `ValueError` during analysis.

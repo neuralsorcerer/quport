@@ -338,10 +338,13 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
             return _unitary_diagonal_positions(operation, ancestors) or frozenset()
         base = operation.base_op
         path = ancestors | {id(operation)}
-        # The circuit representation can use a native gate mark while an
-        # annotation calls the Python base's matrix instead.
-        if _standard_gate_array_overridden(base):
-            annotated_positions = _unitary_diagonal_positions(base, path) or frozenset()
+        # An annotation reads its bare base through Qiskit's array protocol.
+        if _standard_gate_array_overridden(base) or (
+            _has_custom_matrix(base, bare=True) and hasattr(base, "__array__")
+        ):
+            annotated_positions = (
+                _unitary_diagonal_positions(base, path, bare=True) or frozenset()
+            )
         else:
             annotated_positions = _diagonal_positions(base, path)
         width = _num_qubits(base)
@@ -480,7 +483,9 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
 
     if isinstance(operation, UnitaryGate):
         return _unitary_diagonal_positions(operation, ancestors) or frozenset()
-    if isinstance(operation, Gate) and not _is_qiskit_operation(operation):
+    if _has_custom_matrix(operation) or (
+        isinstance(operation, Gate) and not _is_qiskit_operation(operation)
+    ):
         return _definition_diagonal_positions(operation, ancestors)
 
     return frozenset()
@@ -540,6 +545,25 @@ def _is_qiskit_operation(operation: Any) -> bool:
     return is_standard_gate(operation) or module.startswith("qiskit.circuit.library")
 
 
+def _uses_stored_unitary(operation: Any) -> bool:
+    # Qiskit stores the matrix directly for the native unitary name.
+    return isinstance(operation, UnitaryGate) and operation.name == "unitary"
+
+
+def _has_custom_matrix(operation: Any, *, bare: bool = False) -> bool:
+    """Identify Python instructions with a matrix in the given lookup context."""
+    if not isinstance(operation, Instruction) or operation.num_clbits:
+        return False
+    if not bare and isinstance(operation, UnitaryGate):
+        return not _uses_stored_unitary(operation)
+    if _is_qiskit_operation(operation):
+        return False
+    if (bare or isinstance(operation, Gate)) and hasattr(operation, "__array__"):
+        return True
+    method = getattr(operation, "to_matrix", None)
+    return callable(method) and getattr(method, "__func__", None) is not Gate.to_matrix
+
+
 def _uses_cached_definition(operation: ControlledGate) -> bool:
     """A definition-driven library gate whose definition may have been replaced."""
     # Qiskit stores default synthesis and explicit replacements in the same
@@ -553,17 +577,26 @@ def _uses_cached_definition(operation: ControlledGate) -> bool:
 
 
 def _unitary_diagonal_positions(
-    operation: Any, ancestors: frozenset[int]
+    operation: Any, ancestors: frozenset[int], *, bare: bool = False
 ) -> frozenset[int] | None:
-    """Check a stored or small unitary for basis-label changes."""
+    """Check a stored or small unitary using Qiskit's matrix lookup order."""
     num_qubits = _num_qubits(operation)
-    explicit = isinstance(operation, UnitaryGate)
+    explicit = _uses_stored_unitary(operation)
     if not explicit and num_qubits > _MAX_UNITARY_QUBITS:
         return None
     from qiskit.quantum_info import Operator
 
     try:
-        unitary = operation.to_matrix() if explicit else Operator(operation).data
+        if explicit and not bare:
+            unitary = operation.params[0]
+        elif not bare and _has_custom_matrix(operation):
+            # For a circuit instruction, to_matrix takes precedence over the
+            # array protocol. Let Qiskit handle fallback to the definition.
+            circuit = QuantumCircuit(num_qubits)
+            circuit.append(operation, circuit.qubits)
+            unitary = Operator(circuit).data
+        else:
+            unitary = Operator(operation).data
     except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
         return None
     positions = _matrix_diagonal_positions(unitary, num_qubits)
@@ -639,6 +672,9 @@ def _definition_diagonal_positions(
     positions = _unitary_diagonal_positions(operation, ancestors)
     if positions is not None:
         return positions
+    if _has_custom_matrix(operation):
+        # The definition alone cannot prove properties of an independent matrix.
+        return frozenset()
 
     num_qubits = _num_qubits(operation)
     try:

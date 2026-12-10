@@ -237,6 +237,9 @@ Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,
 including nested expressions. Value expressions retain implicit conversions
 when their width or Boolean type affects the result.
+For `int[width]` and `uint[width]` loop declarations, the loader checks that
+every value the loop reaches fits the declared type, including when the body
+does not read the index.
 An in-range literal index can select a bit from a typed unsigned expression.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
@@ -328,12 +331,16 @@ Export preserves these factors through nested zero-wire gate definitions and
 reload restores them at the written position in a control-flow body.
 Distributed control-flow records can retain the exact scale and scoped input
 of an unbound deferred phase.
-For a top-level scalar phase with one input multiplied by integer-valued
-constants, a scale whose magnitude crosses `2**53` also retains the exact
-factors until binding, even when the scale is finite in binary64.
-A compound symbolic expression whose scale cannot be deferred is reported
-with an import diagnostic. Controlling a custom gate with a deferred scale
-requires its phase parameter to be bound.
+For a scalar phase at the top level or in a classical control-flow body,
+one input multiplied by integer-valued constants retains its exact scale
+until binding when the scale's magnitude exceeds `2**53`, even when the scale
+is finite in binary64.
+A finite scale can also be deferred for supported trigonometric, exponential,
+logarithmic, and square-root functions applied directly to one input.
+An overflowing scale on a compound symbolic expression produces an import
+diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
+evaluation. Controlling a custom gate with a deferred scale requires its phase
+parameter to be bound.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -376,6 +383,8 @@ definitions use the binary map directly in compilation and verification.
 For Pauli Hamiltonians with a supported conserved symmetry, the same ordered
 powers are applied to the eigenphases within each symmetry sector, including
 contributions from compatible commuting projectors.
+Controlled integer powers can synthesize the rotations within each such
+sector directly, preserving the scalar phase difference between sectors.
 For a controlled single-component Pauli evolution, the computed scalar and
 pivot phases apply directly on the joint control state. The same treatment
 applies to ordinary, inverse, and integer-powered controlled Pauli products
@@ -564,8 +573,8 @@ Field meanings:
   name and its `angles`. It records finite numeric values and portable affine
   expressions with exact coefficients, scoped loop variables, and named inputs.
   Other arguments use `null`.
-  Supported parameterless custom gates add a `definition_sha256` digest of
-  their portable definitions, including the internal operand order.
+  Supported fully bound custom gates add a `definition_sha256` digest of
+  their portable definitions, including bound angles and internal operand order.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   `deferred_phases` records exact hexadecimal scales, scoped inputs, and
@@ -807,6 +816,8 @@ satisfy whatever the timing:
   to bound the makespan. A live cat copy spanning both boundaries of a phase
   occupies a host port throughout that phase, contributing to the required
   port-busy time even during work unrelated to the copy.
+  A scoped barrier that includes every root using a QPU's ports also separates
+  the complete port holds on that QPU into successive phases.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -929,9 +940,10 @@ uniform.
   two implementations is wrong. If the search exhausts its node budget, the
   reported bound includes the cost of the supplied feasible partition. A cost of
   zero proves optimality for either objective, including on the last
-  permitted search node. The heuristic cost can display as `math.inf` when its
-  cut exceeds the floating-point range. The absolute and relative gaps are
-  each rounded from their exact values.
+  permitted search node. Bounds on remaining branches can also certify a
+  positive optimum without using another node visit. The heuristic cost can
+  display as `math.inf` when its cut exceeds the floating-point range. The
+  absolute and relative gaps are each rounded from their exact values.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
 exists to calibrate the heuristics, not to compile.

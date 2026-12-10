@@ -1358,6 +1358,87 @@ def test_audit_counts_time_on_ports_held_across_scoped_barriers(
         )
 
 
+@pytest.mark.parametrize("role", ["host", "source", "mixed"])
+@pytest.mark.parametrize("includes_all_roots", [False, True])
+def test_audit_adds_whole_port_holds_in_scoped_phases(
+    role: str, includes_all_roots: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2)
+    twoq = 100.0 if role == "host" else 0.0
+    model = LatencyModel(
+        oneq=0.0, twoq=twoq, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    shared, *peers = (block.compute for block in arch.all_blocks())
+    pairs = [
+        (
+            (peer[0], local)
+            if role == "host" or (role == "mixed" and index % 2 == 0)
+            else (local, peer[0])
+        )
+        for index, (local, peer) in enumerate(zip(shared, peers, strict=True))
+    ]
+    roots = [root for root, _ in pairs]
+    for phase in range(2):
+        if phase:
+            mapped.barrier(*(roots if includes_all_roots else roots[:-1]))
+        for root, target in pairs:
+            mapped.cx(root, target)
+            mapped.x(root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    hold = model.epr_gen + twoq
+    assert summary.makespan == (4 if includes_all_roots else 3) * hold
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if includes_all_roots:
+        # Three holds need two rounds on the two ports in each phase. A
+        # scoped barrier can prevent packing across phases on just this QPU.
+        claim = replace(summary, makespan=3 * hold)
+        assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+            f"makespan is {claim.makespan}, but QPU 0 needs at least {4 * hold} "
+            "for port holds between barriers over all its block roots",
+        )
+
+
+def test_audit_allows_legacy_rounding_of_scoped_port_phases() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=0.0, twoq=0.0, epr_gen=0.1, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, *peers = (block.compute for block in arch.all_blocks())
+    finish = 0.0
+    peer_busy = [0.0] * 3
+    for phase in range(6):
+        if phase:
+            mapped.barrier(*roots)
+        for root, peer in zip(roots, peers, strict=True):
+            mapped.cx(root, peer[0])
+            mapped.x(root)
+        first_round = finish + model.epr_gen
+        second_round = first_round + model.epr_gen
+        peer_busy[0] += first_round - finish
+        peer_busy[1] += first_round - finish
+        peer_busy[2] += second_round - first_round
+        finish = second_round
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert finish < summary.makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    legacy = replace(
+        summary, makespan=finish, port_busy_time=(sum(peer_busy), *peer_busy)
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize(
     ("direction", "expected"), [("host", 430.0), ("source", 330.0)]
 )

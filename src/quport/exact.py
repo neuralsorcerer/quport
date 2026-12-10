@@ -532,7 +532,9 @@ def _solve_partition(
     while stack and best_cost > 0:
         depth = len(stack) - 1
         candidates, running, blocks_used = stack[-1]
-        qpu = next(candidates, None)
+        # A descendant may have improved the incumbent enough to bound every
+        # remaining child of this frame without another node visit.
+        qpu = next(candidates, None) if running < best_cost else None
         if qpu is None:
             stack.pop()
             if depth:

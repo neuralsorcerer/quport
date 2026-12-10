@@ -331,7 +331,7 @@ def _load_qasm_circuit(
                 and "gphase" not in source
                 and not may_have_control
                 and not may_have_wire_ranges
-                and re.search(r"\b(?:box|delay|gate|let)\b", source) is None
+                and re.search(r"\b(?:box|delay|gate|let|for)\b", source) is None
             ):
                 return None
             try:

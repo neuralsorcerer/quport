@@ -2237,6 +2237,7 @@ def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
 
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import ForLoopOp
+    from typer import BadParameter
 
     from quport._qasm_import import _supports_uint_loop_variables
     from quport.cli import _load_qasm_circuit
@@ -2280,9 +2281,11 @@ def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
     reloaded = read(exported)
     assert reassemble_distributed_program(reloaded, local, [manifest], arch) == reloaded
 
+    with pytest.raises(BadParameter, match="does not fit its declared unsigned width"):
+        read(source.replace("uint[8]", "uint[1]"))
+
     for changed in (
         source.replace("uint[8]", "uint[7]"),
-        source.replace("uint[8]", "uint[1]"),
         source.replace("uint[8]", "int"),
         source.replace("[0:2]", "[0:3]"),
         source.replace("cx q[0]", "rx(i) q[0]; cx q[0]"),
@@ -3317,6 +3320,79 @@ def test_persisted_remote_control_checks_custom_gate_definitions(
 
 
 @pytest.mark.parametrize("nested", [False, True])
+def test_persisted_remote_control_checks_bound_custom_gate_arguments(
+    tmp_path: Path, nested: bool
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def source(angle: float) -> QuantumCircuit:
+        theta = Parameter("theta")
+        definition = QuantumCircuit(1, name="bound_rotation")
+        definition.rx(theta, 0)
+        gate = definition.to_gate()
+        if nested:
+            outer = QuantumCircuit(1, name="bound_wrapper")
+            outer.append(gate, [0])
+            outer.z(0)
+            gate = outer.to_gate()
+        body = QuantumCircuit(2)
+        body.append(gate, [0])
+        body.cx(0, 1)
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.append(ForLoopOp(range(1), None, body), [0, other])
+        return circuit.assign_parameters({theta: angle})
+
+    mapped = source(0.125)
+    body = mapped.data[0].operation.blocks[0]
+    bound = body.data[0].operation
+    assert bound.params == [0.125]
+    assert not bound.definition.parameters
+    program = split_into_qpus(mapped, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    custom, standard = control["body_gates"]
+    assert custom["block"] == custom["instruction"] == 0
+    assert len(custom["definition_sha256"]) == 64
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+
+    def reload(circuit: QuantumCircuit) -> QuantumCircuit:
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    reloaded = reload(mapped)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert Operator(merged.data[0].operation.blocks[0]).equiv(Operator(body))
+
+    changed = reload(source(0.75))
+    assert not Operator(changed.data[0].operation.blocks[0]).equiv(Operator(body))
+    with pytest.raises(ValueError, match="different .*body gates"):
+        reassemble_distributed_program(changed, local, [manifest], arch)
+
+    control["body_gates"] = [standard]
+    assert reassemble_distributed_program(reloaded, local, [manifest], arch) == merged
+
+
+@pytest.mark.parametrize("nested", [False, True])
 def test_persisted_remote_loop_checks_affine_gate_bindings(
     tmp_path: Path, nested: bool
 ) -> None:
@@ -3828,6 +3904,48 @@ if (flag) {
         reassemble_distributed_program(
             _load_qasm_circuit(path), program.local_circuits, [manifest], arch
         )
+
+
+def test_persisted_remote_replays_deferred_sine_phase(tmp_path: Path) -> None:
+    import json
+    from cmath import exp
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    path = tmp_path / "deferred_sine_phase.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "bit flag; qubit[6] q; "
+        "if (flag) { pow(1e308) @ gphase(sin(theta)); cx q[0], q[3]; }",
+        encoding="utf-8",
+    )
+    source = _load_qasm_circuit(path)
+    arch = _wide_gate_arch(2, 2)
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+    assert manifest.control is not None
+    (phase,) = manifest.control["deferred_phases"]
+    assert phase["angle"] == "sin(input_7468657461)"
+    assert phase["scale"] == hex(int(1e308))
+
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+    theta = 5e-309
+    block = loaded.assign_parameters({"theta": theta}).data[0].operation.blocks[0]
+    assert Operator(block).data[0, 0] == pytest.approx(
+        exp(1j * (theta * 1e308)), abs=5e-16, rel=0
+    )
 
 
 def test_persisted_remote_checks_deferred_phase_after_possible_break(

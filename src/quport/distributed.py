@@ -4180,12 +4180,14 @@ def _control_body_gate(
 
 
 def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
-    """Describe parameterless definitions over the portable standard gates."""
+    """Describe fully bound definitions over the portable standard gates."""
     active: set[int] = set()
     known: dict[int, tuple[QuantumCircuit, dict[str, str]]] = {}
 
     def visit(gate: Gate) -> dict[str, str] | None:
-        if type(gate) is not Gate or gate.params:
+        if type(gate) is not Gate or any(
+            _control_gate_angle(argument) is None for argument in gate.params
+        ):
             return None
         definition = gate.definition
         if (

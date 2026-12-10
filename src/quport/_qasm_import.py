@@ -126,6 +126,17 @@ _PHASE_FUNCTION_ALIASES = {
     "atan": "arctan",
     "conj": "conjugate",
 }
+_PORTABLE_DEFERRED_PHASE_FUNCTIONS = {
+    "arccos",
+    "arcsin",
+    "arctan",
+    "cos",
+    "exp",
+    "log",
+    "sin",
+    "sqrt",
+    "tan",
+}
 
 
 class _ScalarAngleResolver(ValueResolver):
@@ -512,6 +523,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
         self.register_view_operands: set[int] = set()
+        self.sized_integer_loops = False
         self.direct_switches: dict[int, _SwitchSelector] = {}
         self.duration_repaired = False
         self.compound_durations = False
@@ -537,6 +549,11 @@ class _ControlFlowUsage(QASMVisitor):
         self.visit(node.set_declaration)
         name = node.identifier.name
         previous = self._binders.get(name)
+        if (
+            isinstance(node.type, (ast.IntType, ast.UintType))
+            and node.type.size is not None
+        ):
+            self.sized_integer_loops = True
         if isinstance(node.type, ast.UintType) and node.type.size is not None:
             self.explicit_uint.add(id(node))
             self._binders[name] = node
@@ -1939,6 +1956,22 @@ class _CompatibilityConverter(ConvertVisitor):
                     return parameter, (*factors, int(value))
         return None
 
+    def _is_portable_deferred_phase_call(
+        self, node: ast.Expression, context: State
+    ) -> bool:
+        """Recognize a portable unary function applied directly to one input."""
+        if not isinstance(node, ast.FunctionCall) or len(node.arguments) != 1:
+            return False
+        name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        argument = node.arguments[0]
+        return (
+            name in _PORTABLE_DEFERRED_PHASE_FUNCTIONS
+            and isinstance(argument, ast.Identifier)
+            and isinstance(
+                self._resolve_scalar_phase_angle(argument, context), Parameter
+            )
+        )
+
     def _scalar_phase_powers(
         self, node: ast.QuantumPhase, context: State
     ) -> list[tuple[ast.QuantumGateModifier, float | ParameterExpression]]:
@@ -2010,17 +2043,17 @@ class _CompatibilityConverter(ConvertVisitor):
                 abs(scale) > float_info.max
                 for scale in accumulate(factors, operator.mul)
             )
-            # Preserve the existing symbolic operator in custom gates and
-            # control flow while the coefficient fits in binary64. Those
-            # scopes can need control or manifest records before binding.
+            # Preserve the existing symbolic operator in custom gate
+            # definitions while the coefficient fits in binary64. Qiskit
+            # can need to control those gates before binding.
             limit = (
-                1 << float_info.mant_dig
-                if context.scope is Scope.GLOBAL
-                else float_info.max
+                float_info.max
+                if context.scope is Scope.GATE
+                else 1 << float_info.mant_dig
             )
             ordinary = []
             for term in addends:
-                factored: tuple[Parameter, tuple[int, ...]] | None = None
+                factored: tuple[ParameterExpression, tuple[int, ...]] | None = None
                 if isinstance(term, Parameter):
                     factored = term, ()
                 elif isinstance(term, ParameterExpression) and term.parameters:
@@ -2028,12 +2061,21 @@ class _CompatibilityConverter(ConvertVisitor):
                         factored = self._scalar_phase_integer_factors(
                             node.argument, context
                         )
+                        if (
+                            factored is None
+                            and not overflows
+                            and context.scope is not Scope.GATE
+                            and self._is_portable_deferred_phase_call(
+                                node.argument, context
+                            )
+                        ):
+                            factored = term, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
                             "an overflowing scalar phase scale requires an unscaled input parameter"
                         )
                 if factored is not None:
-                    parameter, initial_factors = factored
+                    base, initial_factors = factored
                     combined = (*initial_factors, *factors)
                     # Keep large integer prefixes out of the SDK's floating
                     # symbolic evaluator, which can erase small inputs even
@@ -2042,7 +2084,7 @@ class _CompatibilityConverter(ConvertVisitor):
                         abs(scale) > limit
                         for scale in accumulate(combined, operator.mul)
                     ):
-                        deferred.append(_DeferredScalarPhaseGate(parameter, combined))
+                        deferred.append(_DeferredScalarPhaseGate(base, combined))
                         continue
                 ordinary.append(term)
             terms = tuple(ordinary)
@@ -2241,8 +2283,10 @@ class _CompatibilityConverter(ConvertVisitor):
         return value, value_type
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
-        use_legacy_index = id(node) in self._unused_legacy_indices
-        if id(node) not in self._selected and not use_legacy_index:
+        if (
+            not isinstance(node.type, (ast.IntType, ast.UintType))
+            or node.type.size is None
+        ):
             return super().visit_ForInLoop(node, context)
 
         width = self._resolve_constant_int(node.type.size, context)
@@ -2259,10 +2303,19 @@ class _CompatibilityConverter(ConvertVisitor):
             bounds = indexset
         else:
             raise_from_node(node, "a typed loop needs a constant range or integer set")
-        if width <= 0 or any(not _fits_uint(value, width) for value in bounds):
-            raise_from_node(
-                node, "a loop value does not fit its declared unsigned width"
+        signed = isinstance(node.type, ast.IntType)
+        fits = _fits_int if signed else _fits_uint
+        if width <= 0 or any(not fits(value, width) for value in bounds):
+            kind = "signed" if signed else "unsigned"
+            # The native importer ignores the declared width. Its result is
+            # unusable once a value is known to violate that declaration.
+            raise QASM3ImporterError(
+                f"a loop value does not fit its declared {kind} width"
             )
+
+        use_legacy_index = id(node) in self._unused_legacy_indices
+        if id(node) not in self._selected and not use_legacy_index:
+            return super().visit_ForInLoop(node, context)
         name = node.identifier.name
         if use_legacy_index:
             index = Parameter(context.unique_name("_quport_unused_index_"))
@@ -2900,6 +2953,7 @@ def load_compatible_qasm3(
         and not compound_conditions
         and not switches.selectors
         and not collector.register_view_operands
+        and not collector.sized_integer_loops
         and not collector.duration_repaired
         and not collector.compound_durations
     ):

@@ -3390,6 +3390,30 @@ def _barrier_port_peak_bounds(
     return peaks
 
 
+def _scoped_port_hold_floor(
+    holds: Sequence[tuple[int, int, int, int]],
+    barriers: Sequence[int],
+    capacity: int,
+    clock: _EntanglementClock,
+) -> tuple[int, int]:
+    """Bound complete port holds in successive phases over their block roots."""
+    phase_windows: dict[int, Counter[int]] = {}
+    steps = 0
+    for start, end, duration, hold_steps in holds:
+        phase = bisect_left(barriers, start)
+        if phase == bisect_left(barriers, end):
+            phase_windows.setdefault(phase, Counter())[duration] += 1
+            steps += hold_steps
+    if len(phase_windows) < 2:
+        return 0, 0
+
+    floor = sum(
+        _resource_window_floor(windows, capacity, clock)[0]
+        for windows in phase_windows.values()
+    )
+    return floor, steps
+
+
 def _phased_resource_makespan_problem(
     makespan: float,
     gate_bounds: Sequence[tuple[int, int]],
@@ -3506,6 +3530,7 @@ def _plan_derived_problems(
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     late_port_holds: dict[int, list[_ReadyWindow]] = {}
     early_port_holds: dict[int, list[_ReadyWindow]] = {}
+    scoped_port_holds: dict[int, list[tuple[int, int, int, int]]] = {}
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
     phase_host_changes: dict[int, Counter[int]] = {}
@@ -3530,12 +3555,15 @@ def _plan_derived_problems(
         phase: int | None,
         ready_at: tuple[int, int],
         *,
+        span: tuple[int, int],
         followup: tuple[int, int] = (0, 0),
     ) -> None:
         if not duration:
             return
         port_windows[qpu][duration] += 1
         port_steps[qpu] += steps
+        if gate_work.scoped_barriers:
+            scoped_port_holds.setdefault(qpu, []).append((*span, duration, steps))
         start, start_steps = ready_at
         tail, tail_steps = followup
         if start or tail:
@@ -3663,11 +3691,17 @@ def _plan_derived_problems(
             setup_steps,
             phase,
             ready_at,
+            span=(block.start_index, block.start_index),
             followup=source_followup,
         )
         if teleport:
             record_port_hold(
-                block.root_qpu, times.return_floor, return_steps, phase, return_ready_at
+                block.root_qpu,
+                times.return_floor,
+                return_steps,
+                phase,
+                return_ready_at,
+                span=(block.end_index, block.end_index),
             )
         host_floor = times.setup_floor + served + times.return_floor
         # A live copy can carry its hold across a barrier. Count complete holds
@@ -3715,6 +3749,7 @@ def _plan_derived_problems(
             setup_steps + served_steps + return_steps,
             host_phase,
             ready_at,
+            span=(block.start_index, block.end_index),
         )
         source_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
@@ -3955,6 +3990,21 @@ def _plan_derived_problems(
         if gate_work.scoped_barriers
         else {}
     )
+    if phase_problem is None:
+        for qpu, scopes in sorted(scoped_barriers.items()):
+            capacity = occupied_ports[qpu]
+            if not capacity or qpu not in scoped_port_holds:
+                continue
+            boundaries = sorted([*gate_work.global_barriers, *scopes])
+            floor, steps = _scoped_port_hold_floor(
+                scoped_port_holds[qpu], boundaries, capacity, clock
+            )
+            duration = clock.audit_time(floor)
+            if _below_makespan_floor(makespan, duration, steps):
+                problems.append(
+                    f"makespan is {makespan}, but QPU {qpu} needs at least {duration} "
+                    "for port holds between barriers over all its block roots"
+                )
     barrier_limits = (
         _barrier_port_peak_bounds(
             blocks, block_times, gate_work.global_barriers, scoped_barriers, n_qpus
