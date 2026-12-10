@@ -191,6 +191,19 @@ def test_explicit_unitary_classifies_only_its_diagonal_operands() -> None:
     assert diagonal_positions(controlled_x) == {0}
 
 
+def test_composite_matrix_and_evolution_definition_must_both_preserve_a_label() -> None:
+    class GateWithMatrix(Gate):
+        def to_matrix(self) -> np.ndarray:
+            return np.kron(np.eye(2), Operator(XGate()).data)
+
+    gate = GateWithMatrix("gate_with_matrix", 2, [])
+    definition = QuantumCircuit(2)
+    definition.append(PauliEvolutionGate(SparsePauliOp("Z")), [0])
+    gate.definition = definition
+
+    assert diagonal_positions(gate) == {1}
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_wide_diagonal_gate_preserves_all_operands(cached: bool) -> None:
     gate = DiagonalGate([1, -1, 1j, -1j] * 32)

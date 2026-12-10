@@ -542,7 +542,10 @@ class _ControlFlowUsage(QASMVisitor):
         if selector is None:
             selector = _SwitchSelector(node.target, temporary=False)
             self.direct_switches[id(node)] = selector
-        self._select(selector.expression)
+        signed_cast = selector.signed_cast
+        self._select(
+            selector.expression if signed_cast is None else signed_cast.argument
+        )
         self.visit(node.target)
         for labels, branch in node.cases:
             for label in labels:
@@ -573,6 +576,17 @@ class _SwitchSelector:
     expression: ast.Expression
     unsigned_width: int | None = None
     temporary: bool = True
+
+    @property
+    def signed_cast(self) -> ast.Cast | None:
+        if (
+            not self.temporary
+            and isinstance(self.expression, ast.Cast)
+            and isinstance(self.expression.type, ast.IntType)
+            and self.expression.type.size is not None
+        ):
+            return self.expression
+        return None
 
 
 @dataclass(frozen=True)
@@ -1111,7 +1125,9 @@ class _CompatibilityConverter(ConvertVisitor):
                 or not (raw or context in self._symbolic_phase_headers)
                 or not self._set_exact_entry_phase(context, addends, raw=raw)
             ):
-                self._apply_scalar_phase(node, context, angle, addends, ordered=ordered)
+                self._apply_scalar_phase(
+                    node, context, angle, addends, ordered=ordered, raw=raw
+                )
         return context
 
     def _mark_phase_divisor_sources(
@@ -1281,11 +1297,17 @@ class _CompatibilityConverter(ConvertVisitor):
         addends: tuple[float | ParameterExpression, ...],
         *,
         ordered: bool = False,
+        raw: bool = False,
     ) -> None:
         circuit = context.circuit
-        if ordered and self._exact_numeric and node.modifiers and len(addends) > 1:
-            # A powered phase can require binary64 corrections. Keep every
-            # term after the same possible exit instead of rounding their sum.
+        if (
+            ordered
+            and self._exact_numeric
+            and (node.modifiers or raw)
+            and len(addends) > 1
+        ):
+            # Preserve corrections to a powered phase and raw offsets at the
+            # same point after the possible exit.
             self._append_entry_phases(context, addends)
             self.phase_repaired = True
             return
@@ -1536,6 +1558,20 @@ class _CompatibilityConverter(ConvertVisitor):
                 # Keep the original evaluation of a purely numeric subtree.
                 offsets.append(value if sign == 1 else -value)
                 return None
+            if (
+                self._exact_numeric
+                and isinstance(expression, ast.UnaryExpression)
+                and expression.op.name == "-"
+            ):
+                before = len(offsets)
+                term = symbolic_part(
+                    expression.expression,
+                    self._resolve_scalar_phase_angle(expression.expression, context),
+                    -sign,
+                )
+                if before == len(offsets):
+                    return value
+                return -term if term is not None else None
             if not isinstance(
                 expression, ast.BinaryExpression
             ) or expression.op.name not in {
@@ -1721,7 +1757,15 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(node, "switch annotations are unsupported")
         selector = switch_selector.expression
         width = switch_selector.unsigned_width
-        target = self._resolve_operand(selector, context)
+        signed_width = None
+        signed_cast = switch_selector.signed_cast
+        if signed_cast is not None:
+            signed_width = self._resolve_constant_int(signed_cast.type.size, context)
+            if signed_width <= 0:
+                raise_from_node(selector, "a signed switch cast width must be positive")
+            target = self._resolve_operand(signed_cast.argument, context)
+        else:
+            target = self._resolve_operand(selector, context)
         if isinstance(target, bool):
             target = expr.lift(target)
         elif (
@@ -1740,6 +1784,12 @@ class _CompatibilityConverter(ConvertVisitor):
                 selector, "a switch selector must be a Boolean or unsigned expression"
             )
         lifted = expr.lift(target)
+        if signed_width is not None and (
+            not isinstance(lifted.type, types.Uint) or lifted.type.width != signed_width
+        ):
+            raise_from_node(
+                selector, "a signed switch cast must preserve the operand's bit width"
+            )
         variables = tuple(expr.iter_vars(lifted))
         if any(var.standalone and var not in self._active for var in variables):
             raise_from_node(selector, "a switch selector reads an unsupported variable")
@@ -1765,9 +1815,17 @@ class _CompatibilityConverter(ConvertVisitor):
 
         with context.circuit.switch(target) as case:
             for labels, branch in node.cases:
-                values = [
-                    self._resolve_constant_int(label, context) for label in labels
-                ]
+                values = []
+                for label in labels:
+                    value = self._resolve_constant_int(label, context)
+                    if signed_width is not None:
+                        magnitude = value if value >= 0 else -value - 1
+                        if magnitude.bit_length() >= signed_width:
+                            raise_from_node(label, "a case must fit the signed width")
+                        # Same-width signed casts keep the two's-complement bits.
+                        if value < 0:
+                            value += 1 << signed_width
+                    values.append(value)
                 with case(*values):
                     import_branch(branch)
             if node.default is not None:
@@ -1837,9 +1895,12 @@ class _CompatibilityConverter(ConvertVisitor):
                         )
                     return _VALUE_BINARIES[operator](left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
-            return expr.cast(
-                self._resolve_operand(node.argument, context), types.Bool()
-            )
+            argument = self._resolve_operand(node.argument, context)
+            if type(argument) is int and argument < 0:
+                # Qiskit's integer expressions are unsigned, but the truth
+                # value of a negative integer constant is already known.
+                return expr.lift(True)
+            return expr.cast(argument, types.Bool())
         if (
             isinstance(node, ast.Cast)
             and isinstance(node.type, ast.UintType)

@@ -1515,6 +1515,8 @@ def tpccap_sa_partition(
 
     The default weights are the ones used in the published comparisons.
 
+    With ``p_swap=1``, annealing preserves every QPU load from its seed.
+
     ``congestion_source`` selects which demand the congestion term routes, and
     ``w_ebit`` which communication volume the objective prices; see
     :func:`tpccap_partition`. Both default to the historical behaviour.
@@ -1822,8 +1824,9 @@ def tpccap_sa_partition(
                 refresh_free_qpu(new_q)
 
     # The annealing congestion coefficient may activate an objective term
-    # that was disabled when TPCCAP selected its initial placement.
-    if steps and n <= capacity and best_score > (False, 0.0):
+    # that was disabled when TPCCAP selected its initial placement. Placing
+    # everything on one QPU needs moves, so it is outside a swap-only search.
+    if steps and p_swap < 1.0 and n <= capacity and best_score > (False, 0.0):
         best_part = [best_part[0]] * n
         best_score = (False, 0.0)
         best_diag = _zero_partition_diagnostics()

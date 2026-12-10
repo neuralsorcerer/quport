@@ -56,7 +56,9 @@ which an operation commutes with `Z`. It uses the following rules.
    that operand's basis label unchanged and any cached definition agrees.
    For a native Pauli matrix exponential or Lie or Suzuki product formula
    with stock atomic evolution, each nonzero generator term must preserve the
-   operand's basis label. Any cached definition must agree.
+   operand's basis label. Any cached definition must agree. This also applies
+   inside composite gates, whose dense matrix may evaluate the exact evolution
+   while the executed product formula applies its terms separately.
    Native `DiagonalGate` preserves every operand. Uniformly controlled Pauli
    rotations preserve their control operands and preserve the target for Z
    rotations. The analysis checks cached definitions, including CNOT pairs

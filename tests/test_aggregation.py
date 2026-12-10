@@ -80,6 +80,55 @@ def test_breaking_the_root_forces_a_second_epr_pair() -> None:
     assert plan.reduction == 0.0
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_executed_pauli_evolution_breaks_the_cat_copy(
+    wrapped: bool, replacement: bool
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.protocol import build_telegate_circuit
+
+    if replacement:
+        evolution = PauliEvolutionGate(
+            SparsePauliOp("Z"), time=0.61, synthesis=MatrixExponential()
+        )
+        evolution.definition = QuantumCircuit(1)
+        evolution.definition.x(0)
+    else:
+        # The X terms cancel in the generator but conjugate the Z term in
+        # the executed product formula.
+        evolution = PauliEvolutionGate(
+            SparsePauliOp.from_list([("X", 1.0), ("Z", 0.5), ("X", -1.0)]), time=0.61
+        )
+    assert abs(Operator(evolution.definition).data[1, 0]) > 0.2
+    operation = evolution
+    if wrapped:
+        body = QuantumCircuit(1)
+        body.append(evolution, [0])
+        operation = body.to_gate()
+
+    arch = _arch(compute=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2)
+    circuit.append(operation, [0])
+    circuit.cx(0, 2)
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.epr_pairs == 2
+    supplied = replace(
+        plan,
+        blocks=(replace(plan.blocks[0], gate_indices=(0, 2)),),
+        epr_pairs=1,
+    )
+    with pytest.raises(ValueError, match="instruction 1 .*not diagonal"):
+        build_telegate_circuit(circuit, arch, supplied)
+
+
 def test_local_gates_do_not_disturb_an_unrelated_cat_copy() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)

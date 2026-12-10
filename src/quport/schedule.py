@@ -2994,6 +2994,8 @@ def audit_entanglement_schedule(
       its blocks put on every link, the gate time on each QPU, and at least the
       port time its blocks hold. A host holds its port from the entangler,
       through the copy's gates and the root's timed delays, to the disentangler.
+      A live copy also holds its port through all work required in any global
+      barrier phase it spans from start to end.
       This hold and the work the plan serialises on any one qubit bound the
       makespan from below. A QPU that only supplies source
       ports cannot accrue more than its setup and return times. These exact
@@ -3446,6 +3448,11 @@ def _plan_derived_problems(
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
     phase_host_changes: dict[int, Counter[int]] = {}
+    phase_prefix = [(0, 0)]
+    for phase_ticks, phase_steps in gate_work.phase_bounds:
+        elapsed, elapsed_steps = phase_prefix[-1]
+        phase_prefix.append((elapsed + phase_ticks, elapsed_steps + phase_steps))
+    pinned_port_extensions = [(0, 0)] * n_qpus
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
@@ -3532,6 +3539,27 @@ def _plan_derived_problems(
                 phase_host_changes.setdefault(end_phase, Counter())[
                     block.remote_qpu
                 ] -= 1
+                before, before_steps = phase_prefix[phase + 1]
+                after, after_steps = phase_prefix[end_phase]
+                boundary_gates = [
+                    penalty if gate in failed else gate_duration(gate)
+                    for gate in (block.start_index, block.end_index)
+                ]
+                # Setup and the first gate precede the interior phases. The
+                # final gate and release follow them without reusing that time.
+                interior = after - before
+                boundary = times.setup_floor + sum(boundary_gates) + times.return_floor
+                extension = interior + boundary - host_floor
+                if extension > 0:
+                    # Use whichever bound on this hold is stronger, then add
+                    # the other holds on this QPU to the result.
+                    prior, prior_steps = pinned_port_extensions[block.remote_qpu]
+                    pinned_port_extensions[block.remote_qpu] = (
+                        prior + extension,
+                        prior_steps
+                        + (after_steps - before_steps)
+                        + 2 * (host_floor == 0),
+                    )
         record_port_hold(
             block.remote_qpu,
             host_floor,
@@ -3779,6 +3807,23 @@ def _plan_derived_problems(
                 f"QPU {qpu} accrues {busy} port-busy time, its source ports "
                 f"are occupied for {duration}"
             )
+        else:
+            extension, extension_steps = pinned_port_extensions[qpu]
+            if extension:
+                windows = port_windows[qpu]
+                pinned = (
+                    sum(ticks * count for ticks, count in windows.items()) + extension
+                )
+                # Earlier clocks rounded additions, interval subtraction and
+                # port-busy sums at the scale of the schedule.
+                steps = port_steps[qpu] + extension_steps + 2 * windows.total()
+                clock_ulp = clock.ticks(math.ulp(max(makespan, busy)))
+                minimum_busy = clock.audit_time(max(0, pinned - steps * clock_ulp))
+                if busy < minimum_busy:
+                    problems.append(
+                        f"QPU {qpu} accrues {busy} port-busy time, the plan needs at "
+                        f"least {clock.audit_time(pinned)} including holds through global barriers"
+                    )
     hold, hold_steps = longest_hold
     hold_duration = clock.audit_time(hold)
     if _below_makespan_floor(makespan, hold_duration, hold_steps):

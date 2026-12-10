@@ -650,10 +650,18 @@ def test_topology_aware_strategies_find_zero_cost_when_one_qpu_fits() -> None:
         assert diagnostics.congestion_l2 == diagnostics.ebits == 0
 
 
-def test_annealing_can_activate_congestion_after_an_unweighted_seed() -> None:
+@pytest.mark.parametrize(
+    ("p_swap", "expected_loads", "expected_cut"),
+    [(0.25, [0, 6], 0.0), (1.0, [3, 3], 1.0)],
+)
+def test_annealing_can_activate_congestion_after_an_unweighted_seed(
+    p_swap: float, expected_loads: list[int], expected_cut: float
+) -> None:
     weights = {(0, 1): 8.0, (1, 2): 3.0, (3, 4): 8.0, (4, 5): 3.0, (2, 5): 1.0}
     paths = all_pairs_shortest_paths([[1], [0]])
-    parameters = dict(seed=0, w_dist=0.0, w_port=0.0, w_cong=0.0, anneal_w_cong=0.2)
+    parameters = dict(
+        seed=0, w_dist=0.0, w_port=0.0, w_cong=0.0, anneal_w_cong=0.2, p_swap=p_swap
+    )
 
     seed, _, _ = tpccap_sa_partition(6, weights, 2, 6, 1, paths, steps=0, **parameters)
     result, diagnostics, anneal = tpccap_sa_partition(
@@ -661,8 +669,10 @@ def test_annealing_can_activate_congestion_after_an_unweighted_seed() -> None:
     )
 
     assert seed.cut == 1.0
-    assert sorted(result.loads) == [0, 6]
-    assert diagnostics.congestion_l2 == anneal.best_objective == 0.0
+    assert sorted(result.loads) == expected_loads
+    assert result.cut == expected_cut
+    assert diagnostics.congestion_l2 == expected_cut**2
+    assert anneal.best_objective == 0.2 * diagnostics.congestion_l2
 
 
 def test_tpccap_sa_partition_preserves_capacity_invariants() -> None:

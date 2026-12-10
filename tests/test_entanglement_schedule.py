@@ -686,6 +686,133 @@ def test_audit_checks_reported_peak_when_a_phase_pins_a_port(
         )
 
 
+@pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
+@pytest.mark.parametrize("phases", [1, 2])
+def test_audit_counts_time_on_ports_held_across_global_barriers(
+    barrier: str, phases: int
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=400.0,
+        twoq=100.0,
+        epr_gen=10.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, last, _), (root, *_), (local, *_) = (
+        block.compute for block in arch.all_blocks()
+    )
+
+    def synchronize() -> None:
+        if barrier == "empty":
+            mapped.append(Barrier(0), [])
+        elif barrier == "full":
+            mapped.barrier()
+        else:
+            mapped.barrier(root)
+
+    mapped.cx(root, first)
+    synchronize()
+    for _ in range(phases):
+        mapped.h(local)
+        synchronize()
+    mapped.cx(root, last)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    occupied = 210.0
+    expected = occupied + phases * model.oneq if barrier != "scoped" else occupied
+    assert summary.port_busy_time == (expected, 10.0, 0.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if barrier != "scoped":
+        claim = replace(summary, port_busy_time=(occupied, 10.0, 0.0))
+        assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+            "QPU 0 accrues 210.0 port-busy time, the plan needs at least "
+            f"{expected} including holds through global barriers",
+        )
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"), [("host", 430.0), ("source", 330.0)]
+)
+def test_audit_adds_pinned_and_complete_port_holds(
+    direction: str, expected: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=100.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, middle, last), (root, *_), (other, *_) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.cx(root, first)
+    mapped.barrier()
+    if direction == "host":
+        mapped.cx(other, middle)
+    else:
+        mapped.cx(middle, other)
+    mapped.barrier()
+    mapped.cx(root, last)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 320.0
+    assert summary.port_busy_time[0] == expected
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # Keep the time of the pinned hold and omit the complete hold on the other port.
+    claim = replace(summary, port_busy_time=(320.0, *summary.port_busy_time[1:]))
+    assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+        "QPU 0 accrues 320.0 port-busy time, the plan needs at least "
+        f"{expected} including holds through global barriers",
+    )
+
+
+def test_audit_allows_legacy_rounding_when_a_port_spans_global_barriers() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, comm_qubits_per_qpu=2)
+    start = 2.0**56
+    model = LatencyModel(
+        oneq=8.0,
+        twoq=64.0,
+        swap=start,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, last, _), (root, *_), (local, other, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.swap(local, other)
+    mapped.barrier()
+    mapped.cx(root, first)
+    mapped.barrier()
+    for _ in range(3):
+        mapped.h(local)
+    mapped.barrier()
+    mapped.cx(root, last)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.port_busy_time == (152.0, 0.0, 0.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # Earlier absolute clocks rounded away the one-qubit gates in the middle.
+    legacy = replace(summary, makespan=start + 128.0, port_busy_time=(128.0, 0.0, 0.0))
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 def test_audit_allows_legacy_subnormal_channel_work_between_barriers() -> None:
     from dataclasses import replace
 

@@ -2258,10 +2258,11 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
 
 
 @pytest.mark.parametrize(
-    ("width", "powers", "outside", "positive", "negative"),
+    ("width", "weight", "powers", "outside", "positive", "negative"),
     [
         pytest.param(
             2,
+            8e16,
             (10**8 + 1, 0.5),
             0.8148917170280348 + 0.579613224071968j,
             0.971828286317989 + 0.2356900123302655j,
@@ -2270,6 +2271,7 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
         ),
         pytest.param(
             12,
+            8e16,
             (0.5,),
             0.9997253543694995 - 0.02343535429172257j,
             0.41108704205607316 - 0.9115960968836957j,
@@ -2278,6 +2280,7 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
         ),
         pytest.param(
             2,
+            8e16,
             (10**8 + 1, 0.5),
             0.8148917170280348 + 0.579613224071968j,
             0.971828286317989 + 0.2356900123302655j,
@@ -2286,17 +2289,28 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
         ),
         pytest.param(
             12,
+            8e16,
             (0.5,),
             0.9997253543694995 - 0.02343535429172257j,
             0.41108704205607316 - 0.9115960968836957j,
             0.4533509112098394 + 0.891332121773477j,
             id="wide-conditioned-pauli",
         ),
+        pytest.param(
+            12,
+            8.0,
+            (4, 0.5),
+            0.9956086864580017 - 0.09361273123551289j,
+            0.4994412209389293 + 0.8663477747573612j,
+            0.3291975896777773 - 0.9442610586857544j,
+            id="wide-ordinary-ordered-powers",
+        ),
     ],
 )
 def test_fractional_projector_evolution_preserves_each_eigenphase(
     monkeypatch: pytest.MonkeyPatch,
     width: int,
+    weight: float,
     powers: tuple[int | float, ...],
     outside: complex,
     positive: complex,
@@ -2315,7 +2329,7 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
 
     term = "0+" if negative is None else "0X"
     generator = SparseObservable.from_list(
-        [("I" * (width - 2) + term, 8e16), ("I" * width, 0.375)]
+        [("I" * (width - 2) + term, weight), ("I" * width, 0.375)]
     )
     evolution = PauliEvolutionGate(generator, time=0.125, synthesis=MatrixExponential())
     operation = AnnotatedOperation(
@@ -2324,9 +2338,8 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
     circuit = QuantumCircuit(width + 1)
     circuit.append(operation, circuit.qubits)
 
-    # These phases come from independent principal powers at 110 or more
-    # decimal digits. Only the lowest two target wires and the open control
-    # need a reference matrix.
+    # Reduce the exact generator phases independently before each principal
+    # power. The reference acts only on the two used targets and the control.
     zero = np.diag([1, 0])
     plus = np.kron(zero, np.full((2, 2), 0.5))
     minus = np.kron(zero, np.eye(2)) - plus
@@ -2349,10 +2362,97 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
 
         monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
         monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+        monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)
 
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
     translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
     if width == 2:
+        np.testing.assert_allclose(
+            Operator(translated).data, expected, rtol=0, atol=1e-13
+        )
+    else:
+        assert verify_distributed_program(
+            translated, {0: reference}, (), arch, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize(("width", "controls", "state"), [(3, 2, 1), (12, 1, 0)])
+def test_ordered_powers_use_the_joint_projector_eigenphases(
+    monkeypatch: pytest.MonkeyPatch, width: int, controls: int, state: int
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    terms = [("r0X", 4.0), ("rIX", 8.0), ("l1I", 1.25), ("III", 0.375)]
+    evolution = PauliEvolutionGate(
+        SparseObservable.from_list(
+            [("I" * (width - 3) + label, weight) for label, weight in terms]
+        ),
+        time=0.25,
+        synthesis=MatrixExponential(),
+    )
+    circuit = QuantumCircuit(width + controls)
+    operation = AnnotatedOperation(
+        evolution,
+        [
+            PowerModifier(4),
+            PowerModifier(0.5),
+            PowerModifier(-3),
+            ControlModifier(controls, state),
+        ],
+    )
+    circuit.append(operation, circuit.qubits)
+
+    identity = np.eye(2)
+    y = Pauli("Y").to_matrix()
+    factors = {
+        "r": (identity + y) / 2,
+        "l": (identity - y) / 2,
+        "0": np.diag([1, 0]),
+        "1": np.diag([0, 1]),
+        "I": identity,
+        "X": Pauli("X").to_matrix(),
+    }
+    generator = sum(
+        weight * np.kron(factors[left], np.kron(factors[middle], factors[right]))
+        for (left, middle, right), weight in terms
+    )
+    eigenvalues, eigenvectors = np.linalg.eigh(generator)
+    # The initial fourth power multiplies phases by four. Take the square
+    # root on the joint spectrum before applying the final negative power.
+    phases = np.angle(np.exp(-1j * eigenvalues))
+    active = (eigenvectors * np.exp(-1.5j * phases)) @ eigenvectors.conj().T
+    expected = np.eye(8 << controls, dtype=complex)
+    stride = 1 << controls
+    expected[state::stride, state::stride] = active
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, list(range(3 + controls)))
+
+    if width > 3:
+
+        def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("a joint projector spectrum formed a dense matrix")
+
+        monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+        monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+        monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=width + controls, comm_qubits_per_qpu=0
+        )
+    )
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    if width == 3:
         np.testing.assert_allclose(
             Operator(translated).data, expected, rtol=0, atol=1e-13
         )
@@ -2782,7 +2882,9 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
     from qiskit.quantum_info import Operator, SparsePauliOp
     from qiskit.synthesis import LieTrotter
 
+    from quport.architecture import MultiQPUArchitecture
     from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
 
     circuit = QuantumCircuit(1)
     hamiltonian = SparsePauliOp.from_list([("Z", 2.0), ("X", -0.5)])
@@ -2797,7 +2899,14 @@ def test_pauli_product_formula_reduces_angles_before_overflow() -> None:
     cosine, sine = cos(x_angle), sin(x_angle)
     x_matrix = np.array([[cosine, -1j * sine], [-1j * sine, cosine]])
     step = x_matrix @ np.diag([z_phase, z_phase.conjugate()])
-    np.testing.assert_allclose(Operator(mapped).data, step @ step, rtol=0, atol=1e-14)
+    expected = step @ step
+    np.testing.assert_allclose(Operator(mapped).data, expected, rtol=0, atol=1e-14)
+    reference = QuantumCircuit(1)
+    reference.unitary(expected, [0])
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
 def _reference_pauli_formula(steps, width, duration, order, reps):

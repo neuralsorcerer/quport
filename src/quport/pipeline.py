@@ -575,7 +575,7 @@ def _needs_operation_expansion(
         return (
             in_control_flow
             or _integer_rotation_power(operation) is not None
-            or _large_fractional_rotation(operation) is not None
+            or _fractional_rotation(operation) is not None
             or _ordered_principal_powers(operation) is not None
             or _single_scalar_control(operation) is not None
             or _needs_operation_expansion(base)
@@ -2118,10 +2118,10 @@ def _integer_powered_pauli_evolution(
     return None if definition is None else (definition, controls)
 
 
-def _large_fractional_rotation(
+def _fractional_rotation(
     operation: AnnotatedOperation,
 ) -> tuple[Any, float, list[Fraction], Fraction, list[ControlModifier]] | None:
-    """Find fractional powers that need more than binary64 phase precision."""
+    """Find fractional powers eligible for analytic synthesis."""
     parts = _bound_rotation_power_parts(operation)
     if parts is None:
         return None
@@ -2141,6 +2141,9 @@ def _large_fractional_rotation(
         amplification *= max(Fraction(1), abs(power))
     if not fractional:
         return None
+    if type(base) is PauliEvolutionGate:
+        # A sparse spectrum can avoid building a dense matrix at any angle.
+        return base, angle, powers, amplification, controls
     phase_scale = amplification * abs(Fraction(angle))
     if max(amplification, phase_scale) < _LARGE_DENSE_ANGLE and (
         not phase_scale
@@ -2153,18 +2156,6 @@ def _large_fractional_rotation(
 def _evolution_spectral_bound(base: Gate) -> Fraction:
     """Bound the generator's spectral magnitude using its stored representation."""
     try:
-        if type(base) is PauliEvolutionGate:
-            generator = base.operator
-            groups = generator if isinstance(generator, list) else [generator]
-            # Each Pauli word or projector product has norm at most one.
-            return sum(
-                (
-                    abs(Fraction(complex(value).real))
-                    for group in groups
-                    for value in group.coeffs
-                ),
-                Fraction(),
-            )
         if type(base) is HamiltonianGate:
             import numpy as np
 
@@ -2208,6 +2199,59 @@ def _principal_phase_precision(peak: Fraction) -> int:
     return ((digits + 95) // 32) * 32
 
 
+def _powered_shared_projector_product(
+    width: int,
+    plan: _CommutingProjectorProduct,
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Apply ordered powers to the joint spectrum in a shared Pauli basis."""
+    axes = {
+        wire: _PAULI_PROJECTORS.get(symbol, (symbol, 1))[0]
+        for label, wires in plan.terms
+        for symbol, wire in zip(label, wires, strict=True)
+    }
+    # Limit the number of synthesized eigenprojectors by active wires. The
+    # global evolution can be much wider than this joint spectrum.
+    if len(axes) > 6:
+        return None
+    wires = tuple(sorted(axes))
+    bits = {wire: 1 << position for position, wire in enumerate(wires)}
+    phases = [-plan.scalar] * (1 << len(wires))
+    for (label, indices), angle in plan.terms.items():
+        projected = negative = pauli = 0
+        for symbol, wire in zip(label, indices, strict=True):
+            bit = bits[wire]
+            if symbol in _PAULI_PROJECTORS:
+                projected |= bit
+                if _PAULI_PROJECTORS[symbol][1] < 0:
+                    negative |= bit
+            else:
+                pauli |= bit
+        for state in range(len(phases)):
+            if state & projected == negative:
+                phases[state] += angle if (state & pauli).bit_count() % 2 else -angle
+
+    reduced = _principal_rotation_phases(phases, powers, amplification)
+    common = reduced[0]
+    terms = {
+        (format(state, f"0{len(wires)}b")[::-1], wires): common - phase
+        for state, phase in enumerate(reduced)
+        if phase != common
+    }
+    definition = _projector_exponential_with_controls(width, -common, terms, controls)
+    basis = definition.copy_empty_like()
+    offset = definition.num_qubits - width
+    for wire in wires:
+        axis = axes[wire]
+        if axis == "Y":
+            basis.sdg(wire + offset)
+        if axis != "Z":
+            basis.h(wire + offset)
+    return basis.compose(definition).compose(basis.inverse())
+
+
 def _fractionally_powered_pauli_evolution(
     evolution: PauliEvolutionGate,
     powers: Sequence[Fraction],
@@ -2217,8 +2261,13 @@ def _fractionally_powered_pauli_evolution(
     """Power a sparse exponential and return any remaining outer controls."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
     if isinstance(plan, _CommutingProjectorProduct):
-        if plan.pauli is not None or len(plan.terms) != 1:
+        if plan.pauli is not None:
             return None
+        if len(plan.terms) != 1:
+            definition = _powered_shared_projector_product(
+                evolution.num_qubits, plan, powers, amplification, controls
+            )
+            return None if definition is None else (definition, [])
         ((word, angle),) = plan.terms.items()
         label, wires = word
         projector_factors = [
@@ -2360,7 +2409,7 @@ def _range_reduce_rotation_annotation(
     """Power a rotation before rounding its angle or adding controls."""
     plan = _integer_rotation_power(operation)
     if plan is None:
-        fractional = _large_fractional_rotation(operation)
+        fractional = _fractional_rotation(operation)
         if fractional is None:
             return None
         base, angle, powers, amplification, controls = fractional

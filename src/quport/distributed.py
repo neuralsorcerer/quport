@@ -4027,6 +4027,18 @@ def _control_body_gate(operation: Any) -> dict[str, Any] | None:
     }
 
 
+def _control_duration(duration: Any, unit: str) -> dict[str, Any] | None:
+    """Record a literal duration in the exported unit."""
+    duration, unit = _qasm_duration_parts(duration, unit)
+    if duration is None or isinstance(duration, expr.Expr):
+        return None
+    # Qiskit versions and OpenQASM parsers can represent the same integral
+    # duration as either an integer or a float.
+    if isinstance(duration, (float, np.floating)) and duration.is_integer():
+        duration = int(duration)
+    return {"value": duration, "unit": unit}
+
+
 def _control_record(
     operation: object,
     positions: Mapping[Clbit, int],
@@ -4060,6 +4072,14 @@ def _control_record(
             leaf["qubits"] = wires
         if classical_args:
             leaf["clbits"] = classical_args
+        if (
+            isinstance(operation, Delay)
+            and wires
+            and (written_control is None or "delay_duration" in written_control)
+            and (timing := _control_duration(operation.duration, operation.unit))
+            is not None
+        ):
+            leaf["delay_duration"] = timing
         return leaf or None
     control: dict[str, Any] = {"operation": operation.name} if include_structure else {}
     if wires is not None:
@@ -4098,15 +4118,9 @@ def _control_record(
         and include_structure
         and (written_control is None or "box_duration" in written_control)
     ):
-        duration, unit = _qasm_duration_parts(operation.duration, operation.unit)
-        if duration is None:
-            control["box_duration"] = None
-        elif not isinstance(duration, expr.Expr):
-            # Qiskit versions and OpenQASM parsers can represent the same
-            # integral duration as either an integer or a float.
-            if isinstance(duration, (float, np.floating)) and duration.is_integer():
-                duration = int(duration)
-            control["box_duration"] = {"value": duration, "unit": unit}
+        timing = _control_duration(operation.duration, operation.unit)
+        if operation.duration is None or timing is not None:
+            control["box_duration"] = timing
     elif isinstance(operation, ForLoopOp):
         values, index, body = operation.params
         phase_indices = (
@@ -5922,7 +5936,7 @@ def _check_manifest_describes(
         if declared != expected:
             raise ValueError(
                 f"remote_ops[{entry}] gives different classical control or scalar phase "
-                f"or body gates or box duration from instruction {index}"
+                f"or body gates, box duration, or delay duration from instruction {index}"
             )
 
 

@@ -290,7 +290,7 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
 
     if isinstance(operation, AnnotatedOperation):
         if type(operation) is not AnnotatedOperation:
-            return _unitary_diagonal_positions(operation) or frozenset()
+            return _unitary_diagonal_positions(operation, ancestors) or frozenset()
         annotated_positions = _diagonal_positions(
             operation.base_op, ancestors | {id(operation)}
         )
@@ -409,7 +409,7 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         return native_positions
 
     if isinstance(operation, UnitaryGate):
-        return _unitary_diagonal_positions(operation) or frozenset()
+        return _unitary_diagonal_positions(operation, ancestors) or frozenset()
     if isinstance(operation, Gate) and not _is_qiskit_operation(operation):
         return _definition_diagonal_positions(operation, ancestors)
 
@@ -482,7 +482,9 @@ def _uses_cached_definition(operation: ControlledGate) -> bool:
     )
 
 
-def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
+def _unitary_diagonal_positions(
+    operation: Any, ancestors: frozenset[int]
+) -> frozenset[int] | None:
     """Check a stored or small unitary for basis-label changes."""
     num_qubits = _num_qubits(operation)
     explicit = isinstance(operation, UnitaryGate)
@@ -494,7 +496,43 @@ def _unitary_diagonal_positions(operation: Any) -> frozenset[int] | None:
         unitary = operation.to_matrix() if explicit else Operator(operation).data
     except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
         return None
-    return _matrix_diagonal_positions(unitary, num_qubits)
+    positions = _matrix_diagonal_positions(unitary, num_qubits)
+    if positions and not explicit and _needs_evolution_definition_proof(operation):
+        definition = getattr(operation, "_definition", None)
+        if not isinstance(definition, QuantumCircuit) or (
+            definition.num_qubits != num_qubits
+        ):
+            return frozenset()
+        return positions & _circuit_diagonal_positions(
+            definition, ancestors | {id(operation)}
+        )
+    return positions
+
+
+def _needs_evolution_definition_proof(operation: Any) -> bool:
+    """Find operations whose dense matrix can hide basis flips in synthesis."""
+    pending = [operation]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, PauliEvolutionGate):
+            # Operator can exponentiate the whole generator even when the
+            # executed product formula or an override acts differently.
+            return True
+        if isinstance(current, AnnotatedOperation):
+            pending.append(current.base_op)
+        elif isinstance(current, ControlledGate) and current.base_gate is not None:
+            pending.append(current.base_gate)
+        # Operator reads and caches the definitions of composite gates.
+        definition = getattr(current, "_definition", None)
+        if isinstance(definition, QuantumCircuit):
+            if type(current) in (PauliGate, HamiltonianGate):
+                return True
+            pending.extend(item.operation for item in definition.data)
+    return False
 
 
 def _matrix_diagonal_positions(matrix: Any, num_qubits: int) -> frozenset[int] | None:
@@ -526,9 +564,9 @@ def _definition_diagonal_positions(
     it diagonally, since a product of operators that each commute with ``Z``
     commutes with it too.
     """
-    if type(operation) in (PauliGate, HamiltonianGate):
+    if type(operation) in (PauliGate, HamiltonianGate, PauliEvolutionGate):
         return _diagonal_positions(operation, ancestors)
-    positions = _unitary_diagonal_positions(operation)
+    positions = _unitary_diagonal_positions(operation, ancestors)
     if positions is not None:
         return positions
 

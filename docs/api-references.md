@@ -249,6 +249,8 @@ width. Constant classical-register indices refer to the selected bit in both
 selector and access checks.
 Negative indices on a fixed-width unsigned expression count from the end of
 that expression's declared width.
+A direct switch on a same-width signed cast uses the source bits and
+two's-complement encodings of its case labels.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -264,6 +266,8 @@ preserving the grouping of symbolic terms during later binding. Large finite
 scalar angles retain their unwrapped values through export and reload.
 Canceled uses of named turn constants, such as `pi - pi`, leave the treatment
 of the surrounding scalar phase unchanged.
+Unary negation and possible loop exits preserve separately represented
+symbolic phase offsets.
 If numeric powers produce a final scalar angle too large for a single
 binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
@@ -318,6 +322,8 @@ to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
+For a product with a common local Pauli basis, the compiler can also power
+its joint spectrum over up to six active wires, including in wider circuits.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -478,7 +484,7 @@ Field meanings:
   and `step`.
   New manifests record a box's numeric duration and unit or its lack of a
   duration in `box_duration`. Reassembly verifies recorded durations in nested
-  boxes as well.
+  boxes and verifies literal body delays recorded in `delay_duration`.
   Reassembly checks these records and gets the executable operation from the
   mapped circuit. With `source_operands`, the `qubits` records pair each
   physical source qubit used in the body with its original operand slot.
@@ -710,7 +716,8 @@ satisfy whatever the timing:
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
-  occupies a host port throughout that phase.
+  occupies a host port throughout that phase, contributing to the required
+  port-busy time even during work unrelated to the copy.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -972,7 +979,8 @@ the ground state. `n_ancillas` is a convenience property.
 
 `verify_telegate_equivalence` simulates the unitary form on a pseudo-random
 product input. It compares the joint output with the mapped circuit's data
-state and every ancilla in `|0>`. It raises for plans with unschedulable gates
+state and every ancilla in `|0>`. For stock Lie and Suzuki product formulas,
+it simulates the synthesized rotations. It raises for plans with unschedulable gates
 and when active data qubits plus protocol ancillas exceed
 `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
 A supplied plan must name instructions between each block's root and remote

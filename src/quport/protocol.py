@@ -95,7 +95,7 @@ from qiskit.circuit.library import (
 )
 from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
-from qiskit.synthesis import MatrixExponential
+from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport._validation import is_boolean, validate_nonnegative_integral
 from quport.aggregation import (
@@ -739,8 +739,9 @@ def _unsupported_simulation_work(
                 or operation._definition is None
             )
         )
+        or (_is_stock_pauli_formula(operation) and operation._definition is None)
     ):
-        # MatrixExponential has no classical work in its native form.
+        # Stock evolutions have no classical work in their native form.
         # Leave synthesis until the stable angle reduction can be selected.
         return None
     nested: Iterable[Any] = ()
@@ -815,6 +816,18 @@ def _is_matrix_exponential(operation: Any) -> bool:
     )
 
 
+def _is_stock_pauli_formula(operation: Any) -> bool:
+    """Identify a product formula whose execution is determined by Qiskit."""
+    if type(operation) is not PauliEvolutionGate:
+        return False
+    synthesis = operation.synthesis
+    return (
+        type(synthesis) in (LieTrotter, SuzukiTrotter)
+        and synthesis._atomic_evolution is None
+        and synthesis.atomic_evolution is None
+    )
+
+
 def _matches_default_matrix_definition(evolution: PauliEvolutionGate) -> bool:
     """Recognize the generator in a legacy cached definition without exponentiating."""
     import numpy as np
@@ -846,7 +859,7 @@ def _matches_default_matrix_definition(evolution: PauliEvolutionGate) -> bool:
     )
 
 
-def _lower_matrix_evolution(
+def _lower_evolution(
     operation: Any, ancestors: frozenset[int] = frozenset()
 ) -> Gate | AnnotatedOperation | None:
     """Reuse compilation's stable definition before invoking Statevector."""
@@ -854,10 +867,10 @@ def _lower_matrix_evolution(
         return None
     if type(operation) is AnnotatedOperation:
         from quport.pipeline import (
+            _fractional_rotation,
             _fractionally_powered_pauli_evolution,
             _integer_powered_pauli_evolution,
             _integer_rotation_power,
-            _large_fractional_rotation,
             _range_reduce_rotation_annotation,
         )
 
@@ -873,7 +886,7 @@ def _lower_matrix_evolution(
                         AnnotatedOperation(powered, controls) if controls else powered
                     )
         else:
-            fractional = _large_fractional_rotation(operation) if plan is None else None
+            fractional = _fractional_rotation(operation) if plan is None else None
             if fractional is not None and _is_matrix_exponential(fractional[0]):
                 evolution, _, powers, amplification, controls = fractional
                 result = _fractionally_powered_pauli_evolution(
@@ -892,7 +905,7 @@ def _lower_matrix_evolution(
                 powered_rotation = _range_reduce_rotation_annotation(operation)
                 if powered_rotation is not None:
                     return powered_rotation
-        base = _lower_matrix_evolution(operation.base_op, ancestors | {id(operation)})
+        base = _lower_evolution(operation.base_op, ancestors | {id(operation)})
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
     elif type(operation) is HamiltonianGate:
@@ -903,6 +916,19 @@ def _lower_matrix_evolution(
             return definition.to_gate()
     elif _is_matrix_exponential(operation):
         return _lower_pauli_exponential(operation)
+    elif _is_stock_pauli_formula(operation):
+        from quport.pipeline import _range_reduced_evolution
+
+        # Qiskit's matrix can represent the exact Hamiltonian rather
+        # than the product formula that the compiled circuit executes.
+        definition = operation._definition
+        if definition is None:
+            definition = _range_reduced_evolution(operation)
+            if definition is None:
+                definition = operation.definition
+        if definition is not None:
+            unitary = _unitary_part(definition, label="the product-formula definition")
+            return _lower_for_statevector(unitary).to_gate()
     return None
 
 
@@ -938,7 +964,7 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
     for index, instruction in enumerate(circuit.data):
         operation = instruction.operation
         wide = operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
-        replacement = _lower_matrix_evolution(operation)
+        replacement = _lower_evolution(operation)
         if isinstance(operation, AnnotatedOperation) and (
             replacement is None or isinstance(replacement, AnnotatedOperation)
         ):
@@ -1039,7 +1065,7 @@ def _base_for_annotation_synthesis(
     """Preserve the matrix that Qiskit uses before adding controls or inverting."""
     if id(base) in ancestors:
         return None
-    evolution = _lower_matrix_evolution(base, ancestors)
+    evolution = _lower_evolution(base, ancestors)
     if evolution is not None:
         return evolution
     compact = _compact_builtin_gate(base)

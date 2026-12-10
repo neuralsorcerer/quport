@@ -3019,6 +3019,40 @@ def test_a_gate_named_barrier_is_not_dropped_from_the_comparison() -> None:
         assert not verify_telegate_equivalence(mapped, arch, wrong), name
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_verification_uses_the_executed_pauli_product_formula(wrapped: bool) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import LieTrotter
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    # The two X terms cancel in the generator, but the product formula
+    # executes them on opposite sides of a noncommuting Z rotation.
+    generator = SparsePauliOp.from_list([("X", 1.0), ("Z", 0.5), ("X", -1.0)])
+    evolution = PauliEvolutionGate(
+        generator, time=0.61, synthesis=LieTrotter(insert_barriers=True)
+    )
+    if wrapped:
+        body = QuantumCircuit(1)
+        body.append(evolution, [0])
+        mapped.append(body.to_gate(), [0])
+    else:
+        mapped.append(evolution, [0])
+    mapped.cx(0, 2)
+
+    plan = _plan_with(_cat(0, 0), _cat(0, 2))
+    stale = replace(
+        plan, blocks=(replace(plan.blocks[0], gate_indices=(0, 2)),), epr_pairs=1
+    )
+
+    assert verify_telegate_equivalence(mapped, arch, plan)
+    assert not verify_telegate_equivalence(mapped, arch, stale)
+
+
 @pytest.mark.parametrize("name", ["myx", "measure", "reset", "delay"])
 def test_a_unitary_gate_is_verified_whatever_it_is_called(name: str) -> None:
     """A gate named ``measure`` crashed with IndexError or was refused as a

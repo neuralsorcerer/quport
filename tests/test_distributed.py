@@ -5644,6 +5644,91 @@ def test_qasm_import_keeps_large_integral_tick_durations(tmp_path: Path) -> None
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("unit", ["ns", "ps", "dt"])
+def test_remote_control_bundle_checks_body_delay_timing(
+    tmp_path: Path, nested: bool, unit: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import BoxOp, Delay, ForLoopOp
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other, zero_wire = arch.block_of_qpu(1).compute
+    duration = 2**53 + 1 if unit == "dt" else 250
+    expected = (0.25, "ns") if unit == "ps" else (duration, unit)
+
+    def source(delay: int, delay_unit: str) -> QuantumCircuit:
+        mapped = QuantumCircuit(arch.n_phys)
+        body = QuantumCircuit(4)
+        body.h(0)
+        body.delay(delay, 2, unit=delay_unit)
+        body.delay(0, 3)
+        box = BoxOp(body)
+        operation = box
+        if nested:
+            loop_body = QuantumCircuit(4)
+            loop_body.append(box, loop_body.qubits)
+            operation = ForLoopOp(range(2), None, loop_body)
+        mapped.append(operation, [other, 1, 0, zero_wire])
+        return mapped
+
+    mapped = source(duration, unit)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    box_control = control["nested"][0]["control"] if nested else control
+    recorded_delays = [
+        entry["control"]
+        for entry in box_control["nested"]
+        if "delay_duration" in entry["control"]
+    ]
+    assert [entry["delay_duration"] for entry in recorded_delays] == [
+        {"value": expected[0], "unit": expected[1]},
+        {"value": 0, "unit": "dt"},
+    ]
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    source_path = tmp_path / "mapped.qasm"
+    source_path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(str(source_path))
+
+    reassemble_distributed_program(mapped, local, [manifest], arch)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    box = merged.data[0].operation
+    if nested:
+        box = box.blocks[0].data[0].operation
+    # The zero-delay reference on the idle wire follows the original delays.
+    assert [
+        (item.operation.duration, item.operation.unit)
+        for item in box.blocks[0].data
+        if isinstance(item.operation, Delay)
+    ] == [expected, (0, "dt"), (0, "dt")]
+
+    changed = source(duration + 1, unit)
+    for altered in (changed, source(duration, "us")):
+        with pytest.raises(ValueError, match="different .*delay duration"):
+            reassemble_distributed_program(altered, local, [manifest], arch)
+
+    for entry in recorded_delays:
+        del entry["delay_duration"]
+    reassemble_distributed_program(reloaded, local, [manifest], arch)
+
+
 def test_reassembly_keeps_nested_loose_bit_scopes_after_openqasm() -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit import qasm3
