@@ -188,6 +188,30 @@ def is_standard_gate(operation: Any, name: str | None = None) -> bool:
 
 
 @cache
+def _standard_gate_classes_by_mark() -> dict[Any, type]:
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    return {
+        gate._standard_gate: gate.base_class
+        for gate in get_standard_gate_name_mapping().values()
+        if getattr(gate, "_standard_gate", None) is not None
+    }
+
+
+def _standard_gate_array_overridden(operation: Any) -> bool:
+    """Detect a Python matrix override that an annotation can observe."""
+    mark = getattr(operation, "_standard_gate", None)
+    if mark is None:
+        return False
+    native = _standard_gate_classes_by_mark().get(mark)
+    # Operator reads the array protocol before to_matrix on a bare gate.
+    return native is not None and (
+        getattr(type(operation), "__array__", None)
+        is not getattr(native, "__array__", None)
+    )
+
+
+@cache
 def _standard_non_gates_by_name() -> dict[str, type]:
     """Qiskit's standard operations that carry no gate mark, by their class.
 
@@ -312,10 +336,15 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
     if isinstance(operation, AnnotatedOperation):
         if type(operation) is not AnnotatedOperation:
             return _unitary_diagonal_positions(operation, ancestors) or frozenset()
-        annotated_positions = _diagonal_positions(
-            operation.base_op, ancestors | {id(operation)}
-        )
-        width = _num_qubits(operation.base_op)
+        base = operation.base_op
+        path = ancestors | {id(operation)}
+        # The circuit representation can use a native gate mark while an
+        # annotation calls the Python base's matrix instead.
+        if _standard_gate_array_overridden(base):
+            annotated_positions = _unitary_diagonal_positions(base, path) or frozenset()
+        else:
+            annotated_positions = _diagonal_positions(base, path)
+        width = _num_qubits(base)
         for modifier in operation.modifiers:
             if isinstance(modifier, ControlModifier):
                 controls = modifier.num_ctrl_qubits

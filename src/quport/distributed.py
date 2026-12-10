@@ -1579,6 +1579,7 @@ _WIDTH_SENSITIVE_BINARY = (
     "BIT_XOR",
     *_SHIFT_OPERATORS,
 )
+_QASM_TIMING_CAST_TYPES = (types.Bool, types.Uint, types.Float)
 
 
 def _qasm_constant_duration(duration: expr.Expr) -> tuple[int | float, str] | None:
@@ -1975,6 +1976,14 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             rendered.index = self._preserve_width(index, rendered.index)
             return rendered
 
+    class DurationExprBuilder(ClassicalExprBuilder):
+        def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
+            if node.implicit and isinstance(node.type, _QASM_TIMING_CAST_TYPES):
+                # A duration operand can require a particular numeric type
+                # even when its surrounding operator permits another type.
+                node = expr.Cast(node.operand, node.type)
+            return super().visit_cast(node)
+
     class PhaseBuilder(QASM3Builder):
         def build_expression(self, node: expr.Expr) -> ast.Expression:
             rendered: ast.Expression = node.accept(
@@ -2100,7 +2109,13 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return loop
 
         def build_duration(self, duration: Any, unit: str) -> ast.Expression | None:
-            return super().build_duration(*_qasm_duration_parts(duration, unit))
+            duration, unit = _qasm_duration_parts(duration, unit)
+            if unit == "expr" and isinstance(duration, expr.Expr):
+                rendered: ast.Expression = duration.accept(
+                    DurationExprBuilder(self._lookup_variable_for_expression)
+                )
+                return rendered
+            return super().build_duration(duration, unit)
 
         def build_for_loop(
             self, instruction: CircuitInstruction
@@ -4140,8 +4155,11 @@ def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
         if isinstance(operand, expr.Binary):
             pending.extend((operand.left, operand.right))
         elif isinstance(operand, expr.Cast | expr.Unary):
-            # The SDK's exporter can omit an implicit cast when printing it.
-            if isinstance(operand, expr.Cast) and operand.implicit:
+            if (
+                isinstance(operand, expr.Cast)
+                and operand.implicit
+                and not isinstance(operand.type, _QASM_TIMING_CAST_TYPES)
+            ):
                 return None
             pending.append(operand.operand)
         elif (

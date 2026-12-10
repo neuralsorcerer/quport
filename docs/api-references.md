@@ -255,8 +255,9 @@ A direct switch on a same-width signed cast uses the source bits and
 two's-complement encodings of its case labels. Constant casts in selectors
 and case labels preserve the declared width and the bit pattern of same-width
 signed and unsigned conversions.
-Register aliases created by `let` preserve the direction of inclusive
-ranges, including relative endpoints.
+Register aliases created by `let` and direct ranged wire operands preserve
+the direction of inclusive ranges, including relative endpoints. Equality and
+inequality conditions on bare ranged bit views read the bits in that order.
 Signed, unsigned, and Boolean casts of inline bit views preserve the
 selection order and record the selected bits as their classical reads.
 Views of sized unsigned expressions take that order from the declared width
@@ -317,6 +318,9 @@ multiples of named turns use their exact value at principal branch cuts.
 Integer power stacks that exceed the binary64 coefficient range can retain
 their factors for an unscaled symbolic input. OpenQASM export writes the
 stack back out, and binding applies the exact scale to the supplied angle.
+For a top-level scalar phase with one input multiplied by integer-valued
+constants, a scale whose magnitude crosses `2**53` also retains the exact
+factors until binding, even when the scale is finite in binary64.
 A compound symbolic expression whose scale cannot be deferred is reported
 with an import diagnostic. Controlling a custom gate with a deferred scale
 requires its phase parameter to be bound.
@@ -360,7 +364,8 @@ periods before adding controls.
 Integral powers of binary linear gates with phase-free CX and SWAP
 definitions use the binary map directly in compilation and verification.
 For Pauli Hamiltonians with a supported conserved symmetry, the same ordered
-powers are applied to the eigenphases within each symmetry sector.
+powers are applied to the eigenphases within each symmetry sector, including
+contributions from compatible commuting projectors.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -620,7 +625,8 @@ The writer uses a duration literal for supported constant arithmetic in
 boxes and delays when one portable literal preserves the exact duration and
 the scheduler's zero classification. The loader reconstructs supported
 constant duration expressions that need to retain their arithmetic, including
-exact integer literals in device cycles.
+exact integer literals in device cycles. Export spells out implicit scalar
+casts in timing expressions so reloading keeps their widths and rounding.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
@@ -769,6 +775,8 @@ satisfy whatever the timing:
   preparation as well.
   Later-ready holds at the same QPU also need enough time on its communication
   ports, even when the transfers use different links.
+  A teleport return becomes ready after the teleported operand's host gate
+  finishes. The audit accounts for that release time on links and ports.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -856,6 +864,8 @@ The search compares congestion scores before rounding the routed demands and
 squared link loads. The published diagnostics remain floating-point values.
 If a full placement has a cut above the floating-point range, recovery may
 use successive capacity-preserving swaps to reach a reportable cut.
+Annealing keeps a constant temperature exact and bounds interpolated
+temperatures by their configured endpoints.
 
 `ebit_partition(n, weights, n_qpus, capacity, comm_ports_per_qpu, sp, packets, seed=None)`
 is the `ebit` strategy itself: `tpccap_sa_partition` with `w_dist=0`, `w_ebit=1`,

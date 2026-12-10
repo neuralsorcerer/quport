@@ -1739,17 +1739,21 @@ def tpccap_sa_partition(
 
     log_start, log_end = math.log(temp0), math.log(temp_end)
     log_min, log_max = min(log_start, log_end), max(log_start, log_end)
+    temp_min, temp_max = min(temp0, temp_end), max(temp0, temp_end)
     for step in range(steps):
         # Interpolate the logarithms: the ratio of two positive finite
         # temperatures can still overflow or underflow.
         if step == steps - 1:
             temp = temp_end
-        elif step == 0:
+        elif step == 0 or temp0 == temp_end:
             temp = temp0
         else:
             fraction = step / (steps - 1)
             log_temp = log_start + fraction * (log_end - log_start)
             temp = math.exp(min(log_max, max(log_min, log_temp)))
+            # Exponentiating a rounded endpoint logarithm can move outside
+            # the requested temperature range even after bounding the log.
+            temp = min(temp_max, max(temp_min, temp))
 
         proposal_swap = rng.random() < p_swap
         v = -1

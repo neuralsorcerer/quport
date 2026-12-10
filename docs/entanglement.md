@@ -47,6 +47,8 @@ which an operation commutes with `Z`. It uses the following rules.
 
 1. For Qiskit's standard annotation class, control modifiers add diagonal
    operands. Inverse and power modifiers preserve established diagonal operands.
+   When the base is a standard-gate subclass with a custom array matrix, the
+   annotation reads that matrix and QuPort analyzes it directly.
    For annotation subclasses, QuPort uses the actual matrix when it can build
    one for at most six qubits.
 2. Tables for Qiskit's standard gates identify diagonal operands for operations

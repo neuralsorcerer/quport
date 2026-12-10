@@ -9,7 +9,7 @@
 from collections import OrderedDict
 from enum import IntEnum
 from fractions import Fraction
-from math import ulp
+from math import nextafter, ulp
 from sys import float_info, maxsize
 from typing import Any
 
@@ -2039,6 +2039,41 @@ def test_annealing_interpolates_extreme_finite_temperatures() -> None:
     # The middle temperature is 1, so its worsening proposal is rejected.
     # Forming the endpoint ratio overflows and would accept it unconditionally.
     assert anneal.accepted == 1
+
+
+@pytest.mark.parametrize(
+    ("temperature", "weight", "accepted"),
+    [(1e300, 2.7132671777744694e299, 2), (1e308, 2.71326717777452e307, 1)],
+)
+@pytest.mark.parametrize("constant", [True, False])
+def test_annealing_keeps_temperatures_within_the_supplied_endpoints(
+    temperature: float, weight: float, accepted: int, constant: bool
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    temp_end = temperature if constant else nextafter(temperature, float("inf"))
+
+    # Either swap from the seed cuts both edges. For this seed, the middle
+    # acceptance draw lies between the probability at the supplied temperature
+    # and the one obtained by exponentiating its rounded logarithm.
+    result, _, anneal = tpccap_sa_partition(
+        4,
+        {(0, 1): weight, (2, 3): weight},
+        2,
+        2,
+        1,
+        paths,
+        seed=2,
+        steps=3,
+        temp0=temperature,
+        temp_end=temp_end,
+        p_swap=1.0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == anneal.best_objective == 0.0
+    assert anneal.accepted == accepted
 
 
 def test_disabled_congestion_term_does_not_poison_annealing_objective() -> None:

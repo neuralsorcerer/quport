@@ -88,7 +88,11 @@ from qiskit.transpiler.passes import HighLevelSynthesis
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
 from quport._artifacts import is_windows_null, open_text_output
-from quport._phase import finite_phase_angle, split_numeric_phase
+from quport._phase import (
+    _DeferredScalarPhaseGate,
+    finite_phase_angle,
+    split_numeric_phase,
+)
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
@@ -102,7 +106,11 @@ from quport.distributed import (
     _route_keeping_order,
     _transpile_preserving_residual_phases,
 )
-from quport.entanglement import is_standard_gate, is_standard_namesake
+from quport.entanglement import (
+    _standard_gate_array_overridden,
+    is_standard_gate,
+    is_standard_namesake,
+)
 from quport.hypergraph import build_distributable_packets
 from quport.interaction import (
     extract_temporal_twoq_weights,
@@ -566,6 +574,10 @@ def _needs_operation_expansion(
     namesake used inside another custom gate reaches the name-keyed lookup
     just as surely as one written at the top level.
     """
+    if isinstance(operation, _DeferredScalarPhaseGate):
+        # Inlining keeps the resulting raw phase gates out of native
+        # definition-phase folding, which can erase tiny negative angles.
+        return not operation.is_parameterized()
     if is_standard_namesake(operation) or _bounded_rotation(operation) is not operation:
         return True
     if isinstance(operation, ControlFlowOp):
@@ -578,6 +590,10 @@ def _needs_operation_expansion(
         base = operation.base_op
         return (
             in_control_flow
+            or (
+                type(operation) is AnnotatedOperation
+                and _standard_gate_array_overridden(base)
+            )
             or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
             or _fractional_rotation(operation) is not None
@@ -695,7 +711,9 @@ def _append_expanded(
         if scaled is not None:
             operation = scaled
         elif ordered is None:
-            base = _normalize_annotation_base(operation.base_op)
+            base = _normalize_annotation_base(
+                operation.base_op, annotation_base=type(operation) is AnnotatedOperation
+            )
             if base is not operation.base_op:
                 operation = AnnotatedOperation(base, operation.modifiers)
         else:
@@ -2419,11 +2437,40 @@ def _fractionally_powered_pauli_components(
     return circuit
 
 
+def _projectors_in_pauli_sector_basis(
+    sectors: _PauliSymmetrySectors,
+    scalar: Fraction,
+    projectors: Mapping[_PauliWord, Fraction],
+) -> tuple[Fraction, dict[_PauliWord, Fraction]] | None:
+    """Express a commuting projector product in the companion's sector basis."""
+    width = sectors.basis.num_qubits
+    expanded = _expand_joint_projector_terms(width, scalar, projectors)
+    if expanded is None:
+        return None
+    scalar, terms = expanded
+    if not terms:
+        return scalar, terms
+    paulis = SparsePauliOp.from_sparse_list(
+        [(label, list(wires), 1.0) for label, wires in terms], width
+    ).paulis.evolve(Clifford(sectors.basis), frame="s")
+    if paulis.x[:, sectors.wire].any():
+        return None
+    transformed = {
+        (label, tuple(wires)): coefficient if sign.real > 0 else -coefficient
+        for (label, wires, sign), coefficient in zip(
+            SparsePauliOp(paulis).to_sparse_list(), terms.values(), strict=True
+        )
+    }
+    return scalar, transformed
+
+
 def _fractionally_powered_pauli_sectors(
     sectors: _PauliSymmetrySectors,
     powers: Sequence[Fraction],
     amplification: Fraction,
     controls: list[ControlModifier],
+    *,
+    companion: tuple[Fraction, Mapping[_PauliWord, Fraction]] | None = None,
 ) -> QuantumCircuit | None:
     """Apply the principal powers within each invariant Pauli sector."""
     width = sectors.basis.num_qubits
@@ -2441,7 +2488,15 @@ def _fractionally_powered_pauli_sectors(
         (sectors.scalar, sectors.positive),
         (sectors.scalar + sectors.relative_scalar, sectors.negative),
     )
+    offset, companion_terms = (Fraction(), None) if companion is None else companion
     for state, (scalar, product) in enumerate(branches):
+        projected = None
+        scalar += offset
+        if companion_terms is not None:
+            shift, projected = _pauli_sector_angles(
+                companion_terms, sectors.wire, 1 - 2 * state
+            )
+            scalar += shift
         # The sector bit follows the outer controls. Restrict the scalar
         # phase and all joint rotations to the full control state.
         definition = _fractionally_powered_pauli_components(
@@ -2451,6 +2506,7 @@ def _fractionally_powered_pauli_sectors(
             powers,
             amplification,
             [ControlModifier(1, state), *controls],
+            projectors=projected or None,
         )
         if definition is None:
             return None
@@ -2474,7 +2530,15 @@ def _fractionally_powered_pauli_evolution(
         return None if definition is None else (definition, [])
     if isinstance(plan, _CommutingProjectorProduct):
         if isinstance(plan.pauli, _PauliSymmetrySectors):
-            return None
+            companion = _projectors_in_pauli_sector_basis(
+                plan.pauli, plan.scalar, plan.terms
+            )
+            if companion is None:
+                return None
+            definition = _fractionally_powered_pauli_sectors(
+                plan.pauli, powers, amplification, controls, companion=companion
+            )
+            return None if definition is None else (definition, [])
         if plan.pauli is not None:
             definition = _fractionally_powered_pauli_components(
                 evolution.num_qubits,
@@ -2802,15 +2866,24 @@ def _range_reduce_rotation_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
-def _normalize_annotation_base(base: Any) -> Any:
-    base = _normalize_annotation_phases(base)
+def _normalize_annotation_base(base: Any, *, annotation_base: bool = True) -> Any:
+    base = _normalize_annotation_phases(base, annotation_base=annotation_base)
     return _without_namesakes(base) if _needs_operation_expansion(base) else base
 
 
 def _normalize_annotation_phases(
-    operation: Any, active: frozenset[int] = frozenset()
+    operation: Any,
+    active: frozenset[int] = frozenset(),
+    *,
+    annotation_base: bool = False,
 ) -> Any:
     """Range-reduce raw scalar gates before synthesis combines their phases."""
+    if annotation_base and _standard_gate_array_overridden(operation):
+        from qiskit.quantum_info import Operator
+
+        # The annotation reads this matrix even if a circuit would dispatch
+        # the marked base gate to Qiskit's native standard implementation.
+        return UnitaryGate(Operator(operation).data, label=operation.label)
     if type(operation) is GlobalPhaseGate:
         angle = finite_phase_angle(operation.params[0])
         if angle is not None and abs(angle) >= tau:
@@ -2826,7 +2899,9 @@ def _normalize_annotation_phases(
         return bounded
     if isinstance(operation, AnnotatedOperation):
         original = operation.base_op
-        base = _normalize_annotation_phases(original, active)
+        base = _normalize_annotation_phases(
+            original, active, annotation_base=type(operation) is AnnotatedOperation
+        )
         if base is not original:
             return AnnotatedOperation(base, operation.modifiers)
         return operation

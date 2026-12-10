@@ -727,6 +727,110 @@ def test_input_qasm_defers_overflowing_symbolic_phase_scales(
         )
 
 
+@pytest.mark.parametrize(
+    ("statement", "angle", "head", "correction"),
+    [
+        ("pow(1e308) @ gphase(theta);", 2.5e-309, 0.2500000000000002, 0.0),
+        ("pow(1e9) @ pow(1e9) @ gphase(theta);", 1e-18, 1.0, 0.0),
+        ("pow(100000000000000000001) @ gphase(theta);", 0.125, 1.25e19, 0.125),
+        ("pow(2) @ gphase(theta * 1e308);", 2.5e-309, 0.5000000000000004, 0.0),
+        ("pow(2) @ gphase(-(1e308 * theta));", 2.5e-309, -0.5000000000000004, 0.0),
+    ],
+)
+def test_input_qasm_defers_large_integer_scales_for_a_single_phase_input(
+    tmp_path: Path, statement: str, angle: float, head: float, correction: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "large_finite_phase_scale.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; " + statement,
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = exp(head * 1j) * exp(correction * 1j)
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"theta": angle})
+        assert Operator(bound).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
+        if correction:
+            config = MultiQPUConfig(
+                n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0
+            )
+            compiled = compile_distributed(bound, config, seed=0).physical_circuit
+            assert Operator(compiled).data[0, 0] == pytest.approx(
+                expected, rel=0, abs=5e-16
+            )
+
+
+def test_input_qasm_compilation_keeps_tiny_negative_deferred_phase(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "tiny_negative_deferred_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q; pow(1e18) @ gphase(theta);",
+        encoding="utf-8",
+    )
+    path.write_text(qasm3_text(_load_qasm_circuit(path)), encoding="utf-8")
+    theta = -5e-324
+    bound = _load_qasm_circuit(path).assign_parameters({"theta": theta})
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    compiled = compile_distributed(bound, config, seed=0).physical_circuit
+
+    assert Operator(bound).data[0, 0].imag == theta * 1e18
+    assert Operator(compiled).data[0, 0].imag == theta * 1e18
+
+
+@pytest.mark.parametrize(
+    ("phase", "scale"),
+    [
+        ("pow(3) @ gphase(value);", 3),
+        ("pow(3) @ gphase(2 * value);", 6),
+        ("pow(1e18) @ gphase(value);", 1e18),
+    ],
+)
+def test_input_qasm_keeps_finite_symbolic_scales_in_controlled_custom_gates(
+    tmp_path: Path, phase: str, scale: int | float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "finite_controlled_phase_scale.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta;\n'
+        f"gate g(value) t {{ {phase} x t; }}\n"
+        "qubit[2] q; ctrl @ g(theta) q[0], q[1];",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = exp((scale * 0.125) * 1j)
+    for candidate in (before, _load_qasm_circuit(path)):
+        actual = Operator(candidate.assign_parameters({"theta": 0.125})).data
+        assert actual[0, 0] == pytest.approx(1.0, rel=0, abs=5e-16)
+        assert actual[3, 1] == pytest.approx(expected, rel=0, abs=5e-16)
+
+
 def test_input_qasm_diagnoses_overflow_of_a_compound_symbolic_phase(
     tmp_path: Path,
 ) -> None:
@@ -2813,6 +2917,7 @@ def test_qasm_loader_rejects_unproven_signed_switch_encodings(
         ("unsigned", "uint[2](c[{3,1}])", (3, 1), "register"),
         ("signed", "int[2](c[3:-2:1])", (3, 1), "register"),
         ("comparison", "uint[2](c[-2:-1]) == 2", (2, 3), "register"),
+        ("bitstring-comparison", 'c[2:-1:0] == "001"', (2, 1, 0), "register"),
         ("boolean", "bool(c[1:2])", (1, 2), "register"),
         ("unsigned", "uint[2](c[-3:-1][{2,0}])", (3, 1), "register"),
         ("unsigned", "uint[2](uint[4](c)[1:2])", (1, 2), "typed-value"),
@@ -2863,7 +2968,9 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
     low, *high = (expr.cast(bit, width) for bit in bits)
     first_pair = expr.bit_or(low, expr.shift_left(high[0], 1))
     expected = first_pair
-    if len(indices) == 4:
+    if len(indices) == 3:
+        expected = expr.bit_or(expr.shift_left(high[1], 2), first_pair)
+    elif len(indices) == 4:
         expected = expr.bit_or(
             first_pair,
             expr.bit_or(expr.shift_left(high[1], 2), expr.shift_left(high[2], 3)),
@@ -2874,6 +2981,8 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
         assert [labels for labels, _ in control.cases_specifier()] == [(2,)]
     elif form == "comparison":
         assert control.condition == expr.equal(expected, 2)
+    elif form == "bitstring-comparison":
+        assert control.condition == expr.equal(expected, expr.cast(1, width))
     else:
         assert control.condition == expr.cast(expected, types.Bool())
 
@@ -3626,6 +3735,85 @@ def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> Non
     with pytest.raises(typer.BadParameter, match="index out of range") as error:
         _load_qasm_circuit(path)
     assert isinstance(error.value.__cause__, IndexError)
+
+
+@pytest.mark.parametrize(
+    ("target", "operand", "bits"),
+    [
+        ("2:-1:0", "2:-1:0", ((2, 2), (1, 1), (0, 0))),
+        ("0:2", "2 /* ] */ : -1 : 0", ((2, 0), (1, 1), (0, 2))),
+        ("-2:-1", "-2:-1", ((1, 1), (2, 2))),
+        ("-2:-1", "0:1", ((0, 1), (1, 2))),
+        ("1:2", "0:1", ((0, 1), (1, 2))),
+        ("2:1", "2:1", ()),
+    ],
+    ids=["reverse", "mixed", "relative", "relative-target", "forward", "empty"],
+)
+def test_qasm_loader_preserves_direct_measurement_ranges(
+    tmp_path: Path, target: str, operand: str, bits: tuple[tuple[int, int], ...]
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "direct-range.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[3] q; bit[3] c; c[{target}] = measure q[{operand}];",
+        encoding="utf-8",
+    )
+    expected = QuantumCircuit(3, 3)
+    for qubit, clbit in bits:
+        expected.measure(qubit, clbit)
+
+    loaded = _load_qasm_circuit(path)
+    assert list(loaded.data) == list(expected.data)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    assert list(_load_qasm_circuit(path).data) == list(expected.data)
+
+
+@pytest.mark.parametrize(
+    ("operation", "operand", "indices"),
+    [
+        ("x", "2:-1:0", (2, 1, 0)),
+        ("x", "-2:-1", (1, 2)),
+        ("x", "0:1", (0, 1)),
+        ("reset", "2:-1:0", (2, 1, 0)),
+        ("reset", "-2:-1", (1, 2)),
+        ("barrier", "2:-1:0", (2, 1, 0)),
+    ],
+)
+def test_qasm_loader_preserves_direct_quantum_operand_ranges(
+    tmp_path: Path, operation: str, operand: str, indices: tuple[int, ...]
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "direct-range.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[3] q; '
+        f"{operation} q[{operand}];",
+        encoding="utf-8",
+    )
+    expected = QuantumCircuit(3)
+    getattr(expected, operation)(list(indices))
+
+    loaded = _load_qasm_circuit(path)
+    assert list(loaded.data) == list(expected.data)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    assert list(_load_qasm_circuit(path).data) == list(expected.data)
+
+
+def test_qasm_loader_rejects_mismatched_direct_measurement_ranges(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "direct-range.qasm"
+    path.write_text(
+        "OPENQASM 3.1; qubit[3] q; bit[3] c; c[0:1] = measure q[2:-1:0];",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="register size error"):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize(

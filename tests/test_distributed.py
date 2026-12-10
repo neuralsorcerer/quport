@@ -6052,6 +6052,94 @@ def test_remote_bundle_checks_retained_compound_durations(
     assert reassemble_distributed_program(reloaded, local, [manifest], arch) == merged
 
 
+@pytest.mark.parametrize("form", ["si", "large-ticks", "uint-narrowing"])
+def test_bundle_preserves_implicit_scalar_casts_in_durations(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+    from fractions import Fraction
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+    from quport.schedule import _constant_duration_value
+
+    large = 2**53 + 1
+
+    def duration(*, implicit: bool) -> expr.Expr:
+        if form == "large-ticks":
+            scalar = expr.Cast(expr.lift(1), types.Float(), implicit=implicit)
+            return expr.mul(Duration.dt(large), scalar)
+        if form == "uint-narrowing":
+            scalar = expr.Cast(expr.lift(257), types.Uint(8), implicit=implicit)
+            return expr.mul(Duration.ns(1), scalar)
+        floating = expr.Cast(expr.lift(large), types.Float(), implicit=implicit)
+        return expr.mul(Duration.ns(1), expr.sub(floating, float(large - 3)))
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    authored = duration(implicit=True)
+    local_body = QuantumCircuit(1)
+    local_body.h(0)
+    mapped.append(BoxOp(local_body, duration=authored, unit="expr"), [0])
+    mapped.append(Delay(authored, unit="expr"), [1])
+    remote_body = QuantumCircuit(2)
+    remote_body.append(Delay(authored, unit="expr"), [0])
+    remote_body.cx(0, 1)
+    mapped.append(BoxOp(remote_body, duration=authored, unit="expr"), [0, other])
+
+    program = split_into_qpus(mapped, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    delay_control = control["nested"][0]["control"]
+    evaluation = None
+    if form == "uint-narrowing":
+        assert "box_duration" not in control
+        assert "delay_duration" not in delay_control
+    else:
+        evaluation = (
+            (Fraction(large), float(2**53), "dt")
+            if form == "large-ticks"
+            else (Fraction(3, 10**9), 2e-9, "s")
+        )
+        exact, rounded, unit = evaluation
+        binary = Fraction(rounded)
+        expected = {
+            "unit": unit,
+            "exact": [hex(exact.numerator), hex(exact.denominator)],
+            "rounded": [hex(binary.numerator), hex(binary.denominator)],
+        }
+        assert control["box_duration"] == delay_control["delay_duration"] == expected
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    merged = reassemble_distributed_program(
+        _load_qasm_circuit(path), local, [manifest], arch
+    )
+
+    local_box, local_delay, remote_box = (item.operation for item in merged.data)
+    remote_delay = remote_box.blocks[0].data[0].operation
+    written_duration = duration(implicit=False)
+    for operation in (local_box, local_delay, remote_box, remote_delay):
+        assert operation.unit == "expr"
+        assert operation.duration == written_duration
+        assert _constant_duration_value(operation.duration) == evaluation
+    assert mapped.data[0].operation.duration == authored
+
+
 @pytest.mark.parametrize(
     "duration", ["uint[8](2) * 3", "scale * 3ns", "1ns - 2ns", "5ns / uint[2](0)"]
 )

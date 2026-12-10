@@ -745,6 +745,104 @@ def test_audit_allows_legacy_rounding_with_late_port_holds() -> None:
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("shared_link", "ports", "prepare_first", "makespan", "minimum"),
+    [
+        (True, 2, True, 765.0, 630.0),
+        (False, 1, True, 775.0, 640.0),
+        (False, 2, True, 530.0, 530.0),
+        (True, 2, False, 530.0, 530.0),
+    ],
+)
+def test_audit_accounts_for_late_teleport_returns(
+    shared_link: bool, ports: int, prepare_first: bool, makespan: float, minimum: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=2 if shared_link else 3,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=ports,
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=400.0,
+        swap=20.0,
+        epr_gen=100.0,
+        classical_rtt=10.0,
+        remote_gate_overhead=5.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, *peers = (block.compute for block in arch.all_blocks())
+    hosts = peers[0] if shared_link else tuple(peer[0] for peer in peers)
+    for index, host in enumerate(hosts):
+        if prepare_first or index:
+            mapped.delay(2, host)
+    for root, host in zip(roots, hosts, strict=True):
+        mapped.swap(host, root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # The sources can send immediately, but returns must wait for their own
+    # host operand and SWAP. Independent links only help when there is a port.
+    claim = replace(summary, makespan=530.0)
+    problems = audit_entanglement_schedule(claim, mapped, arch, model)
+    if minimum == 530.0:
+        assert problems == ()
+    else:
+        resource = "link (0, 1)" if shared_link else "QPU 0"
+        windows = "transfers" if shared_link else "port holds"
+        assert problems == (
+            f"makespan is 530.0, but {resource} needs until at least {minimum} "
+            f"for {windows} starting no earlier than 420.0",
+        )
+
+
+def test_audit_allows_legacy_rounding_when_teleport_returns_contend() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=0.1, swap=0.025, epr_gen=0.025, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, hosts = (block.compute for block in arch.all_blocks())
+    ready = 0.0
+    for _ in range(10):
+        for host in hosts:
+            mapped.x(host)
+        ready += model.oneq
+    for root, host in zip(roots, hosts, strict=True):
+        mapped.swap(host, root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # Both sends can occur before the prepared host gates, then the two
+    # returns can occupy the link in turn. Replay it on the old float clock.
+    receive_start = ready + model.swap
+    first_return = receive_start + model.epr_gen
+    second_return = first_return + model.epr_gen
+    source_busy = (
+        2 * model.epr_gen
+        + (first_return - receive_start)
+        + (second_return - first_return)
+    )
+    host_busy = first_return + (second_return - model.epr_gen)
+    assert second_return < 1.075
+    legacy = replace(
+        summary,
+        makespan=second_return,
+        peak_ports_in_use=(1, 2),
+        port_busy_time=(source_busy, host_busy),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize(
     ("gate", "phase_time", "claim", "link_floor"),

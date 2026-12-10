@@ -102,7 +102,10 @@ class _DeferredScalarPhaseGate(Gate):
         if angle is None:
             raise ValueError("a deferred scalar phase requires a finite angle")
         product = Fraction(angle) * self._scale
-        if abs(product) > _MAX_FINITE:
+        if abs(product) > _TAU:
+            # The compiler can turn the scalar gates in this definition into
+            # a circuit phase. Reduce first so that SDK wrapping with its
+            # binary64 full turn cannot corrupt a large angle.
             quantum = Fraction(ulp(0.0))
             product = round(_principal_raw_phase(product) / quantum) * quantum
         definition = QuantumCircuit()

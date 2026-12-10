@@ -2727,6 +2727,7 @@ class _GateWork:
     rounding_steps: int
     block_delays: list[int]
     block_starts: list[tuple[int, int]]
+    block_returns: list[tuple[int, int]]
     global_barriers: list[int]
     scoped_barriers: list[tuple[int, list[int]]]
     phase_bounds: list[tuple[int, int]]
@@ -2747,9 +2748,10 @@ def _gate_work(
     The chain includes gate execution, penalties and protocol phases. It
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
-    each block to bound its host port hold, and keep each root's readiness
-    before setup to bound the start of its transfers. Global barriers divide the
-    dependency chain into phases with their own durations and rounding steps.
+    each block to bound its host port hold. Track readiness before setup and
+    before a teleport returns to bound when their transfers can start. Global
+    barriers divide the dependency chain into phases with their own durations
+    and rounding steps.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
@@ -2764,6 +2766,7 @@ def _gate_work(
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
     block_starts = [(0, 0)] * len(blocks)
+    block_returns = [(0, 0)] * len(blocks)
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
@@ -2860,6 +2863,9 @@ def _gate_work(
             work[qpu] += duration
             counts[qpu] += int(duration > 0)
         for root, copy, return_time in copy_ends.get(index, ()):
+            ordinal = copy - mapped.num_qubits
+            if blocks[ordinal].protocol == "teleport":
+                block_returns[ordinal] = ready[copy], steps
             steps += _RETURN_ROUNDING_STEPS * int(return_time > 0)
             ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
@@ -2874,6 +2880,7 @@ def _gate_work(
         steps,
         block_delays,
         block_starts,
+        block_returns,
         global_barriers,
         scoped_barriers,
         phase_bounds,
@@ -2978,11 +2985,12 @@ def audit_entanglement_schedule(
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. The first transfer on a link
       or in a conflicting group waits for the work on its root before setup.
-      The last transfer still needs time for its remaining protocol and gate work. Transfers
-      whose roots become ready later also need their own time on the link. Each
-      phase separated by a global barrier needs time for gate dependencies,
-      link transfers (including pairwise conflicting routes) and complete port holds within
-      the phase. Live copies that span both phase boundaries use ports
+      The last transfer still needs time for its remaining protocol and gate
+      work. Transfers whose roots become ready later, and returns that wait
+      for a remote gate, need their own time on the link and on the source
+      QPU's ports. Each phase separated by a global barrier needs time for gate
+      dependencies, link transfers (including pairwise conflicting routes) and
+      complete port holds within the phase. Live copies that span both phase boundaries use ports
       throughout the phase. The strongest bound in each phase contributes to
       the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
@@ -3508,12 +3516,16 @@ def _plan_derived_problems(
             windows[duration] += 1
             phase_ports[qpu] = windows, previous_steps + steps
 
-    for block, times, delays, (start, start_steps) in zip(
-        blocks, block_times, gate_work.block_delays, gate_work.block_starts
+    for block, times, delays, ready_at, return_ready_at in zip(
+        blocks,
+        block_times,
+        gate_work.block_delays,
+        gate_work.block_starts,
+        gate_work.block_returns,
     ):
         if times is None:
             continue
-        ready_at = start, start_steps
+        start, start_steps = ready_at
         distribute = times.distribution
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
@@ -3535,14 +3547,14 @@ def _plan_derived_problems(
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
         window = (
             _legacy_phase_floor(clock, distribute, clock.audit_time(distribute))
-            if distribute and (start or len(edges) > 1)
+            if distribute and (start or return_ready_at[0] or len(edges) > 1)
             else 0
         )
-        late_transfer = None
-        if start and window:
-            late_transfer = _ReadyWindow(
-                start, start_steps, window, trips, trips, followup, followup_steps
-            )
+        late_transfers = [
+            _ReadyWindow(at, steps, window, 1, 1, followup, followup_steps)
+            for at, steps in (ready_at, return_ready_at)
+            if at and window
+        ]
         phase = (
             bisect_left(gate_work.global_barriers, block.start_index)
             if gate_work.global_barriers
@@ -3559,8 +3571,8 @@ def _plan_derived_problems(
                 link_windows.setdefault(edge, Counter())[distribute] += trips
                 first, most_steps = link_starts.get(edge, (start, start_steps))
                 link_starts[edge] = min(first, start), max(most_steps, start_steps)
-                if late_transfer is not None:
-                    late_link_transfers.setdefault(edge, []).append(late_transfer)
+                if late_transfers:
+                    late_link_transfers.setdefault(edge, []).extend(late_transfers)
                 shortest, most_steps = link_followups.get(
                     edge, (followup, followup_steps)
                 )
@@ -3604,7 +3616,7 @@ def _plan_derived_problems(
         )
         if teleport:
             record_port_hold(
-                block.root_qpu, times.return_floor, return_steps, phase, ready_at
+                block.root_qpu, times.return_floor, return_steps, phase, return_ready_at
             )
         host_floor = times.setup_floor + served + times.return_floor
         # A live copy can carry its hold across a barrier. Count complete holds

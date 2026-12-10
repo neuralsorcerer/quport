@@ -318,6 +318,10 @@ def _load_qasm_circuit(
         return circuit
 
     def parse_qasm3() -> QuantumCircuit:
+        # Keep the source prefilter broad enough for comments between tokens.
+        # Only a parsed register operand can trigger the inclusive-range repair.
+        may_have_wire_ranges = "[" in source and ":" in source
+
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
             may_have_control = required_comparisons and (
                 re.search(r"\b(?:if|while|switch)\b", source) is not None
@@ -326,6 +330,7 @@ def _load_qasm_circuit(
                 "uint" not in source
                 and "gphase" not in source
                 and not may_have_control
+                and not may_have_wire_ranges
                 and re.search(r"\b(?:box|delay|gate|let)\b", source) is None
             ):
                 return None
@@ -366,6 +371,12 @@ def _load_qasm_circuit(
                 and str(exc) == "index out of range"
                 and re.search(r"\blet\b", source) is not None
             )
+            # An incorrectly shortened range can break a broadcast measurement.
+            range_size_error = (
+                may_have_wire_ranges
+                and isinstance(exc, CircuitError)
+                and exc.message == "register size error"
+            )
             # The SDK can bind a scalar phase before the gate's formals and
             # the caller's same-named inputs have been separated.
             phase_binding_conflict = (
@@ -377,6 +388,7 @@ def _load_qasm_circuit(
                 isinstance(exc, QASM3ImporterError)
                 or typed_index_error
                 or alias_index_error
+                or range_size_error
                 or phase_binding_conflict
             ):
                 raise

@@ -569,6 +569,71 @@ def test_a_namesake_does_not_keep_a_cat_copy_alive_end_to_end() -> None:
     )
 
 
+@pytest.mark.parametrize("mutable", [False, True])
+@pytest.mark.parametrize("annotation_kind", ["inverse", "open-control", "nested"])
+def test_annotated_standard_subclasses_use_their_own_matrix(
+    mutable: bool, annotation_kind: str
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import SGate
+
+    from quport.aggregation import aggregate_remote_operations
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_telegate_equivalence
+
+    class ArrayOverride(SGate):
+        def __array__(self, dtype=None, copy=None):
+            return np.array([[0, 1], [1, 0]], dtype=dtype)
+
+    base = ArrayOverride(_force_mutable=mutable)
+    if annotation_kind == "inverse":
+        operation = AnnotatedOperation(base, InverseModifier())
+        expected = QuantumCircuit(1)
+        expected.x(0)
+    else:
+        operation = AnnotatedOperation(base, ControlModifier(1, 0))
+        if annotation_kind == "nested":
+            operation = AnnotatedOperation(operation, InverseModifier())
+        expected = QuantumCircuit(2)
+        expected.x(0)
+        expected.cx(0, 1)
+        expected.x(0)
+
+    width = expected.num_qubits
+    circuit = QuantumCircuit(width)
+    circuit.append(operation, range(width))
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    np.testing.assert_allclose(Operator(circuit).data, Operator(expected).data)
+    np.testing.assert_allclose(
+        Operator(translated).data, Operator(expected).data, atol=1e-13, rtol=0
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=3, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    root = width - 1
+    mapped.cx(root, 4)
+    mapped.append(operation, range(width))
+    mapped.cx(root, 5)
+    assert diagonal_positions(operation) == set(range(root))
+    plan = aggregate_remote_operations(mapped, arch)
+    assert plan.epr_pairs == 2
+    assert verify_telegate_equivalence(mapped, arch, plan)
+
+    # An instruction stored directly in a circuit uses its inherited native
+    # marker. Its standalone behavior must still match the stock phase gate.
+    standalone = QuantumCircuit(1)
+    standalone.append(base, [0])
+    compiled_standalone = _translate_to_basis(standalone, ("u", "cx"), 0)
+    assert diagonal_positions(standalone.data[0].operation) == {0}
+    np.testing.assert_allclose(
+        Operator(compiled_standalone).data, Operator(SGate()).data
+    )
+
+
 @pytest.mark.parametrize(
     ("make", "name"),
     [("XGate", "t"), ("SwapGate", "rzz"), ("HGate", "rz")],

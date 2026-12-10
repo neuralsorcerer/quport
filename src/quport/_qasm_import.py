@@ -433,12 +433,16 @@ def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
     return None
 
 
-def _is_bit_view(node: ast.IndexExpression) -> bool:
-    return isinstance(node.index, ast.DiscreteSet) or (
-        isinstance(node.index, list)
-        and len(node.index) == 1
-        and isinstance(node.index[0], ast.RangeDefinition)
+def _is_range_index(index: ast.IndexElement) -> bool:
+    return (
+        isinstance(index, list)
+        and len(index) == 1
+        and isinstance(index[0], ast.RangeDefinition)
     )
+
+
+def _is_bit_view(node: ast.IndexExpression) -> bool:
+    return isinstance(node.index, ast.DiscreteSet) or _is_range_index(node.index)
 
 
 def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
@@ -494,7 +498,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
-        self.alias_operands: set[int] = set()
+        self.register_view_operands: set[int] = set()
         self.direct_switches: dict[int, _SwitchSelector] = {}
         self.duration_repaired = False
         self.compound_durations = False
@@ -536,7 +540,7 @@ class _ControlFlowUsage(QASMVisitor):
         # The right-hand side still sees the outer binding. The name only
         # shadows it in the remaining statements of this local scope.
         if isinstance(node.value, (ast.IndexExpression, ast.Concatenation)):
-            self.alias_operands.add(id(node.value))
+            self.register_view_operands.add(id(node.value))
         self.visit(node.value)
         name = node.target.name
         if (binder := self._binders.get(name)) is not None:
@@ -547,6 +551,11 @@ class _ControlFlowUsage(QASMVisitor):
         binder = self._binders.get(node.name)
         if binder is not None:
             self.referenced.add(id(binder))
+
+    def visit_IndexedIdentifier(self, node: ast.IndexedIdentifier) -> None:
+        if any(_is_range_index(index) for index in node.indices):
+            self.register_view_operands.add(id(node))
+        self.generic_visit(node)
 
     def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
         self._select(node.condition)
@@ -624,6 +633,16 @@ class _ControlFlowUsage(QASMVisitor):
             self.visit(node.default)
 
     def _select(self, condition: ast.Expression) -> None:
+        if isinstance(condition, ast.BinaryExpression) and condition.op.name in (
+            "==",
+            "!=",
+        ):
+            self.register_view_operands.update(
+                id(operand)
+                for operand in (condition.lhs, condition.rhs)
+                if isinstance(operand, ast.IndexExpression)
+                and _is_range_index(operand.index)
+            )
         if isinstance(condition, ast.Identifier) or _contains_condition_extension(
             condition
         ):
@@ -1115,7 +1134,7 @@ class _CompatibilityConverter(ConvertVisitor):
         compound_conditions: set[int],
         switches: _ExportedSwitches,
         *,
-        alias_operands: set[int],
+        register_view_operands: set[int],
         unused_legacy_indices: set[int],
         preserve_phases: bool,
         ordered_phases: set[int],
@@ -1129,7 +1148,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._conditions = conditions
         self._compound_conditions = compound_conditions
         self._switches = switches
-        self._alias_operands = alias_operands
+        self._register_view_operands = register_view_operands
         self._unused_legacy_indices = unused_legacy_indices
         self._unused_uint_declarations: dict[Parameter, _UnusedUintDeclaration] = {}
         self._active: dict[expr.Var, bool] = {}
@@ -1160,7 +1179,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self.phase_repaired = False
         self.numeric_phase_repaired = False
         self.compound_condition_repaired = False
-        self.alias_range_repaired = False
+        self.register_view_repaired = False
         self.duration_expression_repaired = False
         self.gate_order_repaired = False
 
@@ -1862,6 +1881,35 @@ class _CompatibilityConverter(ConvertVisitor):
             for residual in residuals:
                 circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
 
+    def _scalar_phase_integer_factors(
+        self, node: ast.Expression, context: State
+    ) -> tuple[Parameter, tuple[int, ...]] | None:
+        """Recognize a single input scaled by integer-valued constants."""
+        if isinstance(node, ast.Identifier):
+            value = self._resolve_scalar_phase_angle(node, context)
+            return (value, ()) if isinstance(value, Parameter) else None
+        if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+            inner = self._scalar_phase_integer_factors(node.expression, context)
+            if inner is not None:
+                parameter, factors = inner
+                return parameter, (*factors, -1)
+        if isinstance(node, ast.BinaryExpression) and node.op.name == "*":
+            inner = self._scalar_phase_integer_factors(node.lhs, context)
+            constant = node.rhs
+            if inner is None:
+                inner = self._scalar_phase_integer_factors(node.rhs, context)
+                constant = node.lhs
+            if inner is not None:
+                value = self._resolve_scalar_phase_angle(constant, context)
+                if (
+                    isinstance(value, (int, float))
+                    and isfinite(value)
+                    and value == int(value)
+                ):
+                    parameter, factors = inner
+                    return parameter, (*factors, int(value))
+        return None
+
     def _modify_scalar_phase(
         self,
         node: ast.QuantumPhase,
@@ -1918,21 +1966,46 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         ):
             factors = tuple(int(exponent) for _, exponent in powers)
-            if any(
+            overflows = any(
                 abs(scale) > float_info.max
                 for scale in accumulate(factors, operator.mul)
-            ):
-                ordinary = []
-                for term in addends:
-                    if isinstance(term, Parameter):
-                        deferred.append(_DeferredScalarPhaseGate(term, factors))
-                    elif isinstance(term, ParameterExpression) and term.parameters:
+            )
+            # Preserve the existing symbolic operator in custom gates and
+            # control flow while the coefficient fits in binary64. Those
+            # scopes can need control or manifest records before binding.
+            limit = (
+                1 << float_info.mant_dig
+                if context.scope is Scope.GLOBAL
+                else float_info.max
+            )
+            ordinary = []
+            for term in addends:
+                factored: tuple[Parameter, tuple[int, ...]] | None = None
+                if isinstance(term, Parameter):
+                    factored = term, ()
+                elif isinstance(term, ParameterExpression) and term.parameters:
+                    if len(addends) == 1:
+                        factored = self._scalar_phase_integer_factors(
+                            node.argument, context
+                        )
+                    if factored is None and overflows:
                         raise QASM3ImporterError(
                             "an overflowing scalar phase scale requires an unscaled input parameter"
                         )
-                    else:
-                        ordinary.append(term)
-                terms = tuple(ordinary)
+                if factored is not None:
+                    parameter, initial_factors = factored
+                    combined = (*initial_factors, *factors)
+                    # Keep large integer prefixes out of the SDK's floating
+                    # symbolic evaluator, which can erase small inputs even
+                    # when the coefficient is still a finite float.
+                    if any(
+                        abs(scale) > limit
+                        for scale in accumulate(combined, operator.mul)
+                    ):
+                        deferred.append(_DeferredScalarPhaseGate(parameter, combined))
+                        continue
+                ordinary.append(term)
+            terms = tuple(ordinary)
         if (
             self._exact_numeric
             and has_turn
@@ -2119,10 +2192,10 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_generic(
         self, node: ast.Expression, context: State, strict: bool
     ) -> tuple[Any, import_types.Type]:
-        if id(node) in self._alias_operands:
+        if id(node) in self._register_view_operands:
             resolver = _RegisterViewResolver(context, strict)
             value, value_type = resolver.resolve(node)
-            self.alias_range_repaired |= resolver.repaired
+            self.register_view_repaired |= resolver.repaired
         else:
             value, value_type = super()._resolve_generic(node, context, strict)
         return value, value_type
@@ -2237,6 +2310,15 @@ class _CompatibilityConverter(ConvertVisitor):
         return uses_index
 
     def _resolve_condition(self, node: ast.Expression, context: State) -> object:
+        if isinstance(node, ast.BinaryExpression) and any(
+            id(operand) in self._register_view_operands
+            for operand in (node.lhs, node.rhs)
+        ):
+            # The native importer can turn a nonempty slice into an empty register.
+            condition = self._resolve_comparison(node, context)
+            self._record_loop_index_uses(expr.iter_vars(condition))
+            self.compound_condition_repaired = True
+            return condition
         if id(node) in self._conditions:
             condition = self._resolve_predicate(node, context)
             if self._record_loop_index_uses(expr.iter_vars(condition)):
@@ -2556,9 +2638,16 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_comparison(
         self, node: ast.BinaryExpression, context: State
     ) -> expr.Expr:
-        values = [
-            self._resolve_operand(operand, context) for operand in (node.lhs, node.rhs)
-        ]
+        values = []
+        for operand in (node.lhs, node.rhs):
+            view = (
+                self._resolve_bit_view(operand, context, None)
+                if id(operand) in self._register_view_operands
+                else None
+            )
+            values.append(
+                self._resolve_operand(operand, context) if view is None else view
+            )
         if not all(
             isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
             for value in values
@@ -2681,7 +2770,7 @@ def load_compatible_qasm3(
         and not has_reordered_gate
         and not compound_conditions
         and not switches.selectors
-        and not collector.alias_operands
+        and not collector.register_view_operands
         and not collector.duration_repaired
         and not collector.compound_durations
     ):
@@ -2701,7 +2790,7 @@ def load_compatible_qasm3(
         conditions,
         compound_conditions,
         switches,
-        alias_operands=collector.alias_operands,
+        register_view_operands=collector.register_view_operands,
         unused_legacy_indices=unused_legacy_indices,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
@@ -2736,7 +2825,7 @@ def load_compatible_qasm3(
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired
-        or converter.alias_range_repaired
+        or converter.register_view_repaired
         or converter.gate_order_repaired
         or switches.selectors
         or collector.duration_repaired
