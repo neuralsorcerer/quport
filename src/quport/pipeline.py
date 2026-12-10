@@ -1785,13 +1785,11 @@ def _append_anticommuting_evolution(
     turn: Decimal,
     component: Sequence[int],
     *,
-    central_angle: float | None = None,
     control_projector: SparseObservable | None = None,
 ) -> None:
     """Conjugate a single Pauli rotation into an anticommuting exponential."""
     pivot, radius, rotations = _anticommuting_axis(paulis, axes, component)
-    if central_angle is None:
-        central_angle = float(radius.remainder_near(turn))
+    central_angle = float(radius.remainder_near(turn))
     num_controls = 0 if control_projector is None else control_projector.num_qubits
     targets = body.qubits[num_controls:]
     # Both basis changes cancel on the inactive control states. Only the
@@ -2424,9 +2422,17 @@ def _fractionally_powered_pauli_components(
         definition = _powered_commuting_pauli_basis(
             width, scalar, terms, powers, amplification, controls
         )
-    if definition is None or not rotations:
-        return definition
+    if definition is None:
+        return None
+    return _conjugate_pauli_rotations(definition, width, rotations)
 
+
+def _conjugate_pauli_rotations(
+    definition: QuantumCircuit, width: int, rotations: Sequence[tuple[Pauli, float]]
+) -> QuantumCircuit:
+    """Apply the Pauli basis changes on data wires around the powered circuit."""
+    if not rotations:
+        return definition
     circuit = definition.copy_empty_like()
     targets = circuit.qubits[-width:]
     for generator, angle in rotations:
@@ -2602,38 +2608,28 @@ def _fractionally_powered_pauli_evolution(
         )
         return None if definition is None else (definition, [])
 
-    body = QuantumCircuit(evolution.num_qubits)
+    width = evolution.num_qubits
     if not components:
         (phase,) = _principal_rotation_phases((-scalar,), powers, amplification)
-        body.append(GlobalPhaseGate(float(phase)), [])
-        return body, controls
+        return _projector_exponential_with_controls(width, -phase, {}, controls), []
 
     peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
     precision = _principal_phase_precision(peak)
     with localcontext(Context(prec=precision)):
         axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
-        # A lone word uses its signed coefficient. For a larger component,
-        # the conjugation already absorbs the sign of every coefficient.
-        radius = (
-            vector[0]
-            if len(vector) == 1
-            else Fraction(sum((axis**2 for axis in axes), Decimal()).sqrt())
-        )
-        first, second = _principal_rotation_phases(
-            (-scalar - radius, -scalar + radius), powers, amplification
-        )
-        phase = (first + second) / 2
-        if phase:
-            body.append(GlobalPhaseGate(float(phase)), [])
-        _append_anticommuting_evolution(
-            body,
-            paulis,
-            axes,
-            _decimal_full_turn(precision),
-            components[0],
-            central_angle=float((second - first) / 2),
-        )
-    return body, controls
+        pivot, norm, rotations = _anticommuting_axis(paulis, axes, components[0])
+    # A lone word retains its exact signed coefficient. For a larger
+    # component the conjugation absorbs the sign of each coefficient.
+    radius = vector[0] if len(vector) == 1 else Fraction(norm)
+    first, second = _principal_rotation_phases(
+        (-scalar - radius, -scalar + radius), powers, amplification
+    )
+    ((label, wires, _),) = SparsePauliOp(pivot).to_sparse_list()
+    terms = {(label, tuple(wires)): (second - first) / 2}
+    definition = _projector_exponential_with_controls(
+        width, -(first + second) / 2, terms, controls
+    )
+    return _conjugate_pauli_rotations(definition, width, rotations), []
 
 
 def _fractionally_powered_rotation(

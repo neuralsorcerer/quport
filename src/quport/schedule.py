@@ -2988,7 +2988,8 @@ def audit_entanglement_schedule(
       The last transfer still needs time for its remaining protocol and gate
       work. Transfers whose roots become ready later, and returns that wait
       for a remote gate, need their own time on the link and on the source
-      QPU's ports. Each phase separated by a global barrier needs time for gate
+      QPU's ports. Outward source holds must also leave time for the gates and
+      any return. Each phase separated by a global barrier needs time for gate
       dependencies, link transfers (including pairwise conflicting routes) and
       complete port holds within the phase. Live copies that span both phase boundaries use ports
       throughout the phase. The strongest bound in each phase contributes to
@@ -3474,6 +3475,7 @@ def _plan_derived_problems(
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     late_port_holds: dict[int, list[_ReadyWindow]] = {}
+    early_port_holds: dict[int, list[_ReadyWindow]] = {}
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
     phase_host_changes: dict[int, Counter[int]] = {}
@@ -3504,11 +3506,26 @@ def _plan_derived_problems(
         port_windows[qpu][duration] += 1
         port_steps[qpu] += steps
         start, start_steps = ready_at
-        if start:
+        tail, tail_steps = followup
+        if start or tail:
             window = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
-            if window:
+            if window and start:
                 late_port_holds.setdefault(qpu, []).append(
                     _ReadyWindow(start, start_steps, window, steps, 1, *followup)
+                )
+            if window and tail:
+                # Reverse these windows so the readiness sweep can check
+                # how much work must fit before their required follow-up.
+                early_port_holds.setdefault(qpu, []).append(
+                    _ReadyWindow(
+                        tail,
+                        tail_steps,
+                        window,
+                        steps,
+                        1,
+                        start,
+                        start_steps if start else 0,
+                    )
                 )
         if phase is not None:
             phase_ports = phase_port_windows.setdefault(phase, {})
@@ -3599,13 +3616,8 @@ def _plan_derived_problems(
         source_hold = entangler + (return_time if teleport else 0)
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
-        # A cat's gates and final message follow its source hold without
-        # requiring that source port again.
-        source_followup = (
-            (0, 0)
-            if teleport
-            else (served + times.return_floor, served_steps + return_steps)
-        )
+        # The setup hold ends before the gates and disentangler or return.
+        source_followup = served + times.return_floor, served_steps + return_steps
         record_port_hold(
             block.root_qpu,
             times.setup_floor,
@@ -3853,7 +3865,10 @@ def _plan_derived_problems(
                 f"makespan is {makespan}, but QPU {qpu} needs at least {duration} "
                 f"for its port holds on {capacity} ports"
             )
-        elif phase_problem is None and qpu in late_port_holds:
+            continue
+        if phase_problem is not None:
+            continue
+        if qpu in late_port_holds:
             interval = _late_resource_work_interval(
                 late_port_holds[qpu], capacity, makespan, clock
             )
@@ -3862,6 +3877,17 @@ def _plan_derived_problems(
                 problems.append(
                     f"makespan is {makespan}, but QPU {qpu} needs until at least "
                     f"{end_time} for port holds starting no earlier than {start_time}"
+                )
+                continue
+        if qpu in early_port_holds:
+            interval = _late_resource_work_interval(
+                early_port_holds[qpu], capacity, makespan, clock
+            )
+            if interval is not None:
+                followup_time, end_time = interval
+                problems.append(
+                    f"makespan is {makespan}, but QPU {qpu} needs at least "
+                    f"{end_time} for port holds followed by {followup_time} or more of work"
                 )
 
     gate_time = gate_work.local_work.copy()

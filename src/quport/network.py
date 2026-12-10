@@ -693,6 +693,15 @@ def _rounded_traffic_midpoint(forward: float, backward: float) -> float:
     return float((Fraction(forward) + Fraction(backward)) / 2)
 
 
+def _traffic_pair_is_close(forward: int | float, backward: int | float) -> bool:
+    """Check mirrored traffic in the original integer units when necessary."""
+    tolerance = 1e-12
+    if isinstance(forward, int) or isinstance(backward, int):
+        first, second = Fraction(forward), Fraction(backward)
+        return abs(first - second) <= Fraction(tolerance) * max(first, second)
+    return math.isclose(forward, backward, rel_tol=tolerance)
+
+
 def route_link_loads(
     traffic: list[list[float]],
     sp: QpuShortestPaths,
@@ -702,8 +711,8 @@ def route_link_loads(
 
     For each QPU pair ``(a, b)``, ``single_path`` follows one shortest path
     and ``ecmp`` splits traffic equally among all shortest paths. Loads are
-    accumulated on undirected edges. Near-equal mirrored traffic entries
-    are rounded to a shared midpoint before routing.
+    accumulated on undirected edges. Mirrored traffic entries within a
+    relative tolerance of 1e-12 are rounded to a shared midpoint before routing.
 
     Returns
     -------
@@ -735,13 +744,12 @@ def route_link_loads(
                 w_back = coerce_traffic(traffic_matrix[b][a])
                 if w < 0 or w_back < 0:
                     raise ValueError("traffic matrix must be non-negative")
-                if not math.isclose(w, w_back, rel_tol=1e-12):
-                    raise ValueError("traffic matrix must be symmetric")
-                if w == 0.0:
-                    continue
                 if w != w_back:
+                    if not _traffic_pair_is_close(w, w_back):
+                        raise ValueError("traffic matrix must be symmetric")
                     w = _rounded_traffic_midpoint(w, w_back)
-                yield a, b, w
+                if w:
+                    yield a, b, w
 
     tables = prepare_routing_tables(sp, n, mode)
     return _route_link_pairs(iter_routed_pairs(), tables)

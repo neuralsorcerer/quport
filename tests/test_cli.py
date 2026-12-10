@@ -727,6 +727,96 @@ def test_input_qasm_defers_overflowing_symbolic_phase_scales(
         )
 
 
+@pytest.mark.parametrize("shifted", [False, True])
+def test_qasm_exports_deferred_phase_inside_wrapped_zero_wire_gate(
+    tmp_path: Path, shifted: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "wrapped_deferred_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; "
+        "pow(2) @ inv @ pow(1e308) @ gphase(theta);",
+        encoding="utf-8",
+    )
+    input_angle = Parameter("renamed")
+    deferred = _load_qasm_circuit(path).assign_parameters(
+        {"theta": input_angle + 0.125 if shifted else input_angle}
+    )
+    wrapper = QuantumCircuit(global_phase=Parameter("offset"))
+    wrapper.append(deferred.to_gate(), [])
+    source = QuantumCircuit(1)
+    source.append(wrapper.to_gate(), [])
+
+    exported = qasm3_text(source)
+    assert "phase binding wrapped gate" in exported
+    assert "pow(2) @ pow(-1) @ pow(1e+308) @ gphase(" in exported
+    assert "phase binding deferred" in exported
+    path.write_text(exported, encoding="utf-8")
+
+    values = {"offset": 0.25, "renamed": 2.5e-309}
+    expected = Operator(source.assign_parameters(values)).data
+    loaded = _load_qasm_circuit(path)
+    actual = Operator(loaded.assign_parameters(values)).data
+    assert actual == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+def test_qasm_reloads_wrapped_deferred_phase_after_possible_break(
+    tmp_path: Path,
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "wrapped_deferred_phase_in_loop.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; pow(1e18) @ gphase(theta);",
+        encoding="utf-8",
+    )
+    deferred = _load_qasm_circuit(path).to_gate()
+    source = QuantumCircuit(1, 1)
+    with source.for_loop(range(2)):
+        with source.if_test((source.clbits[0], True)):
+            source.break_loop()
+        source.append(deferred, [])
+
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    loaded = _load_qasm_circuit(path).assign_parameters({"theta": 1e-18})
+    (body,) = loaded.data[0].operation.blocks
+    assert float(body.global_phase) == 0.0
+    branch, phase = body.data
+    assert branch.operation.name == "if_else"
+    assert branch.operation.blocks[0].data[0].operation.name == "break_loop"
+    assert Operator(phase.operation).data[0, 0] == pytest.approx(
+        exp(1j), rel=0, abs=5e-16
+    )
+
+
+def test_qasm_rejects_a_fractional_power_in_deferred_phase_binding(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "invalid_deferred_phase_binding.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        "// quport: phase binding deferred\n"
+        "pow(0.5) @ gphase(theta);",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        typer.BadParameter,
+        match="deferred phase binding requires an unbound angle and integer powers",
+    ):
+        _load_qasm_circuit(path)
+
+
 @pytest.mark.parametrize(
     ("statement", "angle", "head", "correction"),
     [
@@ -2903,6 +2993,88 @@ def test_qasm_loader_rejects_unproven_signed_switch_encodings(
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; '
         f"switch (int[{width}](c)) {{ case {label} {{ x q; }} }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("predicate", "lowered", "accesses"),
+    [
+        ("int[4](c) < 0", "(c ^ 8) < 8", (0, 1, 2, 3)),
+        ("int[4](c) > int[4](d)", "(c ^ 8) > (d ^ 8)", tuple(range(8))),
+        ("-2 < int[4](c)", "6 < (c ^ 8)", (0, 1, 2, 3)),
+        ("int[4](c) == -1", "c == 15", (0, 1, 2, 3)),
+        (
+            "c[1] && int[2](c[3:-1:2]) >= int[2](-1)",
+            "c[1] && ((uint[2](c[3]) | uint[2](c[2]) << 1) ^ 2) >= 1",
+            (1, 2, 3),
+        ),
+    ],
+    ids=["sign", "registers", "literal-first", "equality", "compound-slice"],
+)
+def test_persisted_qasm_controls_keep_signed_comparisons(
+    tmp_path: Path, predicate: str, lowered: str, accesses: tuple[int, ...]
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    path = tmp_path / "signed-predicate.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; bit[4] d; '
+        f"if ({predicate}) {{ cx q[0], q[3]; }}",
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(path)
+    source = qasm3_text(mapped)
+    assert f"if ({lowered}) {{" in source
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == list(accesses)
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(reloaded) == qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "int[3](c) < 0",
+        "int[4](c) < 8",
+        "int[4](c) < uint[4](d)",
+        "int[4](c) < int[3](d[2:-1:0])",
+    ],
+)
+def test_qasm_loader_rejects_unproven_signed_comparisons(
+    tmp_path: Path, predicate: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "signed-predicate.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; bit[4] d; '
+        f"if ({predicate}) {{ x q; }}",
         encoding="utf-8",
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):

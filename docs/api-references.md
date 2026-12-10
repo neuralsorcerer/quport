@@ -255,6 +255,9 @@ A direct switch on a same-width signed cast uses the source bits and
 two's-complement encodings of its case labels. Constant casts in selectors
 and case labels preserve the declared width and the bit pattern of same-width
 signed and unsigned conversions.
+Conditions comparing same-width signed casts of bit views use signed
+two's-complement order. Fitting signed integer constants can also appear in
+those comparisons.
 Register aliases created by `let` and direct ranged wire operands preserve
 the direction of inclusive ranges, including relative endpoints. Equality and
 inequality conditions on bare ranged bit views read the bits in that order.
@@ -318,6 +321,9 @@ multiples of named turns use their exact value at principal branch cuts.
 Integer power stacks that exceed the binary64 coefficient range can retain
 their factors for an unscaled symbolic input. OpenQASM export writes the
 stack back out, and binding applies the exact scale to the supplied angle.
+Export preserves these factors through nested zero-wire gate definitions and
+reload restores them at the written position in a control-flow body.
+Distributed records of phase values require the deferred phase to be bound.
 For a top-level scalar phase with one input multiplied by integer-valued
 constants, a scale whose magnitude crosses `2**53` also retains the exact
 factors until binding, even when the scale is finite in binary64.
@@ -366,6 +372,8 @@ definitions use the binary map directly in compilation and verification.
 For Pauli Hamiltonians with a supported conserved symmetry, the same ordered
 powers are applied to the eigenphases within each symmetry sector, including
 contributions from compatible commuting projectors.
+For a controlled single-component Pauli evolution, the computed scalar and
+pivot phases apply directly on the joint control state.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -627,6 +635,9 @@ the scheduler's zero classification. The loader reconstructs supported
 constant duration expressions that need to retain their arithmetic, including
 exact integer literals in device cycles. Export spells out implicit scalar
 casts in timing expressions so reloading keeps their widths and rounding.
+Picosecond values whose nanosecond spelling would lose precision use an
+equivalent duration quotient, including positive values below the smallest
+representable nanosecond literal.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
@@ -777,6 +788,8 @@ satisfy whatever the timing:
   ports, even when the transfers use different links.
   A teleport return becomes ready after the teleported operand's host gate
   finishes. The audit accounts for that release time on links and ports.
+  Outbound holds also need enough time after their collective port use for
+  the dependent remote gates and return trips.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -1073,6 +1086,9 @@ diagonal `HamiltonianGate` operations, including ones inside a custom gate
 definition with annotated modifiers, before simulating the resulting rotations.
 If a custom gate supplies a matrix, the verifier uses it. If the matrix method
 defers to a definition, the verifier applies angle reduction inside that definition.
+An annotated base's array representation takes precedence when Qiskit
+evaluates it as a bare operation. Instructions inside a definition use
+their instruction matrices.
 On definition-driven Qiskit releases, this also applies
 to small cached native definitions whose Hamiltonian and duration match the
 current gate. A wide controlled power can use a matrix for the
@@ -1181,6 +1197,7 @@ users may import from submodules directly:
 - `quport.network.build_qpu_graph` for QPU-level topology inspection;
 - `quport.network.prepare_routing_tables` and `route_prepared_link_loads` to route many traffic matrices over one interconnect without re-validating the shortest-path tables each time, and `accumulate_traffic` / `accumulate_boundary_counts` for the same reason on edge weights. These reproduce their validating counterparts exactly; the caller takes on the input contract;
   Both routing entry points use the rounded midpoint when mirrored traffic
-  values differ within the allowed symmetry tolerance.
+  values differ within the allowed symmetry tolerance. Validation compares
+  wide integer demands to that tolerance before rounding.
 - `quport.entanglement.acts_diagonally` and `breaks_cat_copy` for custom cat-copy analyses;
 - `quport.hypergraph.DistributablePacket` for inspecting individual packets.

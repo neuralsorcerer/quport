@@ -1035,12 +1035,14 @@ def _lower_annotated_definition(
     if isinstance(base, AnnotatedOperation):
         replacement = _lower_annotated_definition(base)
     else:
-        # Operator consults a custom matrix first, but can fall back to the
-        # definition when the method does not supply one.
+        # A bare operation's array takes precedence over both its matrix
+        # method and its definition when Qiskit evaluates an annotation.
+        if hasattr(base, "__array__"):
+            return None
         to_matrix = getattr(base, "to_matrix", None)
-        if to_matrix is not None and (
-            getattr(to_matrix, "__func__", None) is not Gate.to_matrix
-            or hasattr(base, "__array__")
+        if (
+            to_matrix is not None
+            and getattr(to_matrix, "__func__", None) is not Gate.to_matrix
         ):
             if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
                 return None
@@ -1056,7 +1058,7 @@ def _lower_annotated_definition(
 
 
 def _base_for_annotation_synthesis(
-    base: Any, ancestors: frozenset[int] = frozenset()
+    base: Any, ancestors: frozenset[int] = frozenset(), *, in_definition: bool = False
 ) -> Any:
     """Preserve the matrix that Qiskit uses before adding controls or inverting."""
     if id(base) in ancestors:
@@ -1080,8 +1082,10 @@ def _base_for_annotation_synthesis(
 
     to_matrix = getattr(base, "to_matrix", None)
     uses_gate_method = getattr(to_matrix, "__func__", None) is Gate.to_matrix
+    has_array = hasattr(base, "__array__")
+    prefer_array = has_array and not in_definition
     matrix = None
-    if to_matrix is not None and (not uses_gate_method or hasattr(base, "__array__")):
+    if prefer_array or (to_matrix is not None and (not uses_gate_method or has_array)):
         # Standard gates supply exact control circuits and efficient synthesis.
         # Custom subclasses can inherit their marker but override the matrix.
         if (
@@ -1095,9 +1099,15 @@ def _base_for_annotation_synthesis(
         if base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
             return None
         try:
-            matrix = to_matrix()
+            if prefer_array:
+                from qiskit.quantum_info import Operator
+
+                matrix = Operator(base).data
+            elif to_matrix is not None:
+                matrix = to_matrix()
         except QiskitError:
-            pass
+            if prefer_array:
+                return None
     if matrix is not None:
         try:
             unitary = UnitaryGate(matrix)
@@ -1107,15 +1117,15 @@ def _base_for_annotation_synthesis(
             pass
         return None
 
-    # Qiskit uses each child's matrix before its definition. Normalize the
-    # children before high-level control synthesis unrolls their definitions.
+    # Within a definition, Qiskit uses each child's instruction matrix
+    # before unrolling its definition. The bare array rule does not apply.
     definition = getattr(base, "definition", None)
     if not isinstance(definition, QuantumCircuit):
         return base
     replacement: QuantumCircuit | None = None
     for index, instruction in enumerate(definition.data):
         operation = instruction.operation
-        child = _base_for_annotation_synthesis(operation, parents)
+        child = _base_for_annotation_synthesis(operation, parents, in_definition=True)
         if child is None:
             return None
         if child is operation:

@@ -445,13 +445,26 @@ def _is_bit_view(node: ast.IndexExpression) -> bool:
     return isinstance(node.index, ast.DiscreteSet) or _is_range_index(node.index)
 
 
+def _sized_signed_cast(node: ast.Expression) -> ast.Cast | None:
+    if (
+        isinstance(node, ast.Cast)
+        and isinstance(node.type, ast.IntType)
+        and node.type.size is not None
+    ):
+        return node
+    return None
+
+
 def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
     """Find loop names inside the predicate syntax the converter can resolve."""
     if isinstance(node, ast.Identifier):
         yield node.name
     elif isinstance(node, ast.Cast) and (
         isinstance(node.type, ast.BoolType)
-        or (isinstance(node.type, ast.UintType) and node.type.size is not None)
+        or (
+            isinstance(node.type, (ast.IntType, ast.UintType))
+            and node.type.size is not None
+        )
     ):
         yield from _predicate_identifiers(node.argument)
     elif isinstance(node, ast.UnaryExpression) and node.op.name in ("!", "~"):
@@ -667,14 +680,7 @@ class _SwitchSelector:
 
     @property
     def signed_cast(self) -> ast.Cast | None:
-        if (
-            not self.temporary
-            and isinstance(self.expression, ast.Cast)
-            and isinstance(self.expression.type, ast.IntType)
-            and self.expression.type.size is not None
-        ):
-            return self.expression
-        return None
+        return None if self.temporary else _sized_signed_cast(self.expression)
 
 
 @dataclass(frozen=True)
@@ -774,6 +780,10 @@ def _fits_uint(value: int, width: int) -> bool:
 def _fits_int(value: int, width: int) -> bool:
     magnitude = value if value >= 0 else -value - 1
     return magnitude.bit_length() < width
+
+
+def _signed_bits(value: int, width: int) -> int:
+    return value if value >= 0 else value + (1 << width)
 
 
 @dataclass(frozen=True)
@@ -1522,7 +1532,26 @@ class _CompatibilityConverter(ConvertVisitor):
         if self._exact_numeric and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
-        if (binding := self._phase_bindings.get(id(node))) is not None:
+        binding = self._phase_bindings.get(id(node))
+        if binding == "deferred":
+            powers = self._scalar_phase_powers(node, context)
+            if (
+                not isinstance(angle, ParameterExpression)
+                or not angle.parameters
+                or not powers
+                or any(
+                    not isinstance(exponent, (int, float)) or exponent != int(exponent)
+                    for _, exponent in powers
+                )
+            ):
+                raise QASM3ImporterError(
+                    "a deferred phase binding requires an unbound angle and integer powers"
+                )
+            factors = tuple(int(exponent) for _, exponent in powers)
+            context.circuit.append(_DeferredScalarPhaseGate(angle, factors), [])
+            self.phase_repaired = True
+            return context
+        if binding is not None:
             if node.modifiers:
                 raise QASM3ImporterError(
                     "a QuPort phase binding marker cannot modify a phase"
@@ -1910,19 +1939,11 @@ class _CompatibilityConverter(ConvertVisitor):
                     return parameter, (*factors, int(value))
         return None
 
-    def _modify_scalar_phase(
-        self,
-        node: ast.QuantumPhase,
-        addends: tuple[float | ParameterExpression, ...],
-        context: State,
-        *,
-        has_turn: bool,
-        ignored_turn_nodes: set[int] | None,
-    ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...]:
-        # Read powers from the gate outwards. An inner principal reduction
-        # also needs enough precision for the powers that follow it.
+    def _scalar_phase_powers(
+        self, node: ast.QuantumPhase, context: State
+    ) -> list[tuple[ast.QuantumGateModifier, float | ParameterExpression]]:
+        """Read the scalar modifiers from the gate outwards."""
         powers: list[tuple[ast.QuantumGateModifier, float | ParameterExpression]] = []
-        amplification = Fraction(1)
         for modifier in reversed(node.modifiers):
             if modifier.modifier is ast.GateModifierName.inv:
                 powers.append((modifier, -1))
@@ -1946,12 +1967,31 @@ class _CompatibilityConverter(ConvertVisitor):
             exponent = self._resolve_angle(modifier.argument, context)
             if isinstance(exponent, ParameterExpression) and not exponent.parameters:
                 exponent = float(exponent)
-            if isinstance(exponent, (int, float)):
-                if not isfinite(exponent):
-                    raise_from_node(modifier, "'pow' requires a finite exponent")
-                amplification *= max(Fraction(1), abs(Fraction(exponent)))
+            if isinstance(exponent, (int, float)) and not isfinite(exponent):
+                raise_from_node(modifier, "'pow' requires a finite exponent")
             powers.append((modifier, exponent))
+        return powers
 
+    def _modify_scalar_phase(
+        self,
+        node: ast.QuantumPhase,
+        addends: tuple[float | ParameterExpression, ...],
+        context: State,
+        *,
+        has_turn: bool,
+        ignored_turn_nodes: set[int] | None,
+    ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...]:
+        powers = self._scalar_phase_powers(node, context)
+        # An inner principal reduction needs enough precision for the
+        # powers that follow it.
+        amplification = math.prod(
+            (
+                max(Fraction(1), abs(Fraction(exponent)))
+                for _, exponent in powers
+                if isinstance(exponent, (int, float))
+            ),
+            start=Fraction(1),
+        )
         deferred: list[_DeferredScalarPhaseGate] = []
         terms: tuple[float | Fraction | ParameterExpression, ...] = addends
         if (
@@ -2354,7 +2394,7 @@ class _CompatibilityConverter(ConvertVisitor):
         converted: State = self.generic_visit(node, context)
         return converted
 
-    def _resolve_switch_constant(
+    def _resolve_integer_constant(
         self, node: ast.Expression, context: State
     ) -> tuple[int, import_types.Int | import_types.Uint]:
         if (
@@ -2365,7 +2405,7 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an integer cast width must be positive")
-            value, source_type = self._resolve_switch_constant(node.argument, context)
+            value, source_type = self._resolve_integer_constant(node.argument, context)
             signed = isinstance(node.type, ast.IntType)
             if source_type.size == width:
                 # Same-width signed and unsigned casts keep the bit pattern.
@@ -2387,6 +2427,26 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(node, "required a constant integer")
         return value, value_type
 
+    def _resolve_signed_cast_bits(
+        self, node: ast.Cast, context: State
+    ) -> tuple[ClassicalRegister | expr.Expr, int]:
+        width = self._resolve_constant_int(node.type.size, context)
+        if width <= 0:
+            raise_from_node(node, "a signed cast width must be positive")
+        try:
+            value, _ = self._resolve_integer_constant(node, context)
+        except ConversionError:
+            view = self._resolve_bit_view(node.argument, context, width)
+            operand = (
+                self._resolve_operand(node.argument, context) if view is None else view
+            )
+            if isinstance(operand, (ClassicalRegister, expr.Expr)):
+                operand_type = expr.lift(operand).type
+                if isinstance(operand_type, types.Uint) and operand_type.width == width:
+                    return operand, width
+            raise_from_node(node, "a signed cast must preserve the operand's bit width")
+        return expr.Value(_signed_bits(value, width), types.Uint(width)), width
+
     def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
         switch_selector = self._switches.selectors.get(id(node))
         if switch_selector is None:
@@ -2400,24 +2460,7 @@ class _CompatibilityConverter(ConvertVisitor):
         signed_cast = switch_selector.signed_cast
         target: object
         if signed_cast is not None:
-            signed_width = self._resolve_constant_int(signed_cast.type.size, context)
-            if signed_width <= 0:
-                raise_from_node(selector, "a signed switch cast width must be positive")
-            try:
-                value, _ = self._resolve_switch_constant(signed_cast, context)
-            except ConversionError:
-                view = self._resolve_bit_view(
-                    signed_cast.argument, context, signed_width
-                )
-                target = (
-                    view
-                    if view is not None
-                    else self._resolve_operand(signed_cast.argument, context)
-                )
-            else:
-                if value < 0:
-                    value += 1 << signed_width
-                target = expr.Value(value, types.Uint(signed_width))
+            target, signed_width = self._resolve_signed_cast_bits(signed_cast, context)
         else:
             try:
                 target = self._resolve_operand(selector, context)
@@ -2425,7 +2468,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 if switch_selector.temporary or not isinstance(selector, ast.Cast):
                     raise
                 # The expression IR cannot represent a nested signed cast.
-                value, constant_type = self._resolve_switch_constant(selector, context)
+                value, constant_type = self._resolve_integer_constant(selector, context)
                 if (
                     not isinstance(constant_type, import_types.Uint)
                     or constant_type.size is None
@@ -2450,12 +2493,6 @@ class _CompatibilityConverter(ConvertVisitor):
                 selector, "a switch selector must be a Boolean or unsigned expression"
             )
         lifted = expr.lift(target)
-        if signed_width is not None and (
-            not isinstance(lifted.type, types.Uint) or lifted.type.width != signed_width
-        ):
-            raise_from_node(
-                selector, "a signed switch cast must preserve the operand's bit width"
-            )
         variables = tuple(expr.iter_vars(lifted))
         if any(var.standalone and var not in self._active for var in variables):
             raise_from_node(selector, "a switch selector reads an unsupported variable")
@@ -2483,13 +2520,11 @@ class _CompatibilityConverter(ConvertVisitor):
             for labels, branch in node.cases:
                 values = []
                 for label in labels:
-                    value, _ = self._resolve_switch_constant(label, context)
+                    value, _ = self._resolve_integer_constant(label, context)
                     if signed_width is not None:
                         if not _fits_int(value, signed_width):
                             raise_from_node(label, "a case must fit the signed width")
-                        # Same-width signed casts keep the two's-complement bits.
-                        if value < 0:
-                            value += 1 << signed_width
+                        value = _signed_bits(value, signed_width)
                     values.append(value)
                 with case(*values):
                     import_branch(branch)
@@ -2638,8 +2673,12 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_comparison(
         self, node: ast.BinaryExpression, context: State
     ) -> expr.Expr:
+        operands = (node.lhs, node.rhs)
+        signed_casts = tuple(_sized_signed_cast(operand) for operand in operands)
+        if any(cast is not None for cast in signed_casts):
+            return self._resolve_signed_comparison(node, signed_casts, context)
         values = []
-        for operand in (node.lhs, node.rhs):
+        for operand in operands:
             view = (
                 self._resolve_bit_view(operand, context, None)
                 if id(operand) in self._register_view_operands
@@ -2670,6 +2709,53 @@ class _CompatibilityConverter(ConvertVisitor):
                             "a comparison operand does not fit the loop variable type",
                         )
                     values[position] = expr.Value(value, types.Uint(width))
+        return _COMPARISONS[node.op.name](*values)
+
+    def _resolve_signed_comparison(
+        self,
+        node: ast.BinaryExpression,
+        signed_casts: tuple[ast.Cast | None, ...],
+        context: State,
+    ) -> expr.Expr:
+        resolved = tuple(
+            self._resolve_signed_cast_bits(cast, context) if cast is not None else None
+            for cast in signed_casts
+        )
+        width = next(entry[1] for entry in resolved if entry is not None)
+        values: list[ClassicalRegister | expr.Expr] = []
+        for operand, entry in zip((node.lhs, node.rhs), resolved, strict=True):
+            if entry is not None:
+                value, operand_width = entry
+                if operand_width != width:
+                    raise_from_node(
+                        node, "signed comparison operands need the same width"
+                    )
+            else:
+                constant, integer_type = self._resolve_integer_constant(
+                    operand, context
+                )
+                if (
+                    not isinstance(integer_type, import_types.Int)
+                    or integer_type.size is not None
+                    or not _fits_int(constant, width)
+                ):
+                    raise_from_node(
+                        operand, "a comparison constant must fit the signed width"
+                    )
+                value = expr.Value(_signed_bits(constant, width), types.Uint(width))
+            values.append(value)
+        if node.op.name not in ("==", "!="):
+            # Flipping the sign bit places negatives before nonnegatives while
+            # maintaining order within each half of the two's-complement range.
+            sign_bit = 1 << (width - 1)
+            values = [
+                (
+                    expr.Value(value.value ^ sign_bit, value.type)
+                    if isinstance(value, expr.Value) and type(value.value) is int
+                    else expr.bit_xor(value, sign_bit)
+                )
+                for value in values
+            ]
         return _COMPARISONS[node.op.name](*values)
 
 

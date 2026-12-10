@@ -2391,6 +2391,10 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
             id="commuting-anticommuting-components",
         ),
         pytest.param(
+            [("IXX", 4.0), ("IZX", 8.0)],
+            id="single-anticommuting-component",
+        ),
+        pytest.param(
             [("0IX", 4.0), ("IXI", 8.0), ("IZI", 1.25)],
             id="projector-with-anticommuting-companion",
         ),

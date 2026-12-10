@@ -575,6 +575,31 @@ def test_routing_uses_the_same_load_for_nearly_symmetric_entries(
     assert route_prepared_link_loads(reversed_traffic, tables) == backward
 
 
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+@pytest.mark.parametrize("integer", [int, np.uint64])
+def test_routing_checks_the_symmetry_tolerance_before_rounding_large_integers(
+    mode: Literal["single_path", "ecmp"], integer: Callable[[int], SupportsIndex]
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    tables = prepare_routing_tables(paths, 2, mode)
+    tolerance = Fraction(1e-12)
+
+    first, second = 2**53 + 1, 2**53 + 9008
+    assert second - first < tolerance * second
+    expected = {(0, 1): float(Fraction(first + second, 2))}
+    for forward, backward in ((first, second), (second, first)):
+        traffic = [[0.0, integer(forward)], [integer(backward), 0.0]]
+        assert route_link_loads(traffic, paths, mode) == expected
+        assert route_prepared_link_loads(traffic, tables) == expected
+
+    first, second = 2**54 + 3, 2**54 + 18018
+    assert second - first > tolerance * second
+    for forward, backward in ((first, second), (second, first)):
+        traffic = [[0.0, integer(forward)], [integer(backward), 0.0]]
+        with pytest.raises(ValueError, match="traffic matrix must be symmetric"):
+            route_link_loads(traffic, paths, mode)
+
+
 def test_routing_rounds_a_subnormal_midpoint_to_the_even_neighbor() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     smallest_float = math.ulp(0.0)

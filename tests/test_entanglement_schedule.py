@@ -843,6 +843,116 @@ def test_audit_allows_legacy_rounding_when_teleport_returns_contend() -> None:
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("ports", "short_followup"), [(1, False), (2, False), (3, False), (1, True)]
+)
+def test_audit_requires_time_after_outward_source_holds(
+    ports: int, short_followup: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    width = ports + 1 + short_followup
+    arch = _arch(
+        n_qpus=width + 1,
+        compute_qubits_per_qpu=width,
+        comm_qubits_per_qpu=ports,
+        async_classical=False,
+    )
+    model = LatencyModel(
+        twoq=5.0,
+        swap=400.0,
+        epr_gen=50.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=150.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, *hosts = (block.compute for block in arch.all_blocks())
+    for root, host in zip(roots[: ports + 1], hosts[: ports + 1], strict=True):
+        mapped.swap(host[0], root)
+    if short_followup:
+        mapped.cx(roots[-1], hosts[-1][0])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    claim = replace(summary, makespan=700.0)
+    # The sends share the source ports despite using separate links. The
+    # last outbound teleport needs a SWAP and return after its setup hold.
+    assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+        "makespan is 700.0, but QPU 0 needs at least 850.0 for port holds "
+        "followed by 450.0 or more of work",
+    )
+
+    # Send each batch before doing its returns. An optional short gate uses
+    # the port between the last send and the first return.
+    feasible = replace(
+        summary,
+        makespan=850.0,
+        peak_ports_in_use=(ports, *summary.peak_ports_in_use[1:]),
+    )
+    assert audit_entanglement_schedule(feasible, mapped, arch, model) == ()
+
+
+def test_audit_allows_the_short_followup_after_the_last_source_hold() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=5.0,
+        swap=400.0,
+        epr_gen=50.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=150.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, second), (swap_host, _), (cx_host, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.swap(swap_host, first)
+    mapped.cx(second, cx_host)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+
+    # Send the teleported operand first. The cat setup and gate can finish
+    # while the SWAP runs, leaving the port free for its return.
+    feasible = replace(summary, makespan=650.0)
+    assert audit_entanglement_schedule(feasible, mapped, arch, model) == ()
+
+
+def test_audit_allows_legacy_rounding_before_a_teleport_source_deadline() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, compute_qubits_per_qpu=2)
+    model = LatencyModel(
+        swap=0.3, epr_gen=0.1, classical_rtt=0.0, remote_gate_overhead=0.1
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, *hosts = (block.compute for block in arch.all_blocks())
+    for root, host in zip(roots, hosts, strict=True):
+        mapped.swap(host[0], root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    # Both outbound holds finish before the first return. Earlier clocks
+    # rounded these event times as they added each operation.
+    setup = model.epr_gen + model.remote_gate_overhead
+    returns = (setup + model.swap, 2 * setup + model.swap)
+    ends = tuple(start + model.epr_gen for start in returns)
+    assert ends[-1] < 0.8
+    source_busy = 2 * setup + sum(
+        end - start for start, end in zip(returns, ends, strict=True)
+    )
+    legacy = replace(
+        summary,
+        makespan=ends[-1],
+        port_busy_time=(source_busy, ends[0], ends[1] - setup),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize(
     ("gate", "phase_time", "claim", "link_floor"),

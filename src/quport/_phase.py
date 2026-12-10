@@ -18,11 +18,12 @@ from qiskit.circuit.library import GlobalPhaseGate
 _MAX_FINITE = Fraction(float_info.max)
 _TAU = Fraction(tau)
 
-_PhaseBinding: TypeAlias = Literal["header", "gate", "wrapped-gate"]
+_PhaseBinding: TypeAlias = Literal["header", "gate", "wrapped-gate", "deferred"]
 _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "header": "// quport: phase binding header",
     "gate": "// quport: phase binding gate",
     "wrapped-gate": "// quport: phase binding wrapped gate",
+    "deferred": "// quport: phase binding deferred",
 }
 
 

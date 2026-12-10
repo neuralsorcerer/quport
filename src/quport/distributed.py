@@ -1513,9 +1513,11 @@ def _argument_parameters(gate: Gate) -> set[Parameter]:
     }
 
 
-def _qasm_scalar_phase_terms(
+def _qasm_scalar_terms(
     gate: Gate, active: frozenset[int] = frozenset()
-) -> Iterator[tuple[float | ParameterExpression, _PhaseBinding]]:
+) -> Iterator[
+    tuple[float | ParameterExpression, _PhaseBinding] | _DeferredScalarPhaseGate
+]:
     """Expand exactly the expressions emitted for a zero-wire gate."""
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
@@ -1523,9 +1525,8 @@ def _qasm_scalar_phase_terms(
         yield gate.params[0], "gate"
         return
     if isinstance(gate, _DeferredScalarPhaseGate) and gate.is_parameterized():
-        raise QASM3ExporterError(
-            "bind an overflowing scalar phase scale before recording its phase terms"
-        )
+        yield gate
+        return
     if id(gate) in active:
         raise QASM3ExporterError(f"recursive definition of gate {gate.name!r}")
     body = gate.definition
@@ -1552,7 +1553,21 @@ def _qasm_scalar_phase_terms(
             raise QASM3ExporterError(
                 f"zero-qubit gate '{gate.name}' contains a non-scalar instruction"
             )
-        yield from _qasm_scalar_phase_terms(operation, descendants)
+        yield from _qasm_scalar_terms(operation, descendants)
+
+
+def _qasm_scalar_phase_terms(
+    gate: Gate,
+) -> Iterator[tuple[float | ParameterExpression, _PhaseBinding]]:
+    """Read the scalar values that distributed phase records can represent."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    for term in _qasm_scalar_terms(gate):
+        if isinstance(term, _DeferredScalarPhaseGate):
+            raise QASM3ExporterError(
+                "bind a deferred scalar phase scale before recording its phase terms"
+            )
+        yield term
 
 
 def _qasm_scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
@@ -1621,7 +1636,9 @@ def _qasm_constant_duration(duration: expr.Expr) -> tuple[int | float, str] | No
     return None
 
 
-def _qasm_duration_parts(duration: Any, unit: str) -> tuple[Any, str]:
+def _qasm_duration_parts(
+    duration: Any, unit: str, *, legacy_picoseconds: bool = False
+) -> tuple[Any, str]:
     """Use the same portable spelling for exported and recorded durations."""
     if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
         literal = duration.value
@@ -1635,7 +1652,21 @@ def _qasm_duration_parts(duration: Any, unit: str) -> tuple[Any, str]:
     if duration is not None and unit == "ps":
         # OpenQASM spells picoseconds in nanoseconds. Older Qiskit exporters
         # used the inverse conversion for this unit.
-        return duration / 1000, "ns"
+        nanoseconds = duration / 1000
+        if not legacy_picoseconds:
+            try:
+                exact = Fraction(duration)
+                seconds_operand = float(duration)
+                if (
+                    Fraction(nanoseconds) * 1000 != exact
+                    and Fraction(seconds_operand) == exact
+                ):
+                    # One division in seconds preserves both the exact value
+                    # and the binary64 evaluation of the picosecond operand.
+                    return expr.div(Duration.s(seconds_operand), 10**12), "expr"
+            except (ArithmeticError, TypeError, ValueError):
+                pass
+        return nanoseconds, "ns"
     return duration, unit
 
 
@@ -1812,16 +1843,12 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
     class QuantumGlobalPhase(ast.QuantumInstruction):
         def __init__(
-            self, terms: Iterable[tuple[ast.Expression, _PhaseBinding | None]]
+            self,
+            terms: Iterable[
+                tuple[ast.Expression, _PhaseBinding | None, tuple[int, ...]]
+            ],
         ) -> None:
             self.terms = tuple(terms)
-
-    class QuantumPoweredScalarPhase(ast.QuantumInstruction):
-        def __init__(
-            self, expression: ast.Expression, factors: tuple[int, ...]
-        ) -> None:
-            self.expression = expression
-            self.factors = factors
 
     class UnsignedForLoop(ast.ForLoopStatement):
         def __init__(self, statement: ast.ForLoopStatement, width: int) -> None:
@@ -1977,6 +2004,14 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return rendered
 
     class DurationExprBuilder(ClassicalExprBuilder):
+        def visit_value(self, node: expr.Value, /) -> ast.Expression:
+            if isinstance(node.value, Duration) and node.value.unit() == "ps":
+                duration, _ = _qasm_duration_parts(node, "expr")
+                if isinstance(duration, expr.Expr):
+                    return duration.accept(self)
+                return ast.DurationLiteral(duration, ast.DurationUnit.NANOSECOND)
+            return super().visit_value(node)
+
         def visit_cast(self, node: expr.Cast, /) -> ast.Expression:
             if node.implicit and isinstance(node.type, _QASM_TIMING_CAST_TYPES):
                 # A duration operand can require a particular numeric type
@@ -2036,10 +2071,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
         def _phase_term(
             self, phase: float | ParameterExpression, binding: _PhaseBinding
-        ) -> tuple[ast.Expression, _PhaseBinding | None]:
+        ) -> tuple[ast.Expression, _PhaseBinding | None, tuple[int, ...]]:
             if not isinstance(phase, ParameterExpression) or not phase.parameters:
-                return self._phase_expression(phase), None
-            return self._phase_expression(phase), binding
+                return self._phase_expression(phase), None, ()
+            return self._phase_expression(phase), binding, ()
 
         def build_current_scope(self) -> list[ast.Statement]:
             body = self.scope.circuit
@@ -2095,7 +2130,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 # The importer drops an empty else block. A zero phase keeps
                 # it present without adding quantum or classical operands.
                 otherwise.statements.append(
-                    QuantumGlobalPhase([(ast.IntegerLiteral(0), None)])
+                    QuantumGlobalPhase([(ast.IntegerLiteral(0), None, ())])
                 )
             return branch
 
@@ -2170,18 +2205,19 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
-            if (
-                isinstance(operation, _DeferredScalarPhaseGate)
-                and operation.is_parameterized()
-            ):
-                return QuantumPoweredScalarPhase(
-                    self._phase_expression(operation.params[0]), operation.factors
-                )
             if not operation.num_qubits:
                 # An OpenQASM gate definition must declare at least one wire.
                 return QuantumGlobalPhase(
-                    self._phase_term(phase, binding)
-                    for phase, binding in _qasm_scalar_phase_terms(operation)
+                    (
+                        (
+                            self._phase_expression(term.params[0]),
+                            "deferred",
+                            term.factors,
+                        )
+                        if isinstance(term, _DeferredScalarPhaseGate)
+                        else self._phase_term(*term)
+                    )
+                    for term in _qasm_scalar_terms(operation)
                 )
             if type(operation) in (Gate, ControlledGate):
                 updated = instantiated_gate(operation)
@@ -2207,32 +2243,23 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             self._end_line()
 
         def _visit_QuantumGlobalPhase(self, node: QuantumGlobalPhase) -> None:
-            for expression, binding in node.terms:
+            for expression, binding, factors in node.terms:
                 if binding is not None:
                     self._start_line()
                     self.stream.write(_QASM_PHASE_BINDING_COMMENTS[binding] + "\n")
                 self._start_line()
+                for factor in reversed(factors):
+                    rounded = float(factor)
+                    exponent = (
+                        repr(rounded)
+                        if abs(factor) >= 10**16 and int(rounded) == factor
+                        else str(factor)
+                    )
+                    self.stream.write(f"pow({exponent}) @ ")
                 self.stream.write("gphase(")
                 self.visit(expression)
                 self.stream.write(")")
                 self._end_statement()
-
-        def _visit_QuantumPoweredScalarPhase(
-            self, node: QuantumPoweredScalarPhase
-        ) -> None:
-            self._start_line()
-            for factor in reversed(node.factors):
-                rounded = float(factor)
-                exponent = (
-                    repr(rounded)
-                    if abs(factor) >= 10**16 and int(rounded) == factor
-                    else str(factor)
-                )
-                self.stream.write(f"pow({exponent}) @ ")
-            self.stream.write("gphase(")
-            self.visit(node.expression)
-            self.stream.write(")")
-            self._end_statement()
 
     # Qiskit's symbolic angle formatting rounds near-zero rotations to zero
     # and angles near a multiple of pi to that multiple.
@@ -4162,14 +4189,6 @@ def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
             ):
                 return None
             pending.append(operand.operand)
-        elif (
-            isinstance(operand, expr.Value)
-            and isinstance(operand.value, Duration)
-            and operand.value.unit() == "ps"
-        ):
-            # The SDK converts picosecond leaves to nanoseconds, which can
-            # round before the rest of the expression is evaluated.
-            return None
     try:
         value = _constant_duration_value(duration)
         if value is None:
@@ -4187,9 +4206,21 @@ def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
     }
 
 
-def _control_duration(duration: Any, unit: str) -> dict[str, Any] | None:
+def _control_duration(
+    duration: Any, unit: str, *, written: object = None
+) -> dict[str, Any] | None:
     """Record a portable literal or compound duration."""
-    duration, unit = _qasm_duration_parts(duration, unit)
+    # Historical nonzero literals can match the earlier rounding rule. A
+    # zero literal never proves the timing of a positive picosecond operand.
+    legacy_picoseconds = (
+        isinstance(written, Mapping)
+        and written.get("unit") == "ns"
+        and "value" in written
+        and written["value"] != 0
+    )
+    duration, unit = _qasm_duration_parts(
+        duration, unit, legacy_picoseconds=legacy_picoseconds
+    )
     if duration is None:
         return None
     if isinstance(duration, expr.Expr):
@@ -4252,7 +4283,17 @@ def _control_record(
             isinstance(operation, Delay)
             and wires
             and (written_control is None or "delay_duration" in written_control)
-            and (timing := _control_duration(operation.duration, operation.unit))
+            and (
+                timing := _control_duration(
+                    operation.duration,
+                    operation.unit,
+                    written=(
+                        None
+                        if written_control is None
+                        else written_control["delay_duration"]
+                    ),
+                )
+            )
             is not None
         ):
             leaf["delay_duration"] = timing
@@ -4294,7 +4335,13 @@ def _control_record(
         and include_structure
         and (written_control is None or "box_duration" in written_control)
     ):
-        timing = _control_duration(operation.duration, operation.unit)
+        timing = _control_duration(
+            operation.duration,
+            operation.unit,
+            written=(
+                None if written_control is None else written_control["box_duration"]
+            ),
+        )
         if operation.duration is None or timing is not None:
             control["box_duration"] = timing
     elif isinstance(operation, ForLoopOp):

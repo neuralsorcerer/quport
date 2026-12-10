@@ -3053,6 +3053,87 @@ def test_annotation_synthesis_stops_at_a_cyclic_gate_definition() -> None:
     assert _base_for_annotation_synthesis(gate) is None
 
 
+@pytest.mark.parametrize(
+    ("marked", "wrapped", "controls"),
+    [
+        (False, False, 2),
+        (True, False, 2),
+        (False, True, 2),
+        (True, True, 2),
+        (False, False, 10),
+        (True, False, 10),
+    ],
+)
+def test_wide_annotation_respects_bare_and_embedded_matrix_precedence(
+    marked: bool, wrapped: bool, controls: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
+    from qiskit.circuit.library import SGate, XGate, ZGate
+    from qiskit.quantum_info import Operator
+
+    from quport import protocol
+
+    def array_matrix(self, dtype=None, copy=None) -> np.ndarray:
+        return np.array([[0, 1], [1, 0]], dtype=dtype)
+
+    def method_matrix(self) -> np.ndarray:
+        return np.array([[1, 0], [0, -1]], dtype=complex)
+
+    class CustomGate(Gate):
+        __array__ = array_matrix
+        to_matrix = method_matrix
+
+        def __init__(self):
+            super().__init__("custom_precedence", 1, [])
+
+    class MarkedGate(SGate):
+        __array__ = array_matrix
+        to_matrix = method_matrix
+
+    base = MarkedGate() if marked else CustomGate()
+    expected = XGate()
+    if wrapped:
+        body = QuantumCircuit(1)
+        body.append(base, [0])
+        base = body.to_gate()
+        expected = SGate() if marked else ZGate()
+
+    width = base.num_qubits + controls
+    mapped = QuantumCircuit(width)
+    mapped.append(AnnotatedOperation(base, ControlModifier(controls, 1)), mapped.qubits)
+
+    def controlled(gate: Gate) -> QuantumCircuit:
+        # Use the controlled X circuit for Z too, avoiding a wide matrix.
+        circuit = QuantumCircuit(width)
+        conjugate = isinstance(gate, ZGate)
+        if conjugate:
+            circuit.h(controls)
+            gate = XGate()
+        circuit.append(
+            gate.control(controls, ctrl_state=1, annotated=False), circuit.qubits
+        )
+        if conjugate:
+            circuit.h(controls)
+        return circuit
+
+    reference = controlled(expected)
+    different = controlled(XGate() if wrapped else ZGate())
+    if controls == 2:
+        np.testing.assert_allclose(
+            Operator(mapped).data, Operator(reference).data, atol=1e-14
+        )
+        monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+
+    def no_dense_annotation(_operation):
+        pytest.fail("this annotation can be verified without its full matrix")
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", no_dense_annotation)
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    assert protocol.verify_distributed_program(mapped, {0: reference}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
+
+
 def test_verifiers_reject_a_cyclic_definition_before_simulation() -> None:
     from qiskit.circuit import Gate
 

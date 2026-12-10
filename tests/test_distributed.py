@@ -5796,6 +5796,114 @@ def test_qasm_import_keeps_large_integral_tick_durations(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
+    ("magnitude", "compound"),
+    [(1.0, False), (float.fromhex("0x0.0000000000001p-1022"), False), (1.0, True)],
+    ids=["one-picosecond", "subnormal", "compound-leaf"],
+)
+def test_bundle_preserves_inexact_picosecond_conversions(
+    tmp_path: Path, magnitude: float, compound: bool
+) -> None:
+    import json
+    from dataclasses import replace
+    from fractions import Fraction
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.config import LatencyModel
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+    from quport.schedule import (
+        _constant_duration_value,
+        estimate_parallel_makespan_layered,
+    )
+
+    exact = Fraction(magnitude) / 10**12
+    rounded = magnitude / 10**12
+    if compound:
+        picoseconds = getattr(Duration, "ps", None)
+        if picoseconds is None:
+            pytest.skip("typed picosecond durations require newer Qiskit")
+        duration, unit = expr.div(picoseconds(magnitude), 3), "expr"
+        exact /= 3
+        rounded /= 3
+    else:
+        duration, unit = magnitude, "ps"
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def circuit_with_timing(
+        value: float | expr.Expr, duration_unit: str
+    ) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.append(Delay(value, unit=duration_unit), [0])
+        circuit.h(0)
+        body = QuantumCircuit(2)
+        body.append(Delay(value, unit=duration_unit), [0])
+        body.cx(0, 1)
+        circuit.append(BoxOp(body, duration=value, unit=duration_unit), [0, other])
+        return circuit
+
+    mapped = circuit_with_timing(duration, unit)
+    program = split_into_qpus(mapped, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    delay_control = control["nested"][0]["control"]
+    binary = Fraction(rounded)
+    expected = {
+        "unit": "s",
+        "exact": [hex(exact.numerator), hex(exact.denominator)],
+        "rounded": [hex(binary.numerator), hex(binary.denominator)],
+    }
+    assert control["box_duration"] == delay_control["delay_duration"] == expected
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    merged = reassemble_distributed_program(
+        _load_qasm_circuit(path), local, [manifest], arch
+    )
+
+    delay, _, box = (item.operation for item in merged.data)
+    for operation in (delay, box, box.blocks[0].data[0].operation):
+        assert operation.unit == "expr"
+        assert _constant_duration_value(operation.duration) == (exact, rounded, "s")
+    model = LatencyModel()
+    assert estimate_parallel_makespan_layered(
+        merged, arch, model
+    ) == estimate_parallel_makespan_layered(mapped, arch, model)
+
+    if not compound:
+        # Earlier manifests stored the result of the rounded unit conversion.
+        nanoseconds = magnitude / 1000
+        legacy = {
+            "value": int(nanoseconds) if nanoseconds.is_integer() else nanoseconds,
+            "unit": "ns",
+        }
+        control["box_duration"] = delay_control["delay_duration"] = legacy
+        path.write_text(
+            qasm3_text(circuit_with_timing(nanoseconds, "ns")), encoding="utf-8"
+        )
+        reassemble_distributed_program(
+            _load_qasm_circuit(path), local, [manifest], arch
+        )
+        if nanoseconds:
+            reassemble_distributed_program(mapped, local, [manifest], arch)
+        else:
+            with pytest.raises(ValueError, match="different .*duration"):
+                reassemble_distributed_program(mapped, local, [manifest], arch)
+
+
+@pytest.mark.parametrize(
     ("form", "magnitude", "unit"),
     [
         ("same-unit", 30.0, "ns"),
