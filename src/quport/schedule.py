@@ -2726,6 +2726,7 @@ class _GateWork:
     dependency_floor: int
     rounding_steps: int
     block_delays: list[int]
+    block_scoped_holds: list[tuple[int, int]]
     block_starts: list[tuple[int, int]]
     block_returns: list[tuple[int, int]]
     global_barriers: list[int]
@@ -2760,11 +2761,13 @@ def _gate_work(
         clock.ticks(lat.swap),
     )
     load = [0] * mapped.num_qubits
+    load_steps = [0] * mapped.num_qubits
     work = [0] * arch.cfg.n_qpus
     counts = [0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
+    block_scoped_holds = [(0, 0)] * len(blocks)
     block_starts = [(0, 0)] * len(blocks)
     block_returns = [(0, 0)] * len(blocks)
     global_barriers: list[int] = []
@@ -2776,6 +2779,7 @@ def _gate_work(
     copy_ends: dict[int, list[tuple[int, int, int]]] = {}
     copy_operands: dict[int, dict[int, int]] = {}
     open_copies: dict[int, set[int]] = {}
+    scoped_loads: dict[int, dict[int, tuple[int, int]]] = {}
     for block, times in zip(blocks, block_times):
         root, copy = block.root_phys, len(ready)
         ready.append(0)
@@ -2795,9 +2799,10 @@ def _gate_work(
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
             targets = qubits if qubits else range(mapped.num_qubits)
-            operands = list(targets) + [
+            barrier_copies = [
                 copy for root in targets for copy in open_copies.get(root, ())
             ]
+            operands = [*targets, *barrier_copies]
             sync = max((ready[qubit] for qubit in operands), default=0)
             for qubit in operands:
                 ready[qubit] = sync
@@ -2808,6 +2813,28 @@ def _gate_work(
                     prior_sync, prior_steps = sync, steps
                 else:
                     scoped_barriers.append((index, qubits))
+                    if barrier_copies:
+                        snapshot = {
+                            qubit: (load[qubit], load_steps[qubit]) for qubit in targets
+                        }
+                        for copy in barrier_copies:
+                            previous = scoped_loads.get(copy)
+                            scoped_loads[copy] = snapshot
+                            if previous is None:
+                                continue
+                            # Only common wires must do their intervening work
+                            # between the two barriers that synchronize this copy.
+                            busy, busy_steps = max(
+                                (ticks - previous[qubit][0], count - previous[qubit][1])
+                                for qubit, (ticks, count) in snapshot.items()
+                                if qubit in previous
+                            )
+                            ordinal = copy - mapped.num_qubits
+                            prior, prior_steps_on_copy = block_scoped_holds[ordinal]
+                            block_scoped_holds[ordinal] = (
+                                prior + busy,
+                                prior_steps_on_copy + busy_steps,
+                            )
             continue
         qpus = {phys_to_qpu[qubit] for qubit in qubits}
         is_remote = len(qpus) > 1
@@ -2859,6 +2886,7 @@ def _gate_work(
         if not is_remote and qpus:
             for qubit in qubits:
                 load[qubit] += duration
+                load_steps[qubit] += int(duration > 0)
             qpu = qpus.pop()
             work[qpu] += duration
             counts[qpu] += int(duration > 0)
@@ -2869,6 +2897,7 @@ def _gate_work(
             steps += _RETURN_ROUNDING_STEPS * int(return_time > 0)
             ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
+            scoped_loads.pop(copy, None)
     dependency_floor = max(ready, default=0)
     phase_bounds.append((dependency_floor - prior_sync, steps - prior_steps))
     return _GateWork(
@@ -2879,6 +2908,7 @@ def _gate_work(
         dependency_floor,
         steps,
         block_delays,
+        block_scoped_holds,
         block_starts,
         block_returns,
         global_barriers,
@@ -3484,6 +3514,7 @@ def _plan_derived_problems(
         elapsed, elapsed_steps = phase_prefix[-1]
         phase_prefix.append((elapsed + phase_ticks, elapsed_steps + phase_steps))
     pinned_port_extensions = [(0, 0)] * n_qpus
+    scoped_port_extensions: set[int] = set()
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
@@ -3533,10 +3564,18 @@ def _plan_derived_problems(
             windows[duration] += 1
             phase_ports[qpu] = windows, previous_steps + steps
 
-    for block, times, delays, ready_at, return_ready_at in zip(
+    for (
+        block,
+        times,
+        delays,
+        (scoped_hold, scoped_steps),
+        ready_at,
+        return_ready_at,
+    ) in zip(
         blocks,
         block_times,
         gate_work.block_delays,
+        gate_work.block_scoped_holds,
         gate_work.block_starts,
         gate_work.block_returns,
     ):
@@ -3634,6 +3673,7 @@ def _plan_derived_problems(
         # A live copy can carry its hold across a barrier. Count complete holds
         # in their own phase and reserve their ports throughout interior phases.
         host_phase = None
+        interior, interior_steps = 0, 0
         if phase is not None:
             end_phase = bisect_left(gate_work.global_barriers, block.end_index)
             if phase == end_phase:
@@ -3647,25 +3687,28 @@ def _plan_derived_problems(
                 ] -= 1
                 before, before_steps = phase_prefix[phase + 1]
                 after, after_steps = phase_prefix[end_phase]
-                boundary_gates = [
-                    penalty if gate in failed else gate_duration(gate)
-                    for gate in (block.start_index, block.end_index)
-                ]
-                # Setup and the first gate precede the interior phases. The
-                # final gate and release follow them without reusing that time.
-                interior = after - before
-                boundary = times.setup_floor + sum(boundary_gates) + times.return_floor
-                extension = interior + boundary - host_floor
-                if extension > 0:
-                    # Use whichever bound on this hold is stronger, then add
-                    # the other holds on this QPU to the result.
-                    prior, prior_steps = pinned_port_extensions[block.remote_qpu]
-                    pinned_port_extensions[block.remote_qpu] = (
-                        prior + extension,
-                        prior_steps
-                        + (after_steps - before_steps)
-                        + 2 * (host_floor == 0),
-                    )
+                interior, interior_steps = after - before, after_steps - before_steps
+        # Scoped intervals can overlap global phases. Take the stronger
+        # interior bound before counting the setup, first gate, last gate
+        # and release, which occur outside the interior intervals.
+        uses_scoped = scoped_hold > interior
+        if uses_scoped:
+            interior, interior_steps = scoped_hold, scoped_steps
+        if interior:
+            boundary_gates = [
+                penalty if gate in failed else gate_duration(gate)
+                for gate in (block.start_index, block.end_index)
+            ]
+            boundary = times.setup_floor + sum(boundary_gates) + times.return_floor
+            extension = interior + boundary - host_floor
+            if extension > 0:
+                prior, prior_steps = pinned_port_extensions[block.remote_qpu]
+                pinned_port_extensions[block.remote_qpu] = (
+                    prior + extension,
+                    prior_steps + interior_steps + 2 * (host_floor == 0),
+                )
+                if uses_scoped:
+                    scoped_port_extensions.add(block.remote_qpu)
         record_port_hold(
             block.remote_qpu,
             host_floor,
@@ -3996,9 +4039,14 @@ def _plan_derived_problems(
                 clock_ulp = clock.ticks(math.ulp(max(makespan, busy)))
                 minimum_busy = clock.audit_time(max(0, pinned - steps * clock_ulp))
                 if busy < minimum_busy:
+                    barriers = (
+                        "scoped barriers"
+                        if qpu in scoped_port_extensions
+                        else "global barriers"
+                    )
                     problems.append(
                         f"QPU {qpu} accrues {busy} port-busy time, the plan needs at "
-                        f"least {clock.audit_time(pinned)} including holds through global barriers"
+                        f"least {clock.audit_time(pinned)} including holds through {barriers}"
                     )
     hold, hold_steps = longest_hold
     hold_duration = clock.audit_time(hold)

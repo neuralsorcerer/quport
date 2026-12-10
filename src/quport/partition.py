@@ -117,12 +117,12 @@ def _build_weighted_adjacency(
     return nbrs
 
 
-def _coerce_finite_float(value: object, *, label: str) -> float:
-    """Return a finite float for numeric runtime parameters."""
+def _coerce_finite_number(value: object, *, label: str) -> int | float:
+    """Normalize a runtime parameter without rounding a supplied integer."""
     if is_boolean(value):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
-        out = float(cast(SupportsFloat | SupportsIndex | str, value))
+        out = _coerce_binary_weight(cast(SupportsFloat | SupportsIndex | str, value))
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(out):
@@ -149,15 +149,15 @@ def _seeded_rng(seed: object) -> random.Random:
 
 def _validate_positive_float(value: object, *, label: str) -> float:
     """Return a finite float that is strictly greater than zero."""
-    out = _coerce_finite_float(value, label=label)
+    out = float(_coerce_finite_number(value, label=label))
     if out <= 0.0:
         raise ValueError(f"{label} must be positive")
     return out
 
 
-def _validate_nonnegative_float(value: object, *, label: str) -> float:
-    """Return a finite float that is greater than or equal to zero."""
-    out = _coerce_finite_float(value, label=label)
+def _validate_nonnegative_coefficient(value: object, *, label: str) -> int | float:
+    """Return a finite nonnegative coefficient with exact integer precision."""
+    out = _coerce_finite_number(value, label=label)
     if out < 0.0:
         raise ValueError(f"{label} must be non-negative")
     return out
@@ -165,7 +165,7 @@ def _validate_nonnegative_float(value: object, *, label: str) -> float:
 
 def _validate_probability(value: object, *, label: str) -> float:
     """Return a finite probability in the closed interval [0, 1]."""
-    out = _coerce_finite_float(value, label=label)
+    out = float(_coerce_finite_number(value, label=label))
     if out < 0.0 or out > 1.0:
         raise ValueError(f"{label} must be within [0, 1]")
     return out
@@ -236,9 +236,9 @@ def _validate_tpccap_objective_parameters(
         raise ValueError("congestion_routing must be 'single_path' or 'ecmp'")
 
     return (
-        _validate_nonnegative_float(w_dist, label="w_dist"),
-        _validate_nonnegative_float(w_port, label="w_port"),
-        _validate_nonnegative_float(w_cong, label="w_cong"),
+        _validate_nonnegative_coefficient(w_dist, label="w_dist"),
+        _validate_nonnegative_coefficient(w_port, label="w_port"),
+        _validate_nonnegative_coefficient(w_cong, label="w_cong"),
     )
 
 
@@ -268,7 +268,7 @@ def _validate_congestion_source(
 
 def _validate_alpha_balance(alpha_balance: float) -> float:
     """Validate and normalize the greedy balance coefficient."""
-    return _validate_nonnegative_float(alpha_balance, label="alpha_balance")
+    return _validate_nonnegative_coefficient(alpha_balance, label="alpha_balance")
 
 
 class DSU:
@@ -1409,7 +1409,7 @@ def tpccap_partition(
         w_cong=w_cong,
         congestion_routing=congestion_routing,
     )
-    w_ebit_value = _validate_nonnegative_float(w_ebit, label="w_ebit")
+    w_ebit_value = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
@@ -1564,10 +1564,10 @@ def tpccap_sa_partition(
         congestion_routing="ecmp",
     )
     if anneal_w_cong is not None:
-        anneal_w_cong = _validate_nonnegative_float(
+        anneal_w_cong = _validate_nonnegative_coefficient(
             anneal_w_cong, label="anneal_w_cong"
         )
-    w_ebit = _validate_nonnegative_float(w_ebit, label="w_ebit")
+    w_ebit = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
     normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,

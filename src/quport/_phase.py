@@ -86,6 +86,10 @@ class _DeferredScalarPhaseGate(Gate):
         self.factors = factors
         self._scale = prod(factors)
 
+    @property
+    def scale(self) -> int:
+        return self._scale
+
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _DeferredScalarPhaseGate)

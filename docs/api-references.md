@@ -251,6 +251,9 @@ width. Constant classical-register indices refer to the selected bit in both
 selector and access checks.
 Negative indices on a fixed-width unsigned expression count from the end of
 that expression's declared width.
+Signed constant indices use the same relative addressing. A dynamic signed
+index is supported when its full declared range fits the selected register
+or expression.
 A direct switch on a same-width signed cast uses the source bits and
 two's-complement encodings of its case labels. Constant casts in selectors
 and case labels preserve the declared width and the bit pattern of same-width
@@ -323,7 +326,8 @@ their factors for an unscaled symbolic input. OpenQASM export writes the
 stack back out, and binding applies the exact scale to the supplied angle.
 Export preserves these factors through nested zero-wire gate definitions and
 reload restores them at the written position in a control-flow body.
-Distributed records of phase values require the deferred phase to be bound.
+Distributed control-flow records can retain the exact scale and scoped input
+of an unbound deferred phase.
 For a top-level scalar phase with one input multiplied by integer-valued
 constants, a scale whose magnitude crosses `2**53` also retains the exact
 factors until binding, even when the scale is finite in binary64.
@@ -373,7 +377,9 @@ For Pauli Hamiltonians with a supported conserved symmetry, the same ordered
 powers are applied to the eigenphases within each symmetry sector, including
 contributions from compatible commuting projectors.
 For a controlled single-component Pauli evolution, the computed scalar and
-pivot phases apply directly on the joint control state.
+pivot phases apply directly on the joint control state. The same treatment
+applies to ordinary, inverse, and integer-powered controlled Pauli products
+with an exact sparse synthesis.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -558,8 +564,12 @@ Field meanings:
   name and its `angles`. It records finite numeric values and portable affine
   expressions with exact coefficients, scoped loop variables, and named inputs.
   Other arguments use `null`.
+  Supported parameterless custom gates add a `definition_sha256` digest of
+  their portable definitions, including the internal operand order.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
+  `deferred_phases` records exact hexadecimal scales, scoped inputs, and
+  intervals separated by possible exits.
   With `phase_encoding` set to `2`, it also records exact numeric entry
   phases, including the unwrapped sum for entries with large scalar angles.
   New entries use `raw_entry` for the exact unwrapped sum or `null` when
@@ -790,6 +800,8 @@ satisfy whatever the timing:
   finishes. The audit accounts for that release time on links and ports.
   Outbound holds also need enough time after their collective port use for
   the dependent remote gates and return trips.
+  A live cat copy holds its host port while a common wire performs local work
+  between two scoped barriers that both synchronize its root.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -875,6 +887,8 @@ pairs, and decayed weights shrink gate demand, so neither bounds the other in
 general.
 The search compares congestion scores before rounding the routed demands and
 squared link loads. The published diagnostics remain floating-point values.
+Large integer objective coefficients retain their precision when comparing
+candidate placements.
 If a full placement has a cut above the floating-point range, recovery may
 use successive capacity-preserving swaps to reach a reportable cut.
 Annealing keeps a constant temperature exact and bounds interpolated
@@ -1086,9 +1100,10 @@ diagonal `HamiltonianGate` operations, including ones inside a custom gate
 definition with annotated modifiers, before simulating the resulting rotations.
 If a custom gate supplies a matrix, the verifier uses it. If the matrix method
 defers to a definition, the verifier applies angle reduction inside that definition.
-An annotated base's array representation takes precedence when Qiskit
-evaluates it as a bare operation. Instructions inside a definition use
-their instruction matrices.
+Basis translation and verification preserve Qiskit's matrix precedence for
+bound custom gates inside annotations. An annotated base's array
+representation takes precedence when Qiskit evaluates it as a bare
+operation. Instructions inside a definition use their instruction matrices.
 On definition-driven Qiskit releases, this also applies
 to small cached native definitions whose Hamiltonian and duration match the
 current gate. A wide controlled power can use a matrix for the

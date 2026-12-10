@@ -3310,6 +3310,105 @@ def test_qasm_loader_rejects_indices_outside_the_unsigned_expression(
         _load_qasm_circuit(path)
 
 
+@pytest.mark.parametrize(
+    ("size", "source_index", "exported_index", "accesses"),
+    [
+        (5, "c[int[3](-1)]", "c[4]", (4,)),
+        (5, "uint[5](c)[int[3](uint[3](7))]", "uint[5](c)[4]", tuple(range(5))),
+        (
+            4,
+            "c[int[3](i)]",
+            "c[uint[3](i) + uint[3](i[2]) * uint[3](4)]",
+            tuple(range(7)),
+        ),
+        (
+            5,
+            "c[int[3](i)]",
+            "c[uint[3](i) + uint[3](i[2]) * uint[3](5)]",
+            tuple(range(8)),
+        ),
+        (8, "c[int[3](i)]", "c[uint[3](i)]", tuple(range(11))),
+        (
+            9,
+            "uint[9](c)[int[3](i)]",
+            "uint[9](c)[uint[4](uint[3](i)) + uint[4](i[2]) * uint[4](1)]",
+            tuple(range(12)),
+        ),
+    ],
+    ids=["literal-bit", "literal-word", "power-of-two", "odd-size", "encoded", "wide"],
+)
+def test_persisted_qasm_controls_keep_bounded_signed_indices(
+    tmp_path: Path,
+    size: int,
+    source_index: str,
+    exported_index: str,
+    accesses: tuple[int, ...],
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    path = tmp_path / "signed-index.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; '
+        f"bit[{size}] c; bit[3] i; if ({source_index}) {{ cx q[0], q[3]; }}",
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(path)
+    source = qasm3_text(mapped)
+    assert f"if ({exported_index}) {{" in source
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == list(accesses)
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(reloaded) == qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize(
+    ("size", "source_index"),
+    [
+        (4, "c[uint[3](4)]"),
+        (4, "uint[4](c)[uint[3](4)]"),
+        (4, "c[int[4](-5)]"),
+        (4, "c[int[4](4)]"),
+        (3, "c[int[3](i)]"),
+    ],
+)
+def test_qasm_loader_rejects_unproven_typed_bit_indices(
+    tmp_path: Path, size: int, source_index: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "invalid-index.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        f"bit[{size}] c; bit[3] i; if ({source_index}) {{ x q; }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
 @pytest.mark.parametrize("form", ["if", "while", "switch"])
 @pytest.mark.parametrize("value", [False, True])
 def test_persisted_qasm_bundle_preserves_boolean_literal_selectors(

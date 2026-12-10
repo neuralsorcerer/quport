@@ -2586,6 +2586,49 @@ class _CompatibilityConverter(ConvertVisitor):
             terms.append(expr.bit_or(terms.popleft(), terms.popleft()))
         return terms[0]
 
+    def _resolve_signed_bit_index(
+        self, node: ast.Cast, context: State, size: int
+    ) -> int | expr.Expr:
+        try:
+            value, _ = self._resolve_integer_constant(node, context)
+        except ConversionError:
+            bits, width = self._resolve_signed_cast_bits(node, context)
+            if width > size.bit_length():
+                raise_from_node(node, "a signed index can fall outside its bit array")
+            result_width = max(width, (size - 1).bit_length())
+            mask = (1 << result_width) - 1
+            adjustment = (size - (1 << width)) & mask
+            encoded = (
+                expr.cast(bits, types.Uint(width))
+                if isinstance(bits, ClassicalRegister)
+                else bits
+            )
+            if adjustment == 0:
+                return encoded
+            # Add the array size for negative values and subtract the bias
+            # from interpreting those two's-complement bits as unsigned.
+            unsigned = types.Uint(result_width)
+            widened = expr.cast(encoded, unsigned) if result_width != width else encoded
+            sign = expr.cast(expr.index(bits, width - 1), unsigned)
+            return expr.add(widened, expr.mul(sign, expr.cast(adjustment, unsigned)))
+        return value
+
+    def _resolve_bit_index(
+        self, node: ast.Expression, context: State, size: int
+    ) -> object:
+        if (signed := _sized_signed_cast(node)) is not None:
+            return self._resolve_signed_bit_index(signed, context, size)
+        offset = self._resolve_operand(node, context)
+        if isinstance(offset, expr.Expr):
+            try:
+                value, _ = self._resolve_integer_constant(node, context)
+            except ConversionError:
+                pass
+            else:
+                if not 0 <= value < size:
+                    raise_from_node(node, "an index is outside its bit array")
+        return offset
+
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
         if isinstance(node, ast.BitstringLiteral):
             # Leading zeroes determine the width of bit operations and indices.
@@ -2594,21 +2637,21 @@ class _CompatibilityConverter(ConvertVisitor):
             if (index := _single_index_operand(node)) is not None:
                 target = self._resolve_operand(node.collection, context)
                 if isinstance(target, (ClassicalRegister, expr.Expr)):
-                    offset = self._resolve_operand(index, context)
-                    # Leave literal register indices as direct bits. A typed
-                    # value has no direct bit to look up through the importer.
-                    if isinstance(offset, (ClassicalRegister, expr.Expr)):
-                        return expr.index(target, offset)
-                    if (
-                        isinstance(target, expr.Expr)
-                        and isinstance(target.type, types.Uint)
-                        and type(offset) is int
-                    ):
-                        width = target.type.width
-                        # OpenQASM counts negative bit indices from the high end.
-                        if offset < 0:
-                            offset += width
-                        if 0 <= offset < width:
+                    target_type = expr.lift(target).type
+                    if isinstance(target_type, types.Uint):
+                        size = target_type.width
+                        offset = self._resolve_bit_index(index, context, size)
+                        if isinstance(offset, (ClassicalRegister, expr.Expr)):
+                            return expr.index(target, offset)
+                        if type(offset) is int:
+                            if offset < 0:
+                                offset += size
+                            if not 0 <= offset < size:
+                                raise_from_node(
+                                    index, "an index is outside its bit array"
+                                )
+                            if isinstance(target, ClassicalRegister):
+                                return target[offset]
                             return expr.index(target, offset)
         if isinstance(node, ast.UnaryExpression):
             if node.op.name == "!":

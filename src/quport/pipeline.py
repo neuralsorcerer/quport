@@ -22,7 +22,7 @@ from operator import index
 from pathlib import Path
 from sys import float_info
 from traceback import walk_tb
-from typing import Any, TypeAlias, TypeVar, cast, get_args
+from typing import Any, Literal, TypeAlias, TypeVar, cast, get_args
 
 import qiskit
 from qiskit import QuantumCircuit, QuantumRegister, transpile
@@ -68,8 +68,10 @@ from qiskit.circuit.library import (
 )
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.circuit.random import random_circuit
+from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import (
     Clifford,
+    Operator,
     Pauli,
     PauliList,
     SparseObservable,
@@ -107,6 +109,8 @@ from quport.distributed import (
     _transpile_preserving_residual_phases,
 )
 from quport.entanglement import (
+    _MAX_UNITARY_QUBITS,
+    _is_qiskit_operation,
     _standard_gate_array_overridden,
     is_standard_gate,
     is_standard_namesake,
@@ -592,7 +596,7 @@ def _needs_operation_expansion(
             in_control_flow
             or (
                 type(operation) is AnnotatedOperation
-                and _standard_gate_array_overridden(base)
+                and _annotation_reads_custom_matrix(base, bare=True)
             )
             or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
@@ -600,7 +604,13 @@ def _needs_operation_expansion(
             or _ordered_principal_powers(operation) is not None
             or _single_scalar_control(operation) is not None
             or _needs_operation_expansion(base)
-            or _normalize_annotation_phases(base) is not base
+            or _normalize_annotation_phases(
+                base,
+                matrix_context=(
+                    "base" if type(operation) is AnnotatedOperation else None
+                ),
+            )
+            is not base
         )
     if isinstance(operation, PauliEvolutionGate):
         synthesis = operation.synthesis
@@ -2129,7 +2139,7 @@ def _integer_rotation_power(
 def _integer_powered_pauli_evolution(
     evolution: PauliEvolutionGate, exponent: int, controls: list[ControlModifier]
 ) -> tuple[QuantumCircuit, list[ControlModifier]] | None:
-    """Synthesize integer powers, keeping controls on sparse projector terms."""
+    """Synthesize integer powers with controls on the sparse rotations."""
     if controls:
         plan = _pauli_exponential_plan(evolution, power=exponent, large_only=False)
         if isinstance(plan, _CommutingProjectorProduct) and not isinstance(
@@ -2141,6 +2151,12 @@ def _integer_powered_pauli_evolution(
                 plan.terms,
                 controls,
                 companion=plan.pauli,
+            )
+            return definition, []
+        if isinstance(plan, tuple):
+            scalar, product = plan
+            definition = _projector_exponential_with_controls(
+                evolution.num_qubits, scalar, {}, controls, companion=product
             )
             return definition, []
     if abs(exponent) == 1:
@@ -2862,8 +2878,22 @@ def _range_reduce_rotation_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
+def _annotation_reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
+    """Identify bound Python gates whose matrix can supersede the definition."""
+    if not isinstance(operation, Gate) or operation.is_parameterized():
+        return False
+    if _is_qiskit_operation(operation):
+        return bare and _standard_gate_array_overridden(operation)
+    return (
+        hasattr(operation, "__array__")
+        or type(operation).to_matrix is not Gate.to_matrix
+    )
+
+
 def _normalize_annotation_base(base: Any, *, annotation_base: bool = True) -> Any:
-    base = _normalize_annotation_phases(base, annotation_base=annotation_base)
+    base = _normalize_annotation_phases(
+        base, matrix_context="base" if annotation_base else None
+    )
     return _without_namesakes(base) if _needs_operation_expansion(base) else base
 
 
@@ -2871,15 +2901,22 @@ def _normalize_annotation_phases(
     operation: Any,
     active: frozenset[int] = frozenset(),
     *,
-    annotation_base: bool = False,
+    matrix_context: Literal["base", "instruction"] | None = None,
 ) -> Any:
-    """Range-reduce raw scalar gates before synthesis combines their phases."""
-    if annotation_base and _standard_gate_array_overridden(operation):
-        from qiskit.quantum_info import Operator
-
-        # The annotation reads this matrix even if a circuit would dispatch
-        # the marked base gate to Qiskit's native standard implementation.
-        return UnitaryGate(Operator(operation).data, label=operation.label)
+    """Keep matrix and scalar-phase semantics before adding modifiers."""
+    bare = matrix_context == "base"
+    if matrix_context is not None and _annotation_reads_custom_matrix(
+        operation, bare=bare
+    ):
+        if bare and hasattr(operation, "__array__"):
+            matrix = Operator(operation).data
+        else:
+            try:
+                matrix = operation.to_matrix()
+            except QiskitError:
+                matrix = None
+        if matrix is not None:
+            return UnitaryGate(matrix, label=operation.label)
     if type(operation) is GlobalPhaseGate:
         angle = finite_phase_angle(operation.params[0])
         if angle is not None and abs(angle) >= tau:
@@ -2896,10 +2933,21 @@ def _normalize_annotation_phases(
     if isinstance(operation, AnnotatedOperation):
         original = operation.base_op
         base = _normalize_annotation_phases(
-            original, active, annotation_base=type(operation) is AnnotatedOperation
+            original,
+            active,
+            matrix_context="base" if type(operation) is AnnotatedOperation else None,
         )
         if base is not original:
-            return AnnotatedOperation(base, operation.modifiers)
+            updated = AnnotatedOperation(base, operation.modifiers)
+            if (
+                matrix_context == "instruction"
+                and isinstance(base, UnitaryGate)
+                and updated.num_qubits <= _MAX_UNITARY_QUBITS
+            ):
+                # Native synthesis cannot always unroll an annotation inside
+                # a definition that is itself about to receive modifiers.
+                return UnitaryGate(Operator(updated).data)
+            return updated
         return operation
     source = operation
     if isinstance(operation, ControlledGate):
@@ -2917,7 +2965,11 @@ def _normalize_annotation_phases(
     changed = False
     for item in body.data:
         current = item.operation
-        updated = _normalize_annotation_phases(current, descendants)
+        updated = _normalize_annotation_phases(
+            current,
+            descendants,
+            matrix_context="instruction" if matrix_context is not None else None,
+        )
         if updated is not current:
             item = item.replace(operation=updated)
             changed = True

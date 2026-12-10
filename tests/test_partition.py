@@ -1106,6 +1106,35 @@ def test_tpccap_partition_normalizes_numeric_objective_parameters() -> None:
     assert diag.weighted_cut_distance == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_topology_search_uses_exact_integer_objective_coefficients(
+    variant: str, integer: Any
+) -> None:
+    weights = {(0, 1): 1.0, (0, 3): 3.0, (1, 2): 3.0, (2, 3): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    large = 2**53
+    controls = dict(seed=0, w_dist=large, w_port=integer(large + 1), w_cong=0.0)
+    _, seed = tpccap_partition(4, weights, 3, 2, 0, paths, max_passes=0, **controls)
+
+    # The first beneficial move adds two weighted hops and drops two units
+    # of port pressure. Its exact gain is two, which opens a second move
+    # into a much cheaper placement.
+    if variant == "tpccap":
+        result, diagnostics = tpccap_partition(
+            4, weights, 3, 2, 0, paths, max_passes=2, **controls
+        )
+    else:
+        result, diagnostics, _ = tpccap_sa_partition(
+            4, weights, 3, 2, 0, paths, steps=0, anneal_w_cong=None, **controls
+        )
+
+    assert (seed.weighted_cut_distance, seed.port_overflow_l2) == (6.0, 8.0)
+    assert result.cut == diagnostics.weighted_cut_distance == 2.0
+    assert diagnostics.port_overflow_l2 == 8.0
+    assert sorted(result.loads) == [0, 2, 2]
+
+
 def test_partitioners_reject_bool_capacity_parameters() -> None:
     with pytest.raises(ValueError, match="capacity must be an integer"):
         heavy_edge_clustering_partition(

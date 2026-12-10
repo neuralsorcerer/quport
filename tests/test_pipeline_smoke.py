@@ -2686,6 +2686,51 @@ def test_projector_evolution_preserves_control_state(
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize("power", [None, -3, 3])
+def test_controlled_integer_powered_pauli_product_matches_its_matrix(
+    power: int | None,
+) -> None:
+    from math import cos, sin, sqrt
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    generator = SparsePauliOp.from_list([("IXX", 4.0), ("IZX", 8.0), ("III", 0.375)])
+    evolution = PauliEvolutionGate(generator, time=0.25, synthesis=MatrixExponential())
+    modifiers = [] if power is None else [PowerModifier(power)]
+    circuit = QuantumCircuit(5)
+    circuit.append(
+        AnnotatedOperation(evolution, [*modifiers, ControlModifier(2, 1)]),
+        circuit.qubits,
+    )
+
+    # The two nonidentity terms anticommute, so their squared sum is 80 I.
+    duration = 0.25 * (1 if power is None else power)
+    angle = sqrt(80) * duration
+    direction = (4 * Pauli("IXX").to_matrix() + 8 * Pauli("IZX").to_matrix()) / sqrt(80)
+    active = np.exp(-0.375j * duration) * (
+        cos(angle) * np.eye(8) - 1j * sin(angle) * direction
+    )
+    expected = np.eye(32, dtype=complex)
+    expected[1::4, 1::4] = active
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=5, comm_qubits_per_qpu=0)
+    )
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("power", [0, 1, -1, -4])
 @pytest.mark.parametrize("anticommuting", [False, True])
 def test_controlled_projector_evolution_with_a_pauli_companion(

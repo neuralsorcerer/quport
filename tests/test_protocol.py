@@ -3134,6 +3134,81 @@ def test_wide_annotation_respects_bare_and_embedded_matrix_precedence(
     assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
 
 
+@pytest.mark.parametrize(
+    ("wrapper", "matrix_kind"),
+    [
+        ("bare", "method"),
+        ("bare", "array"),
+        ("bare", "definition"),
+        ("gate", "method"),
+        ("gate", "array"),
+        ("gate", "definition"),
+        ("annotation", "method"),
+        ("annotation", "array"),
+    ],
+)
+def test_compilation_uses_qiskits_matrix_precedence_for_custom_annotations(
+    wrapper: str, matrix_kind: str
+) -> None:
+    import numpy as np
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        Gate,
+        InverseModifier,
+    )
+    from qiskit.exceptions import QiskitError
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    class MatrixGate(Gate):
+        def __init__(self):
+            super().__init__("custom_matrix", 1, [])
+            self.definition = QuantumCircuit(1)
+            self.definition.rz(0.8, 0)
+
+        def to_matrix(self) -> np.ndarray:
+            if matrix_kind == "definition":
+                raise QiskitError("use the definition")
+            return np.diag(np.exp(1j * np.array([-0.4, 1.1])))
+
+    class ArrayGate(MatrixGate):
+        def __array__(self, dtype=None, copy=None):
+            phase = np.diag(np.exp(1j * np.array([0.2, 0.9])))
+            return np.array(phase, dtype=dtype)
+
+    base: Gate = ArrayGate() if matrix_kind == "array" else MatrixGate()
+    angles = (-0.4, 0.4) if matrix_kind == "definition" else (-0.4, 1.1)
+    if wrapper != "gate" and matrix_kind == "array":
+        angles = (0.2, 0.9)
+    header = 0.0
+    if wrapper != "bare":
+        header = 0.23
+        body = QuantumCircuit(1, global_phase=header)
+        if wrapper == "annotation":
+            body.append(AnnotatedOperation(base, InverseModifier()), [0])
+            angles = (-angles[0], -angles[1])
+        else:
+            body.append(base, [0])
+        base = body.to_gate()
+
+    operation = AnnotatedOperation(base, [ControlModifier(2, 1), InverseModifier()])
+    mapped = QuantumCircuit(3)
+    mapped.append(operation, [0, 1, 2])
+
+    # Controls are active on little-endian state 01. The inverse applies to
+    # both the active target phases and the header of a wrapped base.
+    matrix = np.eye(8, dtype=complex)
+    matrix[1, 1], matrix[5, 5] = np.exp(-1j * (np.array(angles) + header))
+    np.testing.assert_allclose(Operator(mapped).data, matrix, atol=1e-14, rtol=0)
+    translated = _translate_to_basis(mapped, ("u", "cx"), 0)
+    np.testing.assert_allclose(Operator(translated).data, matrix, atol=1e-13, rtol=0)
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    assert verify_distributed_program(mapped, {0: translated}, (), arch)
+
+
 def test_verifiers_reject_a_cyclic_definition_before_simulation() -> None:
     from qiskit.circuit import Gate
 

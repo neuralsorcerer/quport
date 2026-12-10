@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import hashlib
 import json
 import math
 import operator
@@ -4142,14 +4143,19 @@ def _control_body_gate(
     operation: Any,
     phase_names: Callable[[], Mapping[Parameter, str]] | None,
     indices: tuple[Parameter | None, ...],
-    written_angles: list[Any] | tuple[Any, ...] | None,
+    written_gate: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Record a portable gate's name and its provable angles."""
+    """Record a portable gate's name and angles or its closed definition."""
     if not is_standard_gate(operation) or operation.name not in _QASM_BODY_GATES:
+        if type(operation) is Gate and (
+            written_gate is None or "definition_sha256" in written_gate
+        ):
+            return _control_custom_gate(operation)
         return None
     if operation.name == "id":
         # The OpenQASM importer constructs U(0, 0, 0) for stdgates.inc id.
         return {"gate": "u", "angles": [0.0, 0.0, 0.0]}
+    written_angles = () if written_gate is None else written_gate.get("angles", ())
     angles: list[float | dict[str, Any] | None] = []
     for position, argument in enumerate(operation.params):
         angle: float | dict[str, Any] | None = _control_gate_angle(argument)
@@ -4158,18 +4164,103 @@ def _control_body_gate(
             and isinstance(argument, ParameterExpression)
             and phase_names is not None
             and (
-                written_angles is None
+                written_gate is None
                 or (
-                    position < len(written_angles)
+                    isinstance(written_angles, (list, tuple))
+                    and position < len(written_angles)
                     and isinstance(written_angles[position], Mapping)
                 )
             )
         ):
             angle = _control_affine_angle(
-                argument, phase_names, indices, portable=written_angles is None
+                argument, phase_names, indices, portable=written_gate is None
             )
         angles.append(angle)
     return {"gate": operation.name, "angles": angles}
+
+
+def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
+    """Describe parameterless definitions over the portable standard gates."""
+    active: set[int] = set()
+    known: dict[int, tuple[QuantumCircuit, dict[str, str]]] = {}
+
+    def visit(gate: Gate) -> dict[str, str] | None:
+        if type(gate) is not Gate or gate.params:
+            return None
+        definition = gate.definition
+        if (
+            definition is None
+            or not definition.num_qubits
+            or definition.num_clbits
+            or definition.parameters
+            or _has_qasm3_phase(definition)
+        ):
+            return None
+        identity = id(definition)
+        if identity in active:
+            return None
+        if identity in known:
+            return known[identity][1]
+
+        active.add(identity)
+        try:
+            positions = {qubit: index for index, qubit in enumerate(definition.qubits)}
+            body = []
+            for item in definition.data:
+                child = _control_body_gate(item.operation, None, (), {})
+                if child is None:
+                    child = visit(item.operation)
+                if child is None or None in child.get("angles", ()):
+                    return None
+                body.append({"qubits": [positions[q] for q in item.qubits], **child})
+        finally:
+            active.remove(identity)
+
+        # Source identifiers can be renamed in OpenQASM. The digest covers
+        # the actual gate definitions and their ordered operands instead.
+        encoded = json.dumps(
+            [definition.num_qubits, body],
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("ascii")
+        record = {"definition_sha256": hashlib.sha256(encoded).hexdigest()}
+        # Keep definitions alive while memoizing by identity.
+        known[identity] = (definition, record)
+        return record
+
+    try:
+        return visit(operation)
+    except RecursionError:
+        return None
+
+
+def _deferred_phase_record(
+    gate: _DeferredScalarPhaseGate,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> dict[str, Any]:
+    """Record the exact multiplier and the expression evaluated before scaling."""
+    angle = _scoped_qasm_expression(gate.params[0], phase_names, indices)
+    if angle is None:
+        raise ValueError("cannot record the inputs of a deferred scalar phase")
+
+    class NormalizeAngle(ast.NodeTransformer):
+        def visit_BinOp(self, node: ast.BinOp) -> ast.BinOp:
+            self.generic_visit(node)
+            # Qiskit versions can swap commutative operands in their
+            # printers. Preserve the evaluation grouping and all other order.
+            if isinstance(node.op, ast.Add | ast.Mult) and (
+                ast.unparse(node.right) < ast.unparse(node.left)
+            ):
+                node.right, node.left = node.left, node.right
+            return node
+
+    expression = ast.parse(_qasm_phase_text(angle, wire=True), mode="eval")
+    return {
+        "scale": hex(gate.scale),
+        "angle": ast.unparse(NormalizeAngle().visit(expression)),
+    }
 
 
 def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
@@ -4370,13 +4461,20 @@ def _control_record(
     nested = []
     body_gates = []
     phase_segments: list[dict[str, Any]] = []
+    deferred_phases: list[dict[str, Any]] = []
     blocks = operation.blocks
     exact_phases = phase_aware and (
         written_control is None or written_control.get("phase_encoding") == 2
     )
+    record_deferred = (
+        phase_aware
+        and phase_names is not None
+        and (written_control is None or "deferred_phases" in written_control)
+    )
+    scalar_terms = _qasm_scalar_terms if record_deferred else _qasm_scalar_phase_terms
     padding = _qasm3_padding_offsets(blocks) if trim_padding else set()
     written_children: dict[tuple[int, int], Mapping[str, Any]] = {}
-    written_gate_angles: dict[tuple[int, int], list[Any] | tuple[Any, ...]] = {}
+    written_gates: dict[tuple[int, int], Mapping[str, Any]] = {}
     if written_control is not None:
         entries = written_control.get("nested")
         if isinstance(entries, list | tuple):
@@ -4397,9 +4495,8 @@ def _control_record(
                     isinstance(entry, Mapping)
                     and type(entry.get("block")) is int
                     and type(entry.get("instruction")) is int
-                    and isinstance(angles := entry.get("angles"), list | tuple)
                 ):
-                    written_gate_angles[entry["block"], entry["instruction"]] = angles
+                    written_gates[entry["block"], entry["instruction"]] = entry
     last_written_first = max(
         (offset for block, offset in written_children if block == 0), default=-1
     )
@@ -4431,14 +4528,27 @@ def _control_record(
         for raw_offset, instruction in enumerate(block.data):
             if phase_aware and _is_qasm_scalar_gate(instruction.operation):
                 try:
-                    addends = tuple(_qasm_scalar_phase_terms(instruction.operation))
+                    addends = tuple(scalar_terms(instruction.operation))
                 except QASM3ExporterError:
                     # Splitting also accepts live gates that cannot be saved.
                     pass
                 else:
                     # Loading can fold these statements into the scope phase.
                     # Keep subsequent statement offsets independent of that.
-                    for term, binding in addends:
+                    for addend in addends:
+                        if isinstance(addend, _DeferredScalarPhaseGate):
+                            assert phase_names is not None
+                            deferred_phases.append(
+                                {
+                                    "block": block_index,
+                                    "interval": len(after_exits),
+                                    **_deferred_phase_record(
+                                        addend, phase_names, phase_indices
+                                    ),
+                                }
+                            )
+                            continue
+                        term, binding = addend
                         angle = _control_phase_value(term)
                         if exact_phases and isinstance(angle, str):
                             assert isinstance(term, ParameterExpression)
@@ -4513,7 +4623,7 @@ def _control_record(
                         (
                             None
                             if written_control is None
-                            else written_gate_angles.get((block_index, offset), ())
+                            else written_gates.get((block_index, offset), {})
                         ),
                     )
                 )
@@ -4616,6 +4726,10 @@ def _control_record(
         control["phase_segments"] = phase_segments
         if exact_phases:
             control["phase_encoding"] = 2
+    if record_deferred:
+        control["deferred_phases"] = sorted(
+            deferred_phases, key=_phase_binding_term_key
+        )
     return control or None
 
 

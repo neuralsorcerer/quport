@@ -1298,6 +1298,67 @@ def test_audit_counts_time_on_ports_held_across_global_barriers(
 
 
 @pytest.mark.parametrize(
+    ("scope", "phases", "occupied"),
+    [
+        ("both", 1, 610.0),
+        ("both", 2, 1010.0),
+        ("first", 1, 210.0),
+        ("last", 1, 500.0),
+        ("global", 1, 610.0),
+    ],
+)
+def test_audit_counts_time_on_ports_held_across_scoped_barriers(
+    scope: str, phases: int, occupied: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=400.0,
+        twoq=100.0,
+        epr_gen=10.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, last), (root, _), (local, _), (outside, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.cx(root, first)
+    if scope == "last":
+        mapped.barrier(root)
+    else:
+        mapped.barrier(root, local)
+    for _ in range(phases):
+        if scope == "global":
+            mapped.barrier()
+        mapped.h(local)
+        if scope == "global":
+            mapped.barrier()
+        if scope == "first":
+            mapped.barrier(root)
+        else:
+            mapped.barrier(root, local)
+    mapped.cx(root, last)
+    for _ in range(3):
+        mapped.h(outside)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.port_busy_time == (occupied, 10.0, 0.0, 0.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if scope != "global":
+        assert summary.makespan == 1200.0
+    if scope == "both":
+        claim = replace(summary, port_busy_time=(210.0, 10.0, 0.0, 0.0))
+        assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+            "QPU 0 accrues 210.0 port-busy time, the plan needs at least "
+            f"{occupied} including holds through scoped barriers",
+        )
+
+
+@pytest.mark.parametrize(
     ("direction", "expected"), [("host", 430.0), ("source", 330.0)]
 )
 def test_audit_adds_pinned_and_complete_port_holds(
@@ -1336,7 +1397,8 @@ def test_audit_adds_pinned_and_complete_port_holds(
     )
 
 
-def test_audit_allows_legacy_rounding_when_a_port_spans_global_barriers() -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+def test_audit_allows_legacy_rounding_when_a_port_spans_barriers(scoped: bool) -> None:
     from dataclasses import replace
 
     from quport.schedule import audit_entanglement_schedule
@@ -1358,10 +1420,17 @@ def test_audit_allows_legacy_rounding_when_a_port_spans_global_barriers() -> Non
     mapped.swap(local, other)
     mapped.barrier()
     mapped.cx(root, first)
-    mapped.barrier()
+
+    def sync() -> None:
+        if scoped:
+            mapped.barrier(root, local)
+        else:
+            mapped.barrier()
+
+    sync()
     for _ in range(3):
         mapped.h(local)
-    mapped.barrier()
+    sync()
     mapped.cx(root, last)
 
     summary = estimate_entanglement_schedule(mapped, arch, model)
