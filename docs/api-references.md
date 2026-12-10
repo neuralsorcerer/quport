@@ -240,13 +240,13 @@ Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
 Nested casts and assignment values retain the width of each read. Assignment
 targets retain their writable register or bit form.
-It also reloads switches on Boolean literals, bits, and register selectors,
-including grouped labels and default branches. On Qiskit releases that support
-typed loop variables, QuPort reloads exported switches that read the unsigned
-loop index or a register bit indexed by it. QuPort exports wide selectors and
-unsigned literal selectors through a temporary of the original width. Constant
-classical-register indices refer to the selected bit in both selector and
-access checks.
+It loads direct switches on Boolean and unsigned expressions and reloads
+exported switches, including grouped labels and default branches. On Qiskit
+releases that support typed loop variables, QuPort loads switches that read the
+unsigned loop index or a register bit indexed by it. QuPort exports wide
+selectors and unsigned literal selectors through a temporary of the original
+width. Constant classical-register indices refer to the selected bit in both
+selector and access checks.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -260,6 +260,8 @@ would otherwise erase part of the sum. When a scope has symbolic and numeric
 phase statements, QuPort can accumulate their numeric terms separately while
 preserving the grouping of symbolic terms during later binding. Large finite
 scalar angles retain their unwrapped values through export and reload.
+If numeric powers produce a final scalar angle too large for a single
+binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
 recover their binary64 values, uses real literals for oversized integer
 spellings of those values, and preserves grouping for supported arithmetic,
@@ -305,7 +307,11 @@ their eigenphases, applying each principal branch before rounding the result.
 The scale check includes the generator coefficients, duration, and powers.
 This includes Pauli matrix exponentials whose generator has at most two
 distinct eigenvalues, such as one anticommuting sum plus a scalar or one
-tensor product of projectors plus a scalar.
+tensor product of projectors plus a scalar. A Pauli word restricted to a
+projector subspace has two eigenphases on that subspace and the scalar
+eigenphase elsewhere. The compiler and verifier can apply ordered powers
+to all three phases before synthesis. For a controlled evolution, they
+restrict each resulting rotation to its active control state.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -532,9 +538,9 @@ a form OpenQASM 3 parsers cannot read back.
 Publication checks for destination changes before moving existing files or
 installing replacements. Before discarding backups, it checks the installed
 artifacts and detects unexpected entries with recognized bundle names.
-If publication fails and an already published artifact has been edited or
-replaced, rollback preserves that entry and retains its backup in staging
-when available. It still restores other recoverable entries.
+On failure, rollback preserves independent changes to artifacts it recorded as
+installed, including removal. It retains their backups in staging when available
+and restores the other recoverable entries.
 
 A local program without a routing layout must store loose qubits first, then
 registered qubits in register declaration order. Qiskit emits qubit declarations
@@ -692,9 +698,9 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
-  Global barriers separate phases. The audit adds the strongest of the link,
-  gate-dependency, and complete port-hold bounds from each phase to bound the
-  makespan.
+  Global barriers separate phases. The audit adds the strongest link,
+  route-conflict, gate-dependency, or complete port-hold bound from each phase
+  to bound the makespan.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -750,8 +756,8 @@ aggregate_remote_operations(mapped, arch, *, ports_per_qpu=None,
 
 - `diagonal_positions` reports which operand positions commute with `Z`, the
   condition under which a cat copy of that operand survives an operation. It
-  can prove this for native Pauli matrix exponentials directly from their
-  sparse generators.
+  can prove this directly from sparse generators for native Pauli matrix
+  exponentials and Lie or Suzuki product formulas with stock atomic evolution.
 - `build_distributable_packets` extracts placement-independent packets; `ebit_cost`
   scores any partition against them with the λ−1 metric, and `ebit_objective` adds
   the hop-weighted variant used by the `ebit` strategy.

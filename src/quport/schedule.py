@@ -2970,9 +2970,9 @@ def audit_entanglement_schedule(
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. Each phase separated by a
-      global barrier needs time for gate dependencies, link transfers and
-      complete port holds within the phase. The strongest bound in each phase
-      contributes to the makespan;
+      global barrier needs time for gate dependencies, link transfers
+      (including pairwise conflicting routes) and complete port holds within
+      the phase. The strongest bound in each phase contributes to the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3338,7 +3338,7 @@ def _phased_resource_makespan_problem(
     gate_bounds: Sequence[tuple[int, int]],
     link_windows: dict[int, dict[QpuEdge, Counter[int]]],
     link_cap: int,
-    port_bounds: dict[int, tuple[int, int]],
+    resource_bounds: dict[int, tuple[int, int]],
     clock: _EntanglementClock,
 ) -> str | None:
     """Check the serial sum of independent lower bounds on each phase."""
@@ -3374,15 +3374,15 @@ def _phased_resource_makespan_problem(
                 f"makespan is {makespan}, but gate dependencies and link transfers in "
                 f"phases separated by global barriers need at least {duration}"
             )
-    if port_bounds:
-        with_ports = [
-            max(bound, port_bounds.get(phase, (0, 0)))
+    if resource_bounds:
+        with_resources = [
+            max(bound, resource_bounds.get(phase, (0, 0)))
             for phase, bound in enumerate(combined)
         ]
-        port_floor = sum(bound for bound, _ in with_ports)
-        if port_floor > combined_floor:
-            duration = clock.audit_time(port_floor)
-            steps = sum(count for _, count in with_ports)
+        resource_floor = sum(bound for bound, _ in with_resources)
+        if resource_floor > combined_floor:
+            duration = clock.audit_time(resource_floor)
+            steps = sum(count for _, count in with_resources)
             if _below_makespan_floor(makespan, duration, steps):
                 return (
                     f"makespan is {makespan}, but gate dependencies and resource "
@@ -3439,6 +3439,7 @@ def _plan_derived_problems(
     link_windows: dict[QpuEdge, Counter[int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
+    phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
@@ -3495,6 +3496,9 @@ def _plan_derived_problems(
             )
             if window:
                 route_windows.setdefault(route, Counter())[window] += trips
+                if phase is not None:
+                    phase_routes = phase_route_windows.setdefault(phase, {})
+                    phase_routes.setdefault(route, Counter())[window] += trips
         entangler = times.setup
         served = delays * oneq
         served_steps = delays if oneq else 0
@@ -3607,7 +3611,7 @@ def _plan_derived_problems(
         for qpu, capacity in enumerate(port_capacities)
     ]
     if phase_link_windows or phase_port_windows:
-        port_bounds = {}
+        resource_bounds = {}
         for phase, phase_ports in phase_port_windows.items():
             best = (0, 0)
             for qpu, (windows, steps) in phase_ports.items():
@@ -3616,13 +3620,17 @@ def _plan_derived_problems(
                     floor, _ = _resource_window_floor(windows, capacity, clock)
                     best = max(best, (floor, steps))
             if best[0]:
-                port_bounds[phase] = best
+                resource_bounds[phase] = best
+        for phase, routes in phase_route_windows.items():
+            bound = _conflicting_route_floor(routes, link_cap, clock)
+            if bound[0]:
+                resource_bounds[phase] = max(resource_bounds.get(phase, (0, 0)), bound)
         problem = _phased_resource_makespan_problem(
             makespan,
             gate_work.phase_bounds,
             phase_link_windows,
             link_cap,
-            port_bounds,
+            resource_bounds,
             clock,
         )
         if problem is not None:
@@ -3819,6 +3827,9 @@ def _conflicting_route_floor(
     Group heavier routes first. Link masks keep the remaining candidates
     adjacent to every chosen route, without enumerating all route subsets.
     """
+    if len(route_windows) < 3:
+        return (0, 0)
+
     route_work = {
         route: sum(duration * count for duration, count in windows.items())
         for route, windows in route_windows.items()

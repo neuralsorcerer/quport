@@ -771,7 +771,67 @@ def test_audit_bounds_conflicting_routes_with_multiple_channels(
         assert "pairwise conflicting routes need at least 300.0" in problems[0]
 
 
-def test_audit_allows_legacy_rounding_in_conflicting_routes() -> None:
+@pytest.mark.parametrize("capacity", [1, 3])
+@pytest.mark.parametrize("local_first", [False, True])
+@pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
+def test_audit_combines_conflicting_routes_and_work_in_different_phases(
+    capacity: int, local_first: bool, barrier: str
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=9,
+        compute_qubits_per_qpu=capacity,
+        comm_qubits_per_qpu=capacity,
+        link_capacity=capacity,
+        inter_topology="ring",
+    )
+    model = LatencyModel(
+        oneq=400.0, twoq=0.0, epr_gen=25.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    routes = [
+        (arch.block_of_qpu(root).compute, arch.block_of_qpu(target).compute)
+        for root, target in ((0, 4), (3, 7), (6, 1))
+    ]
+    local = arch.block_of_qpu(8).compute[0]
+
+    def append_work(is_local: bool) -> None:
+        if is_local:
+            mapped.h(local)
+        else:
+            for roots, targets in routes:
+                for root, target in zip(roots, targets, strict=True):
+                    mapped.cx(root, target)
+
+    append_work(local_first)
+    if barrier == "full":
+        mapped.barrier()
+    elif barrier == "empty":
+        mapped.append(Barrier(0), [])
+    else:
+        mapped.barrier(*(qubit for route in routes for side in route for qubit in side))
+    append_work(not local_first)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (400.0 if barrier == "scoped" else 700.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if barrier != "scoped":
+        # Each link needs at most 200 units, but the routes constrain one
+        # another and need 300 together before or after the other phase.
+        shortened = replace(summary, makespan=600.0)
+        assert audit_entanglement_schedule(shortened, mapped, arch, model) == (
+            "makespan is 600.0, but gate dependencies and resource holds in "
+            "phases separated by global barriers need at least 700.0",
+        )
+
+
+@pytest.mark.parametrize("local_phase", [False, True])
+def test_audit_allows_legacy_rounding_in_conflicting_routes(local_phase: bool) -> None:
     from dataclasses import replace
 
     from quport.schedule import audit_entanglement_schedule
@@ -779,6 +839,7 @@ def test_audit_allows_legacy_rounding_in_conflicting_routes() -> None:
     tick = ulp(0.0)
     arch = _arch(n_qpus=9, compute_qubits_per_qpu=1, inter_topology="ring")
     model = LatencyModel(
+        oneq=20 * tick,
         twoq=0.0,
         epr_gen=tick,
         epr_success_prob=0.95,
@@ -790,13 +851,19 @@ def test_audit_allows_legacy_rounding_in_conflicting_routes() -> None:
         mapped.cx(
             arch.block_of_qpu(root).compute[0], arch.block_of_qpu(target).compute[0]
         )
+    if local_phase:
+        mapped.barrier()
+        mapped.h(arch.block_of_qpu(8).compute[0])
 
     summary = estimate_entanglement_schedule(mapped, arch, model)
-    assert summary.makespan == 13 * tick
+    local_time = 20 * tick if local_phase else 0.0
+    assert summary.makespan == 13 * tick + local_time
     assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
 
     # Each four-hop transfer formerly rounded to four ticks before summing.
-    legacy = replace(summary, makespan=12 * tick, entanglement_time=48 * tick)
+    legacy = replace(
+        summary, makespan=12 * tick + local_time, entanglement_time=48 * tick
+    )
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 

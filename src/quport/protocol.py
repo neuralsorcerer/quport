@@ -870,14 +870,18 @@ def _lower_matrix_evolution(
             fractional = _large_fractional_rotation(operation) if plan is None else None
             if fractional is not None and _is_matrix_exponential(fractional[0]):
                 evolution, _, powers, amplification, controls = fractional
-                definition = _fractionally_powered_pauli_evolution(
-                    evolution, powers, amplification
+                result = _fractionally_powered_pauli_evolution(
+                    evolution, powers, amplification, controls
                 )
-                powered = _verified_pauli_definition(evolution, definition)
-                if powered is not None:
-                    return (
-                        AnnotatedOperation(powered, controls) if controls else powered
-                    )
+                if result is not None:
+                    definition, controls = result
+                    powered = _verified_pauli_definition(evolution, definition)
+                    if powered is not None:
+                        return (
+                            AnnotatedOperation(powered, controls)
+                            if controls
+                            else powered
+                        )
             else:
                 powered_rotation = _range_reduce_rotation_annotation(operation)
                 if powered_rotation is not None:

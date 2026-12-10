@@ -35,7 +35,7 @@ from qiskit.circuit.library import (
     standard_gates,
 )
 from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
-from qiskit.synthesis import MatrixExponential
+from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport.entanglement import (
     DIAGONAL_1Q_GATES,
@@ -61,15 +61,18 @@ def test_pauli_word_respects_a_replaced_definition() -> None:
 
 
 @pytest.mark.parametrize("form", ["pauli", "groups", "projector"])
-def test_wide_pauli_matrix_evolution_proves_diagonality_without_synthesis(
-    monkeypatch: pytest.MonkeyPatch, form: str
+@pytest.mark.parametrize("strategy", [MatrixExponential, LieTrotter, SuzukiTrotter])
+def test_wide_pauli_evolution_proves_diagonality_without_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+    strategy: type[MatrixExponential | LieTrotter | SuzukiTrotter],
 ) -> None:
     def unexpected_synthesis(
-        _strategy: MatrixExponential, _evolution: PauliEvolutionGate
+        _strategy: object, _evolution: PauliEvolutionGate
     ) -> QuantumCircuit:
-        raise AssertionError("diagonality forced dense synthesis")
+        raise AssertionError("diagonality forced synthesis")
 
-    monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_synthesis)
+    monkeypatch.setattr(strategy, "synthesize", unexpected_synthesis)
     if form == "projector":
         generator = SparseObservable.from_sparse_list(
             [("0+r", [0, 2, 5], 0.75), ("Y", [31], 0.0)], num_qubits=34
@@ -82,14 +85,17 @@ def test_wide_pauli_matrix_evolution_proves_diagonality_without_synthesis(
         if form == "groups":
             generator = [generator[index] for index in range(3)]
     gate = PauliEvolutionGate(
-        generator, time=Parameter("duration"), synthesis=MatrixExponential()
+        generator, time=Parameter("duration"), synthesis=strategy()
     )
 
     assert diagonal_positions(gate) == frozenset(range(34)) - {2, 5}
 
 
-def test_pauli_matrix_evolution_respects_a_replaced_definition() -> None:
-    gate = PauliEvolutionGate(SparsePauliOp("IZZ"), synthesis=MatrixExponential())
+@pytest.mark.parametrize("strategy", [MatrixExponential, LieTrotter, SuzukiTrotter])
+def test_pauli_evolution_respects_a_replaced_definition(
+    strategy: type[MatrixExponential | LieTrotter | SuzukiTrotter],
+) -> None:
+    gate = PauliEvolutionGate(SparsePauliOp("IZZ"), synthesis=strategy())
     definition = QuantumCircuit(3)
     definition.x(1)
     gate.definition = definition
@@ -107,6 +113,24 @@ def test_custom_pauli_evolution_synthesis_has_no_generator_proof() -> None:
     gate = PauliEvolutionGate(SparsePauliOp("Z"), synthesis=FlipSynthesis())
 
     assert diagonal_positions(gate) == frozenset()
+
+
+@pytest.mark.parametrize("strategy", [LieTrotter, SuzukiTrotter])
+def test_custom_atomic_evolution_has_no_generator_proof(
+    strategy: type[LieTrotter | SuzukiTrotter],
+) -> None:
+    def flip(circuit: QuantumCircuit, _term: object, time: float) -> None:
+        circuit.x(0)
+
+    gate = PauliEvolutionGate(
+        SparsePauliOp("Z"),
+        synthesis=strategy(
+            atomic_evolution=flip, atomic_evolution_sparse_observable=True
+        ),
+    )
+
+    assert diagonal_positions(gate) == frozenset()
+    assert diagonal_positions(gate.definition.to_gate()) == frozenset()
 
 
 def _z_operator(position: int, num_qubits: int) -> np.ndarray:
@@ -134,6 +158,27 @@ def _commuting_positions(gate: Gate) -> set[int]:
         if np.allclose(unitary @ z, z @ unitary, atol=1e-10):
             out.add(position)
     return out
+
+
+@pytest.mark.parametrize("strategy", [LieTrotter, SuzukiTrotter])
+def test_product_formula_preserves_the_proven_operands(
+    strategy: type[LieTrotter | SuzukiTrotter],
+) -> None:
+    generator = SparseObservable.from_sparse_list(
+        [("0X", [0, 1], 0.625), ("1Y", [0, 1], 0.375)], num_qubits=3
+    )
+    gate = PauliEvolutionGate(
+        generator, time=0.3, synthesis=strategy(reps=3, preserve_order=False)
+    )
+
+    assert (
+        diagonal_positions(gate)
+        == _commuting_positions(gate.definition.to_gate())
+        == {
+            0,
+            2,
+        }
+    )
 
 
 def test_explicit_unitary_classifies_only_its_diagonal_operands() -> None:

@@ -2116,26 +2116,72 @@ def _principal_phase_precision(peak: Fraction) -> int:
 
 
 def _fractionally_powered_pauli_evolution(
-    evolution: PauliEvolutionGate, powers: Sequence[Fraction], amplification: Fraction
-) -> QuantumCircuit | None:
-    """Power a sparse exponential whose generator has two eigenvalues."""
+    evolution: PauliEvolutionGate,
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> tuple[QuantumCircuit, list[ControlModifier]] | None:
+    """Power a sparse exponential and return any remaining outer controls."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
     if isinstance(plan, _CommutingProjectorProduct):
         if plan.pauli is not None or len(plan.terms) != 1:
             return None
         ((word, angle),) = plan.terms.items()
-        if any(symbol not in _PAULI_PROJECTORS for symbol in word[0]):
-            return None
-        # A tensor product of projectors is zero off its support and one
-        # on it. Apply each principal power to the full eigenphase in both
-        # sectors, including any scalar shift in the generator.
-        outside, inside = _principal_rotation_phases(
-            (-plan.scalar, -plan.scalar - angle), powers, amplification
+        label, wires = word
+        projector_factors = [
+            index for index, symbol in enumerate(label) if symbol in _PAULI_PROJECTORS
+        ]
+        if len(projector_factors) == len(label):
+            # A product of projectors is zero off its support and one on it.
+            outside, inside = _principal_rotation_phases(
+                (-plan.scalar, -plan.scalar - angle), powers, amplification
+            )
+            updated = {word: outside - inside}
+        else:
+            # The non-projector factors form a Pauli word with eigenvalues ±1.
+            # Average the two phases on the projector's support, then express
+            # their splitting as a rotation of the original conditioned Pauli.
+            outside, positive, negative = _principal_rotation_phases(
+                (-plan.scalar, -plan.scalar - angle, -plan.scalar + angle),
+                powers,
+                amplification,
+            )
+            projector = (
+                "".join(label[index] for index in projector_factors),
+                tuple(wires[index] for index in projector_factors),
+            )
+            updated = {
+                projector: outside - (positive + negative) / 2,
+                word: (negative - positive) / 2,
+            }
+        width = evolution.num_qubits
+        scalar = -outside
+        if controls:
+            # Include the joint control projector in every rotation, since
+            # Qiskit 2.2 can miscompile controls on the composed circuit.
+            # Outer modifiers prepend wires, including for open controls.
+            control_label = "".join(
+                str((modifier.ctrl_state >> bit) & 1)
+                for modifier in reversed(controls)
+                for bit in range(modifier.num_ctrl_qubits)
+            )
+            num_controls = len(control_label)
+            control_wires = tuple(range(num_controls))
+            updated = {
+                (
+                    control_label + label,
+                    control_wires + tuple(wire + num_controls for wire in wires),
+                ): angle
+                for (label, wires), angle in updated.items()
+            }
+            if scalar:
+                updated[(control_label, control_wires)] = scalar
+            scalar = Fraction()
+            width += num_controls
+        definition = _projector_product_exponential(
+            width, _CommutingProjectorProduct(scalar, updated)
         )
-        return _projector_product_exponential(
-            evolution.num_qubits,
-            _CommutingProjectorProduct(-outside, {word: outside - inside}),
-        )
+        return definition, []
     if not isinstance(plan, tuple):
         return None
     scalar, (paulis, vector, components) = plan
@@ -2148,7 +2194,7 @@ def _fractionally_powered_pauli_evolution(
     if not components:
         (phase,) = _principal_rotation_phases((-scalar,), powers, amplification)
         body.append(GlobalPhaseGate(float(phase)), [])
-        return body
+        return body, controls
 
     peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
     precision = _principal_phase_precision(peak)
@@ -2175,7 +2221,7 @@ def _fractionally_powered_pauli_evolution(
             components[0],
             central_angle=float((second - first) / 2),
         )
-    return body
+    return body, controls
 
 
 def _fractionally_powered_rotation(
@@ -2250,11 +2296,12 @@ def _range_reduce_rotation_annotation(
             return None
         base, angle, powers, amplification, controls = fractional
         if type(base) is PauliEvolutionGate:
-            definition = _fractionally_powered_pauli_evolution(
-                base, powers, amplification
+            result = _fractionally_powered_pauli_evolution(
+                base, powers, amplification, controls
             )
-            if definition is None:
+            if result is None:
                 return None
+            definition, controls = result
             powered = definition.to_gate()
         else:
             powered = _fractionally_powered_rotation(

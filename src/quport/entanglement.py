@@ -76,7 +76,7 @@ from qiskit.circuit.library import (
     PauliGate,
     UnitaryGate,
 )
-from qiskit.synthesis import MatrixExponential
+from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport._phase import finite_phase_angle
 
@@ -260,8 +260,9 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        each ``I`` or ``Z`` in its string, subject to any cached definition.
        A :class:`~qiskit.circuit.library.HamiltonianGate` preserves any
        operand its generator leaves diagonal, subject to its cached definition.
-       For a native Pauli matrix exponential, the sparse generator proves an
-       operand is diagonal when every nonzero term commutes with its ``Z``.
+       For a native Pauli matrix exponential or stock Lie or Suzuki product
+       formula, the sparse generator proves an operand is diagonal when
+       every nonzero term commutes with its ``Z``.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -344,7 +345,7 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
                 _matrix_diagonal_positions(operation.params[0], width) or frozenset()
             )
         else:
-            native_positions = _matrix_evolution_diagonal_positions(operation)
+            native_positions = _pauli_evolution_diagonal_positions(operation)
         definition = operation._definition
         if native_positions and definition is not None:
             # Qiskit can use the native matrix or the circuit definition.
@@ -364,11 +365,20 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
     return frozenset()
 
 
-def _matrix_evolution_diagonal_positions(
+def _pauli_evolution_diagonal_positions(
     operation: PauliEvolutionGate,
 ) -> frozenset[int]:
     """Prove conserved computational-basis labels without building a matrix."""
-    if type(operation.synthesis) is not MatrixExponential:
+    synthesis = operation.synthesis
+    if type(synthesis) is LieTrotter or type(synthesis) is SuzukiTrotter:
+        # Every built-in atomic term evolution preserves the positions its
+        # generator commutes with, regardless of order or repetitions.
+        if (
+            synthesis._atomic_evolution is not None
+            or synthesis.atomic_evolution is not None
+        ):
+            return frozenset()
+    elif type(synthesis) is not MatrixExponential:
         return frozenset()
     duration = operation.time
     if (

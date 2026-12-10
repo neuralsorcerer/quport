@@ -2819,7 +2819,7 @@ def test_annealing_compares_dyadic_congestion_before_rounding() -> None:
     assert disabled_penalty.congestion_l2 == diagnostics.congestion_l2
 
 
-def test_tpccap_normalizes_numpy_distances_before_weighting_ebits() -> None:
+def test_tpccap_accepts_numpy_shortest_path_tables_before_weighting_ebits() -> None:
     import numpy as np
     from qiskit import QuantumCircuit
 
@@ -2831,7 +2831,7 @@ def test_tpccap_normalizes_numpy_distances_before_weighting_ebits() -> None:
     packets = build_distributable_packets(circuit)
     sp = QpuShortestPaths(
         dist=[[np.int8(0), np.int8(1)], [np.int8(1), np.int8(0)]],
-        next_hop=[[0, 1], [0, 1]],
+        next_hop=[[np.int8(0), np.int8(1)], [np.int8(0), np.int8(1)]],
     )
     options = dict(
         n=2,

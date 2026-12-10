@@ -2381,7 +2381,10 @@ def _restore_bundle_files(
             current = _stat_output_entry(path)
             name = os.path.normcase(path.name)
             published = installed_entries.get(name)
-            if current is not None and not _same_output_entry(
+            # Absence after an observed install is an independent removal.
+            if (
+                current is not None or published is not None
+            ) and not _same_output_entry(
                 published or prepared_entries.get(name),
                 current,
                 check_change_time=published is not None,

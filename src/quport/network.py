@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from numbers import Integral
 from sys import float_info
-from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
+from typing import Literal, SupportsFloat, SupportsIndex, TypeGuard, cast, get_args
 
 from quport._validation import _sum_finite_floats, is_boolean
 from quport.config import InterTopology, MultiQPUConfig
@@ -57,6 +57,12 @@ def _as_nonstring_sequence(value: object, *, label: str) -> Sequence[object]:
     if not _is_nonstring_sequence(value):
         raise ValueError(f"{label} must be a sequence of rows")
     return cast(Sequence[object], value)
+
+
+def _is_integral_index(value: object) -> TypeGuard[Integral]:
+    return type(value) is int or (
+        type(value) is not bool and isinstance(value, Integral)
+    )
 
 
 def _coerce_int(value: object, *, label: str) -> int:
@@ -195,7 +201,7 @@ def _normalize_partition_assignments(
         raise ValueError("n_qpus must be positive")
     assignments: list[int] = []
     for idx, qpu in enumerate(part):
-        if type(qpu) is bool or not isinstance(qpu, Integral):
+        if not _is_integral_index(qpu):
             raise ValueError(
                 f"partition assignment must be an integer at logical qubit {idx}: {qpu}"
             )
@@ -228,12 +234,7 @@ def _iter_validated_positive_weight_edges(
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("weights keys must be 2-tuples of logical indices")
         i_raw, j_raw = edge
-        if (
-            type(i_raw) is bool
-            or type(j_raw) is bool
-            or not isinstance(i_raw, Integral)
-            or not isinstance(j_raw, Integral)
-        ):
+        if not _is_integral_index(i_raw) or not _is_integral_index(j_raw):
             raise ValueError("weights keys must contain integer logical indices")
         i, j = int(i_raw), int(j_raw)
         if i < 0 or j < 0:
@@ -273,8 +274,9 @@ class QpuShortestPaths:
         if not _is_nonstring_sequence(next_hop):
             raise ValueError("shortest-path next_hop must be a sequence of rows")
         n = len(next_hop)
-        if type(src) is not int or type(dst) is not int:
+        if not _is_integral_index(src) or not _is_integral_index(dst):
             raise ValueError("src and dst must be integer QPU indices")
+        src, dst = int(src), int(dst)
         if src < 0 or dst < 0 or src >= n or dst >= n:
             raise ValueError("src and dst must be valid QPU indices")
         if src == dst:
@@ -310,9 +312,10 @@ class QpuShortestPaths:
                 raise ValueError("shortest-path next_hop rows must be sequences")
             if dst >= len(row):
                 raise ValueError("shortest-path next_hop dimensions are inconsistent")
-            nxt = row[dst]
-            if type(nxt) is not int:
+            hop = row[dst]
+            if not _is_integral_index(hop):
                 raise ValueError("shortest-path next_hop must contain integer indices")
+            nxt = int(hop)
             if nxt == -1:
                 if (
                     expected_length is not None
@@ -356,8 +359,11 @@ def _require_no_shorter_graph_path(
             row = adjacency[node]
             if not _is_nonstring_sequence(row):
                 raise ValueError("shortest-path adjacency rows must be sequences")
-            for neighbor in row:
-                if type(neighbor) is not int or not 0 <= neighbor < n:
+            for raw_neighbor in row:
+                if not _is_integral_index(raw_neighbor):
+                    raise ValueError("shortest-path adjacency contains invalid indices")
+                neighbor = int(raw_neighbor)
+                if not 0 <= neighbor < n:
                     raise ValueError("shortest-path adjacency contains invalid indices")
                 if neighbor == dst:
                     raise ValueError(
@@ -412,7 +418,7 @@ def _normalize_undirected_adjacency(
 
     - enforces top-level sequence type
     - enforces row sequence type
-    - enforces strict integer indices (rejects bool)
+    - normalizes integral indices to Python integers and rejects bool
     - enforces index bounds
     - removes self loops and duplicates
     - enforces undirected symmetry
@@ -426,9 +432,10 @@ def _normalize_undirected_adjacency(
     for u, row in enumerate(adj):
         if not _is_nonstring_sequence(row):
             raise ValueError(f"{label} rows must be sequences")
-        for v in row:
-            if type(v) is not int:
+        for index in row:
+            if not _is_integral_index(index):
                 raise ValueError(f"{label} must contain integer indices")
+            v = int(index)
             if v < 0 or v >= n:
                 raise ValueError(f"{label} contains invalid indices")
             if v == u:
@@ -756,7 +763,7 @@ class RoutingTables:
     mode: Literal["single_path", "ecmp"]
     dist: list[list[int]]
     neighbors: list[tuple[int, ...]]
-    next_hop: list[Sequence[object]]
+    next_hop: list[tuple[int, ...]]
     #: Per-edge shares of each pair's shortest-path DAG, filled in as pairs
     #: are first routed. The shares depend on the interconnect alone, so the
     #: search builds each one once instead of once per evaluation.
@@ -814,12 +821,17 @@ def prepare_routing_tables(
         label="shortest-path",
         dimensions_error="shortest-path dimensions do not match traffic matrix",
     )
+    next_hops: list[tuple[int, ...]] = []
     for hop_row in hop_matrix:
-        for hop in hop_row:
-            if type(hop) is not int:
+        row: list[int] = []
+        for value in hop_row:
+            if not _is_integral_index(value):
                 raise ValueError("shortest-path next_hop must contain integer indices")
+            hop = int(value)
             if hop < -1 or hop >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
+            row.append(hop)
+        next_hops.append(tuple(row))
     if sp.adj is not None:
         adj_rows = _as_nonstring_sequence(sp.adj, label="shortest-path adjacency")
         if len(adj_rows) != n:
@@ -827,7 +839,7 @@ def prepare_routing_tables(
                 "shortest-path adjacency dimensions do not match traffic matrix"
             )
         _require_shortest_next_hops(
-            cast(Sequence[Sequence[int]], hop_matrix),
+            next_hops,
             _normalize_undirected_adjacency(
                 cast(Sequence[Sequence[int]], adj_rows),
                 label="shortest-path adjacency",
@@ -839,7 +851,7 @@ def prepare_routing_tables(
         mode=mode,
         dist=[],
         neighbors=[],
-        next_hop=[tuple(row) for row in hop_matrix],
+        next_hop=next_hops,
     )
 
 
@@ -976,7 +988,7 @@ def _link_load_terms(
         cur = a
         steps = 0
         while cur != b:
-            nxt = cast(int, hop_matrix[cur][b])
+            nxt = hop_matrix[cur][b]
             if nxt < 0:
                 raise ValueError(
                     f"no path between QPU {a} and {b} for traffic load {w}"
@@ -1181,9 +1193,10 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
     for edge, w_raw in loads.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("link-load keys must be 2-tuples of QPU indices")
-        u, v = edge
-        if type(u) is not int or type(v) is not int:
+        u_raw, v_raw = edge
+        if not _is_integral_index(u_raw) or not _is_integral_index(v_raw):
             raise ValueError("link-load keys must contain integer QPU indices")
+        u, v = int(u_raw), int(v_raw)
         if u < 0 or v < 0:
             raise ValueError("link-load keys must contain non-negative QPU indices")
         if u == v:

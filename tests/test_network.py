@@ -287,6 +287,35 @@ def test_network_diagnostics_accept_integral_logical_and_qpu_indices(
     assert cut_weight(weights, part) == 2.0
     assert compute_traffic_matrix(weights, part, index(2)) == [[0.0, 2.0], [2.0, 0.0]]
     assert compute_boundary_counts(weights, part, index(2)) == [1, 2]
+    assert congestion_metrics({(index(1), index(0)): 2.0}) == congestion_metrics(
+        {(0, 1): 2.0}
+    )
+
+
+@pytest.mark.parametrize("index", [_LogicalIndex, np.int64])
+def test_network_routes_with_integral_adjacency_and_next_hops(
+    index: type[_LogicalIndex] | type[np.int64],
+) -> None:
+    adjacency = [[index(1)], [index(0), index(2)], [index(1)]]
+    canonical = all_pairs_shortest_paths(adjacency)
+    assert canonical.adj == [[1], [0, 2], [1]]
+    assert topology_metrics(adjacency).diameter == 2
+    recorded = QpuShortestPaths(
+        canonical.dist,
+        [[index(hop) for hop in row] for row in canonical.next_hop],
+        adjacency,
+    )
+
+    path = recorded.path(index(0), index(2))
+    assert path == [0, 1, 2]
+    assert all(type(node) is int for node in path)
+    traffic = [[0.0, 0.0, 2.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+    loads = {(0, 1): 2.0, (1, 2): 2.0}
+    assert route_link_loads(traffic, recorded) == loads
+    assert route_link_loads(traffic, recorded, "ecmp") == loads
+    tables = prepare_routing_tables(recorded, 3)
+    assert all(type(hop) is int for row in tables.next_hop for hop in row)
+    assert route_prepared_link_loads(traffic, tables) == loads
 
 
 def test_compute_traffic_matrix_merges_mirrored_edges_once() -> None:

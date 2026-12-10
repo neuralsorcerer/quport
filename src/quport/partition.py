@@ -29,6 +29,7 @@ from quport.network import (
     QpuEdge,
     QpuShortestPaths,
     RoutingTables,
+    _is_integral_index,
     _route_exact_link_pairs,
     accumulate_boundary_counts,
     accumulate_traffic,
@@ -1134,9 +1135,10 @@ def _normalize_shortest_paths(
     for i, row in enumerate(sp.next_hop):
         if len(row) != n_qpus:
             raise ValueError("shortest-path dimensions do not match n_qpus")
-        for j, hop in enumerate(row):
-            if type(hop) is not int:
+        for j, value in enumerate(row):
+            if not _is_integral_index(value):
                 raise ValueError("shortest-path next_hop must contain integers")
+            hop = int(value)
             if hop < -1 or hop >= n_qpus:
                 raise ValueError("shortest-path next_hop contains invalid indices")
             if i == j and hop not in (-1, i):

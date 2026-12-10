@@ -9958,6 +9958,42 @@ def test_bundle_rollback_preserves_an_independent_edit(
         assert not backup.exists()
 
 
+@pytest.mark.parametrize("manifest_fails", [False, True], ids=["verified", "failed"])
+def test_bundle_rollback_preserves_an_independent_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest_fails: bool
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(
+        DistributedProgram({0: previous, 1: previous}, []), tmp_path
+    )
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    removed = tmp_path / "qpu_0.qasm"
+    replace = Path.replace
+
+    def remove_installed_program(source: Path, target: Path) -> Path:
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            removed.unlink()
+            if manifest_fails:
+                raise PermissionError("manifest is busy")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", remove_installed_program)
+    replacement = DistributedProgram({qpu: QuantumCircuit(1) for qpu in range(3)}, [])
+    with pytest.raises(OSError) as failure:
+        write_distributed_program(replacement, tmp_path)
+
+    assert not removed.exists()
+    assert not (tmp_path / "qpu_2.qasm").exists()
+    for name in ("qpu_1.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    backup = tmp_path / ".quport-write" / "previous" / removed.name
+    assert backup.read_bytes() == before[removed.name]
+    assert "bundle artifact changed before rollback" in str(failure.value)
+
+
 def test_bundle_preserves_originals_when_restoration_is_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

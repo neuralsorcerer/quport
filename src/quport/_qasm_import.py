@@ -223,6 +223,11 @@ def _has_turn_constant(node: ast.Expression) -> bool:
         return _has_turn_constant(node.expression)
     if isinstance(node, ast.BinaryExpression):
         return _has_turn_constant(node.lhs) or _has_turn_constant(node.rhs)
+    if isinstance(node, ast.FunctionCall) and len(node.arguments) == 1:
+        name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        if name in {"abs", "conjugate"}:
+            # For real angles these preserve the magnitude without rounding.
+            return _has_turn_constant(node.arguments[0])
     return False
 
 
@@ -242,6 +247,24 @@ def _has_raw_phase(
         and (abs(term) >= tau or (term < 0 and signed_literal))
         for term in addends
     ) and not _has_turn_constant(argument)
+
+
+def _principal_scalar_phase(
+    angle: Fraction, *, has_turn: bool, amplification: Fraction = Fraction(1)
+) -> Fraction:
+    """Reduce an angle with enough precision for later numeric powers."""
+    if has_turn:
+        wrapped = angle % Fraction(tau)
+        return wrapped - Fraction(tau) if wrapped > pi else wrapped
+    if -pi <= angle <= pi:
+        return angle
+
+    from quport.pipeline import _decimal_full_turn, _principal_phase_precision
+
+    size = max(Fraction(8), abs(angle)) * amplification
+    turn = Fraction(_decimal_full_turn(_principal_phase_precision(size)))
+    half = turn / 2
+    return (angle + half) % turn - half
 
 
 def _phase_positions(
@@ -368,6 +391,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
+        self.direct_switches: dict[int, _SwitchSelector] = {}
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
@@ -434,9 +458,11 @@ class _ControlFlowUsage(QASMVisitor):
         self._visit_local(node.statements)
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement) -> None:
-        if (selector := self._switch_selectors.get(id(node))) is not None:
-            # Its proven assignment is the previous statement in this scope.
-            self._select(selector.expression)
+        selector = self._switch_selectors.get(id(node))
+        if selector is None:
+            selector = _SwitchSelector(node.target, temporary=False)
+            self.direct_switches[id(node)] = selector
+        self._select(selector.expression)
         self.visit(node.target)
         for labels, branch in node.cases:
             for label in labels:
@@ -466,6 +492,7 @@ class _ControlFlowUsage(QASMVisitor):
 class _SwitchSelector:
     expression: ast.Expression
     unsigned_width: int | None = None
+    temporary: bool = True
 
 
 @dataclass(frozen=True)
@@ -1319,23 +1346,9 @@ class _CompatibilityConverter(ConvertVisitor):
                 Fraction(),
             )
             if self._exact_numeric:
-                if has_turn:
-                    wrapped = exact % Fraction(tau)
-                    principal = wrapped - Fraction(tau) if wrapped > pi else wrapped
-                elif -pi <= exact <= pi:
-                    principal = exact
-                else:
-                    from quport.pipeline import (
-                        _decimal_full_turn,
-                        _principal_phase_precision,
-                    )
-
-                    size = max(Fraction(8), abs(exact)) * amplification
-                    turn = Fraction(
-                        _decimal_full_turn(_principal_phase_precision(size))
-                    )
-                    half = turn / 2
-                    principal = (exact + half) % turn - half
+                principal = _principal_scalar_phase(
+                    exact, has_turn=has_turn, amplification=amplification
+                )
                 terms = (
                     (
                         Fraction(exponent) * principal
@@ -1364,9 +1377,9 @@ class _CompatibilityConverter(ConvertVisitor):
                 try:
                     float(term)
                 except OverflowError:
-                    raise_from_node(
-                        node, "'pow' exceeds the supported scalar angle range"
-                    )
+                    # Keep unwrapped angles with a finite leading binary64
+                    # term. Larger products still define a scalar unitary.
+                    term = _principal_scalar_phase(term, has_turn=has_turn)
                 # Reducing by a high-precision turn can leave a nondyadic
                 # fraction. Round only the part below binary64's finest unit.
                 quantum = Fraction(ulp(0.0))
@@ -1596,7 +1609,11 @@ class _CompatibilityConverter(ConvertVisitor):
         target = self._resolve_operand(selector, context)
         if isinstance(target, bool):
             target = expr.lift(target)
-        elif isinstance(selector, ast.IntegerLiteral) and type(target) is int:
+        elif (
+            switch_selector.temporary
+            and isinstance(selector, ast.IntegerLiteral)
+            and type(target) is int
+        ):
             # A width-preserving adapter records the literal's original type.
             # A signed legacy temporary can hold nonnegative values in 31 bits.
             literal_width = 31 if width is None else width
@@ -1616,7 +1633,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 raise_from_node(
                     selector, "a switch selector must match its unsigned width"
                 )
-        elif isinstance(lifted.type, types.Uint) and lifted.type.width >= 32:
+        elif (
+            switch_selector.temporary
+            and isinstance(lifted.type, types.Uint)
+            and lifted.type.width >= 32
+        ):
             raise_from_node(selector, "a switch selector must fit its signed temporary")
         self._record_loop_index_uses(variables)
 
@@ -1805,6 +1826,8 @@ def load_compatible_qasm3(
     )
     collector = _ControlFlowUsage(switches.selectors)
     collector.visit(program)
+    if required_comparisons:
+        switches.selectors.update(collector.direct_switches)
     selected = set(collector.conditional) if required_comparisons else set()
     conditions = collector.conditions if required_comparisons else set()
     compound_conditions = (

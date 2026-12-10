@@ -275,6 +275,8 @@ def test_input_qasm_loader_keeps_cancelling_offsets_beside_symbolic_phases(
         ("pow(0.5) @ gphase(3*pi/2);", 0.0, -pi / 4),
         ("pow(theta) @ gphase(3*pi/2);", 0.5, -pi / 4),
         ("pow(0.5) @ inv @ gphase(pi);", 0.0, pi / 2),
+        ("pow(0.5) @ inv @ gphase(abs(-pi));", 0.0, pi / 2),
+        ("pow(0.5) @ inv @ gphase(conj(abs(-pi)));", 0.0, pi / 2),
         ("inv @ pow(0.5) @ gphase(pi);", 0.0, -pi / 2),
         ("pow(1000000000000000) @ gphase(theta + 1e-15);", 0.0, 1.0),
         ("ctrl(0) @ inv @ gphase(theta);", 0.125, -0.125),
@@ -471,6 +473,40 @@ def test_input_qasm_keeps_fractional_phase_precision_for_later_powers(
     assert actual == pytest.approx(expected, rel=0, abs=absolute_tolerance)
 
 
+@pytest.mark.parametrize(
+    ("modifiers", "angle", "principal"),
+    [
+        ("pow(2)", 1e308, -0.94114467805465609178),
+        ("pow(2) @ pow(1e308)", 0.99, -2.42221542605136432566),
+        ("pow(1e308) @ pow(0.9)", 2.1, 1.04765836851660107047),
+    ],
+)
+def test_input_qasm_reduces_overflowing_numeric_phase_products(
+    tmp_path: Path, modifiers: str, angle: float, principal: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "overflowing_powered_phase.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; {modifiers} @ gphase({angle});",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    # Independently reduced from the exact binary64 operands at 900 digits.
+    expected = exp(principal * 1j)
+    for candidate in (loaded, _load_qasm_circuit(path)):
+        assert Operator(candidate).data[0, 0] == pytest.approx(
+            expected, rel=0, abs=7e-16
+        )
+
+
 def test_input_qasm_scales_raw_offsets_in_symbolic_custom_gate_phases(
     tmp_path: Path,
 ) -> None:
@@ -498,15 +534,15 @@ def test_input_qasm_scales_raw_offsets_in_symbolic_custom_gate_phases(
         assert actual == pytest.approx(expected, rel=0, abs=1e-15)
 
 
+@pytest.mark.parametrize("angle", [10000000000000002.0, 1e308])
 def test_input_qasm_keeps_raw_power_correction_after_possible_break(
-    tmp_path: Path,
+    tmp_path: Path, angle: float
 ) -> None:
     from cmath import exp
     from math import prod
 
     pytest.importorskip("qiskit_qasm3_import")
 
-    angle = 10000000000000002.0
     path = tmp_path / "powered_phase_after_break.qasm"
     path.write_text(
         "OPENQASM 3.0; bit flag; qubit q;\n"
@@ -1897,8 +1933,9 @@ def test_qasm_loader_preserves_an_unhandled_index_error(
 
 
 @pytest.mark.parametrize("form", ["direct", "indexed", "captured", "wide"])
+@pytest.mark.parametrize("temporary", [False, True])
 def test_qasm_bundle_preserves_unsigned_loop_selectors(
-    tmp_path: Path, form: str
+    tmp_path: Path, form: str, temporary: bool
 ) -> None:
     from dataclasses import replace
 
@@ -1923,15 +1960,18 @@ def test_qasm_bundle_preserves_unsigned_loop_selectors(
     if wide:
         selector = f"uint[33]({selector})"
     case_value = 1 << 32 if wide else 0
+    temporary_declaration = f"{temporary_type} switch_dummy;\n" if temporary else ""
+    assignment = f"switch_dummy = {selector};\n" if temporary else ""
+    switch_target = "switch_dummy" if temporary else selector
     switch = (
-        f"switch_dummy = {selector};\nswitch (switch_dummy) {{"
+        f"{assignment}switch ({switch_target}) {{"
         f"case {case_value} {{ cx q[0], q[3]; }} default {{ x q[0]; }} }}"
     )
     if form == "captured":
         switch = f"for int rotation_index in {{0, 1}} {{ rx(rotation_index) q[1]; {switch} }}"
     source = (
         'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[4] q;\nbit[2] flags;\n'
-        f"{temporary_type} switch_dummy;\n"
+        f"{temporary_declaration}"
         "flags[0] = measure q[1];\nflags[1] = measure q[2];\n"
         f"for uint[{width}] offset in {{0, 1}} {{ {switch} }}\n"
     )
@@ -1952,6 +1992,8 @@ def test_qasm_bundle_preserves_unsigned_loop_selectors(
         body = legacy.blocks[0]
     operation = body.data[-1].operation
     expected = expr.index(mapped.cregs[0], offset) if indexed else offset
+    if wide and not temporary:
+        expected = expr.cast(expected, types.Uint(width))
     assert operation.target == expected
     assert [labels for labels, _ in operation.cases_specifier()][0] == (case_value,)
 
@@ -1983,6 +2025,31 @@ def test_qasm_bundle_preserves_unsigned_loop_selectors(
     }
     merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
     assert qasm3_text(merged) == reloaded_source
+
+
+@pytest.mark.parametrize("width", [1, 33])
+def test_qasm_loader_preserves_a_direct_register_switch(
+    tmp_path: Path, width: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    path = tmp_path / "register-switch.qasm"
+    label = (1 << width) - 1
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; '
+        f"bit[{width}] c; switch (c) {{ case {label} {{ x q; }} default {{ h q; }} }}",
+        encoding="utf-8",
+    )
+
+    loaded = _load_qasm_circuit(path)
+    switch = loaded.data[0].operation
+    assert switch.target == loaded.cregs[0]
+    assert [labels for labels, _ in switch.cases_specifier()] == [
+        (label,),
+        (CASE_DEFAULT,),
+    ]
+    assert [block.data[0].operation.name for block in switch.blocks] == ["x", "h"]
 
 
 @pytest.mark.parametrize("form", ["if", "while", "switch"])

@@ -66,7 +66,10 @@ def test_diagonal_rotations_on_the_root_keep_a_packet_open() -> None:
     assert ebit_cost(decomposition, [0, 1, 1], 2) == 1
 
 
-def test_diagonal_pauli_matrix_evolution_keeps_a_packet_open() -> None:
+@pytest.mark.parametrize("use_matrix_exponential", [False, True])
+def test_diagonal_pauli_evolution_keeps_a_packet_open(
+    use_matrix_exponential: bool,
+) -> None:
     from qiskit.circuit.library import PauliEvolutionGate
     from qiskit.quantum_info import SparsePauliOp
     from qiskit.synthesis import MatrixExponential
@@ -74,9 +77,8 @@ def test_diagonal_pauli_matrix_evolution_keeps_a_packet_open() -> None:
     circuit = QuantumCircuit(3)
     circuit.cx(0, 1)
     generator = SparsePauliOp.from_list([("Z", 1.0), ("I", 0.25)])
-    circuit.append(
-        PauliEvolutionGate(generator, time=0.3, synthesis=MatrixExponential()), [0]
-    )
+    synthesis = MatrixExponential() if use_matrix_exponential else None
+    circuit.append(PauliEvolutionGate(generator, time=0.3, synthesis=synthesis), [0])
     circuit.cx(0, 2)
 
     decomposition = build_distributable_packets(circuit)
