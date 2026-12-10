@@ -32,7 +32,12 @@ from numbers import Integral
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeGuard, cast, get_args
 
-from quport._validation import _sum_finite_floats, is_boolean
+from quport._validation import (
+    _coerce_binary_weight,
+    _sum_finite_weights,
+    _validate_interaction_weight,
+    is_boolean,
+)
 from quport.config import InterTopology, MultiQPUConfig
 
 QpuEdge = tuple[int, int]  # undirected edge (min, max)
@@ -241,16 +246,7 @@ def _iter_validated_positive_weight_edges(
             raise ValueError("weights contain negative logical index")
         if i >= part_len or j >= part_len:
             raise ValueError("partition length is smaller than max logical index")
-        if is_boolean(w_raw):
-            raise ValueError("weights must be numeric values, not booleans")
-        try:
-            w = float(w_raw)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("weights must be numeric") from None
-        if not math.isfinite(w):
-            raise ValueError("weights must be finite")
-        if w < 0:
-            raise ValueError("weights must be non-negative")
+        w = _validate_interaction_weight(w_raw)
         if w == 0.0 or i == j:
             continue
         yield i, j, w
@@ -472,14 +468,14 @@ def _validate_square_rows(
     return validated_rows
 
 
-def _coerce_traffic_value(value: object) -> float:
-    """Coerce a traffic-matrix entry to float with deterministic errors."""
+def _coerce_traffic_value(value: object) -> int | float:
+    """Validate a traffic entry without losing precision in integer demands."""
     if is_boolean(value):
         raise ValueError("traffic matrix must contain numeric values, not booleans")
     if isinstance(value, str | bytes | bytearray | memoryview):
         raise ValueError("traffic matrix must contain numeric values")
     try:
-        out = float(cast(SupportsFloat | SupportsIndex, value))
+        out = _coerce_binary_weight(cast(SupportsFloat | SupportsIndex, value))
     except (TypeError, ValueError, OverflowError):
         raise ValueError("traffic matrix must contain numeric values") from None
     if not math.isfinite(out):
@@ -536,13 +532,13 @@ def accumulate_traffic(
         for b, weights in by_destination.items():
             previous_forward, previous_backward = traffic[a][b], traffic[b][a]
             try:
-                forward = _sum_finite_floats(
+                forward = _sum_finite_weights(
                     [previous_forward, *weights] if previous_forward else weights
                 )
                 backward = (
                     forward
                     if previous_backward == previous_forward
-                    else _sum_finite_floats([previous_backward, *weights])
+                    else _sum_finite_weights([previous_backward, *weights])
                 )
             except OverflowError:
                 raise ValueError(
@@ -678,7 +674,7 @@ def _round_link_loads(
         exact = exact_shares.get(edge)
         try:
             load = (
-                _sum_finite_floats(terms)
+                _sum_finite_weights(terms)
                 if exact is None
                 else float(sum(map(Fraction, terms), exact))
             )
@@ -922,10 +918,10 @@ def route_prepared_link_loads(
         for a in range(n):
             row_a = traffic[a]
             for b in range(a + 1, n):
-                w = float(row_a[b])
+                w = _coerce_binary_weight(row_a[b])
                 if w == 0.0:
                     continue
-                w_back = float(traffic[b][a])
+                w_back = _coerce_binary_weight(traffic[b][a])
                 if w != w_back:
                     w = _rounded_traffic_midpoint(w, w_back)
                 yield a, b, w
@@ -963,7 +959,7 @@ def _link_load_terms(
         dags = tables.ecmp_dags
         for a, b, w in pairs:
             if dist_matrix[a][b] == 1:
-                _add_link_load(loads, a, b, float(w))
+                _add_link_load(loads, a, b, w)
                 continue
             dist_to_dst = dist_to_dst_cache[b]
             if dist_to_dst is None:
@@ -972,7 +968,7 @@ def _link_load_terms(
             _route_ecmp_pair(
                 a,
                 b,
-                float(w),
+                w,
                 dist_matrix,
                 dist_to_dst,
                 neighbors,
@@ -983,15 +979,14 @@ def _link_load_terms(
         return loads, exact_shares
 
     hop_matrix = tables.next_hop
-    for a, b, w in pairs:
-        weight = float(w)
+    for a, b, weight in pairs:
         cur = a
         steps = 0
         while cur != b:
             nxt = hop_matrix[cur][b]
             if nxt < 0:
                 raise ValueError(
-                    f"no path between QPU {a} and {b} for traffic load {w}"
+                    f"no path between QPU {a} and {b} for traffic load {weight}"
                 )
             _add_link_load(loads, cur, nxt, weight)
             cur = nxt
@@ -1156,10 +1151,11 @@ def _route_ecmp_pair(
     exact_weight: Fraction | None = None
     for u, v, scale in built:
         if isinstance(scale, float):
-            share = weight * scale
-            if share > float_info.min or share / scale == weight:
-                _add_link_load(loads, u, v, share)
-                continue
+            if not isinstance(weight, int):
+                share = weight * scale
+                if share > float_info.min or share / scale == weight:
+                    _add_link_load(loads, u, v, share)
+                    continue
             scale = Fraction(scale)
         # The link may receive several shares smaller than a float, so keep
         # a share that cannot be represented exactly until final aggregation.
@@ -1205,7 +1201,7 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
         if is_boolean(w_raw):
             raise ValueError("link loads must be numeric values, not booleans")
         try:
-            w = float(w_raw)
+            w = _coerce_binary_weight(w_raw)
         except (TypeError, ValueError, OverflowError):
             raise ValueError("link loads must be numeric") from None
         if not math.isfinite(w):

@@ -768,6 +768,56 @@ def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
     assert actual == pytest.approx(expected, rel=0, abs=1e-18)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    ("arguments", "first", "second"),
+    [
+        ("a,b", 0.125, 0.375),
+        ("b,a", 0.375, 0.125),
+        ("b+0.125,a", 0.5, 0.125),
+        ("b,0.5", 0.375, 0.5),
+    ],
+)
+def test_input_qasm_binds_same_named_scalar_gate_formals_and_inputs(
+    tmp_path: Path, nested: bool, arguments: str, first: float, second: float
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    if nested:
+        definitions = (
+            "gate inner(a,b) q {\n"
+            "// quport: phase binding gate\n"
+            "gphase(a - 2*b); rx(b) q; }\n"
+            "gate g(a,b) q { inner(a,b) q; }\n"
+        )
+    else:
+        definitions = "gate g(a,b) q { gphase(a - 2*b); rx(b) q; }\n"
+    path = tmp_path / "scoped_phase_gate.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] a; input float[64] b;\n"
+        + definitions
+        + f"qubit q; g({arguments}) q;",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = QuantumCircuit(1, global_phase=first - 2 * second)
+    expected.rx(second, 0)
+    values = {"a": 0.125, "b": 0.375}
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters(
+            {parameter: values[parameter.name] for parameter in candidate.parameters}
+        )
+        assert Operator(bound).data == pytest.approx(
+            Operator(expected).data, rel=0, abs=7e-16
+        )
+
+
 @pytest.mark.parametrize("binding", ["header", "gate", "wrapped gate"])
 @pytest.mark.parametrize("arguments", ["a,b,c", "a,b,-1.0e16", "0.125,1.0e16,-1.0e16"])
 def test_qasm_load_restores_grouped_phases_in_legacy_nested_gates(
@@ -2903,6 +2953,71 @@ def test_qasm_loader_keeps_loop_angles_outside_a_shadowing_alias(
         (sibling,) = scoped.operation.blocks[1].data
         assert sibling.operation.name == "rx"
         assert sibling.operation.params == [loop_index]
+
+
+@pytest.mark.parametrize("form", ["if", "switch"])
+@pytest.mark.parametrize(
+    ("selection", "indices"),
+    [
+        ("c[-2:-1]", (2, 3)),
+        ("c[3:-1:0]", (3, 2, 1, 0)),
+        ("c[3:-2:0]", (3, 1)),
+        ("c[-2:-1] ++ c[0:0]", (2, 3, 0)),
+    ],
+)
+def test_qasm_loader_keeps_inclusive_classical_alias_endpoints(
+    tmp_path: Path, form: str, selection: str, indices: tuple[int, ...]
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    from quport.distributed import qasm3_text
+
+    statement = (
+        "if (view == 1) { x q; }"
+        if form == "if"
+        else "switch (view) { case 1 { x q; } }"
+    )
+    path = tmp_path / "relative-alias.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; bit[4] c; qubit q; '
+        f"let view = {selection}; {statement}",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+    base, view = circuit.cregs
+    assert list(view) == [base[index] for index in indices]
+    operation = circuit.data[0].operation
+    if form == "if":
+        assert operation.condition == (view, 1)
+    else:
+        assert operation.target == view
+    with pytest.raises(ValueError, match="classical registers share bits"):
+        qasm3_text(circuit)
+
+
+def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "relative-qubit-alias.qasm"
+    source = (
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; '
+        "let view = q[3:-2:0]; cx view[0], view[1];"
+    )
+    path.write_text(source, encoding="utf-8")
+    circuit = _load_qasm_circuit(path)
+    base, view = circuit.qregs
+    assert list(view) == [base[3], base[1]]
+    assert circuit.data[0].qubits == (base[3], base[1])
+    with pytest.raises(QASM3ExporterError, match="quantum registers.*overlap"):
+        qasm3_text(circuit)
+
+    path.write_text(source.replace("view[1]", "view[2]"), encoding="utf-8")
+    with pytest.raises(typer.BadParameter, match="index out of range") as error:
+        _load_qasm_circuit(path)
+    assert isinstance(error.value.__cause__, IndexError)
 
 
 @pytest.mark.parametrize(

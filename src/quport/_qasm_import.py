@@ -442,6 +442,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
+        self.alias_operands: set[int] = set()
         self.direct_switches: dict[int, _SwitchSelector] = {}
         self.duration_repaired = False
         self.exact_box_durations: set[int] = set()
@@ -481,6 +482,8 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_AliasStatement(self, node: ast.AliasStatement) -> None:
         # The right-hand side still sees the outer binding. The name only
         # shadows it in the remaining statements of this local scope.
+        if isinstance(node.value, (ast.IndexExpression, ast.Concatenation)):
+            self.alias_operands.add(id(node.value))
         self.visit(node.value)
         name = node.target.name
         if (binder := self._binders.get(name)) is not None:
@@ -879,6 +882,59 @@ class _LegacyGatePhases:
         return corrected
 
 
+class _AliasResolver(ValueResolver):
+    """Translate inclusive array ranges after resolving relative endpoints."""
+
+    def __init__(self, context: State, strict: bool) -> None:
+        super().__init__(context, strict=strict)
+        self.repaired = False
+
+    def _index_collection(
+        self,
+        collection: Any,
+        collection_type: import_types.Type,
+        indexer: ast.IndexElement,
+        base: ast.QASMNode,
+    ) -> tuple[Any, import_types.Type]:
+        if (
+            isinstance(
+                collection_type, (import_types.BitArray, import_types.QubitArray)
+            )
+            and isinstance(indexer, list)
+            and len(indexer) == 1
+            and isinstance(indexer[0], ast.RangeDefinition)
+        ):
+            resolved, _ = self.visit(indexer[0])
+            size = len(collection)
+            step = 1 if resolved.step is None else resolved.step
+            if (
+                resolved.stop is not None
+                and step
+                and (resolved.start is None or -size <= resolved.start < size)
+            ):
+                direction = 1 if step > 0 else -1
+                # Resolve a relative endpoint before turning it into an
+                # exclusive stop. Passing -1 directly to Python would make
+                # it refer to the last element rather than before index 0.
+                end = resolved.stop - direction
+                if end < 0:
+                    end += size
+                if 0 <= end < size:
+                    stop = end + direction
+                    corrected = slice(
+                        resolved.start, None if stop == -1 else stop, resolved.step
+                    )
+                    native_indices = range(*resolved.indices(size))
+                    if range(*corrected.indices(size)) != native_indices:
+                        value = collection[corrected]
+                        self.repaired = True
+                        return value, type(collection_type)(len(value))
+        value, value_type = super()._index_collection(
+            collection, collection_type, indexer, base
+        )
+        return value, value_type
+
+
 class _CompatibilityConverter(ConvertVisitor):
     def __init__(
         self,
@@ -887,6 +943,7 @@ class _CompatibilityConverter(ConvertVisitor):
         compound_conditions: set[int],
         switches: _ExportedSwitches,
         *,
+        alias_operands: set[int],
         unused_legacy_indices: set[int],
         preserve_phases: bool,
         ordered_phases: set[int],
@@ -900,6 +957,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._conditions = conditions
         self._compound_conditions = compound_conditions
         self._switches = switches
+        self._alias_operands = alias_operands
         self._unused_legacy_indices = unused_legacy_indices
         self._unused_uint_declarations: dict[Parameter, _UnusedUintDeclaration] = {}
         self._active: dict[expr.Var, bool] = {}
@@ -922,12 +980,14 @@ class _CompatibilityConverter(ConvertVisitor):
         ] = {}
         self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
+        self._scalar_phase_gates: set[str] = set()
         self._legacy_phase_gates: set[str] = set()
         self._phase_divisor_sources: dict[str, tuple[_QasmPhaseDivisorSource, ...]] = {}
         self._phase_divisor_marker = uuid4().hex
         self.phase_repaired = False
         self.numeric_phase_repaired = False
         self.compound_condition_repaired = False
+        self.alias_range_repaired = False
         self.gate_order_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
@@ -980,6 +1040,7 @@ class _CompatibilityConverter(ConvertVisitor):
         definer: ast.QASMNode,
         context: State,
     ) -> State:
+        has_scalar_phase = False
         if isinstance(definition, GateBuilder) and isinstance(
             definer, ast.QuantumGateDefinition
         ):
@@ -992,17 +1053,40 @@ class _CompatibilityConverter(ConvertVisitor):
                     tuple(by_name[formal] for formal in formals),
                 )
                 self.gate_order_repaired = True
+            has_scalar_phase = any(
+                (
+                    isinstance(statement, ast.QuantumPhase)
+                    and _is_scalar_phase(statement)
+                )
+                or (
+                    isinstance(statement, ast.QuantumGate)
+                    and statement.name.name in self._scalar_phase_gates
+                )
+                for statement in definer.body
+            )
+            if has_scalar_phase:
+                self._scalar_phase_gates.add(name)
         if self._exact_numeric and isinstance(definition, GateBuilder):
-            template = definition._definition
-            if any(
-                hasattr(parameter, "_symbol_expr") for parameter in definition._order
-            ):
-                phases = _LegacyGatePhases.collect(template, self._legacy_phase_gates)
-                if phases is not None:
-                    stock_builder = definition
+            phases = (
+                _LegacyGatePhases.collect(
+                    definition._definition, self._legacy_phase_gates
+                )
+                if any(
+                    hasattr(parameter, "_symbol_expr")
+                    for parameter in definition._order
+                )
+                else None
+            )
+            if phases is not None or has_scalar_phase:
+                stock_builder = definition
 
-                    def instantiate(*arguments: float | ParameterExpression) -> Gate:
-                        gate: Gate = stock_builder(*arguments)
+                def instantiate(*arguments: float | ParameterExpression) -> Gate:
+                    gate: Gate = (
+                        self._bind_scalar_phase_gate(stock_builder, arguments)
+                        if has_scalar_phase
+                        else stock_builder(*arguments)
+                    )
+                    if phases is not None:
                         # Legacy CircuitData binds each formal individually.
                         # Reconstruct the grouped phases with the call values.
                         bindings = dict(
@@ -1012,14 +1096,47 @@ class _CompatibilityConverter(ConvertVisitor):
                         if repaired is not None:
                             gate.definition = repaired
                             self.phase_repaired = True
-                        return gate
+                    return gate
 
-                    definition = instantiate
+                definition = instantiate
+                if phases is not None:
                     self._legacy_phase_gates.add(name)
         converted: State = super()._define_gate(
             name, definition, n_parameters, n_qubits, definer, context
         )
         return converted
+
+    def _bind_scalar_phase_gate(
+        self, builder: GateBuilder, arguments: tuple[float | ParameterExpression, ...]
+    ) -> Gate:
+        formals = builder._order
+        if len(formals) <= 1 or len(formals) != len(arguments):
+            return builder(*arguments)
+
+        formal_names = {parameter.name: parameter for parameter in formals}
+        actual_names = {
+            parameter.name: parameter
+            for argument in arguments
+            if isinstance(argument, ParameterExpression)
+            for parameter in argument.parameters
+        }
+        if all(
+            formal_names[name] == actual_names[name]
+            for name in formal_names.keys() & actual_names.keys()
+        ):
+            return builder(*arguments)
+
+        # The SDK substitutes variables in a phase one formal at a time.
+        # OpenQASM gate formals and call arguments occupy separate scopes.
+        taken = formal_names.keys() | actual_names.keys()
+        prefix = "_quport_formal_"
+        while any(name.startswith(prefix) for name in taken):
+            prefix = "_" + prefix
+        aliases = tuple(Parameter(f"{prefix}{index}") for index in range(len(formals)))
+        template = builder._definition.assign_parameters(dict(zip(formals, aliases)))
+        gate: Gate = GateBuilder(builder._name, template, aliases)(*arguments)
+        self.phase_repaired = True
+        return gate
 
     @staticmethod
     def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
@@ -1603,6 +1720,17 @@ class _CompatibilityConverter(ConvertVisitor):
         symbolic = symbolic_part(node, angle, 1)
         return tuple(offsets) if symbolic is None else (symbolic, *offsets)
 
+    def _resolve_generic(
+        self, node: ast.Expression, context: State, strict: bool
+    ) -> tuple[Any, import_types.Type]:
+        if id(node) in self._alias_operands:
+            resolver = _AliasResolver(context, strict)
+            value, value_type = resolver.resolve(node)
+            self.alias_range_repaired |= resolver.repaired
+        else:
+            value, value_type = super()._resolve_generic(node, context, strict)
+        return value, value_type
+
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         use_legacy_index = id(node) in self._unused_legacy_indices
         if id(node) not in self._selected and not use_legacy_index:
@@ -2042,6 +2170,7 @@ def load_compatible_qasm3(
         and not has_reordered_gate
         and not compound_conditions
         and not switches.selectors
+        and not collector.alias_operands
         and not collector.duration_repaired
     ):
         return None
@@ -2049,6 +2178,7 @@ def load_compatible_qasm3(
         ConversionError,
         CircuitError,
         AttributeError,
+        IndexError,
         TypeError,
         ValueError,
         OverflowError,
@@ -2059,6 +2189,7 @@ def load_compatible_qasm3(
         conditions,
         compound_conditions,
         switches,
+        alias_operands=collector.alias_operands,
         unused_legacy_indices=unused_legacy_indices,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
@@ -2093,6 +2224,7 @@ def load_compatible_qasm3(
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired
+        or converter.alias_range_repaired
         or converter.gate_order_repaired
         or switches.selectors
         or collector.duration_repaired

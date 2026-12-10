@@ -4014,17 +4014,38 @@ def _control_gate_angle(argument: object) -> float | None:
     return 0.0 if angle == 0.0 else angle
 
 
-def _control_body_gate(operation: Any) -> dict[str, Any] | None:
-    """Record a portable gate's name and any finite numeric arguments."""
+def _control_body_gate(
+    operation: Any,
+    phase_names: Callable[[], Mapping[Parameter, str]] | None,
+    indices: tuple[Parameter | None, ...],
+    written_angles: list[Any] | tuple[Any, ...] | None,
+) -> dict[str, Any] | None:
+    """Record a portable gate's name and its provable angles."""
     if not is_standard_gate(operation) or operation.name not in _QASM_BODY_GATES:
         return None
     if operation.name == "id":
         # The OpenQASM importer constructs U(0, 0, 0) for stdgates.inc id.
         return {"gate": "u", "angles": [0.0, 0.0, 0.0]}
-    return {
-        "gate": operation.name,
-        "angles": [_control_gate_angle(argument) for argument in operation.params],
-    }
+    angles: list[float | dict[str, Any] | None] = []
+    for position, argument in enumerate(operation.params):
+        angle: float | dict[str, Any] | None = _control_gate_angle(argument)
+        if (
+            angle is None
+            and isinstance(argument, ParameterExpression)
+            and phase_names is not None
+            and (
+                written_angles is None
+                or (
+                    position < len(written_angles)
+                    and isinstance(written_angles[position], Mapping)
+                )
+            )
+        ):
+            angle = _control_affine_angle(
+                argument, phase_names, indices, portable=written_angles is None
+            )
+        angles.append(angle)
+    return {"gate": operation.name, "angles": angles}
 
 
 def _control_duration(duration: Any, unit: str) -> dict[str, Any] | None:
@@ -4153,6 +4174,7 @@ def _control_record(
     )
     padding = _qasm3_padding_offsets(blocks) if trim_padding else set()
     written_children: dict[tuple[int, int], Mapping[str, Any]] = {}
+    written_gate_angles: dict[tuple[int, int], list[Any] | tuple[Any, ...]] = {}
     if written_control is not None:
         entries = written_control.get("nested")
         if isinstance(entries, list | tuple):
@@ -4166,6 +4188,16 @@ def _control_record(
                     written_children[entry["block"], entry["instruction"]] = entry[
                         "control"
                     ]
+        gates = written_control.get("body_gates")
+        if isinstance(gates, list | tuple):
+            for entry in gates:
+                if (
+                    isinstance(entry, Mapping)
+                    and type(entry.get("block")) is int
+                    and type(entry.get("instruction")) is int
+                    and isinstance(angles := entry.get("angles"), list | tuple)
+                ):
+                    written_gate_angles[entry["block"], entry["instruction"]] = angles
     last_written_first = max(
         (offset for block, offset in written_children if block == 0), default=-1
     )
@@ -4271,7 +4303,19 @@ def _control_record(
                 )
             if (
                 record_body_gates
-                and (gate := _control_body_gate(instruction.operation)) is not None
+                and (
+                    gate := _control_body_gate(
+                        instruction.operation,
+                        phase_names,
+                        phase_indices,
+                        (
+                            None
+                            if written_control is None
+                            else written_gate_angles.get((block_index, offset), ())
+                        ),
+                    )
+                )
+                is not None
             ):
                 body_gates.append({"block": block_index, "instruction": offset, **gate})
             if phase_aware and _may_exit_control_scope(instruction.operation):
@@ -5296,6 +5340,72 @@ def _phase_parameter_label(
     return "input_" + name.encode("utf-8", errors="surrogatepass").hex()
 
 
+def _scoped_qasm_expression(
+    expression: ParameterExpression,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+) -> ParameterExpression | None:
+    bindings: dict[Parameter, Parameter] = {}
+    for parameter in expression.parameters:
+        label = _phase_parameter_label(parameter, phase_names, indices)
+        if label is None:
+            return None
+        bindings[parameter] = Parameter(label, uuid=parameter.uuid)
+    return expression.subs(bindings)
+
+
+def _control_affine_angle(
+    angle: ParameterExpression,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...],
+    *,
+    portable: bool,
+) -> dict[str, Any] | None:
+    """Record affine angles whose coefficients survive gate export exactly."""
+    try:
+        scoped = _scoped_qasm_expression(angle, phase_names, indices)
+        if scoped is None:
+            return None
+        exact = ast.parse(_qasm_phase_text(scoped), mode="eval").body
+        coefficients = _qasm_phase_coefficients(exact, allow_reciprocals=False)
+        if coefficients is None or any(
+            factors.degree > 1 or Fraction(float(value)) != value
+            for factors, value in coefficients.items()
+        ):
+            return None
+        terms = {factors: value for factors, value in coefficients.items() if value}
+        if portable:
+            # Standard gate calls use Qiskit's ordinary expression printer.
+            # Its division and power syntax can have different import rules.
+            emitted = ast.parse(str(scoped), mode="eval").body
+            if any(isinstance(node, ast.Div | ast.Pow) for node in ast.walk(emitted)):
+                return None
+            written = _qasm_phase_coefficients(emitted, allow_reciprocals=False)
+            if written is None or terms != {
+                factors: value for factors, value in written.items() if value
+            }:
+                return None
+    except (
+        ArithmeticError,
+        KeyError,
+        RecursionError,
+        SyntaxError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    return {
+        "affine": [
+            (
+                factors.symbols[0] if factors.symbols else "",
+                value.numerator,
+                value.denominator,
+            )
+            for factors, value in sorted(terms.items())
+        ]
+    }
+
+
 def _symbolic_phase_coefficients(
     terms: Sequence[float | ParameterExpression],
     phase_names: Callable[[], Mapping[Parameter, str]],
@@ -5328,13 +5438,9 @@ def _symbolic_phase_coefficients(
                 parts = {_CONSTANT_PHASE_FACTORS: value}
             else:
                 assert isinstance(term, ParameterExpression)
-                bindings: dict[Parameter, Parameter] = {}
-                for parameter in term.parameters:
-                    label = _phase_parameter_label(parameter, phase_names, indices)
-                    if label is None:
-                        return None
-                    bindings[parameter] = Parameter(label, uuid=parameter.uuid)
-                rebound = term.subs(bindings)
+                rebound = _scoped_qasm_expression(term, phase_names, indices)
+                if rebound is None:
+                    return None
                 exact = _qasm_phase_text(rebound)
                 expression = ast.parse(exact, mode="eval")
                 parsed = _qasm_phase_coefficients(

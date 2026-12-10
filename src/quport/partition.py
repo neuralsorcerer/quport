@@ -21,7 +21,7 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 # `ebit_objective` re-validates the partition and distance table on every call,
 # which the annealing loop invokes thousands of times per run. Inputs are
 # validated once at the public partitioner boundary instead.
-from quport._validation import _sum_finite_floats, is_boolean
+from quport._validation import _coerce_binary_weight, _sum_finite_weights, is_boolean
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
 from quport.interaction import _iter_validated_weights, cut_weight
 from quport.network import (
@@ -76,39 +76,23 @@ def _validate_and_normalize_partition_inputs(
         raise ValueError("capacity must be non-negative")
     if n > n_qpus * capacity:
         raise RuntimeError("Insufficient capacity")
-    if not isinstance(weights, Mapping):
-        raise ValueError("weights must be a mapping of 2-tuples to numeric values")
-
     if n == 0:
+        if not isinstance(weights, Mapping):
+            raise ValueError("weights must be a mapping of 2-tuples to numeric values")
         if weights:
             raise ValueError("weights must be empty when n == 0")
         return {}
 
     normalized: dict[tuple[int, int], float] = {}
-    for edge, w_raw in weights.items():
-        if not isinstance(edge, tuple) or len(edge) != 2:
-            raise ValueError("weights keys must be 2-tuples of logical indices")
-        u, v = edge
-        if type(u) is not int or type(v) is not int:
-            raise ValueError("weights keys must contain integer logical indices")
-        if u < 0 or v < 0 or u >= n or v >= n:
-            raise ValueError("weights contain out-of-range logical indices")
-        if is_boolean(w_raw):
-            raise ValueError("weights must be numeric values, not booleans")
-        try:
-            w = float(w_raw)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("weights must be numeric") from None
-        if not math.isfinite(w):
-            raise ValueError("weights must be finite")
-        if w < 0.0:
-            raise ValueError("weights must be non-negative")
-        if u == v or w == 0.0:
-            continue
+    for u, v, w in _iter_validated_weights(weights, n):
         a, b = (u, v) if u < v else (v, u)
         previous = normalized.get((a, b))
         if previous is None:
             normalized[(a, b)] = w
+            continue
+        if isinstance(previous, int) or isinstance(w, int):
+            # The validator retained an integer that float addition would round.
+            normalized[(b, a)] = w
             continue
         merged = previous + w
         if merged - max(previous, w) != min(previous, w):
@@ -578,7 +562,7 @@ def refine_local_moves(
     rng = _seeded_rng(seed)
     _, edges = _distance_weight_units(
         tuple(
-            (vertex, neighbor, float(weight))
+            (vertex, neighbor, _coerce_binary_weight(weight))
             for vertex, neighbors in enumerate(nbrs)
             for neighbor, weight in neighbors
             if vertex != neighbor
@@ -704,7 +688,7 @@ def _objective_float(value: Fraction) -> float:
 
 
 def _binary_weight_units(weights: Iterable[float]) -> tuple[int, list[int]]:
-    """Express float weights in common integer units before a placement search."""
+    """Express binary floats and integers in common units for placement."""
     ratios = [weight.as_integer_ratio() for weight in weights]
     scale = max((denominator for _, denominator in ratios), default=1)
     return scale, [
@@ -800,7 +784,12 @@ def _exact_routed_congestion(
 
 
 def _weight_sums_can_lose_small_terms(weights: Mapping[tuple[int, int], float]) -> bool:
-    """Detect a weight range wide enough to lose demand before squaring loads."""
+    """Detect demand that floating-point aggregation may lose."""
+    if any(
+        isinstance(weight, int) and weight != float(weight)
+        for weight in weights.values()
+    ):
+        return True
     largest = max(weights.values(), default=0.0)
     if not largest:
         return False
@@ -813,8 +802,12 @@ def _reportable_cut_weight(
 ) -> float | None:
     """Report the cut of a validated placement unless the sum overflows."""
     try:
-        return _sum_finite_floats(
-            [float(w) for (i, j), w in weights.items() if part[i] != part[j]]
+        return _sum_finite_weights(
+            [
+                w
+                for i, j, w in _iter_validated_weights(weights, len(part))
+                if part[i] != part[j]
+            ]
         )
     except OverflowError:
         return None
@@ -869,9 +862,7 @@ def _prepare_objective_inputs(
     rounds identically.
     """
     edges = tuple(
-        (i, j, float(w))
-        for (i, j), w in normalized_weights.items()
-        if i != j and w != 0.0
+        (i, j, w) for (i, j), w in normalized_weights.items() if i != j and w != 0.0
     )
     distance_scale, distance_edges = _distance_weight_units(edges)
     return _ObjectiveInputs(
@@ -938,7 +929,7 @@ def _objective_tpccap(
     # before rounding, including when the unscaled diagnostic would overflow.
     if prepared is None:
         distance_scale, distance_edges = _distance_weight_units(
-            tuple((i, j, float(w)) for (i, j), w in weights.items())
+            tuple(_iter_validated_weights(weights, len(part)))
         )
         distances = [list(map(int, row)) for row in sp.dist]
     else:

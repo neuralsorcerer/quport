@@ -326,7 +326,7 @@ def _load_qasm_circuit(
                 "uint" not in source
                 and "gphase" not in source
                 and not may_have_control
-                and re.search(r"\b(?:box|delay|gate)\b", source) is None
+                and re.search(r"\b(?:box|delay|gate|let)\b", source) is None
             ):
                 return None
             try:
@@ -346,7 +346,13 @@ def _load_qasm_circuit(
 
         try:
             circuit = qasm3.loads(source)
-        except (QASM3ImporterError, CircuitError, TypeError, ValueError) as exc:
+        except (
+            QASM3ImporterError,
+            CircuitError,
+            TypeError,
+            ValueError,
+            IndexError,
+        ) as exc:
             # Qiskit can pass a real-time loop offset to a register's Python
             # indexing API before it wraps the error as an importer diagnostic.
             typed_index_error = (
@@ -354,7 +360,25 @@ def _load_qasm_circuit(
                 and "uint" in source
                 and str(exc) == "index must be int, slice or list"
             )
-            if not (isinstance(exc, QASM3ImporterError) or typed_index_error):
+            # Incorrectly empty alias views may fail only at their first use.
+            alias_index_error = (
+                isinstance(exc, IndexError)
+                and str(exc) == "index out of range"
+                and re.search(r"\blet\b", source) is not None
+            )
+            # The SDK can bind a scalar phase before the gate's formals and
+            # the caller's same-named inputs have been separated.
+            phase_binding_conflict = (
+                isinstance(exc, CircuitError)
+                and "gphase" in source
+                and "name conflict" in str(exc).lower()
+            )
+            if not (
+                isinstance(exc, QASM3ImporterError)
+                or typed_index_error
+                or alias_index_error
+                or phase_binding_conflict
+            ):
                 raise
             if not has_phase_modifier:
                 if (

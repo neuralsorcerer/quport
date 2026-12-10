@@ -208,6 +208,8 @@ compile_distributed(qc, cfg, latency=None, seed=None,
 Distributed compilation flow that preserves cross-QPU operations as explicit remote
 events. The optional seed is validated as a non-negative integer before Qiskit calls.
 Supported strategies: `balanced`, `cluster`, `ebit`, `tpccap`, `tpccap_sa`.
+Communication-port placement includes the operand links used to gather
+top-level control-flow blocks on one QPU.
 
 The `temporal_decay` argument is used for topology-aware strategies. It must be in
 `(0, 1]` when applicable. Values closer to `1` behave more like uniform interaction
@@ -251,6 +253,8 @@ Negative indices on a fixed-width unsigned expression count from the end of
 that expression's declared width.
 A direct switch on a same-width signed cast uses the source bits and
 two's-complement encodings of its case labels.
+Register aliases created by `let` preserve the direction of inclusive
+ranges, including relative endpoints.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -268,6 +272,8 @@ Canceled uses of named turn constants, such as `pi - pi`, leave the treatment
 of the surrounding scalar phase unchanged.
 Unary negation and possible loop exits preserve separately represented
 symbolic phase offsets.
+Custom gate formals and caller inputs with the same name bind in their own
+lexical scopes when the gate applies a scalar phase.
 If numeric powers produce a final scalar angle too large for a single
 binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
@@ -322,8 +328,9 @@ to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
-For a product with a common local Pauli basis, the compiler can also power
-its joint spectrum over up to six active wires, including in wider circuits.
+For Pauli or projector terms with a common local Pauli basis, the compiler
+can also power their joint spectrum over up to six active wires, including
+in wider circuits.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -500,8 +507,9 @@ Field meanings:
   A typed remote loop requires its binding metadata.
   `body_gates` records portable standard gates by block and statement
   position, including inside nested control blocks. Each record gives the gate
-  name and its `angles`, with `null` for any argument without a finite
-  numeric value.
+  name and its `angles`. It records finite numeric values and portable affine
+  expressions with exact coefficients, scoped loop variables, and named inputs.
+  Other arguments use `null`.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   With `phase_encoding` set to `2`, it also records exact numeric entry
@@ -713,6 +721,8 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
+  The last transfer on a link needs time for its remaining protocol and gate
+  work.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -980,8 +990,9 @@ the ground state. `n_ancillas` is a convenience property.
 `verify_telegate_equivalence` simulates the unitary form on a pseudo-random
 product input. It compares the joint output with the mapped circuit's data
 state and every ancilla in `|0>`. For stock Lie and Suzuki product formulas,
-it simulates the synthesized rotations. It raises for plans with unschedulable gates
-and when active data qubits plus protocol ancillas exceed
+it simulates rotations synthesized from the gate's current settings. It
+raises for plans with unschedulable gates and when active data qubits plus
+protocol ancillas exceed
 `quport.protocol.MAX_VERIFIABLE_QUBITS` (24).
 A supplied plan must name instructions between each block's root and remote
 QPU, gather all operands of every served gate onto one QPU, and account for

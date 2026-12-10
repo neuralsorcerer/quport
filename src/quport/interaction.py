@@ -19,7 +19,8 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
 from quport._validation import (
-    _sum_finite_floats,
+    _sum_finite_weights,
+    _validate_interaction_weight,
     is_boolean,
     validate_finite_result,
     validate_nonnegative_integral,
@@ -48,16 +49,7 @@ def _iter_validated_weights(
         j = int(j_raw)
         if i < 0 or j < 0 or i >= n_value or j >= n_value:
             raise ValueError("weights contain out-of-range logical indices")
-        if is_boolean(raw_weight):
-            raise ValueError("weights must be numeric values, not booleans")
-        try:
-            weight = float(cast(SupportsFloat | SupportsIndex | str, raw_weight))
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("weights must be numeric") from None
-        if not math.isfinite(weight):
-            raise ValueError("weights must be finite")
-        if weight < 0.0:
-            raise ValueError("weights must be non-negative")
+        weight = _validate_interaction_weight(raw_weight)
         if i == j or weight == 0.0:
             continue
         yield i, j, weight
@@ -148,7 +140,7 @@ def extract_twoq_weights(
 def _sum_weights(weights: Sequence[float]) -> float:
     """Round a sum of nonnegative edge weights once."""
     try:
-        return _sum_finite_floats(weights)
+        return _sum_finite_weights(weights)
     except OverflowError:
         return math.inf
 

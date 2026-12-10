@@ -7,9 +7,11 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
+from collections.abc import Callable
 from enum import IntEnum
+from fractions import Fraction
 from sys import float_info
-from typing import Literal, get_args
+from typing import Literal, SupportsIndex, get_args
 
 import numpy as np
 import pytest
@@ -441,6 +443,18 @@ def test_traffic_accumulates_small_weights_before_rounding() -> None:
     assert traffic == [[0.0, large + 2.0], [large + 2.0, 0.0]]
 
 
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_traffic_rounds_large_integer_weights_after_combining_edges(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    large = 2**53
+    traffic = compute_traffic_matrix(
+        {(0, 1): integer(large + 1), (1, 0): 1.0}, [0, 1], n_qpus=2
+    )
+    load = float(large + 2)
+    assert traffic == [[0.0, load], [load, 0.0]]
+
+
 def test_graph_aggregates_round_finite_totals_at_the_float_ceiling() -> None:
     from quport.exact import optimal_partition
     from quport.interaction import cut_weight, degree
@@ -629,6 +643,48 @@ def test_prepared_routing_accepts_numeric_matrix_entries(
     )
 
 
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+@pytest.mark.parametrize("integer", [int, np.int64])
+@pytest.mark.parametrize("large_pair", [1, 2])
+def test_routing_accumulates_large_integer_demands_before_rounding(
+    mode: Literal["single_path", "ecmp"],
+    integer: Callable[[int], SupportsIndex],
+    large_pair: int,
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    large = 2**53
+    demands: list[SupportsIndex] = [1, 1]
+    demands[large_pair - 1] = integer(large + 1)
+    near, far = demands
+    traffic = [[0, near, far], [near, 0, 0], [far, 0, 0]]
+    expected = {(0, 1): float(large + 2), (1, 2): float(far)}
+
+    assert route_link_loads(traffic, paths, mode) == expected
+    tables = prepare_routing_tables(paths, 3, mode)
+    assert route_prepared_link_loads(traffic, tables) == expected
+
+
+@pytest.mark.parametrize("branches", [2, 3])
+def test_ecmp_preserves_large_integer_demands_when_splitting(branches: int) -> None:
+    destination = branches + 1
+    middle = list(range(1, destination))
+    paths = all_pairs_shortest_paths([middle, *([[0, destination]] * branches), middle])
+    large = 2**53 + 1
+    traffic = [[0.0] * (branches + 2) for _ in paths.dist]
+    traffic[0][destination] = traffic[destination][0] = large
+    traffic[0][1] = traffic[1][0] = 1.0 / 2
+
+    share = Fraction(large, branches)
+    expected = {
+        edge: float(share + Fraction(1, 2) if edge == (0, 1) else share)
+        for qpu in middle
+        for edge in ((0, qpu), (qpu, destination))
+    }
+    assert route_link_loads(traffic, paths, "ecmp") == expected
+    tables = prepare_routing_tables(paths, len(traffic), "ecmp")
+    assert route_prepared_link_loads(traffic, tables) == expected
+
+
 def test_prepared_next_hops_are_independent_of_the_original_table() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     tables = prepare_routing_tables(sp, 2)
@@ -648,6 +704,17 @@ def test_congestion_squares_the_total_for_a_bidirectional_link() -> None:
     metrics = congestion_metrics({(0, 1): 1e200, (1, 0): 1e200})
     assert metrics.max_load == 2e200
     assert metrics.l2_load == math.inf
+
+
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_congestion_preserves_large_integer_link_totals(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    large = 2**53
+    metrics = congestion_metrics({(0, 1): integer(large + 1), (1, 0): 1.0})
+
+    assert metrics.max_load == float(large + 2)
+    assert metrics.l2_load == float((large + 2) ** 2)
 
 
 def test_congestion_accumulates_subnormal_squares_before_rounding() -> None:

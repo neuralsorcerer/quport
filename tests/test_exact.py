@@ -19,8 +19,11 @@ import itertools
 import math
 import random
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
+from typing import SupportsIndex
 
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit
 
@@ -342,6 +345,29 @@ def test_gap_preserves_an_exact_excess_between_equal_rounded_cuts() -> None:
     }
     assert gap.absolute == 2.0
     assert gap.relative == 2.0**-53
+
+
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_exact_cut_and_gap_preserve_the_extra_unit_in_an_integer_weight(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    large = 2**53
+    weights = {
+        (0, 1): integer(large),
+        (0, 2): integer(large + 1),
+        (1, 2): integer(large),
+    }
+
+    result = optimal_partition(3, 2, 2, weights=weights)
+    assert result.proved_optimal
+    assert result.part[0] == result.part[2] != result.part[1]
+    assert result.objective == float(2 * large)
+
+    gap = partition_gap([0, 0, 1], 2, 2, weights=weights)
+    assert gap.proved_optimal
+    assert gap.heuristic == gap.optimal == float(2 * large)
+    assert gap.absolute == 1.0
+    assert gap.relative == 2.0**-54
 
 
 def test_gap_accepts_an_infinite_ratio_against_a_positive_optimum() -> None:

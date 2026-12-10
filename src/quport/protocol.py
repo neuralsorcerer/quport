@@ -739,7 +739,7 @@ def _unsupported_simulation_work(
                 or operation._definition is None
             )
         )
-        or (_is_stock_pauli_formula(operation) and operation._definition is None)
+        or _is_stock_pauli_formula(operation)
     ):
         # Stock evolutions have no classical work in their native form.
         # Leave synthesis until the stable angle reduction can be selected.
@@ -917,18 +917,14 @@ def _lower_evolution(
     elif _is_matrix_exponential(operation):
         return _lower_pauli_exponential(operation)
     elif _is_stock_pauli_formula(operation):
-        from quport.pipeline import _range_reduced_evolution
+        from quport.pipeline import _definition_to_expand
 
         # Qiskit's matrix can represent the exact Hamiltonian rather
-        # than the product formula that the compiled circuit executes.
-        definition = operation._definition
-        if definition is None:
-            definition = _range_reduced_evolution(operation)
-            if definition is None:
-                definition = operation.definition
-        if definition is not None:
-            unitary = _unitary_part(definition, label="the product-formula definition")
-            return _lower_for_statevector(unitary).to_gate()
+        # than the compiled product formula. Compile its current settings
+        # because changing the duration can leave a stale cached definition.
+        definition = _definition_to_expand(operation)
+        unitary = _unitary_part(definition, label="the product-formula definition")
+        return _lower_for_statevector(unitary).to_gate()
     return None
 
 

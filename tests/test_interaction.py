@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import Decimal
-from typing import Any
+from typing import Any, SupportsIndex
 
+import numpy as np
 import pytest
 
 pytest.importorskip("qiskit")
@@ -18,6 +19,7 @@ pytest.importorskip("qiskit")
 from qiskit import QuantumCircuit
 
 from quport.interaction import (
+    WeightValue,
     cut_weight,
     degree,
     extract_temporal_twoq_weights,
@@ -99,6 +101,20 @@ def test_degree_preserves_small_weights_regardless_of_edge_order() -> None:
 
     assert degree(dict(edges), 4) == expected
     assert degree(dict(reversed(edges)), 4) == expected
+
+
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_cut_and_degree_round_integral_weights_after_summing(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    large = 2**53
+    weights: dict[tuple[int, int], WeightValue] = {
+        (0, 1): integer(large + 1),
+        (0, 2): 1.0,
+    }
+
+    assert degree(weights, 3) == [float(large + 2), float(large), 1.0]
+    assert cut_weight(weights, [0, 1, 1]) == float(large + 2)
 
 
 @pytest.mark.parametrize(

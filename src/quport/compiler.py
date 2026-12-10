@@ -300,7 +300,9 @@ def compile_distributed(
 
     # 2) Compute layout hints (comm qubit selection is diversity-aware for tpccap*)
     comm_mode = "diverse" if is_tpccap else "topk"
-    hints = compute_layout_hints(qc_basis, arch, part, comm_mode=comm_mode)
+    hints = compute_layout_hints(
+        qc_basis, arch, part, comm_mode=comm_mode, block_operands=True
+    )
     mapping_time = time.perf_counter() - t0
 
     # 3) Apply the layout WITHOUT global routing (keeps inter-QPU ops as remote events).

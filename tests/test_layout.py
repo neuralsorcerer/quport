@@ -76,6 +76,43 @@ def test_comm_selection_preserves_small_external_weights(
     assert chooser(5, assignments, dict(reversed(weights.items())), 2, 1) == {1, 2}
 
 
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+@pytest.mark.parametrize("numpy_integers", [False, True])
+def test_comm_selection_keeps_integral_edge_weights_distinct(
+    chooser: Chooser, numpy_integers: bool
+) -> None:
+    import numpy as np
+
+    integer = np.int64 if numpy_integers else int
+    weights = {(integer(0), 2): integer(2**53), (integer(1), 2): integer(2**53 + 1)}
+    assert chooser(3, [0, 0, 1], weights, 2, 1) == {1, 2}
+
+
+def test_distributed_layout_uses_communication_ports_for_gathered_box_operands() -> (
+    None
+):
+    from qiskit.circuit import BoxOp
+
+    from quport.compiler import compile_distributed
+
+    arch = _arch(n_qpus=2, compute=1, comm=1)
+    circuit = QuantumCircuit(4)
+    circuit.x(0)
+    body = QuantumCircuit(3)
+    body.h(body.qubits)
+    circuit.append(BoxOp(body), [1, 2, 3])
+
+    result = compile_distributed(circuit, arch.cfg, strategy="balanced", seed=0)
+    qpu = result.partition[0]
+    (operand,) = (index for index in (1, 2, 3) if result.partition[index] == qpu)
+    physical = result.physical_circuit.layout.initial_index_layout(filter_ancillas=True)
+
+    assert physical[operand] in arch.block_of_qpu(qpu).comm
+    assert len(result.routed_remote_ops) == 1
+
+
 def test_diverse_comm_selection_keeps_traffic_after_cancelling_overlap() -> None:
     assignments = [0, 0, 0, 1, 2]
     weights = {(0, 3): 2.0**54, (1, 3): 2.0**53, (2, 3): 2.0**53, (2, 4): 1.0}

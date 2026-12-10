@@ -50,6 +50,30 @@ def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
     return out
 
 
+def _coerce_binary_weight(value: SupportsFloat | SupportsIndex | str) -> int | float:
+    """Use a float unless it would round a supplied integer."""
+    if isinstance(value, Integral):
+        integer = int(value)
+        rounded = float(integer)
+        return integer if integer != rounded else rounded
+    return float(value)
+
+
+def _validate_interaction_weight(value: object) -> int | float:
+    """Validate an edge weight, keeping integer precision beyond binary64."""
+    if is_boolean(value):
+        raise ValueError("weights must be numeric values, not booleans")
+    try:
+        weight = _coerce_binary_weight(cast(SupportsFloat | SupportsIndex | str, value))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("weights must be numeric") from None
+    if not math.isfinite(weight):
+        raise ValueError("weights must be finite")
+    if weight < 0.0:
+        raise ValueError("weights must be non-negative")
+    return weight
+
+
 def float_count(value: int, *, label: str) -> float:
     """Return a validated count as a float, refusing one beyond float range.
 
@@ -77,3 +101,13 @@ def _sum_finite_floats(terms: Sequence[float]) -> float:
         # A partial can round up to the overflow threshold even when its
         # low-order correction would keep the final rounded sum finite.
         return float(sum((Fraction(float(term)) for term in terms), Fraction()))
+
+
+def _sum_finite_weights(terms: Sequence[int | float]) -> float:
+    """Round an interaction-weight sum once, even for large integer terms."""
+    if any(isinstance(term, int) and term != float(term) for term in terms):
+        exact = (
+            Fraction(term if isinstance(term, int) else float(term)) for term in terms
+        )
+        return float(sum(exact, Fraction()))
+    return _sum_finite_floats(terms)

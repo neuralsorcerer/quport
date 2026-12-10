@@ -2377,8 +2377,13 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
 
 
 @pytest.mark.parametrize(("width", "controls", "state"), [(3, 2, 1), (12, 1, 0)])
-def test_ordered_powers_use_the_joint_projector_eigenphases(
-    monkeypatch: pytest.MonkeyPatch, width: int, controls: int, state: int
+@pytest.mark.parametrize("projectors", [True, False], ids=["projectors", "pure-paulis"])
+def test_ordered_powers_use_the_joint_pauli_eigenphases(
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    controls: int,
+    state: int,
+    projectors: bool,
 ) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -2391,7 +2396,12 @@ def test_ordered_powers_use_the_joint_projector_eigenphases(
     from quport.pipeline import _translate_to_basis
     from quport.protocol import verify_distributed_program
 
-    terms = [("r0X", 4.0), ("rIX", 8.0), ("l1I", 1.25), ("III", 0.375)]
+    terms = (
+        [("r0X", 4.0), ("rIX", 8.0), ("l1I", 1.25)]
+        if projectors
+        else [("YZX", 4.0), ("YIX", 8.0), ("IZI", 1.25)]
+    )
+    terms.append(("III", 0.375))
     evolution = PauliEvolutionGate(
         SparseObservable.from_list(
             [("I" * (width - 3) + label, weight) for label, weight in terms]
@@ -2420,6 +2430,8 @@ def test_ordered_powers_use_the_joint_projector_eigenphases(
         "1": np.diag([0, 1]),
         "I": identity,
         "X": Pauli("X").to_matrix(),
+        "Y": y,
+        "Z": Pauli("Z").to_matrix(),
     }
     generator = sum(
         weight * np.kron(factors[left], np.kron(factors[middle], factors[right]))
@@ -2439,7 +2451,7 @@ def test_ordered_powers_use_the_joint_projector_eigenphases(
     if width > 3:
 
         def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError("a joint projector spectrum formed a dense matrix")
+            raise AssertionError("a joint Pauli spectrum formed a dense matrix")
 
         monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
         monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)

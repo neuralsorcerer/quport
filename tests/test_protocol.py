@@ -3053,6 +3053,29 @@ def test_verification_uses_the_executed_pauli_product_formula(wrapped: bool) -> 
     assert not verify_telegate_equivalence(mapped, arch, stale)
 
 
+@pytest.mark.parametrize("formula", ["lie", "suzuki"])
+def test_verification_uses_the_current_product_formula_duration(formula: str) -> None:
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import LieTrotter, SuzukiTrotter
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    generator = SparsePauliOp.from_list([("X", 1.0), ("Z", 0.5)])
+    synthesis = LieTrotter() if formula == "lie" else SuzukiTrotter()
+    evolution = PauliEvolutionGate(generator, time=0.1, synthesis=synthesis)
+    old = evolution.definition
+    evolution.time = 0.7
+    mapped = QuantumCircuit(1)
+    mapped.append(evolution, [0])
+    compiled = _translate_to_basis(mapped, ("u", "cx"), seed=0)
+
+    assert verify_distributed_program(mapped, {0: compiled}, (), arch, atol=1e-12)
+    assert not verify_distributed_program(mapped, {0: old}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("name", ["myx", "measure", "reset", "delay"])
 def test_a_unitary_gate_is_verified_whatever_it_is_called(name: str) -> None:
     """A gate named ``measure`` crashed with IndexError or was refused as a

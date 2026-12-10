@@ -174,8 +174,9 @@ class _CutCost:
     __slots__ = ("_neighbours", "_assigned", "units_per_weight")
 
     def __init__(self, n: int, edges: Sequence[tuple[int, int, float]]) -> None:
-        # Float weights have power-of-two denominators. Scale them to common
-        # integer units so rounding cannot prune a better assignment.
+        # Binary floats and integer weights have power-of-two denominators.
+        # Scale them to common integer units so rounding cannot prune a
+        # better assignment.
         ratios = [weight.as_integer_ratio() for _, _, weight in edges]
         self.units_per_weight = max(
             (denominator for _, denominator in ratios), default=1

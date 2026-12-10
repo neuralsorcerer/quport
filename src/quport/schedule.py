@@ -2969,8 +2969,9 @@ def audit_entanglement_schedule(
       can overlap only while their instruction spans intersect. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
-      also constrained by its channel capacity. Each phase separated by a
-      global barrier needs time for gate dependencies, link transfers
+      also constrained by its channel capacity. The last transfer on a link
+      still needs time for its remaining protocol and gate work. Each phase
+      separated by a global barrier needs time for gate dependencies, link transfers
       (including pairwise conflicting routes) and complete port holds within
       the phase. Live copies that span both phase boundaries use ports
       throughout the phase. The strongest bound in each phase contributes to
@@ -3117,13 +3118,14 @@ def _audit_entanglement_work(
     """Check the gates and resources for a particular set of executed blocks."""
     problems: list[str] = []
     makespan = summary.makespan
+    previous_classical = _effective_classical_rtt(arch.cfg, lat)
     host_of, failed, block_times = _remote_gate_resources(
         blocks,
         sp,
         link_cap,
         clock,
         lat.remote_gate_overhead,
-        _effective_classical_rtt(arch.cfg, lat),
+        previous_classical,
     )
     gate_work = _gate_work(
         mapped, arch, lat, clock, blocks, block_times, host_of, failed
@@ -3196,6 +3198,9 @@ def _audit_entanglement_work(
             failed=failed,
             block_times=block_times,
             port_capacities=ports,
+            classical_floor=_legacy_phase_floor(
+                clock, clock.classical, previous_classical
+            ),
         )
     )
 
@@ -3410,6 +3415,7 @@ def _plan_derived_problems(
     failed: set[int],
     block_times: Sequence[_AuditBlockTimes | None],
     port_capacities: Sequence[int],
+    classical_floor: int,
 ) -> list[str]:
     """Check what the plan fixes whatever the timing: traffic, gate time, holds.
 
@@ -3434,6 +3440,7 @@ def _plan_derived_problems(
         clock.ticks(lat.swap),
     )
     penalty = _PENALTY_TICKS * clock.scale
+    overhead = clock.ticks(lat.remote_gate_overhead)
 
     def gate_duration(gate_index: int) -> int:
         operation = mapped.data[gate_index].operation
@@ -3441,6 +3448,7 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
+    link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
@@ -3480,6 +3488,21 @@ def _plan_derived_problems(
         distribute = times.distribution
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
+        served = delays * oneq
+        served_steps = delays if oneq else 0
+        for gate in block.gate_indices:
+            served_ticks = penalty if gate in failed else gate_duration(gate)
+            served += served_ticks
+            served_steps += int(served_ticks > 0)
+        # A teleport's outward transfer precedes a return on the same route.
+        # When a teleport is last on an edge, only its final message remains.
+        followup = classical_floor
+        followup_steps = _RETURN_ROUNDING_STEPS * int(followup > 0)
+        if not teleport:
+            followup += classical_floor + overhead + served
+            followup_steps += served_steps + _SETUP_ROUNDING_STEPS * int(
+                classical_floor > 0 or overhead > 0
+            )
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
         phase = (
             bisect_left(gate_work.global_barriers, block.start_index)
@@ -3495,6 +3518,12 @@ def _plan_derived_problems(
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
                 link_windows.setdefault(edge, Counter())[distribute] += trips
+                shortest, most_steps = link_followups.get(
+                    edge, (followup, followup_steps)
+                )
+                link_followups[edge] = min(shortest, followup), max(
+                    most_steps, followup_steps
+                )
                 if phase_windows is not None:
                     phase_windows.setdefault(edge, Counter())[distribute] += trips
         # A one-edge path can only form a conflict group whose traffic is
@@ -3510,12 +3539,6 @@ def _plan_derived_problems(
                     phase_routes = phase_route_windows.setdefault(phase, {})
                     phase_routes.setdefault(route, Counter())[window] += trips
         entangler = times.setup
-        served = delays * oneq
-        served_steps = delays if oneq else 0
-        for gate in block.gate_indices:
-            served_ticks = penalty if gate in failed else gate_duration(gate)
-            served += served_ticks
-            served_steps += int(served_ticks > 0)
         return_time = times.return_time
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
@@ -3639,6 +3662,15 @@ def _plan_derived_problems(
                 f"makespan is {makespan}, but link {edge} needs at least {duration} "
                 f"for its indivisible transfers on {link_cap} channels"
             )
+        else:
+            followup, steps = link_followups[edge]
+            if followup:
+                complete = clock.audit_time(floor + followup)
+                if _below_makespan_floor(makespan, complete, rounds + steps):
+                    problems.append(
+                        f"makespan is {makespan}, but link {edge} needs at least {complete} "
+                        "including the work after its last transfer"
+                    )
 
     occupied_ports = [
         (

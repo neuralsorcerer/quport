@@ -7,11 +7,13 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 from collections import OrderedDict
+from enum import IntEnum
 from fractions import Fraction
 from math import ulp
 from sys import float_info, maxsize
 from typing import Any
 
+import numpy as np
 import pytest
 
 from quport.network import (
@@ -388,6 +390,65 @@ def test_partitioners_merge_mirrored_edge_weights() -> None:
         seed=0,
     )
     assert tp_a.cut == pytest.approx(tp_b.cut)
+
+
+class LogicalNode(IntEnum):
+    FIRST = 0
+    SECOND = 1
+    THIRD = 2
+
+
+@pytest.mark.parametrize("index", [LogicalNode, np.int64])
+def test_partitioners_accept_integral_logical_edge_indices(index: Any) -> None:
+    weights = {(index(0), index(1)): 3.0, (index(1), index(2)): 1.0}
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    first = heavy_edge_clustering_partition(3, weights, 2, 2)
+    assert first[0] == first[1] != first[2]
+
+    balanced = balanced_greedy_partition(3, weights, 2, 2, seed=0)
+    topology, diagnostics = tpccap_partition(3, weights, 2, 2, 1, paths, seed=0)
+    annealed, anneal_diagnostics, _ = tpccap_sa_partition(
+        3, weights, 2, 2, 1, paths, seed=0, steps=2
+    )
+    assert balanced == topology == annealed
+    assert balanced.part[0] == balanced.part[1] != balanced.part[2]
+    assert balanced.cut == diagnostics.weighted_cut_distance == 1.0
+    assert diagnostics == anneal_diagnostics
+
+
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_partitioners_rank_the_full_integral_edge_weight(integer: Any) -> None:
+    large = 2**53
+    weights = {(0, 1): large, (0, 2): integer(large + 1), (1, 2): large}
+    paths = all_pairs_shortest_paths([[1], [0]])
+    heavy = heavy_edge_clustering_partition(3, weights, 2, 2)
+    balanced = balanced_greedy_partition(3, weights, 2, 2, seed=0)
+    topology, diagnostics = tpccap_partition(3, weights, 2, 2, 1, paths, seed=0)
+
+    for part in (heavy, balanced.part, topology.part):
+        assert part[0] == part[2] != part[1]
+    assert (
+        balanced.cut == topology.cut == diagnostics.weighted_cut_distance == 2 * large
+    )
+
+
+@pytest.mark.parametrize("large_first", [True, False])
+def test_partition_diagnostics_preserve_mirrored_integer_weights(
+    large_first: bool,
+) -> None:
+    large = 2**53
+    edges = [((0, 1), large + 1), ((1, 0), 1.0)]
+    if not large_first:
+        edges.reverse()
+    weights = dict(edges)
+    paths = all_pairs_shortest_paths([[1], [0]])
+    topology, diagnostics = tpccap_partition(2, weights, 2, 1, 1, paths, seed=0)
+
+    load = large + 2
+    assert topology.cut == diagnostics.weighted_cut_distance == load
+    assert diagnostics.congestion_max == load
+    assert diagnostics.congestion_l2 == float(load**2)
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
@@ -1609,6 +1670,22 @@ def test_refinement_ignores_self_loops_when_scoring_a_move() -> None:
 
     assert cut_weight(weights, part) == 0.0
     assert sorted(loads) == [0, 2]
+
+
+@pytest.mark.parametrize("integer", [int, np.int64])
+def test_refinement_uses_integer_affinities_before_rounding(integer: Any) -> None:
+    from quport.partition import refine_local_moves
+
+    large = 2**53
+    part, loads = refine_local_moves(
+        [0, 0, 1],
+        [2, 1],
+        [[(1, float(large)), (2, integer(large + 1))], [], []],
+        capacity=2,
+        seed=0,
+    )
+    assert part == [1, 0, 1]
+    assert loads == [1, 2]
 
 
 @pytest.mark.parametrize("incoming_weight", [1.0, 10.0])

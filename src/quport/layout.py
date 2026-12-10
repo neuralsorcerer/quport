@@ -12,11 +12,12 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
+from numbers import Integral
 from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
 
-from quport._validation import is_boolean
+from quport._validation import _validate_interaction_weight, is_boolean
 from quport.architecture import MultiQPUArchitecture
 from quport.interaction import extract_twoq_weights
 
@@ -91,7 +92,7 @@ def _validate_layout_inputs(
 
 def _iter_validated_layout_weights(
     weights: Mapping[tuple[int, int], float], n_logical: int
-) -> Iterator[tuple[int, int, float]]:
+) -> Iterator[tuple[int, int, int | float]]:
     """Yield validated, positive, non-self-loop interaction weights."""
     if not isinstance(weights, Mapping):
         raise ValueError("weights must be a mapping of 2-tuples to numeric values")
@@ -99,21 +100,13 @@ def _iter_validated_layout_weights(
     for edge, weight_raw in weights.items():
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("weights keys must be 2-tuples of logical indices")
-        i, j = edge
-        if type(i) is not int or type(j) is not int:
-            raise ValueError("weights keys must contain integer logical indices")
+        for endpoint in edge:
+            if type(endpoint) is bool or not isinstance(endpoint, Integral):
+                raise ValueError("weights keys must contain integer logical indices")
+        i, j = map(int, edge)
         if i < 0 or j < 0 or i >= n_logical or j >= n_logical:
             raise ValueError("weights contain out-of-range logical indices")
-        if is_boolean(weight_raw):
-            raise ValueError("weights must be numeric values, not booleans")
-        try:
-            weight = float(cast(SupportsFloat | SupportsIndex | str, weight_raw))
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("weights must be numeric") from None
-        if not math.isfinite(weight):
-            raise ValueError("weights must be finite")
-        if weight < 0.0:
-            raise ValueError("weights must be non-negative")
+        weight = _validate_interaction_weight(weight_raw)
         if i == j or weight == 0.0:
             continue
         yield i, j, weight
@@ -379,6 +372,8 @@ def compute_layout_hints(
     arch: MultiQPUArchitecture,
     qpu_of_logical: list[int],
     comm_mode: str = "topk",
+    *,
+    block_operands: bool = False,
 ) -> LayoutHints:
     """Compute partition-aware layout hints.
 
@@ -389,8 +384,11 @@ def compute_layout_hints(
     comm_mode:
         - "topk": pick comm logicals by total external traffic (baseline)
         - "diverse": diversity-aware comm selection to reduce port contention
+    block_operands:
+        Include the operand links used to gather whole control-flow blocks for
+        distributed execution.
     """
-    weights = extract_twoq_weights(qc)
+    weights = extract_twoq_weights(qc, block_operands=block_operands)
 
     if comm_mode == "diverse":
         comm = choose_comm_logicals_diverse(

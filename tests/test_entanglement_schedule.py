@@ -394,6 +394,79 @@ def test_audit_bounds_makespan_for_indivisible_link_windows(mixed_hops: bool) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("gates", "makespan", "minimum"),
+    [
+        (("cx", "cx"), 245.0, 245.0),
+        (("swap", "swap"), 480.0, 410.0),
+        (("cx", "swap"), 345.0, 310.0),
+    ],
+)
+def test_audit_requires_work_after_the_last_transfer_on_a_link(
+    gates: tuple[str, str], makespan: float, minimum: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, async_classical=False)
+    model = LatencyModel(
+        twoq=20.0,
+        swap=20.0,
+        epr_gen=100.0,
+        classical_rtt=10.0,
+        remote_gate_overhead=5.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    left, right = (block.compute for block in arch.all_blocks())
+    for gate, first, second in zip(gates, left, right, strict=True):
+        getattr(mapped, gate)(first, second)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # All transfer windows fit by this time, but the operation using the last
+    # window must still do at least some gate or classical work before release.
+    claim = replace(summary, makespan=summary.entanglement_time)
+    assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+        f"makespan is {claim.makespan}, but link (0, 1) needs at least {minimum} "
+        "including the work after its last transfer",
+    )
+
+
+def test_audit_allows_legacy_rounding_after_the_last_transfer() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=10, comm_qubits_per_qpu=10)
+    model = LatencyModel(
+        twoq=0.05, epr_gen=0.1, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, targets = (block.compute for block in arch.all_blocks())
+    link_end = last_finish = source_busy = host_busy = 0.0
+    for root, target in zip(roots, targets, strict=True):
+        mapped.cx(root, target)
+        start = link_end
+        link_end += model.epr_gen
+        last_finish = link_end + model.twoq
+        source_busy += link_end - start
+        host_busy += last_finish - start
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert last_finish < summary.makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    legacy = replace(
+        summary,
+        makespan=last_finish,
+        entanglement_time=link_end,
+        port_busy_time=(source_busy, host_busy),
+        link_busy_time=(((0, 1), link_end),),
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize(
     ("gate", "phase_time", "claim", "link_floor"),

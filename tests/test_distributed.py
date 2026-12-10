@@ -3138,7 +3138,12 @@ def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
         {"block": 0, "instruction": 1, "gate": "rx", "angles": [0.125]},
         {"block": 0, "instruction": 2, "gate": "rx", "angles": [0.0]},
         {"block": 0, "instruction": 3, "gate": "u", "angles": [0.0, 0.0, 0.0]},
-        {"block": 0, "instruction": 4, "gate": "ry", "angles": [None]},
+        {
+            "block": 0,
+            "instruction": 4,
+            "gate": "ry",
+            "angles": [{"affine": [["input_" + "theta".encode().hex(), 1, 1]]}],
+        },
     ]
     manifest = replace(
         program.remote_ops[0], params=tuple(saved["params"]), control=saved["control"]
@@ -3162,6 +3167,7 @@ def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
     for changed in (
         original.replace("  cx ", "  cz "),
         original.replace("rx(0.125)", "rx(0.25)"),
+        original.replace("ry(theta)", "ry(-theta)"),
     ):
         assert changed != original
         path.write_text(changed, encoding="utf-8")
@@ -3169,6 +3175,87 @@ def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
             reassemble_distributed_program(
                 _load_qasm_circuit(path), local, [manifest], arch
             )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_persisted_remote_loop_checks_affine_gate_bindings(
+    tmp_path: Path, nested: bool
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ForLoopOp, Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def source(
+        name: str = "rx", scale: float = 0.5, inner_scale: int = 2
+    ) -> QuantumCircuit:
+        outer_index, inner_index = Parameter("i"), Parameter("j")
+        free_angle = Parameter(name)
+        angle = free_angle * scale + outer_index + 0.25
+        body = QuantumCircuit(2)
+        if nested:
+            inner = QuantumCircuit(2)
+            inner.rx(angle + inner_scale * inner_index, 0)
+            inner.ry(free_angle * outer_index, 0)
+            inner.cx(0, 1)
+            body.append(ForLoopOp(range(2), inner_index, inner), body.qubits)
+        else:
+            body.rx(angle, 0)
+            body.ry(free_angle * outer_index, 0)
+            body.cx(0, 1)
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.append(ForLoopOp(range(2), outer_index, body), [0, other])
+        return circuit
+
+    mapped = source()
+    program = split_into_qpus(mapped, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    body_control = control["nested"][0]["control"] if nested else control
+    gate = body_control["body_gates"][0]
+    (saved_angle,) = gate["angles"]
+    expected = [["", 1, 4], ["input_" + "rx_0".encode().hex(), 1, 2]]
+    expected.extend(
+        [["loop_0", 2, 1], ["loop_1", 1, 1]] if nested else [["loop_0", 1, 1]]
+    )
+    assert saved_angle == {"affine": expected}
+    assert body_control["body_gates"][1]["angles"] == [None]
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+
+    def reload(circuit: QuantumCircuit) -> QuantumCircuit:
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    reassemble_distributed_program(mapped, local, [manifest], arch)
+    reloaded = reload(mapped)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert merged.data[0].operation == reloaded.data[0].operation
+
+    alternatives = [source(scale=-0.5), source(name="other")]
+    if nested:
+        alternatives.append(source(inner_scale=3))
+    for changed in alternatives:
+        with pytest.raises(ValueError, match="different .*body gates"):
+            reassemble_distributed_program(reload(changed), local, [manifest], arch)
+
+    gate["angles"] = [None]
+    assert reassemble_distributed_program(reloaded, local, [manifest], arch) == merged
 
 
 def test_persisted_control_rejects_a_boolean_wire_index() -> None:
