@@ -2977,8 +2977,8 @@ def audit_entanglement_schedule(
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. The first transfer on a link
-      waits for the work on its root before setup. The last transfer on a link
-      still needs time for its remaining protocol and gate work. Transfers
+      or in a conflicting group waits for the work on its root before setup.
+      The last transfer still needs time for its remaining protocol and gate work. Transfers
       whose roots become ready later also need their own time on the link. Each
       phase separated by a global barrier needs time for gate dependencies,
       link transfers (including pairwise conflicting routes) and complete port holds within
@@ -3462,6 +3462,7 @@ def _plan_derived_problems(
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
+    route_timings: dict[tuple[QpuEdge, ...], _RouteTiming] = {}
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     late_port_holds: dict[int, list[_ReadyWindow]] = {}
@@ -3573,6 +3574,10 @@ def _plan_derived_problems(
         if window and len(edges) > 1:
             route = tuple(sorted(edges))
             route_windows.setdefault(route, Counter())[window] += trips
+            timing = _RouteTiming(start, start_steps, followup, followup_steps)
+            if route in route_timings:
+                timing = route_timings[route].combined_with(timing)
+            route_timings[route] = timing
             if phase is not None:
                 phase_routes = phase_route_windows.setdefault(phase, {})
                 phase_routes.setdefault(route, Counter())[window] += trips
@@ -3787,7 +3792,7 @@ def _plan_derived_problems(
             if best[0]:
                 resource_bounds[phase] = best
         for phase, routes in phase_route_windows.items():
-            bound = _conflicting_route_floor(routes, link_cap, clock)
+            bound, _ = _conflicting_route_floors(routes, link_cap, clock)
             if bound[0]:
                 resource_bounds[phase] = max(resource_bounds.get(phase, (0, 0)), bound)
         phase_problem = _phased_resource_makespan_problem(
@@ -3809,13 +3814,22 @@ def _plan_derived_problems(
         len(route_windows) >= 3
         and sum(windows.total() for windows in route_windows.values()) > link_cap
     ):
-        floor, transfers = _conflicting_route_floor(route_windows, link_cap, clock)
+        (floor, transfers), (complete, steps) = _conflicting_route_floors(
+            route_windows, link_cap, clock, route_timings
+        )
         duration = clock.audit_time(floor)
         if _below_makespan_floor(makespan, duration, transfers):
             problems.append(
                 f"makespan is {makespan}, but pairwise conflicting routes "
                 f"need at least {duration} for their transfers"
             )
+        elif phase_problem is None and complete > floor:
+            duration = clock.audit_time(complete)
+            if _below_makespan_floor(makespan, duration, steps):
+                problems.append(
+                    f"makespan is {makespan}, but pairwise conflicting routes need at least "
+                    f"{duration} including work before and after their transfers"
+                )
 
     for qpu, (windows, capacity) in enumerate(zip(port_windows, occupied_ports)):
         if capacity == 0 or sum(windows.values()) <= capacity:
@@ -4067,18 +4081,37 @@ def _late_resource_work_interval(
     return None
 
 
-def _conflicting_route_floor(
+@dataclass(frozen=True)
+class _RouteTiming:
+    """Minimum surrounding work and maximum rounding steps for a set of transfers."""
+
+    start: int
+    start_steps: int
+    followup: int
+    followup_steps: int
+
+    def combined_with(self, other: _RouteTiming) -> _RouteTiming:
+        return _RouteTiming(
+            min(self.start, other.start),
+            max(self.start_steps, other.start_steps),
+            min(self.followup, other.followup),
+            max(self.followup_steps, other.followup_steps),
+        )
+
+
+def _conflicting_route_floors(
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]],
     link_capacity: int,
     clock: _EntanglementClock,
-) -> tuple[int, int]:
-    """Bound the makespan for groups of routes with pairwise shared links.
+    route_timings: dict[tuple[QpuEdge, ...], _RouteTiming] | None = None,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Bound transfer duration and completion for routes with pairwise shared links.
 
     Group heavier routes first. Link masks keep the remaining candidates
     adjacent to every chosen route, without enumerating all route subsets.
     """
     if len(route_windows) < 3:
-        return (0, 0)
+        return (0, 0), (0, 0)
 
     route_work = {
         route: sum(duration * count for duration, count in windows.items())
@@ -4093,18 +4126,26 @@ def _conflicting_route_floor(
         for edge in route:
             link_routes[edge] = link_routes.get(edge, 0) | bit
 
-    best = (0, 0)
+    best = best_complete = (0, 0)
     remaining = (1 << len(routes)) - 1
     while remaining:
         candidates = remaining
         shared_links: set[QpuEdge] | None = None
         windows: Counter[int] = Counter()
+        timing = None
         total = count = 0
         while candidates:
             bit = candidates & -candidates
             route = routes[bit.bit_length() - 1]
             total += route_work[route]
             windows.update(route_windows[route])
+            if route_timings is not None:
+                route_timing = route_timings[route]
+                timing = (
+                    route_timing
+                    if timing is None
+                    else timing.combined_with(route_timing)
+                )
             count += 1
             if shared_links is None:
                 shared_links = set(route)
@@ -4126,9 +4167,23 @@ def _conflicting_route_floor(
                 continue
             average_floor = (total + parallel - 1) // parallel
             whole_floor, rounds = _resource_window_floor(windows, parallel, clock)
-            best = max(best, (average_floor, -transfers), (whole_floor, -rounds))
+            work, negative_steps = max(
+                (average_floor, -transfers), (whole_floor, -rounds)
+            )
+            best = max(best, (work, negative_steps))
+            if timing is not None:
+                best_complete = max(
+                    best_complete,
+                    (
+                        timing.start + work + timing.followup,
+                        negative_steps
+                        - (timing.start_steps if timing.start else 0)
+                        - (timing.followup_steps if timing.followup else 0),
+                    ),
+                )
     duration, negative_steps = best
-    return duration, -negative_steps
+    completion, negative_complete_steps = best_complete
+    return (duration, -negative_steps), (completion, -negative_complete_steps)
 
 
 def _normalized_port_budget(

@@ -7,9 +7,13 @@
 """Exact arithmetic for numeric quantum phases."""
 
 from fractions import Fraction
-from math import isfinite, tau
+from math import isfinite, pi, prod, tau, ulp
 from sys import float_info
 from typing import Literal, TypeAlias
+
+from qiskit import QuantumCircuit
+from qiskit.circuit import Gate, ParameterExpression
+from qiskit.circuit.library import GlobalPhaseGate
 
 _MAX_FINITE = Fraction(float_info.max)
 _TAU = Fraction(tau)
@@ -55,3 +59,53 @@ def split_numeric_phase(total: Fraction) -> tuple[float, tuple[float, ...]]:
         wrapped -= _TAU
         phase = 0.0
     return phase, split_raw_phase(wrapped - Fraction(phase))
+
+
+def _principal_raw_phase(
+    angle: Fraction, amplification: Fraction = Fraction(1)
+) -> Fraction:
+    if -pi <= angle <= pi:
+        return angle
+
+    from quport.pipeline import _decimal_full_turn, _principal_phase_precision
+
+    size = max(Fraction(8), abs(angle)) * amplification
+    turn = Fraction(_decimal_full_turn(_principal_phase_precision(size)))
+    half = turn / 2
+    return (angle + half) % turn - half
+
+
+class _DeferredScalarPhaseGate(Gate):
+    """Apply an exact integer scale after Qiskit binds a scalar angle."""
+
+    def __init__(
+        self, angle: float | ParameterExpression, factors: tuple[int, ...]
+    ) -> None:
+        super().__init__("quport_deferred_scalar_phase", 0, [angle])
+        self.factors = factors
+        self._scale = prod(factors)
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _DeferredScalarPhaseGate)
+            and self.factors == other.factors
+            and super().__eq__(other)
+        )
+
+    def inverse(self, annotated: bool = False) -> "_DeferredScalarPhaseGate":
+        return _DeferredScalarPhaseGate(self.params[0], (*self.factors, -1))
+
+    def _define(self) -> None:
+        if self.is_parameterized():
+            return
+        angle = finite_phase_angle(self.params[0])
+        if angle is None:
+            raise ValueError("a deferred scalar phase requires a finite angle")
+        product = Fraction(angle) * self._scale
+        if abs(product) > _MAX_FINITE:
+            quantum = Fraction(ulp(0.0))
+            product = round(_principal_raw_phase(product) / quantum) * quantum
+        definition = QuantumCircuit()
+        for term in split_raw_phase(product):
+            definition.append(GlobalPhaseGate(term), [])
+        self.definition = definition

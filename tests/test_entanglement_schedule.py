@@ -1354,6 +1354,65 @@ def test_audit_bounds_conflicting_routes_with_multiple_channels(
         assert "pairwise conflicting routes need at least 300.0" in problems[0]
 
 
+@pytest.mark.parametrize(
+    ("capacity", "prepare", "teleport", "claim", "minimum"),
+    [
+        (1, False, False, 300.0, 345.0),
+        (1, True, False, 325.0, 425.0),
+        (3, False, False, 300.0, 345.0),
+        (3, True, False, 325.0, 425.0),
+        (1, True, True, 400.0, 490.0),
+    ],
+)
+def test_audit_checks_work_surrounding_conflicting_route_transfers(
+    capacity: int, prepare: bool, teleport: bool, claim: float, minimum: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=9,
+        compute_qubits_per_qpu=capacity,
+        comm_qubits_per_qpu=capacity,
+        link_capacity=capacity,
+        inter_topology="ring",
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=80.0,
+        twoq=20.0,
+        swap=20.0,
+        epr_gen=25.0,
+        classical_rtt=10.0,
+        remote_gate_overhead=5.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for source, host in ((0, 4), (3, 7), (6, 1)):
+        roots = arch.block_of_qpu(source).compute
+        targets = arch.block_of_qpu(host).compute
+        for root, target in zip(roots, targets, strict=True):
+            if prepare:
+                mapped.h(root)
+            if teleport and source == 0:
+                mapped.swap(target, root)
+            else:
+                mapped.cx(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan >= minimum
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # No link accounts for the whole conflict group. If the last transfer
+    # returns a teleported operand, only its last classical message remains.
+    problems = audit_entanglement_schedule(
+        replace(summary, makespan=claim), mapped, arch, model
+    )
+    assert problems == (
+        f"makespan is {claim}, but pairwise conflicting routes need at least "
+        f"{minimum} including work before and after their transfers",
+    )
+
+
 @pytest.mark.parametrize("capacity", [1, 3])
 @pytest.mark.parametrize("local_first", [False, True])
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
@@ -1414,7 +1473,10 @@ def test_audit_combines_conflicting_routes_and_work_in_different_phases(
 
 
 @pytest.mark.parametrize("local_phase", [False, True])
-def test_audit_allows_legacy_rounding_in_conflicting_routes(local_phase: bool) -> None:
+@pytest.mark.parametrize("protocol_work", [False, True])
+def test_audit_allows_legacy_rounding_in_conflicting_routes(
+    local_phase: bool, protocol_work: bool
+) -> None:
     from dataclasses import replace
 
     from quport.schedule import audit_entanglement_schedule
@@ -1423,7 +1485,7 @@ def test_audit_allows_legacy_rounding_in_conflicting_routes(local_phase: bool) -
     arch = _arch(n_qpus=9, compute_qubits_per_qpu=1, inter_topology="ring")
     model = LatencyModel(
         oneq=20 * tick,
-        twoq=0.0,
+        twoq=tick if protocol_work else 0.0,
         epr_gen=tick,
         epr_success_prob=0.95,
         classical_rtt=0.0,
@@ -1431,15 +1493,18 @@ def test_audit_allows_legacy_rounding_in_conflicting_routes(local_phase: bool) -
     )
     mapped = QuantumCircuit(arch.n_phys)
     for root, target in ((0, 4), (3, 7), (6, 1)):
-        mapped.cx(
-            arch.block_of_qpu(root).compute[0], arch.block_of_qpu(target).compute[0]
-        )
+        root_qubit = arch.block_of_qpu(root).compute[0]
+        if protocol_work:
+            mapped.h(root_qubit)
+        mapped.cx(root_qubit, arch.block_of_qpu(target).compute[0])
     if local_phase:
         mapped.barrier()
         mapped.h(arch.block_of_qpu(8).compute[0])
 
     summary = estimate_entanglement_schedule(mapped, arch, model)
     local_time = 20 * tick if local_phase else 0.0
+    if protocol_work:
+        local_time += model.oneq + model.twoq
     assert summary.makespan == 13 * tick + local_time
     assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
 

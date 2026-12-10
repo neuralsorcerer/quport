@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, partial
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from math import isfinite, pi, remainder, tau, ulp
 from sys import float_info
 from typing import TYPE_CHECKING, Any
@@ -55,7 +55,9 @@ from qiskit_qasm3_import.state import LocalScope, State
 from quport._classical import _UnusedUintDeclaration
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
+    _DeferredScalarPhaseGate,
     _PhaseBinding,
+    _principal_raw_phase,
     finite_phase_angle,
     split_numeric_phase,
     split_raw_phase,
@@ -353,15 +355,7 @@ def _principal_scalar_phase(
     if has_turn:
         wrapped = angle % Fraction(tau)
         return wrapped - Fraction(tau) if wrapped > pi else wrapped
-    if -pi <= angle <= pi:
-        return angle
-
-    from quport.pipeline import _decimal_full_turn, _principal_phase_precision
-
-    size = max(Fraction(8), abs(angle)) * amplification
-    turn = Fraction(_decimal_full_turn(_principal_phase_precision(size)))
-    half = turn / 2
-    return (angle + half) % turn - half
+    return _principal_raw_phase(angle, amplification)
 
 
 def _phase_positions(
@@ -1346,6 +1340,13 @@ class _CompatibilityConverter(ConvertVisitor):
         instructions = []
         for item in body.data:
             operation = item.operation
+            if (
+                isinstance(operation, _DeferredScalarPhaseGate)
+                and operation.is_parameterized()
+            ):
+                raise QASM3ImporterError(
+                    "bind an overflowing scalar phase scale before controlling its custom gate"
+                )
             if type(operation) is GlobalPhaseGate:
                 phases.append(operation)
                 continue
@@ -1549,12 +1550,21 @@ class _CompatibilityConverter(ConvertVisitor):
             else (angle,)
         )
         if node.modifiers:
-            addends = self._modify_scalar_phase(
+            modified = self._modify_scalar_phase(
                 node,
                 addends,
                 context,
                 has_turn=has_turn,
                 ignored_turn_nodes=ignored_turn_nodes,
+            )
+            for term in modified:
+                if isinstance(term, _DeferredScalarPhaseGate):
+                    context.circuit.append(term, [])
+                    self.phase_repaired = True
+            addends = tuple(
+                term
+                for term in modified
+                if not isinstance(term, _DeferredScalarPhaseGate)
             )
         if group is not None:
             pending = self._pending_phases.setdefault(group, [])
@@ -1752,6 +1762,8 @@ class _CompatibilityConverter(ConvertVisitor):
         ordered: bool = False,
         raw: bool = False,
     ) -> None:
+        if not addends:
+            return
         circuit = context.circuit
         if (
             ordered
@@ -1858,7 +1870,7 @@ class _CompatibilityConverter(ConvertVisitor):
         *,
         has_turn: bool,
         ignored_turn_nodes: set[int] | None,
-    ) -> tuple[float | ParameterExpression, ...]:
+    ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...]:
         # Read powers from the gate outwards. An inner principal reduction
         # also needs enough precision for the powers that follow it.
         powers: list[tuple[ast.QuantumGateModifier, float | ParameterExpression]] = []
@@ -1892,7 +1904,35 @@ class _CompatibilityConverter(ConvertVisitor):
                 amplification *= max(Fraction(1), abs(Fraction(exponent)))
             powers.append((modifier, exponent))
 
+        deferred: list[_DeferredScalarPhaseGate] = []
         terms: tuple[float | Fraction | ParameterExpression, ...] = addends
+        if (
+            self._exact_numeric
+            and any(
+                isinstance(term, ParameterExpression) and term.parameters
+                for term in terms
+            )
+            and all(
+                isinstance(exponent, (int, float)) and exponent == int(exponent)
+                for _, exponent in powers
+            )
+        ):
+            factors = tuple(int(exponent) for _, exponent in powers)
+            if any(
+                abs(scale) > float_info.max
+                for scale in accumulate(factors, operator.mul)
+            ):
+                ordinary = []
+                for term in addends:
+                    if isinstance(term, Parameter):
+                        deferred.append(_DeferredScalarPhaseGate(term, factors))
+                    elif isinstance(term, ParameterExpression) and term.parameters:
+                        raise QASM3ImporterError(
+                            "an overflowing scalar phase scale requires an unscaled input parameter"
+                        )
+                    else:
+                        ordinary.append(term)
+                terms = tuple(ordinary)
         if (
             self._exact_numeric
             and has_turn
@@ -1976,7 +2016,9 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
                 rounded = cmath.phase(scalar)
             terms = (exponent * rounded,)
-        result: list[float | ParameterExpression] = []
+        result: list[float | ParameterExpression | _DeferredScalarPhaseGate] = list(
+            deferred
+        )
         for term in terms:
             if isinstance(term, Fraction):
                 try:
@@ -2428,6 +2470,9 @@ class _CompatibilityConverter(ConvertVisitor):
         return terms[0]
 
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+        if isinstance(node, ast.BitstringLiteral):
+            # Leading zeroes determine the width of bit operations and indices.
+            return expr.cast(node.value, types.Uint(node.width))
         if isinstance(node, ast.IndexExpression):
             if (index := _single_index_operand(node)) is not None:
                 target = self._resolve_operand(node.collection, context)

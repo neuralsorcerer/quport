@@ -523,18 +523,30 @@ def test_verification_of_a_wide_matrix_evolution_avoids_dense_rotations(
     mapped.data[0] = mapped.data[0].replace(
         operation=AnnotatedOperation(operation, [PowerModifier(0.5)])
     )
-    if sector_split or wrapped:
+    if wrapped:
         with pytest.raises(ValueError, match="without building a dense matrix"):
             verify_telegate_equivalence(mapped, arch)
         return
 
-    # Half the principal argument of exp(i * 10**16 * sqrt(2)), evaluated
-    # independently at 120 decimal digits. The two Pauli terms anticommute.
-    phase = 0.5462852569936038
-    axis = (Pauli("XX").to_matrix() + Pauli("ZI").to_matrix()) / sqrt(2)
-    expected = cos(phase) * np.eye(4) - 1j * sin(phase) * axis
+    if sector_split:
+        expected = np.zeros((8, 8), dtype=complex)
+        x, z = Pauli("X").to_matrix(), Pauli("Z").to_matrix()
+        for state in range(4):
+            # Z on qubit 2 selects the X coefficient, whose sign comes
+            # from qubit 1. The two half-arguments were reduced independently.
+            weight = 2 * (-1) ** state if state < 2 else 0
+            phase = 0.91855084014952 if weight else 1.1237126245811833
+            axis = (weight * x + z) / sqrt(1 + weight**2)
+            pair = slice(2 * state, 2 * state + 2)
+            expected[pair, pair] = cos(phase) * np.eye(2) - 1j * sin(phase) * axis
+    else:
+        # Half the principal argument of exp(i * 10**16 * sqrt(2)), evaluated
+        # independently at 120 decimal digits. The two Pauli terms anticommute.
+        phase = 0.5462852569936038
+        axis = (Pauli("XX").to_matrix() + Pauli("ZI").to_matrix()) / sqrt(2)
+        expected = cos(phase) * np.eye(4) - 1j * sin(phase) * axis
     reference = mapped.copy_empty_like()
-    reference.unitary(expected, [0, 1])
+    reference.unitary(expected, [0, 1, 2] if sector_split else [0, 1])
 
     assert verify_telegate_equivalence(mapped, arch)
     assert verify_distributed_program(mapped, {0: reference}, (), arch, atol=1e-12)
@@ -2771,6 +2783,68 @@ def test_wide_integer_permutation_power_uses_compact_synthesis(
     monkeypatch.setattr(AnnotatedOperation, "to_matrix", forbid_dense_matrix)
     assert verify_telegate_equivalence(mapped, arch)
     assert verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
+@pytest.mark.parametrize("power", [10**60 + 1, -(10**60) - 1])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_wide_integer_linear_powers_preserve_the_executed_map(
+    power: int, replacement: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import LinearFunction
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    width = 11
+    primitive = QuantumCircuit(width)
+    primitive.cx(0, 1)
+    primitive.cx(1, 0)
+    primitive.swap(width - 2, width - 1)
+    if replacement:
+        base = LinearFunction(QuantumCircuit(width))
+        base.definition = primitive
+    else:
+        base = LinearFunction(primitive)
+
+    inner = AnnotatedOperation(base, [ControlModifier(1, 0), InverseModifier()])
+    operation = AnnotatedOperation(inner, [PowerModifier(power), ControlModifier(1)])
+    arch = _arch(n_qpus=1, compute=operation.num_qubits, comm=0)
+    operands = [*range(2, operation.num_qubits), 0, 1]
+    mapped = QuantumCircuit(operation.num_qubits)
+    mapped.append(operation, operands)
+
+    # The first two CX gates have order three together, and the independent
+    # SWAP has order two. The inverse power therefore needs at most five runs.
+    expected = mapped.copy_empty_like()
+    expected.x(operands[1])
+    for _ in range(-power % 6):
+        for item in primitive.data:
+            targets = [operands[primitive.find_bit(q).index + 2] for q in item.qubits]
+            expected.append(
+                item.operation.control(2, annotated=False), [*operands[:2], *targets]
+            )
+    expected.x(operands[1])
+
+    def forbid_dense_matrix(_gate: AnnotatedOperation) -> None:
+        pytest.fail("the linear power should not use a dense matrix")
+
+    original_power = QuantumCircuit.power
+
+    def bounded_power(circuit, exponent, *args, **kwargs):
+        assert abs(exponent) <= 6, "native synthesis received an unreduced power"
+        return original_power(circuit, exponent, *args, **kwargs)
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", forbid_dense_matrix)
+    monkeypatch.setattr(QuantumCircuit, "power", bounded_power)
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+    translated = _translate_to_basis(mapped, ("u", "cx"), 0)
+    assert verify_distributed_program(translated, {0: expected}, (), arch)
 
 
 def test_compact_synthesis_respects_custom_gate_subclasses() -> None:

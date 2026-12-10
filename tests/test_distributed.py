@@ -5958,6 +5958,100 @@ def test_bundle_reloads_compound_duration_expression_trees(
     ) == estimate_parallel_makespan_layered(source, arch, model)
 
 
+@pytest.mark.parametrize("form", ["sum", "rounded-residue", "fractional-ticks"])
+def test_remote_bundle_checks_retained_compound_durations(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+    from fractions import Fraction
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BoxOp, Delay, Duration, ForLoopOp
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    nested = form == "fractional-ticks"
+    if nested:
+        duration = expr.div(Duration.dt(2**53 + 1), 2)
+        changed = expr.div(Duration.dt(2**53 + 3), 2)
+        exact = Fraction(2**53 + 1, 2)
+        rounded = Fraction((2**53 + 1) / 2)
+        unit = "dt"
+    elif form == "rounded-residue":
+        duration = expr.sub(
+            expr.add(Duration.us(1.25), Duration.ns(750)), Duration.us(2)
+        )
+        changed = expr.lift(Duration.ns(0))
+        exact = Fraction(0)
+        rounded = Fraction((1.25 / 10**6 + 750 / 10**9) - 2 / 10**6)
+        unit = "s"
+    else:
+        duration = expr.add(Duration.ns(0.1), Duration.ns(0.2))
+        changed = expr.add(Duration.ns(0.4), Duration.ns(0.2))
+        exact = (Fraction(0.1) + Fraction(0.2)) / 10**9
+        rounded = Fraction(0.1 / 10**9 + 0.2 / 10**9)
+        unit = "s"
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def source(box_time: expr.Expr, delay_time: expr.Expr) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys)
+        body = QuantumCircuit(2)
+        body.append(Delay(delay_time, unit="expr"), [0])
+        body.cx(0, 1)
+        box = BoxOp(body, duration=box_time, unit="expr")
+        if nested:
+            loop = QuantumCircuit(2)
+            loop.append(box, loop.qubits)
+            circuit.append(ForLoopOp(range(2), None, loop), [0, other])
+        else:
+            circuit.append(box, [0, other])
+        return circuit
+
+    mapped = source(duration, duration)
+    program = split_into_qpus(mapped, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    control = record["control"]
+    box_control = control["nested"][0]["control"] if nested else control
+    delay_control = box_control["nested"][0]["control"]
+    expected = {
+        "unit": unit,
+        "exact": [hex(exact.numerator), hex(exact.denominator)],
+        "rounded": [hex(rounded.numerator), hex(rounded.denominator)],
+    }
+    assert box_control["box_duration"] == delay_control["delay_duration"] == expected
+    manifest = replace(program.remote_ops[0], params=record["params"], control=control)
+    path = tmp_path / "mapped.qasm"
+
+    def reload(circuit: QuantumCircuit) -> QuantumCircuit:
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    reloaded = reload(mapped)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert merged.data[0].operation == reloaded.data[0].operation
+
+    for replacement in (source(changed, duration), source(duration, changed)):
+        with pytest.raises(ValueError, match="different .*duration"):
+            reassemble_distributed_program(reload(replacement), local, [manifest], arch)
+
+    del box_control["box_duration"]
+    del delay_control["delay_duration"]
+    assert reassemble_distributed_program(reloaded, local, [manifest], arch) == merged
+
+
 @pytest.mark.parametrize(
     "duration", ["uint[8](2) * 3", "scale * 3ns", "1ns - 2ns", "5ns / uint[2](0)"]
 )

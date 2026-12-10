@@ -261,6 +261,8 @@ Signed, unsigned, and Boolean casts of inline bit views preserve the
 selection order and record the selected bits as their classical reads.
 Views of sized unsigned expressions take that order from the declared width
 of the expression, including after arithmetic on the value.
+Bitstring literals keep their declared width when used in complements, shifts,
+and indexed reads in compound conditions.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -312,6 +314,12 @@ Numeric modifiers retain correction terms when the powered angle requires
 more than one binary64 value. Chained modifiers preserve the precision of
 intermediate fractional angles that later powers amplify. Supported rational
 multiples of named turns use their exact value at principal branch cuts.
+Integer power stacks that exceed the binary64 coefficient range can retain
+their factors for an unscaled symbolic input. OpenQASM export writes the
+stack back out, and binding applies the exact scale to the supplied angle.
+A compound symbolic expression whose scale cannot be deferred is reported
+with an import diagnostic. Controlling a custom gate with a deferred scale
+requires its phase parameter to be bound.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -349,6 +357,10 @@ compiler first rotates each component to a single Pauli axis. Compatible
 projector terms can share that joint spectrum with the rotated Pauli terms.
 Integral powers of native Hadamard and Fourier gates use their exact
 periods before adding controls.
+Integral powers of binary linear gates with phase-free CX and SWAP
+definitions use the binary map directly in compilation and verification.
+For Pauli Hamiltonians with a supported conserved symmetry, the same ordered
+powers are applied to the eigenphases within each symmetry sector.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -509,7 +521,10 @@ Field meanings:
   and `step`.
   New manifests record a box's numeric duration and unit or its lack of a
   duration in `box_duration`. Reassembly verifies recorded durations in nested
-  boxes and verifies literal body delays recorded in `delay_duration`.
+  boxes and verifies body delays recorded in `delay_duration`. Evaluable
+  compound values record their unit and both exact and rounded rational
+  values. Each rational is a pair of hexadecimal numerator and denominator
+  strings.
   Portable reset, measurement, and barrier statements record their operation
   and operands so reassembly can distinguish them.
   Reassembly checks these records and gets the executable operation from the
@@ -746,6 +761,8 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
+  Each such group needs time for its earliest source preparation, combined
+  transfers, and shortest remaining protocol and gate work.
   A contested link needs time for the earliest source preparation before its
   first transfer and the remaining protocol and gate work after its last.
   Groups of later-ready transfers need enough time after their own source
@@ -837,6 +854,8 @@ pairs, and decayed weights shrink gate demand, so neither bounds the other in
 general.
 The search compares congestion scores before rounding the routed demands and
 squared link loads. The published diagnostics remain floating-point values.
+If a full placement has a cut above the floating-point range, recovery may
+use successive capacity-preserving swaps to reach a reportable cut.
 
 `ebit_partition(n, weights, n_qpus, capacity, comm_ports_per_qpu, sp, packets, seed=None)`
 is the `ebit` strategy itself: `tpccap_sa_partition` with `w_dist=0`, `w_ebit=1`,

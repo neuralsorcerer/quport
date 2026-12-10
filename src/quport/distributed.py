@@ -70,6 +70,7 @@ from quport._artifacts import (
 from quport._classical import _UnusedUintDeclaration, iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
+    _DeferredScalarPhaseGate,
     _PhaseBinding,
     finite_phase_angle,
     split_numeric_phase,
@@ -1521,6 +1522,10 @@ def _qasm_scalar_phase_terms(
     if type(gate) is GlobalPhaseGate:
         yield gate.params[0], "gate"
         return
+    if isinstance(gate, _DeferredScalarPhaseGate) and gate.is_parameterized():
+        raise QASM3ExporterError(
+            "bind an overflowing scalar phase scale before recording its phase terms"
+        )
     if id(gate) in active:
         raise QASM3ExporterError(f"recursive definition of gate {gate.name!r}")
     body = gate.definition
@@ -1809,6 +1814,13 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             self, terms: Iterable[tuple[ast.Expression, _PhaseBinding | None]]
         ) -> None:
             self.terms = tuple(terms)
+
+    class QuantumPoweredScalarPhase(ast.QuantumInstruction):
+        def __init__(
+            self, expression: ast.Expression, factors: tuple[int, ...]
+        ) -> None:
+            self.expression = expression
+            self.factors = factors
 
     class UnsignedForLoop(ast.ForLoopStatement):
         def __init__(self, statement: ast.ForLoopStatement, width: int) -> None:
@@ -2143,6 +2155,13 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
 
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
+            if (
+                isinstance(operation, _DeferredScalarPhaseGate)
+                and operation.is_parameterized()
+            ):
+                return QuantumPoweredScalarPhase(
+                    self._phase_expression(operation.params[0]), operation.factors
+                )
             if not operation.num_qubits:
                 # An OpenQASM gate definition must declare at least one wire.
                 return QuantumGlobalPhase(
@@ -2182,6 +2201,23 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 self.visit(expression)
                 self.stream.write(")")
                 self._end_statement()
+
+        def _visit_QuantumPoweredScalarPhase(
+            self, node: QuantumPoweredScalarPhase
+        ) -> None:
+            self._start_line()
+            for factor in reversed(node.factors):
+                rounded = float(factor)
+                exponent = (
+                    repr(rounded)
+                    if abs(factor) >= 10**16 and int(rounded) == factor
+                    else str(factor)
+                )
+                self.stream.write(f"pow({exponent}) @ ")
+            self.stream.write("gphase(")
+            self.visit(node.expression)
+            self.stream.write(")")
+            self._end_statement()
 
     # Qiskit's symbolic angle formatting rounds near-zero rotations to zero
     # and angles near a multiple of pi to that multiple.
@@ -4094,11 +4130,52 @@ def _control_body_gate(
     return {"gate": operation.name, "angles": angles}
 
 
-def _control_duration(duration: Any, unit: str) -> dict[str, Any] | None:
-    """Record a literal duration in the exported unit."""
-    duration, unit = _qasm_duration_parts(duration, unit)
-    if duration is None or isinstance(duration, expr.Expr):
+def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
+    """Record both evaluations of a portable constant duration expression."""
+    from quport.schedule import _constant_duration_value
+
+    pending = [duration]
+    while pending:
+        operand = pending.pop()
+        if isinstance(operand, expr.Binary):
+            pending.extend((operand.left, operand.right))
+        elif isinstance(operand, expr.Cast | expr.Unary):
+            # The SDK's exporter can omit an implicit cast when printing it.
+            if isinstance(operand, expr.Cast) and operand.implicit:
+                return None
+            pending.append(operand.operand)
+        elif (
+            isinstance(operand, expr.Value)
+            and isinstance(operand.value, Duration)
+            and operand.value.unit() == "ps"
+        ):
+            # The SDK converts picosecond leaves to nanoseconds, which can
+            # round before the rest of the expression is evaluated.
+            return None
+    try:
+        value = _constant_duration_value(duration)
+        if value is None:
+            return None
+        exact, rounded, unit = value
+        if unit not in {"dt", "s"} or exact < 0:
+            return None
+        binary = Fraction(rounded)
+    except (ArithmeticError, ValueError, RecursionError):
         return None
+    return {
+        "unit": unit,
+        "exact": [hex(exact.numerator), hex(exact.denominator)],
+        "rounded": [hex(binary.numerator), hex(binary.denominator)],
+    }
+
+
+def _control_duration(duration: Any, unit: str) -> dict[str, Any] | None:
+    """Record a portable literal or compound duration."""
+    duration, unit = _qasm_duration_parts(duration, unit)
+    if duration is None:
+        return None
+    if isinstance(duration, expr.Expr):
+        return _control_compound_duration(duration) if duration.const else None
     # Qiskit versions and OpenQASM parsers can represent the same integral
     # duration as either an integer or a float.
     if isinstance(duration, (float, np.floating)) and duration.is_integer():

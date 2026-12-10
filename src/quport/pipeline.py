@@ -52,6 +52,7 @@ from qiskit.circuit.library import (
     GlobalPhaseGate,
     HamiltonianGate,
     HGate,
+    LinearFunction,
     PauliEvolutionGate,
     PhaseGate,
     QFTGate,
@@ -577,7 +578,7 @@ def _needs_operation_expansion(
         base = operation.base_op
         return (
             in_control_flow
-            or _finite_order_gate_exponent(operation) is not None
+            or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
             or _fractional_rotation(operation) is not None
             or _ordered_principal_powers(operation) is not None
@@ -2418,6 +2419,46 @@ def _fractionally_powered_pauli_components(
     return circuit
 
 
+def _fractionally_powered_pauli_sectors(
+    sectors: _PauliSymmetrySectors,
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Apply the principal powers within each invariant Pauli sector."""
+    width = sectors.basis.num_qubits
+    num_controls = sum(modifier.num_ctrl_qubits for modifier in controls)
+    targets = list(range(num_controls, num_controls + width))
+    sector_wire = targets[sectors.wire]
+    operands = [
+        *range(num_controls),
+        sector_wire,
+        *(wire for wire in targets if wire != sector_wire),
+    ]
+    circuit = QuantumCircuit(num_controls + width)
+    circuit.compose(sectors.basis, targets, inplace=True)
+    branches = (
+        (sectors.scalar, sectors.positive),
+        (sectors.scalar + sectors.relative_scalar, sectors.negative),
+    )
+    for state, (scalar, product) in enumerate(branches):
+        # The sector bit follows the outer controls. Restrict the scalar
+        # phase and all joint rotations to the full control state.
+        definition = _fractionally_powered_pauli_components(
+            width - 1,
+            scalar,
+            product,
+            powers,
+            amplification,
+            [ControlModifier(1, state), *controls],
+        )
+        if definition is None:
+            return None
+        circuit.compose(definition, operands, inplace=True)
+    circuit.compose(sectors.basis.inverse(), targets, inplace=True)
+    return circuit
+
+
 def _fractionally_powered_pauli_evolution(
     evolution: PauliEvolutionGate,
     powers: Sequence[Fraction],
@@ -2426,6 +2467,11 @@ def _fractionally_powered_pauli_evolution(
 ) -> tuple[QuantumCircuit, list[ControlModifier]] | None:
     """Power a sparse exponential and return any remaining outer controls."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
+    if isinstance(plan, _PauliSymmetrySectors):
+        definition = _fractionally_powered_pauli_sectors(
+            plan, powers, amplification, controls
+        )
+        return None if definition is None else (definition, [])
     if isinstance(plan, _CommutingProjectorProduct):
         if isinstance(plan.pauli, _PauliSymmetrySectors):
             return None
@@ -2587,10 +2633,10 @@ def _fractionally_powered_rotation(
     return body.to_gate()
 
 
-def _finite_order_gate_exponent(
+def _structured_gate_power_parts(
     operation: AnnotatedOperation,
 ) -> tuple[Gate, int, list[ControlModifier]] | None:
-    """Reduce native Hadamard and Fourier exponents using their exact periods."""
+    """Read integer powers of gates with known periods or linear actions."""
     parts = _annotation_power_parts(operation)
     if parts is None:
         return None
@@ -2601,13 +2647,15 @@ def _finite_order_gate_exponent(
         period = 2
     elif type(base) is QFTGate:
         period = 4
+    elif type(base) is LinearFunction:
+        period = None
     else:
         return None
 
-    residue = 1
+    exponent = 1
     for modifier in powers:
         if isinstance(modifier, InverseModifier):
-            residue = -residue % period
+            factor = -1
         else:
             try:
                 factor = int(modifier.power)
@@ -2615,30 +2663,82 @@ def _finite_order_gate_exponent(
                 return None
             if factor != modifier.power:
                 return None
-            residue = residue * (factor % period) % period
+        if period is None:
+            exponent *= factor
+        else:
+            exponent = exponent * (factor % period) % period
 
-    return base, residue, controls
+    return base, exponent, controls
 
 
-def _finite_order_gate_power(
+def _power_linear_function(base: LinearFunction, exponent: int) -> Gate | None:
+    """Power the executed binary linear map without building its unitary."""
+    import numpy as np
+    from qiskit.synthesis.linear import calc_inverse_matrix
+
+    definition = base.definition
+    if (
+        definition.num_qubits != base.num_qubits
+        or definition.num_clbits
+        or definition.global_phase
+        or any(
+            not (
+                is_standard_gate(item.operation, "cx")
+                or is_standard_gate(item.operation, "swap")
+            )
+            for item in definition.data
+        )
+    ):
+        return None
+    # A cached definition can replace the nominal matrix. Its standard CX
+    # and SWAP gates determine the actual map without any phase factors.
+    matrix = LinearFunction(definition).linear
+    if exponent < 0:
+        matrix = calc_inverse_matrix(matrix)
+        exponent = -exponent
+    factor = matrix.astype(np.int64)
+    powered = np.eye(base.num_qubits, dtype=np.int64)
+    while exponent:
+        if exponent & 1:
+            powered = (powered @ factor) % 2
+        exponent >>= 1
+        if exponent:
+            factor = (factor @ factor) % 2
+    return LinearFunction(powered).definition.to_gate(label=base.label)
+
+
+def _structured_gate_power(
     operation: AnnotatedOperation,
 ) -> Gate | AnnotatedOperation | None:
-    plan = _finite_order_gate_exponent(operation)
+    plan = _structured_gate_power_parts(operation)
     if plan is None:
         return None
-    base, residue, controls = plan
-    if residue == 0:
+    base, exponent, controls = plan
+    if exponent == 0:
         return QuantumCircuit(operation.num_qubits).to_gate()
     powered: Gate
     if isinstance(base, HGate):
         powered = HGate(label=base.label)
+    elif isinstance(base, LinearFunction):
+        linear = _power_linear_function(base, exponent)
+        if linear is None or not controls:
+            return linear
+        # Synthesize the controls assuming arbitrary input on every wire.
+        # Top-level transpilation can otherwise borrow a data wire as a
+        # clean ancilla when lowering the controlled linear circuit.
+        circuit = QuantumCircuit(operation.num_qubits)
+        circuit.append(AnnotatedOperation(linear, controls), circuit.qubits)
+        synthesis = HighLevelSynthesis(
+            basis_gates=["u", "cx"], qubits_initially_zero=False
+        )
+        return PassManager(synthesis).run(circuit).to_gate(label=base.label)
     else:
         # The native Fourier matrix has period four. Use its compact circuit
         # before adding controls, including at widths that preclude a matrix.
         definition = QFTGate(base.num_qubits).definition.copy(name="fourier_power")
-        if residue == 2:
+        if exponent == 2:
             definition = definition.compose(definition)
-        elif residue == 3:
+        elif exponent == 3:
             definition = definition.inverse()
         powered = definition.to_gate(label=base.label)
     return AnnotatedOperation(powered, controls) if controls else powered
@@ -2648,9 +2748,9 @@ def _range_reduce_rotation_annotation(
     operation: AnnotatedOperation, *, respect_definition: bool = False
 ) -> Gate | AnnotatedOperation | None:
     """Power a supported gate before rounding its angle or adding controls."""
-    periodic = _finite_order_gate_power(operation)
-    if periodic is not None:
-        return periodic
+    structured = _structured_gate_power(operation)
+    if structured is not None:
+        return structured
     plan = _integer_rotation_power(operation)
     if plan is None:
         fractional = _fractional_rotation(operation)

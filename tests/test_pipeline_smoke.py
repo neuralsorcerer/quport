@@ -2402,6 +2402,26 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
             [("0XX", 4.0), ("1YY", 8.0), ("1II", 1.25)],
             id="projectors-with-mixed-pauli-axes",
         ),
+        pytest.param(
+            [
+                ("IIX", 1.5),
+                ("IIZ", 4.0),
+                ("IZX", 1.5),
+                ("XII", 1.5),
+                ("ZII", 4.0),
+                ("XZI", 1.5),
+                ("IZI", -0.25),
+            ],
+            id="middle-wire-symmetry-sectors",
+        ),
+        pytest.param(
+            [("IXX", 1.5), ("IYZ", 1.5), ("IZI", 4.0), ("IZY", -0.25)],
+            id="multiwire-symmetry-sectors",
+        ),
+        pytest.param(
+            [("I0X", 3.0), ("I0Z", 4.0), ("I0I", -0.25), ("I1I", 1.25)],
+            id="projector-symmetry-sectors",
+        ),
     ],
 )
 def test_ordered_powers_use_the_joint_pauli_eigenphases(

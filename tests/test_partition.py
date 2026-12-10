@@ -2307,6 +2307,50 @@ def test_partition_can_recover_a_reportable_cut_by_swapping(
     assert result.cut == maximum
 
 
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+@pytest.mark.parametrize("distance_weight", [0.0, 1.0])
+def test_topology_partition_can_recover_through_two_swaps(
+    variant: str, distance_weight: float
+) -> None:
+    weights = {
+        (0, 4): 2e307,
+        (0, 5): 2e307,
+        (0, 7): 3e307,
+        (1, 2): 3e307,
+        (1, 3): 2e307,
+        (1, 4): 2e307,
+        (1, 5): 1e307,
+        (1, 7): 5e307,
+        (2, 4): 3e307,
+        (2, 7): 2e307,
+        (3, 4): 3e307,
+        (3, 5): 3e307,
+        (3, 6): 1e307,
+        (3, 7): 3e307,
+        (4, 5): 3e307,
+        (5, 6): 1e307,
+        (5, 7): 2e307,
+    }
+    paths = all_pairs_shortest_paths([[1], [0]])
+    controls = dict(seed=0, w_dist=distance_weight, w_port=0.0, w_cong=0.0)
+
+    # Both QPUs start full. The cheapest first swap cuts 1.9e308, which
+    # still cannot be reported. One more swap brings the cut to 1.7e308.
+    with pytest.raises(ValueError, match="cut weight must be finite"):
+        tpccap_partition(8, weights, 2, 4, 0, paths, max_passes=1, **controls)
+    if variant == "tpccap":
+        result, diagnostics = tpccap_partition(
+            8, weights, 2, 4, 0, paths, max_passes=2, **controls
+        )
+    else:
+        result, diagnostics, _ = tpccap_sa_partition(
+            8, weights, 2, 4, 0, paths, steps=0, anneal_w_cong=None, **controls
+        )
+
+    assert result.loads == [4, 4]
+    assert result.cut == diagnostics.weighted_cut_distance == 1.7e308
+
+
 def test_balanced_partition_recovers_an_overflowing_cut_when_one_qpu_fits() -> None:
     maximum = float_info.max
     weights = {

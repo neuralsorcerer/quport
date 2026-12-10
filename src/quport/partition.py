@@ -1226,6 +1226,17 @@ def _tpccap_partition_from_normalized(
             affinity[part[u]] += unit
         return heapq.nlargest(topk, available, key=affinity.__getitem__)
 
+    def recovery_rank(
+        score: tuple[bool, float | Fraction],
+    ) -> tuple[bool, int, float | Fraction]:
+        overflowing, objective = score
+        cut_units = (
+            sum(units for i, j, units in prepared.distance_edges if part[i] != part[j])
+            if overflowing
+            else 0
+        )
+        return overflowing, cut_units, objective
+
     order = list(range(n))
     for _pass in range(max_passes):
         improved = False
@@ -1257,19 +1268,24 @@ def _tpccap_partition_from_normalized(
                 improved = True
 
         if best_score[0] and 1 < capacity < n:
-            # Single-qubit moves cannot change a full placement. If its cut
-            # overflows, look for a reportable one through a swap.
+            # A reportable cut takes priority. If ordinary moves have
+            # stalled, reducing a cut that still overflows can make the next
+            # sweep's swap reportable.
             best_swap: tuple[int, int] | None = None
+            best_recovery = recovery_rank(best_score)
             for first, second in combinations(order, 2):
                 a, b = part[first], part[second]
                 if a == b:
                     continue
                 part[first], part[second] = b, a
                 score, diag = evaluate()
+                if not score[0] or (not improved and best_recovery[0]):
+                    candidate = recovery_rank(score)
+                    if candidate < best_recovery:
+                        best_swap = first, second
+                        best_recovery = candidate
+                        best_score, best_diag = score, diag
                 part[first], part[second] = a, b
-                if not score[0] and score < best_score:
-                    best_swap = first, second
-                    best_score, best_diag = score, diag
             if best_swap is not None:
                 first, second = best_swap
                 part[first], part[second] = part[second], part[first]
