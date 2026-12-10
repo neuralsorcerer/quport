@@ -65,6 +65,9 @@ which an operation commutes with `Z`. It uses the following rules.
    when the synthesis omits a diagonal correction. The analysis checks
    cached definitions, including CNOT pairs
    that cancel basis flips in the target of a uniformly controlled Z rotation.
+   Qubit permutations and binary linear functions preserve the operands they
+   map to the same input label. A Clifford preserves an operand whose tableau
+   maps its Z to the same Z with positive sign.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
    diagonal operands of the base gate. A native multi-target controlled gate

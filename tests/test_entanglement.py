@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 import numpy as np
-from qiskit.circuit import Gate, Parameter, QuantumCircuit
+from qiskit.circuit import Gate, Operation, Parameter, QuantumCircuit
 from qiskit.circuit.library import (
     CCXGate,
     CCZGate,
@@ -26,9 +26,11 @@ from qiskit.circuit.library import (
     CZGate,
     DiagonalGate,
     ECRGate,
+    LinearFunction,
     MCMTGate,
     PauliEvolutionGate,
     PauliGate,
+    PermutationGate,
     RZXGate,
     RZZGate,
     SwapGate,
@@ -41,7 +43,7 @@ from qiskit.circuit.library import (
     ZGate,
     standard_gates,
 )
-from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
+from qiskit.quantum_info import Clifford, Operator, SparseObservable, SparsePauliOp
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport.entanglement import (
@@ -156,7 +158,7 @@ def _z_operator(position: int, num_qubits: int) -> np.ndarray:
     return out
 
 
-def _commuting_positions(gate: Gate) -> set[int]:
+def _commuting_positions(gate: Operation) -> set[int]:
     """Positions on which the gate's unitary genuinely commutes with ``Z``."""
     unitary = Operator(gate).data
     out: set[int] = set()
@@ -192,6 +194,68 @@ def test_explicit_unitary_classifies_only_its_diagonal_operands() -> None:
     controlled_x = UnitaryGate(Operator(CXGate()).data)
 
     assert diagonal_positions(controlled_x) == {0}
+
+
+def test_native_clifford_distinguishes_fixed_flipped_and_moved_labels() -> None:
+    circuit = QuantumCircuit(5)
+    circuit.s(0)
+    circuit.x(1)  # Z_1 maps to -Z_1, so this label is flipped.
+    circuit.swap(2, 3)
+    circuit.h(4)
+    clifford = Clifford(circuit)
+
+    assert diagonal_positions(clifford) == _commuting_positions(clifford) == {0}
+
+
+@pytest.mark.parametrize("gate_type", [LinearFunction, PermutationGate, Clifford])
+def test_wide_basis_maps_preserve_labels_without_synthesis(
+    gate_type: type[LinearFunction | PermutationGate | Clifford],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_synthesis(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("label analysis synthesized a wide operation")
+
+    width = 11
+    if gate_type is Clifford:
+        circuit = QuantumCircuit(width)
+        circuit.cx(0, 1)
+        circuit.x(2)
+        gate = Clifford(circuit)
+        moving = {1, 2}
+        monkeypatch.setattr(Clifford, "to_matrix", unexpected_synthesis)
+        monkeypatch.setattr(Clifford, "to_circuit", unexpected_synthesis)
+    else:
+        if gate_type is LinearFunction:
+            matrix = np.eye(width, dtype=bool)
+            matrix[1, 0] = True
+            gate = LinearFunction(matrix)
+            moving = {1}
+        else:
+            gate = PermutationGate([1, 0, *range(2, width)])
+            moving = {0, 1}
+        monkeypatch.setattr(gate_type, "_define", unexpected_synthesis)
+        monkeypatch.setattr(gate_type, "to_matrix", unexpected_synthesis)
+
+    assert diagonal_positions(gate) == set(range(width)) - moving
+
+
+@pytest.mark.parametrize("gate_type", [LinearFunction, PermutationGate])
+def test_native_basis_map_respects_a_replaced_definition(
+    gate_type: type[LinearFunction | PermutationGate],
+) -> None:
+    gate = (
+        LinearFunction(np.eye(3, dtype=bool))
+        if gate_type is LinearFunction
+        else PermutationGate([0, 1, 2])
+    )
+    definition = QuantumCircuit(3)
+    definition.x(1)
+    gate.definition = definition
+
+    assert diagonal_positions(gate) == {0, 2}
+    wrapper = QuantumCircuit(3)
+    wrapper.append(gate, range(3))
+    assert diagonal_positions(wrapper.to_gate()) == {0, 2}
 
 
 def test_composite_matrix_and_evolution_definition_must_both_preserve_a_label() -> None:

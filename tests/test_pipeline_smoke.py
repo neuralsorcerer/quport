@@ -2386,6 +2386,10 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
             [("IXX", 4.0), ("IZZ", 8.0), ("IYY", -0.75), ("ZII", 1.25)],
             id="mixed-pauli-axes",
         ),
+        pytest.param(
+            [("IXX", 4.0), ("IIZ", -8.0), ("IXI", 1.25), ("IZZ", -0.75)],
+            id="commuting-anticommuting-components",
+        ),
     ],
 )
 def test_ordered_powers_use_the_joint_pauli_eigenphases(

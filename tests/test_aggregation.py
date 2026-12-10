@@ -80,6 +80,42 @@ def test_breaking_the_root_forces_a_second_epr_pair() -> None:
     assert plan.reduction == 0.0
 
 
+@pytest.mark.parametrize("family", ["permutation", "linear", "clifford"])
+def test_native_basis_maps_keep_a_cat_copy_on_a_fixed_label(family: str) -> None:
+    from qiskit.circuit.library import LinearFunction, PermutationGate
+    from qiskit.quantum_info import Clifford
+
+    from quport.entanglement import diagonal_positions
+    from quport.protocol import verify_telegate_equivalence
+
+    body = QuantumCircuit(3)
+    if family == "permutation":
+        operation = PermutationGate([1, 0, 2])
+        preserved = {2}
+    elif family == "linear":
+        body.cx(0, 1)
+        operation = LinearFunction(body)
+        preserved = {0, 2}
+    else:
+        body.cx(0, 1)
+        body.x(0)
+        body.s(2)
+        operation = Clifford(body)
+        preserved = {2}
+
+    arch = _arch()
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(2, 4)
+    circuit.append(operation, [0, 1, 2])
+    circuit.cx(2, 5)
+
+    assert diagonal_positions(operation) == preserved
+    plan = aggregate_remote_operations(circuit, arch)
+    assert [block.gate_indices for block in plan.blocks] == [(0, 2)]
+    assert plan.epr_pairs == 1
+    assert verify_telegate_equivalence(circuit, arch, plan, seed=426)
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("replacement", [False, True])
 def test_executed_pauli_evolution_breaks_the_cat_copy(

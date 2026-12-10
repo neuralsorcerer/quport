@@ -840,6 +840,67 @@ def test_input_qasm_controls_independent_symbolic_phases_separately(
         assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=7e-16)
 
 
+@pytest.mark.parametrize(
+    ("nested", "modifiers", "controls", "state", "sign"),
+    [
+        (False, "ctrl @ inv @", 1, 1, -1),
+        (True, "ctrl @", 1, 1, 1),
+        (True, "inv @ negctrl @", 1, 0, -1),
+        (True, "ctrl(3) @ inv @", 3, 7, -1),
+        (False, "ctrl @ negctrl @", 2, 1, 1),
+        (False, "negctrl @ ctrl @", 2, 2, 1),
+        (True, "ctrl @ inv @ negctrl @", 2, 1, -1),
+        (True, "ctrl(2) @ negctrl @", 3, 3, 1),
+    ],
+)
+def test_input_qasm_preserves_scalar_phases_in_gate_modifier_compositions(
+    tmp_path: Path,
+    nested: bool,
+    modifiers: str,
+    controls: int,
+    state: int,
+    sign: int,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    declaration = "gate leaf(a,b) t { gphase(a); gphase(b + 0.25); gphase(-a); x t; }\n"
+    if nested:
+        declaration += "gate outer(a,b) t { h t; leaf(a,b) t; h t; }\n"
+    gate_name = "outer" if nested else "leaf"
+    control_wires = list(range(1, controls + 1))
+    all_wires = [*control_wires, 0]
+    operands = ", ".join(f"q[{wire}]" for wire in all_wires)
+    path = tmp_path / "phase_gate_modifiers.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] hi; input float[64] lo;\n"
+        + declaration
+        + f"qubit[{controls + 1}] q; {modifiers} {gate_name}(hi,lo) {operands};",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = QuantumCircuit(controls + 1)
+    if nested:
+        expected.h(0)
+    expected.append(
+        GlobalPhaseGate(sign * 0.375).control(controls, ctrl_state=state),
+        control_wires,
+    )
+    expected.append(XGate().control(controls, ctrl_state=state), all_wires)
+    if nested:
+        expected.h(0)
+    matrix = Operator(expected).data
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=2e-15)
+
+
 def test_input_qasm_keeps_unmarked_symbolic_phase_outside_tagged_header(
     tmp_path: Path,
 ) -> None:
@@ -2382,17 +2443,23 @@ def test_qasm_loader_preserves_same_width_signed_switch_cases(
     assert qasm3_text(_load_qasm_circuit(path)) == dumped
 
 
-def test_qasm_loader_keeps_a_signed_switch_loop_index_in_scope(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sliced", [False, True], ids=["whole", "slice"])
+def test_qasm_loader_keeps_a_signed_switch_loop_index_in_scope(
+    tmp_path: Path, sliced: bool
+) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr, types
 
     from quport._qasm_import import _supports_uint_loop_variables
+    from quport.distributed import qasm3_text
 
+    selector = "int[2](i[2:3])" if sliced else "int[4](i)"
+    first_label = -2 if sliced else -8
     path = tmp_path / "signed-index-switch.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
         "for uint[4] i in {0, 7, 8, 15} { "
-        "switch (int[4](i)) { case -8, -1 { x q; } } }",
+        f"switch ({selector}) {{ case {first_label}, -1 {{ x q; }} }} }}",
         encoding="utf-8",
     )
     if not _supports_uint_loop_variables():
@@ -2406,8 +2473,18 @@ def test_qasm_loader_keeps_a_signed_switch_loop_index_in_scope(tmp_path: Path) -
     assert values == (0, 7, 8, 15)
     assert isinstance(index, expr.Var) and index.type == types.Uint(4)
     switch = body.data[0].operation
-    assert switch.target == index
-    assert [labels for labels, _ in switch.cases_specifier()] == [(8, 15)]
+    if sliced:
+        width = types.Uint(2)
+        low = expr.cast(expr.index(index, 2), width)
+        high = expr.cast(expr.index(index, 3), width)
+        assert switch.target == expr.bit_or(low, expr.shift_left(high, 1))
+        assert [labels for labels, _ in switch.cases_specifier()] == [(2, 3)]
+    else:
+        assert switch.target == index
+        assert [labels for labels, _ in switch.cases_specifier()] == [(8, 15)]
+    source = qasm3_text(loaded)
+    path.write_text(source, encoding="utf-8")
+    assert qasm3_text(_load_qasm_circuit(path)) == source
 
 
 @pytest.mark.parametrize(("width", "label"), [(4, -9), (4, 8), (3, -1)])
@@ -2426,18 +2503,22 @@ def test_qasm_loader_rejects_unproven_signed_switch_encodings(
 
 
 @pytest.mark.parametrize(
-    ("form", "selector", "indices"),
+    ("form", "selector", "indices", "operand"),
     [
-        ("unsigned", "uint[2](c[1:2])", (1, 2)),
-        ("unsigned", "uint[4](c[3:-1:0])", (3, 2, 1, 0)),
-        ("unsigned", "uint[2](c[{3,1}])", (3, 1)),
-        ("signed", "int[2](c[3:-2:1])", (3, 1)),
-        ("comparison", "uint[2](c[-2:-1]) == 2", (2, 3)),
-        ("boolean", "bool(c[1:2])", (1, 2)),
+        ("unsigned", "uint[2](c[1:2])", (1, 2), "register"),
+        ("unsigned", "uint[4](c[3:-1:0])", (3, 2, 1, 0), "register"),
+        ("unsigned", "uint[2](c[{3,1}])", (3, 1), "register"),
+        ("signed", "int[2](c[3:-2:1])", (3, 1), "register"),
+        ("comparison", "uint[2](c[-2:-1]) == 2", (2, 3), "register"),
+        ("boolean", "bool(c[1:2])", (1, 2), "register"),
+        ("unsigned", "uint[2](c[-3:-1][{2,0}])", (3, 1), "register"),
+        ("unsigned", "uint[2](uint[4](c)[1:2])", (1, 2), "typed-value"),
+        ("signed", "int[2]((uint[4](c) + 1)[3:-2:1])", (3, 1), "typed-arithmetic"),
+        ("boolean", "bool(uint[5](uint[4](c))[{-1,-2}])", (4, 3), "typed-widened"),
     ],
 )
 def test_persisted_qasm_controls_keep_inline_bit_view_casts(
-    tmp_path: Path, form: str, selector: str, indices: tuple[int, ...]
+    tmp_path: Path, form: str, selector: str, indices: tuple[int, ...], operand: str
 ) -> None:
     from dataclasses import replace
 
@@ -2466,7 +2547,17 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
     mapped = _load_qasm_circuit(path)
     (register,) = mapped.cregs
     width = types.Uint(len(indices))
-    low, *high = (expr.cast(register[index], width) for index in indices)
+    uint = expr.cast(register, types.Uint(4))
+    source_value = {
+        "typed-value": uint,
+        "typed-arithmetic": expr.add(uint, 1),
+        "typed-widened": expr.cast(uint, types.Uint(5)),
+    }.get(operand)
+    bits = (
+        register[index] if source_value is None else expr.index(source_value, index)
+        for index in indices
+    )
+    low, *high = (expr.cast(bit, width) for bit in bits)
     first_pair = expr.bit_or(low, expr.shift_left(high[0], 1))
     expected = first_pair
     if len(indices) == 4:
@@ -2489,7 +2580,8 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
     program = split_into_qpus(mapped, arch)
     files = write_distributed_program(program, tmp_path / "bundle")
     (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
-    assert record["control"]["classical_accesses"] == sorted(indices)
+    accesses = sorted(indices) if source_value is None else list(range(len(register)))
+    assert record["control"]["classical_accesses"] == accesses
     manifest = replace(
         program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
     )
@@ -2512,6 +2604,9 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
         "uint[2](c[{1,9}])",
         "int[3](c[1:2])",
         "uint[2](q[1:2])",
+        "uint[3](uint[4](c)[1:2])",
+        "uint[2](uint[4](c)[2:9])",
+        "uint[2](uint[4](c)[{0,4}])",
     ],
 )
 def test_qasm_loader_rejects_unproven_casts_of_inline_bit_views(

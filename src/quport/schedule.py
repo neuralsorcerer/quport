@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from itertools import groupby
 from numbers import Integral, Real
 from sys import float_info
 from typing import Any, SupportsFloat, SupportsIndex, TypeAlias, cast
@@ -2976,9 +2977,10 @@ def audit_entanglement_schedule(
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. The first transfer on a link
       waits for the work on its root before setup. The last transfer on a link
-      still needs time for its remaining protocol and gate work. Each phase
-      separated by a global barrier needs time for gate dependencies, link transfers
-      (including pairwise conflicting routes) and complete port holds within
+      still needs time for its remaining protocol and gate work. Transfers
+      whose roots become ready later also need their own time on the link. Each
+      phase separated by a global barrier needs time for gate dependencies,
+      link transfers (including pairwise conflicting routes) and complete port holds within
       the phase. Live copies that span both phase boundaries use ports
       throughout the phase. The strongest bound in each phase contributes to
       the makespan;
@@ -3455,6 +3457,7 @@ def _plan_derived_problems(
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
     link_starts: dict[QpuEdge, tuple[int, int]] = {}
+    late_link_transfers: dict[QpuEdge, list[_LinkTransfer]] = {}
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
@@ -3513,6 +3516,16 @@ def _plan_derived_problems(
                 classical_floor > 0 or overhead > 0
             )
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
+        window = (
+            _legacy_phase_floor(clock, distribute, clock.audit_time(distribute))
+            if distribute and (start or len(edges) > 1)
+            else 0
+        )
+        late_transfer = None
+        if start and window:
+            late_transfer = _LinkTransfer(
+                start, start_steps, window, trips, followup, followup_steps
+            )
         phase = (
             bisect_left(gate_work.global_barriers, block.start_index)
             if gate_work.global_barriers
@@ -3529,6 +3542,8 @@ def _plan_derived_problems(
                 link_windows.setdefault(edge, Counter())[distribute] += trips
                 first, most_steps = link_starts.get(edge, (start, start_steps))
                 link_starts[edge] = min(first, start), max(most_steps, start_steps)
+                if late_transfer is not None:
+                    late_link_transfers.setdefault(edge, []).append(late_transfer)
                 shortest, most_steps = link_followups.get(
                     edge, (followup, followup_steps)
                 )
@@ -3539,16 +3554,12 @@ def _plan_derived_problems(
                     phase_windows.setdefault(edge, Counter())[distribute] += trips
         # A one-edge path can only form a conflict group whose traffic is
         # already included in that link's occupancy.
-        if distribute and len(edges) > 1:
+        if window and len(edges) > 1:
             route = tuple(sorted(edges))
-            window = _legacy_phase_floor(
-                clock, distribute, clock.audit_time(distribute)
-            )
-            if window:
-                route_windows.setdefault(route, Counter())[window] += trips
-                if phase is not None:
-                    phase_routes = phase_route_windows.setdefault(phase, {})
-                    phase_routes.setdefault(route, Counter())[window] += trips
+            route_windows.setdefault(route, Counter())[window] += trips
+            if phase is not None:
+                phase_routes = phase_route_windows.setdefault(phase, {})
+                phase_routes.setdefault(route, Counter())[window] += trips
         entangler = times.setup
         return_time = times.return_time
         hold = entangler + served + return_time
@@ -3692,6 +3703,17 @@ def _plan_derived_problems(
                 link_start_problems.append(
                     f"makespan is {makespan}, but link {edge} needs at least {completion} "
                     "including the work needed before its first transfer"
+                )
+                continue
+        if edge in late_link_transfers:
+            interval = _late_link_work_interval(
+                late_link_transfers[edge], link_cap, makespan, clock
+            )
+            if interval is not None:
+                start_time, end_time = interval
+                link_start_problems.append(
+                    f"makespan is {makespan}, but link {edge} needs until at least "
+                    f"{end_time} for transfers starting no earlier than {start_time}"
                 )
 
     occupied_ports = [
@@ -3946,6 +3968,56 @@ def _resource_window_floor(
         work = prefix_duration(selected) - prefix_duration(selected - rounds)
         floor = max(floor, (work, rounds))
     return floor
+
+
+@dataclass(frozen=True)
+class _LinkTransfer:
+    """Readiness, occupancy and follow-up work for a block's transfers."""
+
+    start: int
+    start_steps: int
+    duration: int
+    trips: int
+    followup: int
+    followup_steps: int
+
+
+def _late_link_work_interval(
+    transfers: Sequence[_LinkTransfer],
+    capacity: int,
+    makespan: float,
+    clock: _EntanglementClock,
+) -> tuple[float, float] | None:
+    """Find a late group of transfers whose required duration exceeds the deadline."""
+    if sum(transfer.trips for transfer in transfers) <= capacity:
+        return None
+
+    by_start = sorted(transfers, key=lambda transfer: transfer.start, reverse=True)
+    short_window = by_start[0].duration
+    short_followup = by_start[0].followup
+    count = work = start_steps = followup_steps = 0
+    strongest = begin = 0
+    for start, group in groupby(by_start, key=lambda transfer: transfer.start):
+        # Every transfer seen so far must fit after this readiness threshold.
+        for transfer in group:
+            count += transfer.trips
+            work += transfer.duration * transfer.trips
+            short_window = min(short_window, transfer.duration)
+            short_followup = min(short_followup, transfer.followup)
+            start_steps = max(start_steps, transfer.start_steps)
+            followup_steps = max(followup_steps, transfer.followup_steps)
+        if count <= capacity:
+            continue
+        rounds = (count + capacity - 1) // capacity
+        average = (work + capacity - 1) // capacity
+        end = start + max(average, rounds * short_window) + short_followup
+        if end > strongest and _below_makespan_floor(
+            makespan, clock.audit_time(end), start_steps + count + followup_steps
+        ):
+            strongest, begin = end, start
+    if strongest:
+        return clock.audit_time(begin), clock.audit_time(strongest)
+    return None
 
 
 def _conflicting_route_floor(

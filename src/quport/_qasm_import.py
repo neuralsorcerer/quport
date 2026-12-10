@@ -14,7 +14,7 @@ import math
 import operator
 import re
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, partial
@@ -391,6 +391,14 @@ def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
     return None
 
 
+def _is_bit_view(node: ast.IndexExpression) -> bool:
+    return isinstance(node.index, ast.DiscreteSet) or (
+        isinstance(node.index, list)
+        and len(node.index) == 1
+        and isinstance(node.index[0], ast.RangeDefinition)
+    )
+
+
 def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
     """Find loop names inside the predicate syntax the converter can resolve."""
     if isinstance(node, ast.Identifier):
@@ -411,6 +419,8 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
         if (index := _single_index_operand(node)) is not None:
             yield from _predicate_identifiers(node.collection)
             yield from _predicate_identifiers(index)
+        elif _is_bit_view(node):
+            yield from _predicate_identifiers(node.collection)
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
@@ -892,6 +902,14 @@ class _RegisterViewResolver(ValueResolver):
         self._check_bounds = check_bounds
         self.repaired = False
 
+    def bit_indices(self, node: ast.IndexExpression, width: int) -> Sequence[int]:
+        """Use array indexing rules without allocating the underlying bits."""
+        positions: Sequence[int]
+        positions, _ = self._index_collection(
+            range(width), import_types.BitArray(width), node.index, node
+        )
+        return positions
+
     def _index_collection(
         self,
         collection: Any,
@@ -934,6 +952,15 @@ class _RegisterViewResolver(ValueResolver):
             collection, collection_type, indexer, base
         )
         return value, value_type
+
+
+@dataclass(frozen=True)
+class _SeparatedScalarControl:
+    operation: Gate
+    phases: tuple[GlobalPhaseGate, ...]
+    residual: Gate | None
+    controls: int
+    state: int
 
 
 class _CompatibilityConverter(ConvertVisitor):
@@ -982,6 +1009,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
         self._scalar_phase_gates: set[str] = set()
+        self._separated_scalar_control: _SeparatedScalarControl | None = None
         self._legacy_phase_gates: set[str] = set()
         self._phase_divisor_sources: dict[str, tuple[_QasmPhaseDivisorSource, ...]] = {}
         self._phase_divisor_marker = uuid4().hex
@@ -1139,27 +1167,70 @@ class _CompatibilityConverter(ConvertVisitor):
         self.phase_repaired = True
         return gate
 
+    @classmethod
+    def _separate_gate_phases(
+        cls, gate: Gate
+    ) -> tuple[list[GlobalPhaseGate], Gate | None]:
+        if type(gate) is not Gate or gate.definition is None:
+            return [], gate
+        body = gate.definition
+        if isinstance(body.global_phase, ParameterExpression) or body.global_phase != 0:
+            # A circuit header has different binding semantics.
+            return [], gate
+
+        phases: list[GlobalPhaseGate] = []
+        instructions = []
+        for item in body.data:
+            operation = item.operation
+            if type(operation) is GlobalPhaseGate:
+                phases.append(operation)
+                continue
+            if type(operation) is Gate:
+                nested_phases, residual = cls._separate_gate_phases(operation)
+                phases.extend(nested_phases)
+                if residual is None:
+                    continue
+                if residual is not operation:
+                    item = item.replace(operation=residual)
+            instructions.append(item)
+        if not phases:
+            return [], gate
+        if not instructions:
+            return phases, None
+        residual_body = body.copy_empty_like()
+        residual_body.data = instructions
+        return phases, residual_body.to_gate(label=gate.label)
+
     def _apply_gate_modifier(
         self, modifier: ast.QuantumGateModifier, gate: Gate, context: State
     ) -> Gate:
         kind = modifier.modifier
-        if (
-            not self._exact_numeric
-            or kind not in (ast.GateModifierName.ctrl, ast.GateModifierName.negctrl)
-            or type(gate) is not Gate
-            or gate.name not in self._scalar_phase_gates
-            or gate.definition is None
-            or isinstance(gate.definition.global_phase, ParameterExpression)
-            or gate.definition.global_phase != 0
-        ):
+        if not self._exact_numeric or type(gate) is not Gate:
+            return super()._apply_gate_modifier(modifier, gate, context)
+        previous = self._separated_scalar_control
+        if previous is not None and previous.operation is not gate:
+            previous = None
+        if kind is ast.GateModifierName.inv and previous is not None:
+            inverse: Gate = super()._apply_gate_modifier(modifier, gate, context)
+            residual = (
+                previous.residual.inverse() if previous.residual is not None else None
+            )
+            self._separated_scalar_control = _SeparatedScalarControl(
+                inverse,
+                tuple(phase.inverse() for phase in previous.phases),
+                residual,
+                previous.controls,
+                previous.state,
+            )
+            return inverse
+        if kind not in (ast.GateModifierName.ctrl, ast.GateModifierName.negctrl):
             return super()._apply_gate_modifier(modifier, gate, context)
 
-        body = gate.definition
-        phases = [
-            item.operation
-            for item in body.data
-            if type(item.operation) is GlobalPhaseGate
-        ]
+        phases, residual = (
+            self._separate_gate_phases(gate)
+            if previous is None
+            else (previous.phases, previous.residual)
+        )
         if len(phases) <= 1:
             return super()._apply_gate_modifier(modifier, gate, context)
         controls = (
@@ -1169,17 +1240,21 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         if controls <= 0:
             return super()._apply_gate_modifier(modifier, gate, context)
+        width = gate.num_qubits + controls
+        state = (1 << controls) - 1 if kind is ast.GateModifierName.ctrl else 0
+        if previous is not None:
+            # The next modifier prepends its control wires to the existing
+            # ones, which therefore move to the higher bits of the state.
+            state |= previous.state << controls
+            controls += previous.controls
 
         # Qiskit can fuse zero-wire phases before their parameters are bound.
         # Condition each phase independently on the same control state.
-        residual = body.copy_empty_like()
-        residual.data = [
-            item for item in body.data if type(item.operation) is not GlobalPhaseGate
-        ]
-        controlled = QuantumCircuit(controls + gate.num_qubits, name=f"c{gate.name}")
+        controlled = QuantumCircuit(width, name=f"c{gate.name}")
         control_wires = range(controls)
-        if kind is ast.GateModifierName.negctrl:
-            controlled.x(control_wires)
+        open_controls = [wire for wire in control_wires if not state & (1 << wire)]
+        if open_controls:
+            controlled.x(open_controls)
         for phase in phases:
             conditional = PhaseGate(phase.params[0])
             if controls > 2:
@@ -1196,15 +1271,26 @@ class _CompatibilityConverter(ConvertVisitor):
                     conditional if controls == 1 else conditional.control(1),
                     control_wires,
                 )
-        if residual.data:
+        if residual is not None:
             controlled.append(
-                residual.to_gate().control(controls),
+                residual.control(controls),
                 range(controlled.num_qubits),
             )
-        if kind is ast.GateModifierName.negctrl:
-            controlled.x(control_wires)
+        if open_controls:
+            controlled.x(open_controls)
         self.phase_repaired = True
-        return controlled.to_gate(label=gate.label)
+        result = controlled.to_gate(label=gate.label)
+        self._separated_scalar_control = _SeparatedScalarControl(
+            result, tuple(phases), residual, controls, state
+        )
+        return result
+
+    def visit_QuantumGate(self, node: ast.QuantumGate, context: State) -> State:
+        try:
+            converted: State = super().visit_QuantumGate(node, context)
+            return converted
+        finally:
+            self._separated_scalar_control = None
 
     @staticmethod
     def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
@@ -2044,28 +2130,40 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_bit_view(
         self, node: ast.Expression, context: State, width: int | None
     ) -> expr.Expr | None:
-        if (
-            not isinstance(node, ast.IndexExpression)
-            or _single_index_operand(node) is not None
-        ):
+        if not isinstance(node, ast.IndexExpression) or not _is_bit_view(node):
             return None
         resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
-        bits, bit_type = resolver.resolve(node)
-        if (
-            not isinstance(bit_type, import_types.BitArray)
-            or not isinstance(bits, (tuple, list, ClassicalRegister))
-            or not bits
-            or not all(isinstance(bit, Clbit) for bit in bits)
-        ):
+        bits: Iterable[Clbit | expr.Expr]
+        try:
+            register_bits, bit_type = resolver.resolve(node)
+        except ConversionError:
+            target = self._resolve_operand(node.collection, context)
+            if not isinstance(target, expr.Expr) or not isinstance(
+                target.type, types.Uint
+            ):
+                raise
+            positions = resolver.bit_indices(node, target.type.width)
+            size = len(positions)
+            bits = (expr.index(target, position) for position in positions)
+        else:
+            if (
+                not isinstance(bit_type, import_types.BitArray)
+                or not isinstance(register_bits, (tuple, list, ClassicalRegister))
+                or not all(isinstance(bit, Clbit) for bit in register_bits)
+            ):
+                raise_from_node(node, "an integer or Boolean cast needs a bit view")
+            size = len(register_bits)
+            bits = register_bits
+        if size == 0:
             raise_from_node(
                 node, "an integer or Boolean cast needs a nonempty bit view"
             )
-        if width is not None and width != len(bits):
+        if width is not None and width != size:
             raise_from_node(node, "an integer cast must preserve the bit view's width")
 
-        # Bit zero of the view is its first selected bit. Read the selected
-        # clbits individually without introducing an overlapping register.
-        uint = types.Uint(len(bits))
+        # Bit zero of the view is its first selected bit. Pack its bits in
+        # that order without introducing an overlapping register.
+        uint = types.Uint(size)
         terms: deque[expr.Expr] = deque()
         for position, bit in enumerate(bits):
             term = expr.cast(bit, uint)

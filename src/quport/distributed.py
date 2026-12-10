@@ -1576,11 +1576,56 @@ _WIDTH_SENSITIVE_BINARY = (
 )
 
 
+def _qasm_constant_duration(duration: expr.Expr) -> tuple[int | float, str] | None:
+    """Fold a constant duration when one OpenQASM literal preserves it exactly."""
+    from quport.schedule import _DURATION_SI_DIVISORS, _constant_duration_value
+
+    try:
+        value = _constant_duration_value(duration)
+        if value is None:
+            return None
+        pending = [duration]
+        while pending:
+            operand = pending.pop()
+            if operand.type.kind is not types.Duration:
+                # A lossy scalar cast can change the duration even when its
+                # result can be expressed as a single time literal.
+                scalar = _constant_duration_value(operand)
+                if scalar is None or scalar[0] != scalar[1]:
+                    return None
+            elif isinstance(operand, expr.Binary):
+                pending.extend((operand.left, operand.right))
+            elif isinstance(operand, expr.Cast | expr.Unary):
+                pending.append(operand.operand)
+    except (ArithmeticError, ValueError, RecursionError):
+        return None
+    exact, rounded, unit = value
+    if unit == "dt" and exact == rounded and exact.denominator == 1:
+        if 0 <= exact < 2**63:
+            return exact.numerator, unit
+    if unit == "s" and min(exact, rounded) >= 0 and (exact == 0) == (rounded == 0):
+        for literal_unit in ("ns", "us", "ms", "s"):
+            scaled = exact * _DURATION_SI_DIVISORS[literal_unit]
+            try:
+                literal = float(scaled)
+            except OverflowError:
+                continue
+            if literal == scaled:
+                return literal, literal_unit
+    return None
+
+
 def _qasm_duration_parts(duration: Any, unit: str) -> tuple[Any, str]:
-    """Use the same portable spelling for numeric and literal durations."""
+    """Use the same portable spelling for exported and recorded durations."""
     if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
         literal = duration.value
         duration, unit = literal.value(), literal.unit()
+    elif (
+        isinstance(duration, expr.Expr)
+        and duration.const
+        and (folded := _qasm_constant_duration(duration)) is not None
+    ):
+        duration, unit = folded
     if duration is not None and unit == "ps":
         # OpenQASM spells picoseconds in nanoseconds. Older Qiskit exporters
         # used the inverse conversion for this unit.

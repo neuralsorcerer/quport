@@ -5795,6 +5795,164 @@ def test_qasm_import_keeps_large_integral_tick_durations(tmp_path: Path) -> None
     ]
 
 
+@pytest.mark.parametrize(
+    ("form", "magnitude", "unit"),
+    [
+        ("same-unit", 30.0, "ns"),
+        ("mixed-unit", 2000.0, "ns"),
+        ("ticks", 2**53 + 1, "dt"),
+    ],
+)
+def test_bundle_reloads_exact_constant_duration_expressions(
+    tmp_path: Path, form: str, magnitude: int | float, unit: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    if form == "same-unit":
+        duration = expr.add(Duration.ns(10), Duration.ns(20))
+    elif form == "mixed-unit":
+        duration = expr.add(Duration.us(1.25), Duration.ns(750))
+    else:
+        duration = expr.add(Duration.dt(2**53), Duration.dt(1))
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    local_body = QuantumCircuit(1)
+    local_body.h(0)
+    mapped.append(BoxOp(local_body, duration=duration, unit="expr"), [0])
+    mapped.append(Delay(duration, unit="expr"), [1])
+    remote_body = QuantumCircuit(2)
+    remote_body.append(Delay(duration, unit="expr"), [0])
+    remote_body.cx(0, 1)
+    mapped.append(BoxOp(remote_body, duration=duration, unit="expr"), [0, other])
+
+    program = split_into_qpus(mapped, arch)
+    written = write_distributed_program(program, tmp_path / "bundle")
+    (saved,) = json.loads(written["remote_ops"].read_text(encoding="utf-8"))
+    box_control = saved["control"]
+    expected = {"value": magnitude, "unit": unit}
+    assert box_control["box_duration"] == expected
+    assert box_control["nested"][0]["control"]["delay_duration"] == expected
+    manifest = replace(
+        program.remote_ops[0], control=box_control, params=saved["params"]
+    )
+
+    source_path = tmp_path / "mapped.qasm"
+    source_path.write_text(qasm3_text(mapped), encoding="utf-8")
+    local = {
+        qpu: _load_qasm_circuit(written[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(
+        _load_qasm_circuit(source_path), local, [manifest], arch
+    )
+
+    first_box, first_delay, remote_box = (item.operation for item in merged.data)
+    remote_delay = remote_box.blocks[0].data[0].operation
+    for operation in (first_box, first_delay, remote_box, remote_delay):
+        assert (operation.duration, operation.unit) == (magnitude, unit)
+    assert mapped.data[0].operation.duration == duration
+
+
+def test_qasm_keeps_constant_duration_without_an_exact_literal() -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import qasm3_text
+
+    circuit = QuantumCircuit(1)
+    duration = expr.add(Duration.ns(0.1), Duration.ns(0.2))
+    circuit.append(Delay(duration, unit="expr"), [0])
+
+    assert "delay[0.1ns + 0.2ns]" in qasm3_text(circuit)
+
+
+def test_qasm_fold_preserves_mixed_duration_zero_boundaries() -> None:
+    parser = pytest.importorskip("openqasm3.parser")
+    pytest.importorskip("qiskit_qasm3_import")
+    from openqasm3 import ast
+    from qiskit import qasm3
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.config import LatencyModel
+    from quport.distributed import qasm3_text
+    from quport.schedule import estimate_parallel_makespan_layered
+
+    arch = _wide_gate_arch(2, 1)
+    model = LatencyModel()
+    total = expr.add(Duration.us(1.25), Duration.ns(750))
+    rounded_residue = expr.sub(total, Duration.us(2))
+    rounded_zero = expr.sub(
+        expr.add(Duration.us(2), Duration.ns(2.0**-53)), Duration.us(2)
+    )
+    for duration, magnitude in (
+        (total, 2000.0),
+        (expr.sub(total, total), 0.0),
+        (rounded_residue, None),
+        (rounded_zero, None),
+    ):
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.append(Delay(duration, unit="expr"), [0])
+        before = estimate_parallel_makespan_layered(circuit, arch, model)
+        assert before.makespan == (0.0 if magnitude == 0.0 else model.oneq)
+
+        source = qasm3_text(circuit)
+        statement = parser.parse(source).statements[-1]
+        assert isinstance(statement, ast.DelayInstruction)
+        if magnitude is None:
+            assert isinstance(statement.duration, ast.BinaryExpression)
+        else:
+            assert isinstance(statement.duration, ast.DurationLiteral)
+            assert (statement.duration.value, statement.duration.unit.name) == (
+                magnitude,
+                "ns",
+            )
+            loaded = qasm3.loads(source)
+            assert estimate_parallel_makespan_layered(loaded, arch, model) == before
+
+
+def test_qasm_duration_fold_checks_scalar_arithmetic_in_source_order() -> None:
+    parser = pytest.importorskip("openqasm3.parser")
+    from openqasm3 import ast
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.distributed import qasm3_text
+
+    one, two = (expr.lift(value, types.Uint(8)) for value in (1, 2))
+    exact_unsigned = expr.sub(expr.add(one, two), two)
+    underflow = expr.add(expr.sub(one, two), two)
+    rounded_scalar = expr.sub(expr.cast(2**53 + 1, types.Float()), float(2**53 - 2))
+
+    circuit = QuantumCircuit(1)
+    for scalar in (exact_unsigned, underflow, rounded_scalar):
+        duration = expr.mul(Duration.ns(1), scalar)
+        circuit.append(Delay(duration, unit="expr"), [0])
+    delays = [
+        statement.duration
+        for statement in parser.parse(qasm3_text(circuit)).statements
+        if isinstance(statement, ast.DelayInstruction)
+    ]
+    exact, unsafe_unsigned, unsafe_cast = delays
+    assert isinstance(exact, ast.DurationLiteral)
+    assert (exact.value, exact.unit.name) == (1, "ns")
+    assert isinstance(unsafe_unsigned, ast.BinaryExpression)
+    assert isinstance(unsafe_cast, ast.BinaryExpression)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("unit", ["ns", "ps", "dt"])
 def test_remote_control_bundle_checks_body_delay_timing(

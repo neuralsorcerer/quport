@@ -257,6 +257,8 @@ Register aliases created by `let` preserve the direction of inclusive
 ranges, including relative endpoints.
 Signed, unsigned, and Boolean casts of inline bit views preserve the
 selection order and record the selected bits as their classical reads.
+Views of sized unsigned expressions take that order from the declared width
+of the expression, including after arithmetic on the value.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -277,7 +279,9 @@ symbolic phase offsets.
 Custom gate formals and caller inputs with the same name bind in their own
 lexical scopes when the gate applies a scalar phase.
 Independently authored symbolic phases stay separate through parameter binding,
-including phases conditioned by a custom gate's direct control modifier.
+including phases applied by nested custom gates with empty phase headers.
+Stacks of positive controls, negative controls, and inverses preserve the
+selected control state for these phases.
 If numeric powers produce a final scalar angle too large for a single
 binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
@@ -335,7 +339,9 @@ products and accompanying Pauli sums with an exact product synthesis.
 For Pauli or projector terms with a common local Pauli basis, the compiler
 can also power their joint spectrum over up to six active wires, including
 in wider circuits. Commuting Pauli sums with mixed local axes use a
-Clifford basis for the same joint-spectrum calculation.
+Clifford basis for the same joint-spectrum calculation. When several
+commuting components each contain mutually anticommuting terms, the
+compiler first rotates each component to a single Pauli axis.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -588,6 +594,9 @@ of its own block. A block with no qubits cannot represent that barrier in
 OpenQASM, so the writer refuses it before publication.
 Control blocks retain otherwise idle quantum operands through zero-duration
 delays in the exported body.
+The writer uses a duration literal for supported constant arithmetic in
+boxes and delays when one portable literal preserves the exact duration and
+the scheduler's zero classification.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
@@ -730,6 +739,8 @@ satisfy whatever the timing:
   combined concurrent transfers, even when the pairs share different links.
   A contested link needs time for the earliest source preparation before its
   first transfer and the remaining protocol and gate work after its last.
+  Groups of later-ready transfers need enough time after their own source
+  preparation as well.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -851,7 +862,9 @@ uniform.
   two implementations is wrong. If the search exhausts its node budget, the
   reported bound includes the cost of the supplied feasible partition. A cost of
   zero proves optimality for either objective, including on the last
-  permitted search node.
+  permitted search node. The heuristic cost can display as `math.inf` when its
+  cut exceeds the floating-point range. The absolute and relative gaps are
+  each rounded from their exact values.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
 exists to calibrate the heuristics, not to compile.

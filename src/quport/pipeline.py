@@ -1732,17 +1732,12 @@ def _pauli_component_exponential(
     return body
 
 
-def _append_anticommuting_evolution(
-    body: QuantumCircuit,
+def _anticommuting_axis(
     paulis: tuple[Pauli, ...],
     axes: tuple[Decimal, ...],
-    turn: Decimal,
     component: Sequence[int],
-    *,
-    central_angle: float | None = None,
-    control_projector: SparseObservable | None = None,
-) -> None:
-    """Conjugate a single Pauli rotation into an anticommuting exponential."""
+) -> tuple[Pauli, Decimal, list[tuple[Pauli, float]]]:
+    """Reduce an anticommuting sum to a signed Pauli axis in a rotated basis."""
     pivot = paulis[component[0]]
     radius = axes[component[0]]
     square = radius**2
@@ -1758,6 +1753,21 @@ def _append_anticommuting_evolution(
         generator = paulis[index].dot(pivot)
         generator.phase = (generator.phase - 1) % 4
         rotations.append((generator, angle))
+    return pivot, radius, rotations
+
+
+def _append_anticommuting_evolution(
+    body: QuantumCircuit,
+    paulis: tuple[Pauli, ...],
+    axes: tuple[Decimal, ...],
+    turn: Decimal,
+    component: Sequence[int],
+    *,
+    central_angle: float | None = None,
+    control_projector: SparseObservable | None = None,
+) -> None:
+    """Conjugate a single Pauli rotation into an anticommuting exponential."""
+    pivot, radius, rotations = _anticommuting_axis(paulis, axes, component)
     if central_angle is None:
         central_angle = float(radius.remainder_near(turn))
     num_controls = 0 if control_projector is None else control_projector.num_qubits
@@ -2317,6 +2327,60 @@ def _powered_commuting_pauli_basis(
     return circuit
 
 
+def _fractionally_powered_pauli_components(
+    width: int,
+    scalar: Fraction,
+    product: _PauliProduct,
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Apply a joint principal power to mutually commuting components."""
+    paulis, vector, components = product
+    pivots: list[Pauli] = []
+    radii: list[Fraction] = []
+    rotations: list[tuple[Pauli, float]] = []
+    peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
+    with localcontext(Context(prec=_principal_phase_precision(peak))):
+        axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
+        for component in components:
+            if len(component) == 1:
+                (index,) = component
+                pivots.append(paulis[index])
+                radii.append(vector[index])
+            else:
+                pivot, radius, change = _anticommuting_axis(paulis, axes, component)
+                pivots.append(pivot)
+                radii.append(Fraction(radius))
+                rotations.extend(change)
+
+    # Each component's basis change commutes with every other component.
+    # Power the combined spectrum after reducing each component to its pivot.
+    terms: dict[_PauliWord, Fraction] = {}
+    sparse = SparsePauliOp(PauliList(pivots)).to_sparse_list()
+    for (label, wires, _), coefficient in zip(sparse, radii, strict=True):
+        word = (label, tuple(wires))
+        terms[word] = terms.get(word, Fraction()) + coefficient
+    definition = _powered_shared_pauli_basis(
+        width, scalar, terms, powers, amplification, controls
+    )
+    if definition is None:
+        definition = _powered_commuting_pauli_basis(
+            width, scalar, terms, powers, amplification, controls
+        )
+    if definition is None or not rotations:
+        return definition
+
+    circuit = definition.copy_empty_like()
+    targets = circuit.qubits[-width:]
+    for generator, angle in rotations:
+        circuit.append(PauliEvolutionGate(generator, time=-angle), targets)
+    circuit.compose(definition, inplace=True)
+    for generator, angle in reversed(rotations):
+        circuit.append(PauliEvolutionGate(generator, time=angle), targets)
+    return circuit
+
+
 def _fractionally_powered_pauli_evolution(
     evolution: PauliEvolutionGate,
     powers: Sequence[Fraction],
@@ -2372,24 +2436,12 @@ def _fractionally_powered_pauli_evolution(
         return definition, []
     if not isinstance(plan, tuple):
         return None
-    scalar, (paulis, vector, components) = plan
+    scalar, product = plan
+    paulis, vector, components = product
     if len(components) > 1:
-        # Independent components have joint eigenphases. Taking a principal
-        # power of each one separately can choose the wrong branch.
-        if any(len(component) != 1 for component in components):
-            return None
-        terms: dict[_PauliWord, Fraction] = {}
-        sparse = SparsePauliOp(PauliList(paulis)).to_sparse_list()
-        for (label, wires, _), angle in zip(sparse, vector, strict=True):
-            word = (label, tuple(wires))
-            terms[word] = terms.get(word, Fraction()) + angle
-        definition = _powered_shared_pauli_basis(
-            evolution.num_qubits, scalar, terms, powers, amplification, controls
+        definition = _fractionally_powered_pauli_components(
+            evolution.num_qubits, scalar, product, powers, amplification, controls
         )
-        if definition is None:
-            definition = _powered_commuting_pauli_basis(
-                evolution.num_qubits, scalar, terms, powers, amplification, controls
-            )
         return None if definition is None else (definition, [])
 
     body = QuantumCircuit(evolution.num_qubits)

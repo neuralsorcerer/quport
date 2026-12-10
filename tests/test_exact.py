@@ -21,6 +21,7 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import asdict
+from fractions import Fraction
 from typing import Literal, SupportsIndex
 
 import numpy as np
@@ -382,6 +383,31 @@ def test_gap_accepts_an_infinite_ratio_against_a_positive_optimum() -> None:
     assert gap.relative == math.inf
 
 
+def test_gap_keeps_a_finite_excess_when_the_heuristic_cut_overflows() -> None:
+    large = 1e308
+    smaller = 7e307
+    weights = {(0, 1): large, (0, 2): large, (1, 2): smaller}
+    optimum = Fraction(large) + Fraction(smaller)
+    excess = 2 * Fraction(large) - optimum
+
+    gap = partition_gap([0, 1, 1], 2, 2, weights=weights)
+
+    assert gap == PartitionGap(
+        heuristic=math.inf, optimal=float(optimum), proved_optimal=True
+    )
+    assert gap.absolute == float(excess)
+    assert gap.relative == float(excess / optimum)
+
+
+def test_gap_can_report_an_unrepresentable_absolute_excess() -> None:
+    weights = {(0, 2): 1e308, (1, 3): 1e308, (0, 1): 1.5}
+    gap = partition_gap([0, 0, 1, 1], 2, 2, weights=weights)
+
+    assert gap == PartitionGap(heuristic=math.inf, optimal=1.5, proved_optimal=True)
+    assert gap.absolute == math.inf
+    assert gap.relative == float((2 * Fraction(1e308) - Fraction(1.5)) / Fraction(1.5))
+
+
 def test_gap_uses_a_cheaper_feasible_partition_when_search_is_exhausted() -> None:
     weights = {(0, 1): 1.0, (1, 2): 20.0, (2, 3): 1.0, (0, 3): 20.0}
     limited = optimal_partition(4, 2, 2, weights=weights, max_nodes=1)
@@ -431,6 +457,43 @@ def test_exact_costs_allow_sparse_qpu_labels(objective, expected):
 
     exact = optimal_partition(2, n_qpus, 1, **options)
     gap = partition_gap([n_qpus - 1, n_qpus - 2], n_qpus, 1, **options)
+
+    assert exact.proved_optimal and exact.objective == expected
+    assert gap == PartitionGap(
+        heuristic=expected, optimal=expected, proved_optimal=True
+    )
+
+
+@pytest.mark.parametrize(("objective", "expected"), [("cut", 3.0), ("ebits", 1.0)])
+def test_exact_costs_accept_numpy_integral_sizes_and_qpu_labels(
+    objective: Literal["cut", "ebits"], expected: float
+) -> None:
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    weights = {(0, 1): 3.0}
+    n_qpus = np.uint64(2**64 - 1)
+    labels = [np.uint64(0), np.uint64(2**64 - 2)]
+    capacity = np.int8(1)
+
+    exact = optimal_partition(
+        np.int64(2),
+        n_qpus,
+        capacity,
+        objective=objective,
+        weights=weights,
+        packets=packets,
+        max_nodes=np.int64(3),
+    )
+    gap = partition_gap(
+        labels,
+        n_qpus,
+        capacity,
+        objective=objective,
+        weights=weights,
+        packets=packets,
+        max_nodes=np.int64(3),
+    )
 
     assert exact.proved_optimal and exact.objective == expected
     assert gap == PartitionGap(

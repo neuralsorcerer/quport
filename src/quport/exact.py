@@ -52,6 +52,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from numbers import Integral
 from typing import ClassVar, Literal, Protocol
 
 from quport.hypergraph import PacketDecomposition, _ebit_cost_fast
@@ -103,7 +104,8 @@ class PartitionGap:
     Attributes
     ----------
     heuristic:
-        Cost of the supplied partition.
+        Cost of the supplied partition, displayed as infinity if its cut
+        exceeds the floating-point range.
     optimal:
         The proved optimum, or the lowest cost among the supplied partition and
         the search results if the search ran out of nodes.
@@ -320,19 +322,21 @@ class _EbitCost:
 
 
 def _validate_positive_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, int):
+    if type(value) is bool or not isinstance(value, Integral):
         raise ValueError(f"{label} must be an integer")
-    if value <= 0:
+    out = int(value)
+    if out <= 0:
         raise ValueError(f"{label} must be positive")
-    return value
+    return out
 
 
 def _validate_nonnegative_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, int):
+    if type(value) is bool or not isinstance(value, Integral):
         raise ValueError(f"{label} must be an integer")
-    if value < 0:
+    out = int(value)
+    if out < 0:
         raise ValueError(f"{label} must be non-negative")
-    return value
+    return out
 
 
 def _edge_list(
@@ -600,9 +604,10 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
     """
     assignments: list[int] = []
     loads: dict[int, int] = {}
-    for index, qpu in enumerate(part):
-        if type(qpu) is bool or not isinstance(qpu, int):
+    for index, label in enumerate(part):
+        if type(label) is bool or not isinstance(label, Integral):
             raise ValueError(f"part[{index}] must be an integer QPU index")
+        qpu = int(label)
         if qpu < 0 or qpu >= n_qpus:
             raise ValueError(f"part[{index}] is outside the valid QPU range")
         loads[qpu] = loads.get(qpu, 0) + 1
@@ -610,6 +615,14 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
             raise ValueError(f"part places more than {capacity} qubits on QPU {qpu}")
         assignments.append(qpu)
     return assignments
+
+
+def _round_cost(value: Fraction) -> float:
+    """Round a nonnegative exact value, displaying overflow as infinity."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf
 
 
 def partition_gap(
@@ -658,8 +671,7 @@ def partition_gap(
     heuristic_cost, optimal_cost = exact_costs
 
     if objective == "cut":
-        assert weights is not None  # guaranteed by optimal_partition
-        heuristic = cut_weight(weights, assignments)
+        heuristic = _round_cost(heuristic_cost)
     else:
         assert packets is not None
         heuristic = float(ebit_cost(packets, compact, max(1, len(labels))))
@@ -683,9 +695,6 @@ def partition_gap(
         if optimal_cost == 0:
             relative = math.inf
         else:
-            try:
-                relative = float(excess / optimal_cost)
-            except OverflowError:
-                relative = math.inf
-    object.__setattr__(gap, "_gaps", (float(excess), relative))
+            relative = _round_cost(excess / optimal_cost)
+    object.__setattr__(gap, "_gaps", (_round_cost(excess), relative))
     return gap

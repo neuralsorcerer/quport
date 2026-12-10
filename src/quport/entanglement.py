@@ -75,15 +75,18 @@ from qiskit.circuit import (
 from qiskit.circuit.library import (
     DiagonalGate,
     HamiltonianGate,
+    LinearFunction,
     MCMTGate,
     PauliEvolutionGate,
     PauliGate,
+    PermutationGate,
     UCGate,
     UCRXGate,
     UCRYGate,
     UCRZGate,
     UnitaryGate,
 )
+from qiskit.quantum_info import Clifford
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport._phase import finite_phase_angle
@@ -276,7 +279,10 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        A native ``DiagonalGate`` preserves all its operands. A uniformly
        controlled Pauli rotation preserves its controls and also its target
        for a Z rotation. A native uniformly controlled unitary preserves
-       its controls. Cached definitions must agree with these proofs.
+       its controls. Native permutations and binary linear functions preserve
+       the operands they map to themselves. A Clifford preserves an operand
+       if its tableau maps that operand's Z to the same positive Z.
+       Cached definitions must agree with these proofs.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -292,6 +298,16 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
     if is_directive(operation):
         # A barrier applies no unitary, so it trivially commutes with every Z.
         return frozenset(range(_num_qubits(operation)))
+
+    if type(operation) is Clifford:
+        # U Z_i U† must be +Z_i. A minus sign exchanges the two labels.
+        fixed = (
+            operation.stab_z.diagonal()
+            & (np.count_nonzero(operation.stab_z, axis=1) == 1)
+            & ~operation.stab_x.any(axis=1)
+            & ~operation.stab_phase
+        )
+        return frozenset(np.flatnonzero(fixed).tolist())
 
     if isinstance(operation, AnnotatedOperation):
         if type(operation) is not AnnotatedOperation:
@@ -346,6 +362,8 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         HamiltonianGate,
         PauliEvolutionGate,
         DiagonalGate,
+        LinearFunction,
+        PermutationGate,
         UCGate,
         UCRXGate,
         UCRYGate,
@@ -375,6 +393,20 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
             ):
                 return frozenset()
             native_positions = frozenset(range(width))
+        elif type(operation) is LinearFunction:
+            # Each row maps the input labels to that operand's output label.
+            linear = operation.linear
+            if not isinstance(linear, np.ndarray) or linear.shape != (width, width):
+                return frozenset()
+            fixed = (linear.diagonal() == 1) & (np.count_nonzero(linear, axis=1) == 1)
+            native_positions = frozenset(np.flatnonzero(fixed).tolist())
+        elif type(operation) is PermutationGate:
+            pattern = operation.pattern
+            if len(pattern) != width:
+                return frozenset()
+            native_positions = frozenset(
+                operand for operand, source in enumerate(pattern) if source == operand
+            )
         elif type(operation) is UCGate:
             # The single-qubit unitary selected by each control word acts on
             # operand zero. Implementing it up to a diagonal changes no labels.
@@ -506,7 +538,7 @@ def _unitary_diagonal_positions(
     except Exception:  # noqa: BLE001 - a gate that cannot be built is judged below
         return None
     positions = _matrix_diagonal_positions(unitary, num_qubits)
-    if positions and not explicit and _needs_evolution_definition_proof(operation):
+    if positions and not explicit and _needs_compiled_definition_proof(operation):
         definition = getattr(operation, "_definition", None)
         if not isinstance(definition, QuantumCircuit) or (
             definition.num_qubits != num_qubits
@@ -518,7 +550,7 @@ def _unitary_diagonal_positions(
     return positions
 
 
-def _needs_evolution_definition_proof(operation: Any) -> bool:
+def _needs_compiled_definition_proof(operation: Any) -> bool:
     """Find operations whose dense matrix can hide basis flips in synthesis."""
     pending = [operation]
     seen: set[int] = set()
@@ -538,7 +570,7 @@ def _needs_evolution_definition_proof(operation: Any) -> bool:
         # Operator reads and caches the definitions of composite gates.
         definition = getattr(current, "_definition", None)
         if isinstance(definition, QuantumCircuit):
-            if type(current) in (PauliGate, HamiltonianGate):
+            if type(current) in (PauliGate, HamiltonianGate, PermutationGate):
                 return True
             pending.extend(item.operation for item in definition.data)
     return False
