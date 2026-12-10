@@ -226,8 +226,9 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]` on Qiskit releases that can represent typed loop variables. It
 also preserves the declared width of unused indices when their scope allows it.
-When an older SDK lowers an unused unsigned index to a parameter, reassembly
-checks the recorded width and iteration values against the imported declaration.
+When an older SDK lowers an unused unsigned index to a parameter, export retains
+the verified width in the OpenQASM text and bundle manifest. Reassembly checks
+the recorded width and iteration values against the imported declaration.
 The loader accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
@@ -280,8 +281,9 @@ Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
-Integer modifiers retain numeric correction terms when the powered angle
-requires more than one binary64 value.
+Numeric modifiers retain correction terms when the powered angle requires
+more than one binary64 value. Chained modifiers preserve the precision of
+intermediate fractional angles that later powers amplify.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -301,8 +303,9 @@ reducing and rounding them.
 At large scales, it also evaluates ordered fractional and integer powers on
 their eigenphases, applying each principal branch before rounding the result.
 The scale check includes the generator coefficients, duration, and powers.
-This includes a Pauli matrix exponential of one anticommuting sum and a
-scalar, whose generator has at most two distinct eigenvalues.
+This includes Pauli matrix exponentials whose generator has at most two
+distinct eigenvalues, such as one anticommuting sum plus a scalar or one
+tensor product of projectors plus a scalar.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -527,8 +530,8 @@ classical registers share bits is refused with `ValueError` before anything is
 written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
 a form OpenQASM 3 parsers cannot read back.
 Publication checks for destination changes before moving existing files or
-installing replacements. It also checks the installed artifacts before
-discarding the backups.
+installing replacements. Before discarding backups, it checks the installed
+artifacts and detects unexpected entries with recognized bundle names.
 If publication fails and an already published artifact has been edited or
 replaced, rollback preserves that entry and retains its backup in staging
 when available. It still restores other recoverable entries.
@@ -689,8 +692,9 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
-  Global barriers separate phases. The audit adds the stronger of the link
-  and gate-dependency bounds from each phase to bound the makespan.
+  Global barriers separate phases. The audit adds the strongest of the link,
+  gate-dependency, and complete port-hold bounds from each phase to bound the
+  makespan.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -745,7 +749,9 @@ aggregate_remote_operations(mapped, arch, *, ports_per_qpu=None,
 ```
 
 - `diagonal_positions` reports which operand positions commute with `Z`, the
-  condition under which a cat copy of that operand survives an operation.
+  condition under which a cat copy of that operand survives an operation. It
+  can prove this for native Pauli matrix exponentials directly from their
+  sparse generators.
 - `build_distributable_packets` extracts placement-independent packets; `ebit_cost`
   scores any partition against them with the λ−1 metric, and `ebit_objective` adds
   the hop-weighted variant used by the `ebit` strategy.

@@ -2257,6 +2257,85 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("width", "powers", "outside", "inside"),
+    [
+        (
+            2,
+            (10**8 + 1, 0.5),
+            0.8148917170280348 + 0.579613224071968j,
+            0.971828286317989 + 0.2356900123302655j,
+        ),
+        (
+            12,
+            (0.5,),
+            0.9997253543694995 - 0.02343535429172257j,
+            0.41108704205607316 - 0.9115960968836957j,
+        ),
+    ],
+)
+def test_fractional_projector_evolution_preserves_both_eigenphases(
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    powers: tuple[int | float, ...],
+    outside: complex,
+    inside: complex,
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    generator = SparseObservable.from_list(
+        [("I" * (width - 2) + "0+", 8e16), ("I" * width, 0.375)]
+    )
+    evolution = PauliEvolutionGate(generator, time=0.125, synthesis=MatrixExponential())
+    operation = AnnotatedOperation(
+        evolution, [*(PowerModifier(power) for power in powers), ControlModifier(1, 0)]
+    )
+    circuit = QuantumCircuit(width + 1)
+    circuit.append(operation, circuit.qubits)
+
+    # These eigenphases come from an independent 110-digit calculation of the
+    # ordered powers for the scalar and projector eigenvalues. The projector
+    # acts only on the two lowest target wires, beside the open control.
+    projector = np.kron(np.diag([1, 0]), np.full((2, 2), 0.5))
+    expected = np.eye(8, dtype=complex)
+    expected[::2, ::2] = outside * np.eye(4) + (inside - outside) * projector
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, [0, 1, 2])
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=1, compute_qubits_per_qpu=width + 1, comm_qubits_per_qpu=0
+        )
+    )
+
+    if width > 2:
+
+        def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("a wide projector evolution formed a dense matrix")
+
+        monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+        monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    if width == 2:
+        np.testing.assert_allclose(
+            Operator(translated).data, expected, rtol=0, atol=1e-13
+        )
+    else:
+        assert verify_distributed_program(
+            translated, {0: reference}, (), arch, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize("name", ["barrier", "snapshot", "if_else", "box"])
 def test_basis_translation_expands_directive_and_control_flow_namesakes(
     name: str,

@@ -2241,6 +2241,7 @@ def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
     from quport._qasm_import import _supports_uint_loop_variables
     from quport.cli import _load_qasm_circuit
     from quport.distributed import (
+        qasm3_text,
         reassemble_distributed_program,
         write_distributed_program,
     )
@@ -2266,20 +2267,18 @@ def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
     params = saved["params"]
     loop_record = control["nested"][0]["control"] if nested else control
     declaration = {"kind": "loop_index", "type": "Uint", "width": 8}
-    if _supports_uint_loop_variables():
-        assert loop_record["loop_index"] == declaration
-        if not nested:
-            assert params[1] == declaration
-    else:
-        # These are the declaration fields saved by an SDK with typed loops.
-        loop_record["loop_index"] = declaration
-        if not nested:
-            params[1] = declaration
+    assert loop_record["loop_index"] == declaration
+    if not nested:
+        assert params[1] == declaration
     manifest = replace(program.remote_ops[0], params=tuple(params), control=control)
     local = {
         qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
     }
     assert reassemble_distributed_program(mapped, local, [manifest], arch) == mapped
+    exported = qasm3_text(mapped)
+    assert "for uint[8] " in exported
+    reloaded = read(exported)
+    assert reassemble_distributed_program(reloaded, local, [manifest], arch) == reloaded
 
     for changed in (
         source.replace("uint[8]", "uint[7]"),
@@ -2310,6 +2309,37 @@ def test_persisted_remote_unused_unsigned_index_checks_its_source_declaration(
         )
         with pytest.raises(ValueError, match="gives parameters"):
             reassemble_distributed_program(changed, local, [altered], arch)
+        assert "for uint[8] " not in qasm3_text(changed)
+
+
+def test_qasm3_text_keeps_an_unused_unsigned_index_through_export_rewrites(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ClassicalRegister, ForLoopOp, Qubit
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; '
+        "for uint[8] i in [2:-1:0] { x q; }",
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(path)
+    values, index, body = mapped.data[0].operation.params
+    # An idle formal wire needs padding and a colliding name needs a fresh binder.
+    body.add_bits([Qubit()])
+    circuit = QuantumCircuit(2)
+    circuit.add_register(ClassicalRegister(1, index.name))
+    circuit.append(ForLoopOp(values, index, body), circuit.qubits)
+
+    source = qasm3_text(circuit)
+    assert "for uint[8] quport_loop_index0 in [2:-1:0]" in source
+    assert "delay[0dt] q[1];" in source
+    assert index.name in source
+    assert len(body.data) == 1
 
 
 def test_persisted_manifest_keeps_remote_uint_loop_indices_in_scope() -> None:
@@ -9830,6 +9860,44 @@ def test_bundle_restores_replaced_and_stale_files_after_publish_failure(
         )
 
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("had_stale_program", [False, True], ids=["new", "existing"])
+def test_bundle_reports_an_independent_save_of_an_unexpected_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had_stale_program: bool
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    stale = tmp_path / "qpu_7_routed.qasm"
+    if had_stale_program:
+        stale.write_bytes(b"// previous routed program\n")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    saved = b"// independently saved routed program\nOPENQASM 3.0;\nqubit q;\n"
+    replace = Path.replace
+
+    def save_program_after_manifest(source: Path, target: Path) -> Path:
+        result = replace(source, target)
+        if source.parent.name == "new" and target.name == "remote_ops.json":
+            stale.write_bytes(saved)
+        return result
+
+    monkeypatch.setattr(Path, "replace", save_program_after_manifest)
+    replacement = DistributedProgram({0: QuantumCircuit(1), 1: QuantumCircuit(1)}, [])
+    with pytest.raises(OSError, match="bundle artifact changed"):
+        write_distributed_program(replacement, tmp_path)
+
+    assert stale.read_bytes() == saved
+    assert not (tmp_path / "qpu_1.qasm").exists()
+    for name in ("qpu_0.qasm", "remote_ops.json"):
+        assert (tmp_path / name).read_bytes() == before[name]
+    staging = tmp_path / ".quport-write"
+    if had_stale_program:
+        assert (staging / "previous" / stale.name).read_bytes() == before[stale.name]
+    else:
+        assert not staging.exists()
 
 
 @pytest.mark.parametrize("had_prior_file", [False, True], ids=["new", "existing"])

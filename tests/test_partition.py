@@ -1815,10 +1815,11 @@ def test_balanced_greedy_accepts_capacity_beyond_float_range() -> None:
     assert result.cut == 0.0
 
 
-def test_reported_cut_preserves_small_mirrored_edge_weights() -> None:
+@pytest.mark.parametrize("large", [float(2**53), 1e16])
+def test_reported_cut_preserves_small_mirrored_edge_weights(large: float) -> None:
     from quport.interaction import cut_weight
 
-    weights = {(0, 1): 1e16, (1, 0): 1.0, (0, 2): 1.0}
+    weights = {(0, 1): large, (1, 0): 1.0, (0, 2): 1.0}
     paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
     results = (
         balanced_greedy_partition(3, weights, 3, 1, seed=0),
@@ -1827,7 +1828,7 @@ def test_reported_cut_preserves_small_mirrored_edge_weights() -> None:
     )
 
     for result in results:
-        assert result.cut == cut_weight(weights, result.part) == 1e16 + 2.0
+        assert result.cut == cut_weight(weights, result.part) == large + 2.0
 
 
 def test_greedy_tie_break_prefers_the_emptier_qpu() -> None:
@@ -2166,8 +2167,8 @@ def test_tpccap_preserves_a_cut_that_can_be_reported() -> None:
     assert result.cut == 1.5e308
 
 
-@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
-def test_topology_aware_seed_can_recover_a_reportable_cut_by_swapping(
+@pytest.mark.parametrize("variant", ["balanced", "tpccap", "tpccap_sa"])
+def test_partition_can_recover_a_reportable_cut_by_swapping(
     variant: str,
 ) -> None:
     maximum = float_info.max
@@ -2183,19 +2184,70 @@ def test_topology_aware_seed_can_recover_a_reportable_cut_by_swapping(
     # Moving either endpoint directly would exceed the destination's capacity.
     with pytest.raises(ValueError, match="cut weight must be finite"):
         tpccap_partition(4, weights, 2, 2, 1, paths, seed=0, max_passes=0)
-    if variant == "tpccap":
+    if variant == "balanced":
+        result = balanced_greedy_partition(4, weights, 2, 2, seed=0)
+    elif variant == "tpccap":
         result, diagnostics = tpccap_partition(
             4, weights, 2, 2, 1, paths, seed=0, max_passes=1
         )
+        assert diagnostics.weighted_cut_distance == maximum
     else:
         result, diagnostics, _ = tpccap_sa_partition(
             4, weights, 2, 2, 1, paths, seed=0, steps=0
         )
+        assert diagnostics.weighted_cut_distance == maximum
 
     assert result.loads == [2, 2]
     assert result.part[1] == result.part[2]
     assert result.part[0] == result.part[3]
-    assert result.cut == diagnostics.weighted_cut_distance == maximum
+    assert result.cut == maximum
+
+
+def test_balanced_partition_recovers_an_overflowing_cut_when_one_qpu_fits() -> None:
+    maximum = float_info.max
+    weights = {
+        (0, 1): maximum,
+        (0, 2): maximum,
+        (3, 4): maximum,
+        (3, 5): maximum,
+        (1, 4): 0.75 * maximum,
+        (2, 5): 0.75 * maximum,
+    }
+
+    result = balanced_greedy_partition(6, weights, 2, 6, seed=0)
+
+    assert len(set(result.part)) == 1
+    assert sorted(result.loads) == [0, 6]
+    assert result.cut == 0.0
+
+
+def test_balanced_swap_reports_the_cut_from_the_original_mirrored_weights() -> None:
+    from math import nextafter
+
+    from quport.interaction import cut_weight
+
+    maximum = float_info.max
+    lower = nextafter(maximum, 0.0)
+    quarter_step = ulp(maximum) / 4
+    weights = {
+        (0, 3): maximum / 4,
+        (1, 2): maximum / 2,
+        (1, 3): lower / 2,
+        (2, 3): lower / 2,
+        (3, 1): quarter_step,
+        (3, 2): quarter_step,
+        (0, 1): ulp(0.0),
+    }
+
+    result = balanced_greedy_partition(4, weights, 2, 2, seed=0)
+
+    # Each mirrored edge rounds down if it is added separately to its larger
+    # neighbor. Together the two terms and the final subnormal round up.
+    exact = Fraction(lower) + 2 * Fraction(quarter_step) + Fraction(ulp(0.0))
+    assert result.loads == [2, 2]
+    assert result.part[0] == result.part[3]
+    assert result.part[1] == result.part[2]
+    assert result.cut == cut_weight(weights, result.part) == float(exact) == maximum
 
 
 def test_annealing_preserves_a_cut_that_can_be_reported() -> None:

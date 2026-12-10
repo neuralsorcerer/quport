@@ -589,6 +589,8 @@ def _scope_qasm3_block(
             ):
                 updated = operation.replace_blocks(scoped)
                 updated.label = operation.label
+                if isinstance(operation, ForLoopOp):
+                    _carry_unused_uint_loop_declaration(operation, updated)
                 replacements[index] = item.replace(operation=updated)
         elif not isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
             referenced.update(item.qubits)
@@ -758,6 +760,8 @@ def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
                     )
                 elif updated_body is not body:
                     operation = operation.replace_blocks((updated_body,))
+                if operation is not original:
+                    _carry_unused_uint_loop_declaration(original, operation)
             elif isinstance(operation, ControlFlowOp):
                 blocks = operation.blocks
                 updated = tuple(scope(child, visible) for child in blocks)
@@ -825,7 +829,8 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     argument bindings in instantiated custom definitions. QuPort comments
     preserve the binding rules for symbolic phase headers and scalar gates.
     Give wide and literal unsigned switch selectors temporaries of their
-    original width. Preserve unsigned widths in classical value expressions.
+    original width. Preserve unsigned widths in classical value expressions
+    and verified unused loop declarations.
 
     Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
     input, or a register built over another's bits -- can only be written as
@@ -1747,6 +1752,14 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         ) -> None:
             self.terms = tuple(terms)
 
+    class UnsignedForLoop(ast.ForLoopStatement):
+        def __init__(self, statement: ast.ForLoopStatement, width: int) -> None:
+            # Legacy AST loop nodes have no type field.
+            self.indexset = statement.indexset
+            self.parameter = statement.parameter
+            self.body = statement.body
+            self.width = width
+
     class ClassicalExprBuilder(_ExprBuilder):
         def _preserve_width(
             self, node: expr.Expr, rendered: ast.Expression, *, literal: bool = False
@@ -2016,6 +2029,14 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 loop.condition = self._build_predicate(condition)
             return loop
 
+        def build_for_loop(
+            self, instruction: CircuitInstruction
+        ) -> ast.ForLoopStatement:
+            loop: ast.ForLoopStatement = super().build_for_loop(instruction)
+            values, index, body = instruction.operation.params
+            width = _unused_uint_loop_width(index, values, body)
+            return UnsignedForLoop(loop, width) if width is not None else loop
+
         def build_switch_statement(
             self, instruction: CircuitInstruction
         ) -> Iterable[ast.Statement]:
@@ -2075,6 +2096,21 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             return statement
 
     class PhasePrinter(BasicPrinter):
+        def _visit_UnsignedForLoop(self, node: UnsignedForLoop) -> None:
+            self._start_line()
+            self.stream.write(f"for uint[{node.width}] ")
+            self.visit(node.parameter)
+            self.stream.write(" in ")
+            if isinstance(node.indexset, ast.Range):
+                self.stream.write("[")
+                self.visit(node.indexset)
+                self.stream.write("]")
+            else:
+                self.visit(node.indexset)
+            self.stream.write(" ")
+            self.visit(node.body)
+            self._end_line()
+
         def _visit_QuantumGlobalPhase(self, node: QuantumGlobalPhase) -> None:
             for expression, binding in node.terms:
                 if binding is not None:
@@ -2290,6 +2326,14 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
             path = directory / name
             if not _same_output_entry(
                 observed, _stat_output_entry(path), check_change_time=True
+            ):
+                raise OSError(f"bundle artifact changed during publication: {path}")
+        # An independent save can bring back a stale artifact after backup.
+        expected_names = {os.path.normcase(name) for name in prepared}
+        for path in directory.iterdir():
+            if (
+                is_bundle_file(path.name)
+                and os.path.normcase(path.name) not in expected_names
             ):
                 raise OSError(f"bundle artifact changed during publication: {path}")
         verify_output_directory(requested_directory, observed_directory)
@@ -3419,24 +3463,48 @@ def _has_symbolic_phase_denominator(phase: ParameterExpression) -> bool:
     )
 
 
+def _unused_uint_loop_width(
+    index: Parameter | expr.Var | None,
+    values: range | tuple[int, ...],
+    body: QuantumCircuit,
+) -> int | None:
+    """Return the imported width if the same binder is still unused."""
+    proof = getattr(body, "_quport_unused_uint_declaration", None)
+    if (
+        isinstance(proof, _UnusedUintDeclaration)
+        and proof.index == index
+        and proof.values == values
+        and index not in body.parameters
+    ):
+        return proof.width
+    return None
+
+
+def _carry_unused_uint_loop_declaration(source: ForLoopOp, updated: ForLoopOp) -> None:
+    """Carry a verified declaration across a temporary export rewrite."""
+    values, index, body = source.params
+    width = _unused_uint_loop_width(index, values, body)
+    if width is not None:
+        values, index, body = updated.params
+        body._quport_unused_uint_declaration = _UnusedUintDeclaration(
+            index, values, width
+        )
+
+
 def _legacy_loop_index_record(
     index: Parameter | None,
     body: QuantumCircuit,
     *,
     values: range | tuple[int, ...],
-    declared: object = None,
+    declared: object = ...,
 ) -> dict[str, str | int | bool] | None:
     if index is None or index not in body.parameters:
-        proof = getattr(body, "_quport_unused_uint_declaration", None)
-        if (
-            index is not None
-            and isinstance(declared, Mapping)
-            and declared.get("kind") == "loop_index"
-            and isinstance(proof, _UnusedUintDeclaration)
-            and proof.index == index
-            and proof.values == values
+        if declared is ... or (
+            isinstance(declared, Mapping) and declared.get("kind") == "loop_index"
         ):
-            return {"kind": "loop_index", "type": "Uint", "width": proof.width}
+            width = _unused_uint_loop_width(index, values, body)
+            if width is not None:
+                return {"kind": "loop_index", "type": "Uint", "width": width}
         return None
     record: dict[str, str | int | bool] = {"kind": "loop_parameter"}
     legacy = isinstance(declared, Mapping) and declared == record
@@ -3471,7 +3539,7 @@ def _remote_parameters(
     operation: object,
     *,
     include_structure: bool = True,
-    declared_loop_index: object = None,
+    declared_loop_index: object = ...,
 ) -> tuple[Any, ...]:
     params = tuple(getattr(operation, "params", ()))
     if not isinstance(operation, ForLoopOp):
@@ -4024,7 +4092,7 @@ def _control_record(
                 declared=(
                     written_control.get("loop_index")
                     if written_control is not None
-                    else None
+                    else ...
                 ),
             )
         if include_structure or isinstance(index, expr.Var):

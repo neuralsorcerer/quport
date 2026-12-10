@@ -441,6 +441,36 @@ def test_input_qasm_scales_raw_scalar_phases_before_rounding(
     assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=1e-15)
 
 
+@pytest.mark.parametrize(
+    ("angle", "scale", "absolute_tolerance"),
+    [(0.1, 10**16, 1e-15), (7.1, 10**16, 1e-15), (5e-324, 1e308, 1e-31)],
+)
+def test_input_qasm_keeps_fractional_phase_precision_for_later_powers(
+    tmp_path: Path, angle: float, scale: int | float, absolute_tolerance: float
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    path = tmp_path / "scaled_fractional_phase.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; pow({scale}) @ pow(0.3) @ gphase({angle});",
+        encoding="utf-8",
+    )
+
+    phase = Fraction(angle)
+    if angle > pi:
+        # Use an independent high-precision value for the one wrapped turn.
+        phase -= Fraction("6.2831853071795864769252867665590057683943387987502116419")
+    total = phase * Fraction(0.3) * Fraction(scale)
+    rounded = float(total)
+    expected = exp(rounded * 1j) * exp(float(total - Fraction(rounded)) * 1j)
+    actual = Operator(_load_qasm_circuit(path)).data[0, 0]
+    assert actual == pytest.approx(expected, rel=0, abs=absolute_tolerance)
+
+
 def test_input_qasm_scales_raw_offsets_in_symbolic_custom_gate_phases(
     tmp_path: Path,
 ) -> None:

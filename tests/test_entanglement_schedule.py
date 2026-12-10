@@ -487,6 +487,100 @@ def test_audit_combines_gate_and_channel_bounds_in_different_phases(
         )
 
 
+@pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
+@pytest.mark.parametrize("local_first", [False, True])
+@pytest.mark.parametrize(
+    ("shared_port", "makespan", "phase_floor"),
+    [
+        ("source", 65.0, 60.0),
+        ("host", 70.0, 70.0),
+    ],
+)
+def test_audit_combines_gate_and_port_bounds_in_different_phases(
+    barrier: str,
+    local_first: bool,
+    shared_port: str,
+    makespan: float,
+    phase_floor: float,
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    model = LatencyModel(
+        oneq=10.0, twoq=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    shared, (first, _), (second, _), (local, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+
+    def append_work(is_local: bool) -> None:
+        if is_local:
+            for _ in range(4):
+                mapped.h(local)
+        elif shared_port == "source":
+            mapped.cx(shared[0], first)
+            mapped.cx(shared[1], second)
+        else:
+            mapped.cx(first, shared[0])
+            mapped.cx(second, shared[1])
+
+    append_work(local_first)
+    if barrier == "full":
+        mapped.barrier()
+    elif barrier == "empty":
+        mapped.append(Barrier(0), [])
+    else:
+        mapped.barrier(*shared, first, second)
+    append_work(not local_first)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (40.0 if barrier == "scoped" else makespan)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if barrier != "scoped":
+        # The two transfers use distinct links, but their common port has to
+        # serve them in series. The independent 40-unit gate chain is in the
+        # other phase, so the 55-unit gate dependency bound alone is too weak.
+        forged = replace(summary, makespan=55.0)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            "makespan is 55.0, but gate dependencies and resource holds in "
+            f"phases separated by global barriers need at least {phase_floor}",
+        )
+
+
+def test_audit_does_not_charge_a_spanning_host_hold_to_one_phase() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=10.0, twoq=5.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    (first, *_), targets, (second, *_), (early, local, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.cx(early, targets[2])
+    mapped.cx(first, targets[0])
+    mapped.cx(second, targets[1])
+    mapped.barrier()
+    mapped.cx(first, targets[0])
+    mapped.cx(second, targets[1])
+    for _ in range(4):
+        mapped.h(local)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.gate_indices for block in plan.blocks] == [(0,), (1, 4), (2, 5)]
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    # Both long host holds finish in the second phase. Charging them whole
+    # to the first phase would overestimate it by five time units.
+    assert summary.makespan == 70.0
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+
 def test_audit_allows_legacy_subnormal_channel_work_between_barriers() -> None:
     from dataclasses import replace
 

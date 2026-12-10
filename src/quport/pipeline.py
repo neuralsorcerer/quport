@@ -2118,8 +2118,24 @@ def _principal_phase_precision(peak: Fraction) -> int:
 def _fractionally_powered_pauli_evolution(
     evolution: PauliEvolutionGate, powers: Sequence[Fraction], amplification: Fraction
 ) -> QuantumCircuit | None:
-    """Power the two eigenvalues of one anticommuting Pauli sum and a scalar."""
+    """Power a sparse exponential whose generator has two eigenvalues."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
+    if isinstance(plan, _CommutingProjectorProduct):
+        if plan.pauli is not None or len(plan.terms) != 1:
+            return None
+        ((word, angle),) = plan.terms.items()
+        if any(symbol not in _PAULI_PROJECTORS for symbol in word[0]):
+            return None
+        # A tensor product of projectors is zero off its support and one
+        # on it. Apply each principal power to the full eigenphase in both
+        # sectors, including any scalar shift in the generator.
+        outside, inside = _principal_rotation_phases(
+            (-plan.scalar, -plan.scalar - angle), powers, amplification
+        )
+        return _projector_product_exponential(
+            evolution.num_qubits,
+            _CommutingProjectorProduct(-outside, {word: outside - inside}),
+        )
     if not isinstance(plan, tuple):
         return None
     scalar, (paulis, vector, components) = plan

@@ -23,7 +23,7 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 # validated once at the public partitioner boundary instead.
 from quport._validation import _sum_finite_floats, is_boolean
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
-from quport.interaction import cut_weight
+from quport.interaction import _iter_validated_weights, cut_weight
 from quport.network import (
     UNREACHABLE_DISTANCE,
     QpuEdge,
@@ -498,6 +498,9 @@ def balanced_greedy_partition(
                  - alpha_balance * load_fraction
     3) Local refinement with greedy moves to reduce cut weight.
 
+    If the cut exceeds the floating-point range, try placing everything on
+    one QPU when it fits, or exchange two qubits to recover a reportable cut.
+
     This has no external deps (unlike METIS) but is strong enough for research baselines.
     """
     normalized_weights = _validate_and_normalize_partition_inputs(
@@ -515,7 +518,46 @@ def balanced_greedy_partition(
         seed=_validate_seed(seed),
         alpha_balance=alpha,
     )
-    return PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads)
+    try:
+        cut = cut_weight(weights, part)
+    except ValueError:
+        if _reportable_cut_weight(weights, part) is not None:
+            raise
+        if n <= capacity:
+            qpu = part[0]
+            part = [qpu] * n
+            loads = [n if label == qpu else 0 for label in range(n_qpus)]
+        elif capacity > 1:
+            _swap_to_reduce_cut(part, weights)
+        cut = cut_weight(weights, part)
+    return PartitionResult(part=part, cut=cut, loads=loads)
+
+
+def _swap_to_reduce_cut(
+    part: list[int], weights: Mapping[tuple[int, int], float]
+) -> None:
+    """Try one capacity-preserving exchange when the greedy cut overflows."""
+    _, edges = _distance_weight_units(
+        tuple(_iter_validated_weights(weights, len(part)))
+    )
+
+    def cut_units() -> int:
+        return sum(units for i, j, units in edges if part[i] != part[j])
+
+    best = cut_units()
+    swap = None
+    for first, second in combinations(range(len(part)), 2):
+        a, b = part[first], part[second]
+        if a == b:
+            continue
+        part[first], part[second] = b, a
+        trial = cut_units()
+        part[first], part[second] = a, b
+        if trial < best:
+            best, swap = trial, (first, second)
+    if swap is not None:
+        first, second = swap
+        part[first], part[second] = part[second], part[first]
 
 
 def refine_local_moves(
@@ -763,6 +805,18 @@ def _weight_sums_can_lose_small_terms(weights: Mapping[tuple[int, int], float]) 
     return math.frexp(largest)[1] - math.frexp(smallest)[1] >= float_info.mant_dig - 1
 
 
+def _reportable_cut_weight(
+    weights: Mapping[tuple[int, int], float], part: list[int]
+) -> float | None:
+    """Report the cut of a validated placement unless the sum overflows."""
+    try:
+        return _sum_finite_floats(
+            [float(w) for (i, j), w in weights.items() if part[i] != part[j]]
+        )
+    except OverflowError:
+        return None
+
+
 def _search_score(
     objective: float | Fraction,
     diagnostics: PartitionDiagnostics,
@@ -771,14 +825,11 @@ def _search_score(
 ) -> tuple[bool, float | Fraction]:
     """Rank a placement with a reportable cut before one exceeding float range."""
     # Every cut edge contributes at least once to weighted cut distance.
-    if diagnostics.weighted_cut_distance > float_info.max / 2:
-        try:
-            _sum_finite_floats(
-                [float(w) for (i, j), w in weights.items() if part[i] != part[j]]
-            )
-        except OverflowError:
-            return True, objective
-    return False, objective
+    overflowing = (
+        diagnostics.weighted_cut_distance > float_info.max / 2
+        and _reportable_cut_weight(weights, part) is None
+    )
+    return overflowing, objective
 
 
 @dataclass(frozen=True)

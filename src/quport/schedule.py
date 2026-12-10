@@ -2970,8 +2970,9 @@ def audit_entanglement_schedule(
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. Each phase separated by a
-      global barrier needs time for both gate dependencies and link transfers.
-      The stronger bound in each phase contributes to the makespan;
+      global barrier needs time for gate dependencies, link transfers and
+      complete port holds within the phase. The strongest bound in each phase
+      contributes to the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3332,11 +3333,12 @@ def _barrier_port_peak_bounds(
     return peaks
 
 
-def _phased_link_makespan_problem(
+def _phased_resource_makespan_problem(
     makespan: float,
     gate_bounds: Sequence[tuple[int, int]],
     link_windows: dict[int, dict[QpuEdge, Counter[int]]],
     link_cap: int,
+    port_bounds: dict[int, tuple[int, int]],
     clock: _EntanglementClock,
 ) -> str | None:
     """Check the serial sum of independent lower bounds on each phase."""
@@ -3372,6 +3374,21 @@ def _phased_link_makespan_problem(
                 f"makespan is {makespan}, but gate dependencies and link transfers in "
                 f"phases separated by global barriers need at least {duration}"
             )
+    if port_bounds:
+        with_ports = [
+            max(bound, port_bounds.get(phase, (0, 0)))
+            for phase, bound in enumerate(combined)
+        ]
+        port_floor = sum(bound for bound, _ in with_ports)
+        if port_floor > combined_floor:
+            duration = clock.audit_time(port_floor)
+            steps = sum(count for _, count in with_ports)
+            if _below_makespan_floor(makespan, duration, steps):
+                return (
+                    f"makespan is {makespan}, but gate dependencies and resource "
+                    f"holds in phases separated by global barriers need at least "
+                    f"{duration}"
+                )
     return None
 
 
@@ -3424,6 +3441,7 @@ def _plan_derived_problems(
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
+    phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
@@ -3431,6 +3449,20 @@ def _plan_derived_problems(
     host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
+
+    def record_port_hold(
+        qpu: int, duration: int, steps: int, phase: int | None
+    ) -> None:
+        if not duration:
+            return
+        port_windows[qpu][duration] += 1
+        port_steps[qpu] += steps
+        if phase is not None:
+            phase_ports = phase_port_windows.setdefault(phase, {})
+            windows, previous_steps = phase_ports.get(qpu, (Counter(), 0))
+            windows[duration] += 1
+            phase_ports[qpu] = windows, previous_steps + steps
+
     for block, times, delays in zip(blocks, block_times, gate_work.block_delays):
         if times is None:
             continue
@@ -3438,11 +3470,15 @@ def _plan_derived_problems(
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
+        phase = (
+            bisect_left(gate_work.global_barriers, block.start_index)
+            if gate_work.global_barriers
+            else None
+        )
         phase_windows = None
-        if distribute and edges and gate_work.global_barriers:
+        if distribute and edges and phase is not None:
             # Setup advances the root clock through the transfer. A teleport
             # returns at the same instruction, before any later barrier.
-            phase = bisect_left(gate_work.global_barriers, block.start_index)
             phase_windows = phase_link_windows.setdefault(phase, {})
         for edge in edges:
             links[edge] = links.get(edge, 0) + distribute * trips
@@ -3471,16 +3507,23 @@ def _plan_derived_problems(
         source_hold = entangler + (return_time if teleport else 0)
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
-        if times.setup_floor:
-            port_windows[block.root_qpu][times.setup_floor] += 1
-            port_steps[block.root_qpu] += setup_steps
-        if teleport and times.return_floor:
-            port_windows[block.root_qpu][times.return_floor] += 1
-            port_steps[block.root_qpu] += return_steps
+        record_port_hold(block.root_qpu, times.setup_floor, setup_steps, phase)
+        if teleport:
+            record_port_hold(block.root_qpu, times.return_floor, return_steps, phase)
         host_floor = times.setup_floor + served + times.return_floor
-        if host_floor:
-            port_windows[block.remote_qpu][host_floor] += 1
-            port_steps[block.remote_qpu] += setup_steps + served_steps + return_steps
+        # A live cat copy can carry its host hold through a barrier. Only
+        # holds whose blocks finish in their setup phase belong to that phase.
+        host_phase = None
+        if phase is not None and phase == bisect_left(
+            gate_work.global_barriers, block.end_index
+        ):
+            host_phase = phase
+        record_port_hold(
+            block.remote_qpu,
+            host_floor,
+            setup_steps + served_steps + return_steps,
+            host_phase,
+        )
         source_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
         )
@@ -3555,9 +3598,32 @@ def _plan_derived_problems(
                 f"for its indivisible transfers on {link_cap} channels"
             )
 
-    if phase_link_windows:
-        problem = _phased_link_makespan_problem(
-            makespan, gate_work.phase_bounds, phase_link_windows, link_cap, clock
+    occupied_ports = [
+        (
+            min(capacity, int(summary.peak_ports_in_use[qpu]))
+            if qpu < len(summary.peak_ports_in_use)
+            else capacity
+        )
+        for qpu, capacity in enumerate(port_capacities)
+    ]
+    if phase_link_windows or phase_port_windows:
+        port_bounds = {}
+        for phase, phase_ports in phase_port_windows.items():
+            best = (0, 0)
+            for qpu, (windows, steps) in phase_ports.items():
+                capacity = occupied_ports[qpu]
+                if capacity and windows.total() > capacity:
+                    floor, _ = _resource_window_floor(windows, capacity, clock)
+                    best = max(best, (floor, steps))
+            if best[0]:
+                port_bounds[phase] = best
+        problem = _phased_resource_makespan_problem(
+            makespan,
+            gate_work.phase_bounds,
+            phase_link_windows,
+            link_cap,
+            port_bounds,
+            clock,
         )
         if problem is not None:
             problems.append(problem)
@@ -3574,9 +3640,7 @@ def _plan_derived_problems(
                 f"need at least {duration} for their transfers"
             )
 
-    for qpu, (windows, capacity) in enumerate(zip(port_windows, port_capacities)):
-        if qpu < len(summary.peak_ports_in_use):
-            capacity = min(capacity, int(summary.peak_ports_in_use[qpu]))
+    for qpu, (windows, capacity) in enumerate(zip(port_windows, occupied_ports)):
         if capacity == 0 or sum(windows.values()) <= capacity:
             continue
         floor, rounds = _resource_window_floor(windows, capacity, clock)

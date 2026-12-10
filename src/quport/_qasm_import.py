@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, partial
 from itertools import pairwise
-from math import isfinite, pi, remainder, tau
+from math import isfinite, pi, remainder, tau, ulp
 from sys import float_info
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -1243,12 +1243,13 @@ class _CompatibilityConverter(ConvertVisitor):
         addends: tuple[float | ParameterExpression, ...],
         context: State,
     ) -> tuple[float | ParameterExpression, ...]:
-        # Apply modifiers from the gate outwards, matching the ordinary
-        # importer. Integer powers preserve angle addition for any binding.
-        terms: tuple[float | Fraction | ParameterExpression, ...] = addends
+        # Read powers from the gate outwards. An inner principal reduction
+        # also needs enough precision for the powers that follow it.
+        powers: list[tuple[ast.QuantumGateModifier, float | ParameterExpression]] = []
+        amplification = Fraction(1)
         for modifier in reversed(node.modifiers):
             if modifier.modifier is ast.GateModifierName.inv:
-                terms = tuple(-term for term in terms)
+                powers.append((modifier, -1))
                 continue
             if modifier.modifier in (
                 ast.GateModifierName.ctrl,
@@ -1272,19 +1273,27 @@ class _CompatibilityConverter(ConvertVisitor):
             if isinstance(exponent, (int, float)):
                 if not isfinite(exponent):
                     raise_from_node(modifier, "'pow' requires a finite exponent")
-                if exponent == int(exponent):
-                    # Keep numeric products exact across chained integer powers.
-                    # Symbolic operands retain the SDK's parameter arithmetic.
-                    terms = tuple(
-                        (
-                            Fraction(term) * int(exponent)
-                            if self._exact_numeric
-                            and not isinstance(term, ParameterExpression)
-                            else term * exponent
-                        )
-                        for term in terms
+                amplification *= max(Fraction(1), abs(Fraction(exponent)))
+            powers.append((modifier, exponent))
+
+        terms: tuple[float | Fraction | ParameterExpression, ...] = addends
+        has_turn = _has_turn_constant(node.argument)
+        for modifier, exponent in powers:
+            if modifier.modifier is ast.GateModifierName.inv:
+                terms = tuple(-term for term in terms)
+                continue
+            if isinstance(exponent, (int, float)) and exponent == int(exponent):
+                # Integer powers preserve angle addition for any binding.
+                terms = tuple(
+                    (
+                        Fraction(term) * int(exponent)
+                        if self._exact_numeric
+                        and not isinstance(term, ParameterExpression)
+                        else term * exponent
                     )
-                    continue
+                    for term in terms
+                )
+                continue
             # General powers act on the principal angle of the scalar
             # unitary. A symbolic base can cross that branch cut when bound.
             if any(
@@ -1295,25 +1304,51 @@ class _CompatibilityConverter(ConvertVisitor):
                     modifier,
                     "nonconstant or fractional power of a symbolic phase is unsupported",
                 )
-            angles = tuple(float(term) for term in terms)
-            if not all(map(isfinite, angles)):
+            angles = tuple(
+                term if isinstance(term, Fraction) else float(term) for term in terms
+            )
+            if any(
+                isinstance(angle, float) and not isfinite(angle) for angle in angles
+            ):
                 raise_from_node(modifier, "'pow' requires a finite scalar angle")
             exact = sum(
                 (
-                    term if isinstance(term, Fraction) else Fraction(angle)
-                    for term, angle in zip(terms, angles, strict=True)
+                    angle if isinstance(angle, Fraction) else Fraction(angle)
+                    for angle in angles
                 ),
                 Fraction(),
             )
-            if _has_turn_constant(node.argument):
-                if self._exact_numeric:
+            if self._exact_numeric:
+                if has_turn:
                     wrapped = exact % Fraction(tau)
-                    principal = float(
-                        wrapped - Fraction(tau) if wrapped > pi else wrapped
-                    )
+                    principal = wrapped - Fraction(tau) if wrapped > pi else wrapped
+                elif -pi <= exact <= pi:
+                    principal = exact
                 else:
-                    angle = remainder(sum(angles), tau)
-                    principal = pi if angle == -pi else angle
+                    from quport.pipeline import (
+                        _decimal_full_turn,
+                        _principal_phase_precision,
+                    )
+
+                    size = max(Fraction(8), abs(exact)) * amplification
+                    turn = Fraction(
+                        _decimal_full_turn(_principal_phase_precision(size))
+                    )
+                    half = turn / 2
+                    principal = (exact + half) % turn - half
+                terms = (
+                    (
+                        Fraction(exponent) * principal
+                        if isinstance(exponent, (int, float))
+                        else exponent * float(principal)
+                    ),
+                )
+                continue
+
+            # Replay the previous floating-point calculation for old manifests.
+            if has_turn:
+                angle = remainder(sum(angles), tau)
+                rounded = pi if angle == -pi else angle
             else:
                 # A binary approximation to a full turn can give the wrong
                 # branch for raw angles. Use the phase of the actual unitary.
@@ -1321,8 +1356,8 @@ class _CompatibilityConverter(ConvertVisitor):
                     (cmath.rect(1, term) for term in split_raw_phase(exact)),
                     start=1 + 0j,
                 )
-                principal = cmath.phase(scalar)
-            terms = (exponent * principal,)
+                rounded = cmath.phase(scalar)
+            terms = (exponent * rounded,)
         result: list[float | ParameterExpression] = []
         for term in terms:
             if isinstance(term, Fraction):
@@ -1332,7 +1367,11 @@ class _CompatibilityConverter(ConvertVisitor):
                     raise_from_node(
                         node, "'pow' exceeds the supported scalar angle range"
                     )
-                result.extend(split_raw_phase(term) or (0.0,))
+                # Reducing by a high-precision turn can leave a nondyadic
+                # fraction. Round only the part below binary64's finest unit.
+                quantum = Fraction(ulp(0.0))
+                representable = round(term / quantum) * quantum
+                result.extend(split_raw_phase(representable) or (0.0,))
             else:
                 result.append(term)
         return tuple(result)

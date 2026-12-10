@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from functools import cache
+from math import isfinite
 from typing import Any
 
 import numpy as np
@@ -65,10 +66,19 @@ from qiskit.circuit import (
     Gate,
     InverseModifier,
     Operation,
+    ParameterExpression,
     PowerModifier,
     QuantumCircuit,
 )
-from qiskit.circuit.library import HamiltonianGate, PauliGate, UnitaryGate
+from qiskit.circuit.library import (
+    HamiltonianGate,
+    PauliEvolutionGate,
+    PauliGate,
+    UnitaryGate,
+)
+from qiskit.synthesis import MatrixExponential
+
+from quport._phase import finite_phase_angle
 
 __all__ = [
     "DIAGONAL_1Q_GATES",
@@ -250,6 +260,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        each ``I`` or ``Z`` in its string, subject to any cached definition.
        A :class:`~qiskit.circuit.library.HamiltonianGate` preserves any
        operand its generator leaves diagonal, subject to its cached definition.
+       For a native Pauli matrix exponential, the sparse generator proves an
+       operand is diagonal when every nonzero term commutes with its ``Z``.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -315,10 +327,10 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
 
-    if type(operation) in (PauliGate, HamiltonianGate):
+    if type(operation) in (PauliGate, HamiltonianGate, PauliEvolutionGate):
         width = operation.num_qubits
-        generator = operation.params[0]
         if type(operation) is PauliGate:
+            generator = operation.params[0]
             if not isinstance(generator, str) or len(generator) != width:
                 return frozenset()
             native_positions = frozenset(
@@ -326,11 +338,13 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
                 for position, axis in enumerate(reversed(generator))
                 if axis in "IZ"
             )
-        else:
+        elif type(operation) is HamiltonianGate:
             # If [H, Z_i] is zero, so is [exp(-itH), Z_i] at every duration.
             native_positions = (
-                _matrix_diagonal_positions(generator, width) or frozenset()
+                _matrix_diagonal_positions(operation.params[0], width) or frozenset()
             )
+        else:
+            native_positions = _matrix_evolution_diagonal_positions(operation)
         definition = operation._definition
         if native_positions and definition is not None:
             # Qiskit can use the native matrix or the circuit definition.
@@ -348,6 +362,40 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         return _definition_diagonal_positions(operation, ancestors)
 
     return frozenset()
+
+
+def _matrix_evolution_diagonal_positions(
+    operation: PauliEvolutionGate,
+) -> frozenset[int]:
+    """Prove conserved computational-basis labels without building a matrix."""
+    if type(operation.synthesis) is not MatrixExponential:
+        return frozenset()
+    duration = operation.time
+    if (
+        not isinstance(duration, ParameterExpression)
+        and finite_phase_angle(duration) is None
+    ):
+        return frozenset()
+
+    generator = operation.operator
+    groups = generator if isinstance(generator, list) else [generator]
+    changing: set[int] = set()
+    try:
+        for group in groups:
+            for word, positions, coefficient in group.to_sparse_list():
+                value = complex(coefficient)
+                if value.imag or not isfinite(value.real):
+                    return frozenset()
+                if value.real:
+                    # The 0 and 1 projectors commute with Z as well.
+                    changing.update(
+                        position
+                        for axis, position in zip(word, positions, strict=True)
+                        if axis not in "IZ01"
+                    )
+    except (TypeError, ValueError, OverflowError):
+        return frozenset()
+    return frozenset(range(_num_qubits(operation))) - changing
 
 
 def _is_qiskit_operation(operation: Any) -> bool:

@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 import numpy as np
-from qiskit.circuit import Gate, QuantumCircuit
+from qiskit.circuit import Gate, Parameter, QuantumCircuit
 from qiskit.circuit.library import (
     CCXGate,
     CCZGate,
@@ -25,6 +25,7 @@ from qiskit.circuit.library import (
     CXGate,
     CZGate,
     ECRGate,
+    PauliEvolutionGate,
     PauliGate,
     RZXGate,
     RZZGate,
@@ -33,7 +34,8 @@ from qiskit.circuit.library import (
     XGate,
     standard_gates,
 )
-from qiskit.quantum_info import Operator
+from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
+from qiskit.synthesis import MatrixExponential
 
 from quport.entanglement import (
     DIAGONAL_1Q_GATES,
@@ -56,6 +58,55 @@ def test_pauli_word_respects_a_replaced_definition() -> None:
     replacement.x(0)
     gate.definition = replacement
     assert diagonal_positions(gate) == frozenset({1})
+
+
+@pytest.mark.parametrize("form", ["pauli", "groups", "projector"])
+def test_wide_pauli_matrix_evolution_proves_diagonality_without_synthesis(
+    monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    def unexpected_synthesis(
+        _strategy: MatrixExponential, _evolution: PauliEvolutionGate
+    ) -> QuantumCircuit:
+        raise AssertionError("diagonality forced dense synthesis")
+
+    monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_synthesis)
+    if form == "projector":
+        generator = SparseObservable.from_sparse_list(
+            [("0+r", [0, 2, 5], 0.75), ("Y", [31], 0.0)], num_qubits=34
+        )
+    else:
+        generator = SparsePauliOp.from_sparse_list(
+            [("X", [2], 0.75), ("YZ", [5, 0], 0.125), ("Y", [31], 0.0)],
+            num_qubits=34,
+        )
+        if form == "groups":
+            generator = [generator[index] for index in range(3)]
+    gate = PauliEvolutionGate(
+        generator, time=Parameter("duration"), synthesis=MatrixExponential()
+    )
+
+    assert diagonal_positions(gate) == frozenset(range(34)) - {2, 5}
+
+
+def test_pauli_matrix_evolution_respects_a_replaced_definition() -> None:
+    gate = PauliEvolutionGate(SparsePauliOp("IZZ"), synthesis=MatrixExponential())
+    definition = QuantumCircuit(3)
+    definition.x(1)
+    gate.definition = definition
+
+    assert diagonal_positions(gate) == {0, 2}
+
+
+def test_custom_pauli_evolution_synthesis_has_no_generator_proof() -> None:
+    class FlipSynthesis(MatrixExponential):
+        def synthesize(self, evolution: PauliEvolutionGate) -> QuantumCircuit:
+            definition = QuantumCircuit(evolution.num_qubits)
+            definition.x(0)
+            return definition
+
+    gate = PauliEvolutionGate(SparsePauliOp("Z"), synthesis=FlipSynthesis())
+
+    assert diagonal_positions(gate) == frozenset()
 
 
 def _z_operator(position: int, num_qubits: int) -> np.ndarray:
