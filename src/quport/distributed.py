@@ -324,6 +324,8 @@ class RemoteOp:
     # Position without scalar gates. A QASM importer can fold those gates into
     # the circuit's global phase or extract a small offset as a scalar gate.
     index_without_phases: int | None = None
+    # Exact portable definition of a fully bound custom gate, when available.
+    definition_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable, JSON-safe representation of this remote operation."""
@@ -416,7 +418,19 @@ class RemoteOp:
         index_without_phases = _manifest_index_without_phases(self, index)
         if index_without_phases is not None:
             payload["index_without_phases"] = index_without_phases
+        if (digest := _manifest_definition_digest(self.definition_sha256)) is not None:
+            payload["definition_sha256"] = digest
         return payload
+
+
+def _manifest_definition_digest(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(
+            "remote operation definition_sha256 must be a SHA-256 hex digest"
+        )
+    return value
 
 
 def _manifest_index_without_phases(op: RemoteOp, index: int) -> int | None:
@@ -527,6 +541,7 @@ _QASM3_DESCENDING_LOOP = re.compile(
 _QASM3_IDENTIFIER = re.compile(r"[a-zA-Z_\u0370-\u03ff][a-zA-Z_0-9\u0370-\u03ff]*")
 _QASM3_NON_IDENTIFIER = re.compile(r"[^a-zA-Z_0-9\u0370-\u03ff]")
 _QASM3_CONSTANT_NAMES = frozenset({"pi", "π", "tau", "τ", "euler", "ℇ"})
+_QASM3_GATE_PARAMETER_PREFIX = "quport_gate_arg_"
 
 
 @cache
@@ -641,6 +656,31 @@ def _qasm3_name_stems(name: str) -> set[str]:
 
 def _qasm3_symbol_alias(name: str) -> str:
     return f"quport_symbol_{name.encode('utf-8', errors='surrogatepass').hex()}"
+
+
+def _qasm3_renamed_gate(original: str, exported: str) -> bool:
+    """Identify a possible exporter spelling, including collision suffixes."""
+    if (
+        not isinstance(original, str)
+        or not original
+        or not _QASM3_IDENTIFIER.fullmatch(exported)
+    ):
+        return False
+    if _qasm3_needs_safe_identifier(original):
+        stems = {_qasm3_symbol_alias(original)}
+    else:
+        stems = _qasm3_name_stems(original)
+        if any(
+            stem.lstrip("_").startswith(_QASM3_GATE_PARAMETER_PREFIX) for stem in stems
+        ):
+            stems.update(_qasm3_name_stems("_" + original))
+    stem, _, suffix = exported.rpartition("_")
+    return exported in stems or (
+        stem in stems
+        and suffix.isascii()
+        and suffix.isdecimal()
+        and (suffix == "0" or not suffix.startswith("0"))
+    )
 
 
 def _qasm3_name_conflicts(stems: set[str], taken: set[str]) -> bool:
@@ -1689,7 +1729,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
     )
     from qiskit.qasm3.printer import BasicPrinter
 
-    gate_parameter_prefix = "quport_gate_arg_"
+    gate_parameter_prefix = _QASM3_GATE_PARAMETER_PREFIX
     parameter_stems = {
         stem
         for parameter in circuit.parameters
@@ -4237,6 +4277,15 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
         return None
 
 
+def _portable_gate_definition_digest(operation: object) -> str | None:
+    if (
+        type(operation) is Gate
+        and (record := _control_custom_gate(operation)) is not None
+    ):
+        return record["definition_sha256"]
+    return None
+
+
 def _deferred_phase_record(
     gate: _DeferredScalarPhaseGate,
     phase_names: Callable[[], Mapping[Parameter, str]],
@@ -6190,10 +6239,19 @@ def _check_manifest_describes(
     other parameters or other classical bits describes a different circuit.
     """
     source = mapped.data[index]
-    if op.name != source.operation.name:
+    digest = _manifest_definition_digest(op.definition_sha256)
+    if op.name != source.operation.name and not (
+        digest is not None and _qasm3_renamed_gate(op.name, source.operation.name)
+    ):
         raise ValueError(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
+        )
+    if digest is not None and digest != _portable_gate_definition_digest(
+        source.operation
+    ):
+        raise ValueError(
+            f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
         )
     # A root operation tag identifies records that name the structure of
     # every control node. Older records only named selectors and typed loops.
@@ -7311,6 +7369,7 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
+                        definition_sha256=_portable_gate_definition_digest(op),
                     )
                 )
                 # Barriers mark the synchronization points.  They carry a
@@ -7368,6 +7427,7 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
+                        definition_sha256=_portable_gate_definition_digest(op),
                     )
                 )
                 label = remote_barrier_label(len(remote_ops) - 1)

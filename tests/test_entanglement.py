@@ -758,6 +758,79 @@ def test_custom_zero_qubit_matrix_translates_as_its_scalar_phase(
     )
 
 
+@pytest.mark.parametrize("state", [None, 0, 1, 2, 3])
+def test_compound_scalar_annotation_keeps_a_subnormal_phase(state: int | None) -> None:
+    from math import ulp
+
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.pipeline import _translate_to_basis
+
+    # Two subnormal units give an exactly representable half-angle for CP.
+    angle = 2 * ulp(0.0)
+    operation = AnnotatedOperation(GlobalPhaseGate(-angle), InverseModifier())
+    if state is not None:
+        operation = AnnotatedOperation(operation, ControlModifier(2, state))
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    translated = _translate_to_basis(circuit, ("u", "cx"), 0)
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    active = 0 if state is None else state
+    expected[active, active] = complex(1, angle)
+    np.testing.assert_array_equal(Operator(translated).data, expected)
+
+
+@pytest.mark.parametrize("basis", [("u", "cx"), ("rz", "sx", "x", "cx")])
+@pytest.mark.parametrize("nested_controls", [False, True])
+def test_custom_scalar_power_precedes_control_synthesis_and_verification(
+    basis: tuple[str, ...], nested_controls: bool
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import _lower_for_statevector
+
+    angle = 5e-309
+
+    class MatrixPhase(Gate):
+        def to_matrix(self):
+            return np.array([[1j]])
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array([[complex(1, angle)]], dtype=dtype)
+
+    phase = MatrixPhase("scalar_power", 0, [])
+    factor = 1e308
+    operation = AnnotatedOperation(phase, PowerModifier(factor))
+    exponent = Fraction(factor)
+    state = 0
+    if nested_controls:
+        inner = AnnotatedOperation(phase, [ControlModifier(1), PowerModifier(0.5)])
+        operation = AnnotatedOperation(
+            inner, [InverseModifier(), PowerModifier(factor), ControlModifier(1, 0)]
+        )
+        exponent /= -2
+        state = 0b10
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    expected[state, state] = exp(1j * float(Fraction(angle) * exponent))
+    for actual in (
+        _translate_to_basis(circuit, basis, 0),
+        _lower_for_statevector(circuit),
+    ):
+        np.testing.assert_allclose(Operator(actual).data, expected, atol=1e-13, rtol=0)
+
+
 @pytest.mark.parametrize("annotated", [False, True])
 @pytest.mark.parametrize("stored_flip", [False, True])
 @pytest.mark.parametrize("renamed", [False, True])

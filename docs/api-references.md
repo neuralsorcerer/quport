@@ -243,6 +243,8 @@ does not read the index.
 An in-range literal index can select a bit from a typed unsigned expression.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
+Equality and inequality preserve inclusive classical bit slices in compound
+predicates and switch targets, including slices written in descending order.
 Nested casts and assignment values retain the width of each read. Assignment
 targets retain their writable register or bit form.
 It loads direct switches on Boolean and unsigned expressions and reloads
@@ -337,6 +339,8 @@ until binding when the scale's magnitude exceeds `2**53`, even when the scale
 is finite in binary64.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
+For the trigonometric, exponential, and logarithmic functions, the loader can
+also preserve a literal power-of-two divisor of one real input before binding.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. Controlling a custom gate with a deferred scale requires its phase
@@ -354,6 +358,9 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 It preserves the principal branch when evaluating negative or sequential
 fractional powers of a bound gate before synthesizing controls.
+For a bound zero-qubit phase or scalar matrix, the compiler and verifier apply
+inverse and power modifiers to the scalar angle first. Basis translation then
+places the result on the designated control state.
 For integer powers of bound one-angle rotations, supported Hamiltonians, and
 supported Pauli matrix exponentials, it scales the exact angle products before
 reducing and rounding them.
@@ -369,10 +376,10 @@ to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
-For Pauli or projector terms with a common local Pauli basis, the compiler
-can also power their joint spectrum over up to six active wires, including
-in wider circuits. Commuting Pauli sums with mixed local axes use a
-Clifford basis for the same joint-spectrum calculation. When several
+For terms with a common local Pauli basis, the compiler can power their
+joint spectrum over up to six active wires. For commuting Pauli sums, a
+Clifford basis can reduce the joint spectrum to at most six independent
+parity axes across a wider set of active wires. When several
 commuting components each contain mutually anticommuting terms, the
 compiler first rotates each component to a single Pauli axis. Compatible
 projector terms can share that joint spectrum with the rotated Pauli terms.
@@ -511,7 +518,8 @@ registers only.
 ```python
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
          qpu0_marker=None, qpu1_marker=None, operands=(), markers=(),
-         control=None, source_operands=(), index_without_phases=None)
+         control=None, source_operands=(), index_without_phases=None,
+         definition_sha256=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -530,6 +538,9 @@ Field meanings:
   skipped when the source has explicit scalar gates or a symbolic global
   phase. Reassembly uses it when OpenQASM import changes how those phases are
   represented.
+- `definition_sha256` verifies a portable, fully bound custom gate definition.
+  A verified definition also allows the gate name to use its OpenQASM export
+  spelling after reload.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -811,7 +822,8 @@ satisfy whatever the timing:
   the dependent remote gates and return trips.
   A live cat copy holds its host port while a common wire performs local work
   between two scoped barriers that both synchronize its root.
-  Global barriers separate phases. The audit adds the strongest link,
+  Barriers over all used quantum wires separate phases, even when idle physical
+  wires lie outside the barriers. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
   occupies a host port throughout that phase, contributing to the required

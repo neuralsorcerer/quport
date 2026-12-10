@@ -3244,6 +3244,119 @@ def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
             )
 
 
+@pytest.mark.parametrize(
+    "name", ["2wrapper", "test-gate", "cx", "quport_gate_arg_custom"]
+)
+def test_persisted_remote_gate_keeps_its_definition_through_a_qasm_rename(
+    tmp_path: Path, name: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    definition = QuantumCircuit(2, name=name)
+    definition.h(0)
+    definition.cx(0, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(definition.to_gate(), [0, arch.block_of_qpu(1).compute[0]])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    record["operands"] = [(item["qpu"], item["phys"]) for item in record["operands"]]
+    record["markers"] = [(item["qpu"], item["marker"]) for item in record["markers"]]
+    saved = RemoteOp(**record)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    source = tmp_path / "mapped.qasm"
+    source.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(source)
+    assert reloaded.data[0].operation.name != name
+
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    assert Operator(merged).equiv(Operator(mapped))
+    assert len(record["definition_sha256"]) == 64
+    with pytest.raises(ValueError, match="names gate"):
+        reassemble_distributed_program(
+            reloaded, local, [replace(saved, name="different_gate")], arch
+        )
+
+
+@pytest.mark.parametrize("changed", ["definition", "unsupported"])
+def test_persisted_remote_gate_checks_its_portable_definition(
+    tmp_path: Path, changed: str
+) -> None:
+    import json
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    theta = Parameter("theta")
+
+    def source(*, mutate: bool = False) -> QuantumCircuit:
+        definition = QuantumCircuit(2, name="wrapped")
+        if changed == "unsupported":
+            definition.global_phase = 0.125
+        if mutate:
+            definition.ry(theta, 0)
+        else:
+            definition.rx(theta, 0)
+        definition.cx(0, 1)
+        mapped = QuantumCircuit(arch.n_phys)
+        mapped.append(definition.to_gate(), [0, arch.block_of_qpu(1).compute[0]])
+        return mapped.assign_parameters({theta: 0.125})
+
+    mapped = source()
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    record["operands"] = [(item["qpu"], item["phys"]) for item in record["operands"]]
+    record["markers"] = [(item["qpu"], item["marker"]) for item in record["markers"]]
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+
+    def reload(circuit: QuantumCircuit) -> QuantumCircuit:
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        return _load_qasm_circuit(path)
+
+    reloaded = reload(mapped)
+    saved = RemoteOp(**record)
+    assert reassemble_distributed_program(reloaded, local, [saved], arch) == reloaded
+    if changed == "unsupported":
+        assert "definition_sha256" not in record
+        return
+
+    with pytest.raises(ValueError, match="different gate definition"):
+        reassemble_distributed_program(
+            reload(source(mutate=True)), local, [saved], arch
+        )
+    record.pop("definition_sha256")
+    legacy = RemoteOp(**record)
+    assert reassemble_distributed_program(reloaded, local, [legacy], arch) == reloaded
+
+
 @pytest.mark.parametrize("mutation", ["primitive", "operand"])
 def test_persisted_remote_control_checks_custom_gate_definitions(
     tmp_path: Path, mutation: str

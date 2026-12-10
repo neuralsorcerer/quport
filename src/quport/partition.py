@@ -48,32 +48,32 @@ CongestionSource = Literal["gates", "ebits"]
 _Weight = TypeVar("_Weight", int, float)
 
 
+def _partition_integer(value: object, *, label: str, positive: bool = False) -> int:
+    """Normalize integer inputs before doing capacity arithmetic or indexing."""
+    if not _is_integral_index(value):
+        raise ValueError(f"{label} must be an integer")
+    out = int(value)
+    if positive and out <= 0:
+        raise ValueError(f"{label} must be positive")
+    if out < 0:
+        raise ValueError(f"{label} must be non-negative")
+    return out
+
+
 def _validate_and_normalize_partition_inputs(
     n: int,
     weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     capacity: int,
-) -> dict[tuple[int, int], float]:
-    """Validate partitioning inputs and normalize undirected edge weights.
+) -> tuple[int, int, int, dict[tuple[int, int], float]]:
+    """Return the normalized sizes and canonical undirected edge weights.
 
-    Returns
-    -------
-    dict[(i, j), w]
-        Canonicalized edge map excluding zero weights and self-loops. Opposite
-        orientations stay separate if their sum would lose precision.
+    The map excludes zero weights and self-loops. Opposite orientations
+    stay separate if their sum would lose precision.
     """
-    if type(n) is not int:
-        raise ValueError("n must be an integer")
-    if n < 0:
-        raise ValueError("n must be non-negative")
-    if type(n_qpus) is not int:
-        raise ValueError("n_qpus must be an integer")
-    if n_qpus <= 0:
-        raise ValueError("n_qpus must be positive")
-    if type(capacity) is not int:
-        raise ValueError("capacity must be an integer")
-    if capacity < 0:
-        raise ValueError("capacity must be non-negative")
+    n = _partition_integer(n, label="n")
+    n_qpus = _partition_integer(n_qpus, label="n_qpus", positive=True)
+    capacity = _partition_integer(capacity, label="capacity")
     if n > n_qpus * capacity:
         raise RuntimeError("Insufficient capacity")
     if n == 0:
@@ -81,7 +81,7 @@ def _validate_and_normalize_partition_inputs(
             raise ValueError("weights must be a mapping of 2-tuples to numeric values")
         if weights:
             raise ValueError("weights must be empty when n == 0")
-        return {}
+        return n, n_qpus, capacity, {}
 
     normalized: dict[tuple[int, int], float] = {}
     for u, v, w in _iter_validated_weights(weights, n):
@@ -102,7 +102,7 @@ def _validate_and_normalize_partition_inputs(
         else:
             normalized[(a, b)] = merged
 
-    return normalized
+    return n, n_qpus, capacity, normalized
 
 
 def _build_weighted_adjacency(
@@ -179,25 +179,12 @@ def _validate_sa_parameters(
     p_swap: float,
 ) -> tuple[int, float, float, float]:
     """Validate and normalize simulated-annealing controls for TPCCAP-SA."""
-    if type(steps) is not int:
-        raise ValueError("steps must be an integer")
-    if steps < 0:
-        raise ValueError("steps must be non-negative")
-
     return (
-        steps,
+        _partition_integer(steps, label="steps"),
         _validate_positive_float(temp0, label="temp0"),
         _validate_positive_float(temp_end, label="temp_end"),
         _validate_probability(p_swap, label="p_swap"),
     )
-
-
-def _validate_comm_ports_per_qpu(comm_ports_per_qpu: int) -> None:
-    """Validate the comm-port count both TPCCAP searches share."""
-    if type(comm_ports_per_qpu) is not int:
-        raise ValueError("comm_ports_per_qpu must be an integer")
-    if comm_ports_per_qpu < 0:
-        raise ValueError("comm_ports_per_qpu must be non-negative")
 
 
 def _validate_tpccap_parameters(
@@ -205,23 +192,15 @@ def _validate_tpccap_parameters(
     comm_ports_per_qpu: int,
     max_passes: int,
     max_candidate_qpus: int,
-) -> None:
-    """Validate TPCCAP control parameters.
-
-    ``None`` is not a pass count or a candidate count; it fails here like any
-    other non-integer rather than inside the search.
-    """
-    _validate_comm_ports_per_qpu(comm_ports_per_qpu)
-
-    if type(max_passes) is not int:
-        raise ValueError("max_passes must be an integer")
-    if max_passes < 0:
-        raise ValueError("max_passes must be non-negative")
-
-    if type(max_candidate_qpus) is not int:
-        raise ValueError("max_candidate_qpus must be an integer")
-    if max_candidate_qpus <= 0:
-        raise ValueError("max_candidate_qpus must be positive")
+) -> tuple[int, int, int]:
+    """Validate and normalize TPCCAP control parameters."""
+    return (
+        _partition_integer(comm_ports_per_qpu, label="comm_ports_per_qpu"),
+        _partition_integer(max_passes, label="max_passes"),
+        _partition_integer(
+            max_candidate_qpus, label="max_candidate_qpus", positive=True
+        ),
+    )
 
 
 def _validate_tpccap_objective_parameters(
@@ -318,7 +297,7 @@ def heavy_edge_clustering_partition(
         be finite, non-boolean numerics and are treated as non-negative edge
         strengths.
     """
-    normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -488,7 +467,7 @@ def balanced_greedy_partition(
 
     This has no external deps (unlike METIS) but is strong enough for research baselines.
     """
-    normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -1398,7 +1377,7 @@ def tpccap_partition(
     candidates whose cut exceeds that range. If the selected cut still
     overflows, refinement also checks capacity-preserving swaps.
     """
-    _validate_tpccap_parameters(
+    comm_ports_per_qpu, max_passes, max_candidate_qpus = _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,
         max_passes=max_passes,
         max_candidate_qpus=max_candidate_qpus,
@@ -1410,7 +1389,7 @@ def tpccap_partition(
         congestion_routing=congestion_routing,
     )
     w_ebit_value = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
-    normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -1556,7 +1535,9 @@ def tpccap_sa_partition(
         temp_end=temp_end,
         p_swap=p_swap,
     )
-    _validate_comm_ports_per_qpu(comm_ports_per_qpu)
+    comm_ports_per_qpu = _partition_integer(
+        comm_ports_per_qpu, label="comm_ports_per_qpu"
+    )
     w_dist, w_port, w_cong = _validate_tpccap_objective_parameters(
         w_dist=w_dist,
         w_port=w_port,
@@ -1568,7 +1549,7 @@ def tpccap_sa_partition(
             anneal_w_cong, label="anneal_w_cong"
         )
     w_ebit = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
-    normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,

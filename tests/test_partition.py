@@ -1164,6 +1164,54 @@ def test_partitioners_reject_non_integer_n() -> None:
         )
 
 
+class PartitionCount(IntEnum):
+    PORTS = 1
+    CAPACITY = 2
+    QPUS = 3
+    QUBITS = 5
+
+
+@pytest.mark.parametrize("integer", [PartitionCount, np.int8])
+def test_partitioners_normalize_integral_sizes_and_controls(integer: Any) -> None:
+    weights = {(0, 1): 3.0, (1, 2): 2.0, (2, 3): 1.0, (3, 4): 2.0}
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    n, qpus, capacity, ports = map(integer, (5, 3, 2, 1))
+    baseline = heavy_edge_clustering_partition(5, weights, 3, 2)
+    assert heavy_edge_clustering_partition(n, weights, qpus, capacity) == baseline
+    assert balanced_greedy_partition(n, weights, qpus, capacity, seed=0) == (
+        balanced_greedy_partition(5, weights, 3, 2, seed=0)
+    )
+    assert tpccap_partition(
+        n,
+        weights,
+        qpus,
+        capacity,
+        ports,
+        paths,
+        seed=0,
+        max_passes=integer(3),
+        max_candidate_qpus=integer(2),
+    ) == (
+        tpccap_partition(
+            5, weights, 3, 2, 1, paths, seed=0, max_passes=3, max_candidate_qpus=2
+        )
+    )
+    assert tpccap_sa_partition(
+        n, weights, qpus, capacity, ports, paths, seed=0, steps=integer(3)
+    ) == tpccap_sa_partition(5, weights, 3, 2, 1, paths, seed=0, steps=3)
+
+
+def test_partition_capacity_product_is_computed_after_integer_normalization() -> None:
+    # 150 physical slots exceed the range of the inputs' narrow dtype.
+    result = balanced_greedy_partition(
+        np.int16(130), {}, np.int8(3), np.int8(50), seed=0
+    )
+
+    assert result.loads == [44, 43, 43]
+    assert len(result.part) == 130
+    assert result.cut == 0.0
+
+
 def test_balanced_greedy_partition_rejects_invalid_alpha_balance() -> None:
     with pytest.raises(ValueError, match="alpha_balance must be non-negative"):
         balanced_greedy_partition(

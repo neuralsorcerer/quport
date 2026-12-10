@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from functools import cache, partial
-from math import atan2, cos, frexp, fsum, isfinite, ldexp, sin, sqrt, tau
+from math import atan2, cos, frexp, fsum, isfinite, ldexp, prod, sin, sqrt, tau
 from operator import index
 from pathlib import Path
 from sys import float_info
@@ -606,7 +606,7 @@ def _needs_operation_expansion(
             or _integer_rotation_power(operation) is not None
             or _fractional_rotation(operation) is not None
             or _ordered_principal_powers(operation) is not None
-            or _single_scalar_control(operation) is not None
+            or _scalar_annotation_parts(operation) is not None
             or _needs_operation_expansion(base)
             or _normalize_annotation_phases(
                 base,
@@ -744,19 +744,9 @@ def _append_expanded(
                 phase = matrix.data[0, 0]
                 powered = GlobalPhaseGate(atan2(phase.imag, phase.real))
             operation = AnnotatedOperation(powered, controls) if controls else powered
-        if (
-            isinstance(operation, AnnotatedOperation)
-            and (control := _single_scalar_control(operation)) is not None
-        ):
-            # Control changes a scalar into a relative phase. Native synthesis
-            # can lose a tiny negative angle while normalizing a circuit phase.
-            definition = QuantumCircuit(1)
-            angle = operation.base_op.params[0]
-            if control.ctrl_state == 0:
-                definition.append(GlobalPhaseGate(angle), [])
-                angle = -angle
-            definition.p(angle, 0)
-        elif in_control_flow:
+        if isinstance(operation, AnnotatedOperation):
+            definition = _scalar_control_definition(operation)
+        if definition is None and in_control_flow:
             # Older Qiskit also leaves the diagonal gates created by controlled
             # unitary synthesis inside blocks. Lower these before entering one.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
@@ -2332,10 +2322,8 @@ def _powered_commuting_pauli_basis(
     amplification: Fraction,
     controls: list[ControlModifier],
 ) -> QuantumCircuit | None:
-    """Diagonalize commuting Pauli terms whose local axes differ."""
+    """Reduce commuting Pauli terms to independent Z axes."""
     wires = tuple(sorted({wire for _, indices in terms for wire in indices}))
-    if len(wires) > _MAX_JOINT_SPECTRUM_QUBITS:
-        return None
     positions = {wire: index for index, wire in enumerate(wires)}
     paulis = SparsePauliOp.from_sparse_list(
         [
@@ -2346,20 +2334,27 @@ def _powered_commuting_pauli_basis(
     ).paulis
     basis = QuantumCircuit(len(wires))
     diagonal_wires: set[int] = set()
-    while (
-        pivot := next((pauli for pauli in paulis if pauli.x.any()), None)
-    ) is not None:
-        support = {
-            index: axis
-            for index, axis in enumerate(reversed(pivot.to_label().removeprefix("-")))
-            if axis != "I" and index not in diagonal_wires
-        }
+    for _ in range(_MAX_JOINT_SPECTRUM_QUBITS):
+        remaining = (
+            {
+                index: axis
+                for index, axis in enumerate(
+                    reversed(pauli.to_label().removeprefix("-"))
+                )
+                if axis != "I" and index not in diagonal_wires
+            }
+            for pauli in paulis
+        )
+        support = next((word for word in remaining if word), None)
+        if support is None:
+            break
         wire = next(iter(support))
         step = _pauli_symmetry_basis(len(wires), wire, support)
         paulis = paulis.evolve(Clifford(step), frame="s")
         basis.compose(step, inplace=True)
-        # Every term commutes with the pivot, whose remaining support is Z
-        # on this wire. Later basis changes can leave the wire untouched.
+        # Each pivot moves its remaining parity to this wire. Commutation
+        # forces every other term to use only I or Z here, and later basis
+        # changes leave the wire untouched.
         diagonal_wires.add(wire)
 
     diagonal = {
@@ -2855,6 +2850,9 @@ def _range_reduce_rotation_annotation(
     operation: AnnotatedOperation, *, respect_definition: bool = False
 ) -> Gate | AnnotatedOperation | None:
     """Power a supported gate before rounding its angle or adding controls."""
+    scalar = _scale_scalar_annotation(operation)
+    if scalar is not None:
+        return scalar
     structured = _structured_gate_power(operation)
     if structured is not None:
         return structured
@@ -3051,12 +3049,112 @@ def _rotation_with_angle(operation: Any, angle: float) -> Gate:
     return result
 
 
-def _single_scalar_control(operation: AnnotatedOperation) -> ControlModifier | None:
-    if type(operation.base_op) is GlobalPhaseGate and len(operation.modifiers) == 1:
-        (modifier,) = operation.modifiers
-        if isinstance(modifier, ControlModifier) and modifier.num_ctrl_qubits == 1:
-            return modifier
+def _scalar_annotation_parts(
+    operation: AnnotatedOperation,
+) -> tuple[Any, list[InverseModifier | PowerModifier], list[ControlModifier]] | None:
+    parts = _annotation_power_parts(operation)
+    if parts is None:
+        return None
+    base, _, _ = parts
+    if base.num_qubits == 0 and (
+        type(base) is GlobalPhaseGate or _reads_custom_matrix(base, bare=True)
+    ):
+        return parts
     return None
+
+
+def _scale_scalar_annotation(
+    operation: AnnotatedOperation,
+) -> Gate | AnnotatedOperation | None:
+    """Evaluate a known scalar's powers before native matrix synthesis."""
+    parts = _scalar_annotation_parts(operation)
+    if parts is None:
+        return None
+    base, modifiers, controls = parts
+    if type(base) is not GlobalPhaseGate:
+        base = _custom_gate_unitary(base, bare=True)
+        if base is None:
+            return None
+    angle = finite_phase_angle(base.params[0])
+    if angle is None:
+        return None
+    try:
+        powers = [
+            Fraction(-1 if isinstance(modifier, InverseModifier) else modifier.power)
+            for modifier in modifiers
+        ]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if powers:
+        amplification = prod(
+            (max(Fraction(1), abs(power)) for power in powers), start=Fraction(1)
+        )
+        (phase,) = _principal_rotation_phases((Fraction(angle),), powers, amplification)
+        base = GlobalPhaseGate(float(phase), label=base.label)
+    else:
+        base = _normalize_annotation_phases(base)
+    return AnnotatedOperation(base, controls) if controls else base
+
+
+def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit | None:
+    if (
+        type(operation) is not AnnotatedOperation
+        or type(operation.base_op) is not GlobalPhaseGate
+    ):
+        return None
+    controls = operation.modifiers
+    if not controls or not all(
+        isinstance(control, ControlModifier) and control.num_ctrl_qubits > 0
+        for control in controls
+    ):
+        return None
+    angle = operation.base_op.params[0]
+    width = operation.num_qubits
+    if width == 1:
+        (control,) = controls
+        definition = QuantumCircuit(1)
+        if control.ctrl_state == 0:
+            definition.append(GlobalPhaseGate(angle), [])
+            angle = -angle
+        definition.p(angle, 0)
+        return definition
+    finite = finite_phase_angle(angle)
+    if finite is None:
+        return None
+    if not finite:
+        return QuantumCircuit(width)
+    if width > 2:
+        return _projector_exponential_with_controls(0, -Fraction(finite), {}, controls)
+
+    state = 0
+    for control in controls:
+        state = (state << control.num_ctrl_qubits) | control.ctrl_state
+    definition = QuantumCircuit(2)
+    # Expand the two bit tests as a constant, linear phases and their product.
+    # This avoids adding X gates, whose basis translation can introduce a phase
+    # error larger than the desired rotation.
+    if state == 0:
+        definition.append(GlobalPhaseGate(finite), [])
+    if abs(finite) < 2 * float_info.min:
+        # Binding a symbolic `angle / 2` in the CP definition can misround
+        # subnormal angles. Supply its parity phases as numerics instead.
+        half = finite / 2
+        first = half if state & 1 else -half
+        second = half if state & 2 else -half
+        definition.p(first, 0)
+        definition.p(second, 1)
+        definition.cx(0, 1)
+        definition.p(-half if (state == 0 or state == 3) else half, 1)
+        definition.cx(0, 1)
+        return definition
+    if state == 0:
+        definition.p(-finite, 0)
+        definition.p(-finite, 1)
+    elif state != 3:
+        definition.p(finite, state >> 1)
+        finite = -finite
+    definition.cp(finite, 0, 1)
+    return definition
 
 
 def validate_transpiler_settings(

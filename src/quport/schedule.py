@@ -2750,9 +2750,9 @@ def _gate_work(
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
     each block to bound its host port hold. Track readiness before setup and
-    before a teleport returns to bound when their transfers can start. Global
-    barriers divide the dependency chain into phases with their own durations
-    and rounding steps.
+    before a teleport returns to bound when their transfers can start.
+    Barriers covering all used quantum wires divide the dependency chain into
+    phases with their own durations and rounding steps.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     oneq, twoq, swap = (
@@ -2773,6 +2773,7 @@ def _gate_work(
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
+    phase_qubits: set[object] | None = None
     steps = 0
     prior_sync = prior_steps = 0
     copy_starts: dict[int, list[tuple[int, int, int]]] = {}
@@ -2807,7 +2808,24 @@ def _gate_work(
             for qubit in operands:
                 ready[qubit] = sync
             if isinstance(operation, Barrier):
-                if len(targets) == mapped.num_qubits:
+                whole_circuit = len(targets) == mapped.num_qubits
+                if not whole_circuit:
+                    if phase_qubits is None:
+                        # Full-width barriers and zero delays need not make
+                        # otherwise idle physical wires part of a phase.
+                        phase_qubits = {
+                            qubit
+                            for item in mapped.data
+                            if not _is_zero_delay(item.operation)
+                            and not (
+                                isinstance(item.operation, Barrier)
+                                and is_directive(item.operation)
+                                and len(item.qubits) == mapped.num_qubits
+                            )
+                            for qubit in item.qubits
+                        }
+                    whole_circuit = phase_qubits.issubset(instruction.qubits)
+                if whole_circuit:
                     global_barriers.append(index)
                     phase_bounds.append((sync - prior_sync, steps - prior_steps))
                     prior_sync, prior_steps = sync, steps

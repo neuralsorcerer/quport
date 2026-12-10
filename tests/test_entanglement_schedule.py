@@ -1830,6 +1830,55 @@ def test_audit_combines_conflicting_routes_and_work_in_different_phases(
         )
 
 
+@pytest.mark.parametrize(
+    "barrier", ["full", "used", "zero_delay_padding", "mixed_global", "scoped"]
+)
+def test_audit_counts_phases_across_barriers_covering_used_wires(barrier: str) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=3, comm_qubits_per_qpu=2, link_capacity=1)
+    model = LatencyModel(
+        oneq=400.0,
+        twoq=0.0,
+        epr_gen=100.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    first_source, second_source, local = arch.block_of_qpu(0).compute
+    first_target, second_target, unused = arch.block_of_qpu(1).compute
+    mapped.cx(first_source, first_target)
+    mapped.cx(second_source, second_target)
+    if barrier == "full":
+        mapped.barrier()
+    else:
+        scope = [first_source, second_source, first_target, second_target]
+        if barrier != "scoped":
+            scope.append(local)
+        mapped.barrier(*scope)
+    mapped.x(local)
+    if barrier == "zero_delay_padding":
+        mapped.delay(0, unused)
+    elif barrier == "mixed_global":
+        mapped.barrier()
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (400.0 if barrier == "scoped" else 600.0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    claimed = replace(summary, makespan=500.0)
+    problems = audit_entanglement_schedule(claimed, mapped, arch, model)
+    if barrier == "scoped":
+        assert problems == ()
+    else:
+        assert problems == (
+            "makespan is 500.0, but gate dependencies and link transfers in "
+            "phases separated by global barriers need at least 600.0",
+        )
+
+
 @pytest.mark.parametrize("local_phase", [False, True])
 @pytest.mark.parametrize("protocol_work", [False, True])
 def test_audit_allows_legacy_rounding_in_conflicting_routes(

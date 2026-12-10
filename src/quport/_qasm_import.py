@@ -1956,21 +1956,60 @@ class _CompatibilityConverter(ConvertVisitor):
                     return parameter, (*factors, int(value))
         return None
 
-    def _is_portable_deferred_phase_call(
-        self, node: ast.Expression, context: State
-    ) -> bool:
-        """Recognize a portable unary function applied directly to one input."""
+    def _portable_deferred_phase_call(
+        self, node: ast.Expression, context: State, angle: ParameterExpression
+    ) -> ParameterExpression | None:
+        """Preserve a portable unary function's input before applying its scale."""
         if not isinstance(node, ast.FunctionCall) or len(node.arguments) != 1:
-            return False
+            return None
         name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        if name not in _PORTABLE_DEFERRED_PHASE_FUNCTIONS:
+            return None
         argument = node.arguments[0]
-        return (
-            name in _PORTABLE_DEFERRED_PHASE_FUNCTIONS
-            and isinstance(argument, ast.Identifier)
-            and isinstance(
-                self._resolve_scalar_phase_angle(argument, context), Parameter
+        if isinstance(argument, ast.Identifier):
+            return (
+                angle
+                if isinstance(
+                    self._resolve_scalar_phase_angle(argument, context), Parameter
+                )
+                else None
             )
-        )
+        if (
+            not isinstance(argument, ast.BinaryExpression)
+            or argument.op.name not in {"/", "*"}
+            or name == "sqrt"
+        ):
+            # Legacy Qiskit can distribute a square root across a quotient.
+            return None
+        input_node, constant = argument.lhs, argument.rhs
+        if argument.op.name == "*" and isinstance(constant, ast.Identifier):
+            input_node, constant = constant, input_node
+        if not isinstance(input_node, ast.Identifier) or not isinstance(
+            constant, (ast.IntegerLiteral, ast.FloatLiteral)
+        ):
+            return None
+        # An integer denominator must still select real division on reload.
+        value, kind = _ScalarAngleResolver(context, None).visit(input_node)
+        if not isinstance(value, Parameter) or not isinstance(kind, import_types.Float):
+            return None
+        factor = constant.value
+        if factor <= 0 or (isinstance(factor, float) and not isfinite(factor)):
+            return None
+        denominator = Fraction(factor)
+        if argument.op.name == "*":
+            denominator = 1 / denominator
+        divisor = denominator.numerator
+        if (
+            denominator.denominator != 1
+            or divisor >= 1 << 63
+            or divisor & (divisor - 1)
+        ):
+            return None
+        # Binary64 multiplication by the reciprocal has the same rounding as
+        # division by this power of two. Keep the integer division in the SDK's
+        # symbolic expression so it cannot discard a real factor on binding.
+        result: ParameterExpression = getattr(value / divisor, name)()
+        return result
 
     def _scalar_phase_powers(
         self, node: ast.QuantumPhase, context: State
@@ -2065,11 +2104,12 @@ class _CompatibilityConverter(ConvertVisitor):
                             factored is None
                             and not overflows
                             and context.scope is not Scope.GATE
-                            and self._is_portable_deferred_phase_call(
-                                node.argument, context
-                            )
                         ):
-                            factored = term, ()
+                            base = self._portable_deferred_phase_call(
+                                node.argument, context, term
+                            )
+                            if base is not None:
+                                factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
                             "an overflowing scalar phase scale requires an unscaled input parameter"
@@ -2775,9 +2815,12 @@ class _CompatibilityConverter(ConvertVisitor):
             return self._resolve_signed_comparison(node, signed_casts, context)
         values = []
         for operand in operands:
+            # Comparisons can also be nested inside another condition or selector.
             view = (
                 self._resolve_bit_view(operand, context, None)
-                if id(operand) in self._register_view_operands
+                if node.op.name in ("==", "!=")
+                and isinstance(operand, ast.IndexExpression)
+                and _is_range_index(operand.index)
                 else None
             )
             values.append(

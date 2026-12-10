@@ -2534,6 +2534,70 @@ def test_ordered_powers_use_the_joint_pauli_eigenphases(
         )
 
 
+def test_wide_commuting_pauli_powers_use_independent_parities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import DiagonalGate, PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    generator = SparsePauliOp.from_list(
+        [("Z" * 12, 4.0), ("I" * 6 + "Z" * 6, 8.0), ("I" * 12, 0.375)]
+    )
+    evolution = PauliEvolutionGate(generator, time=0.25, synthesis=MatrixExponential())
+    source = QuantumCircuit(14)
+    source.append(
+        AnnotatedOperation(
+            evolution,
+            [
+                ControlModifier(1, 0),
+                PowerModifier(4),
+                PowerModifier(0.5),
+                ControlModifier(1, 1),
+                PowerModifier(-3),
+            ],
+        ),
+        source.qubits,
+    )
+
+    # Compute the two half-register parities explicitly, then apply the
+    # independently powered joint spectrum on those bits and the controls.
+    parity = source.copy_empty_like()
+    for wire in range(3, 8):
+        parity.cx(wire, 2)
+    for wire in range(9, 14):
+        parity.cx(wire, 8)
+    diagonal = np.ones(16, dtype=complex)
+    for basis in range(1, 16, 4):
+        lo = 1 - 2 * ((basis >> 2) & 1)
+        hi = 1 - 2 * ((basis >> 3) & 1)
+        eigenvalue = 0.375 + 8 * lo + 4 * lo * hi
+        diagonal[basis] = np.exp(-1.5j * np.angle(np.exp(-1j * eigenvalue)))
+    reference = parity.copy()
+    reference.append(DiagonalGate(diagonal), [0, 1, 2, 8])
+    reference.compose(parity.inverse(), inplace=True)
+
+    def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a four-eigenvalue spectrum formed a full-width matrix")
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=14, comm_qubits_per_qpu=0)
+    )
+    assert verify_distributed_program(source, {0: reference}, (), arch, atol=1e-12)
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    assert verify_distributed_program(translated, {0: reference}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("nested", [True, False], ids=["stacked", "combined"])
 @pytest.mark.parametrize(
     ("label", "weight", "scalar", "time", "powers", "state", "phases"),
