@@ -64,16 +64,22 @@ from qiskit.circuit import (
     ControlModifier,
     Delay,
     Gate,
+    Instruction,
     InverseModifier,
     Operation,
     ParameterExpression,
     PowerModifier,
     QuantumCircuit,
+    Qubit,
 )
 from qiskit.circuit.library import (
+    DiagonalGate,
     HamiltonianGate,
     PauliEvolutionGate,
     PauliGate,
+    UCRXGate,
+    UCRYGate,
+    UCRZGate,
     UnitaryGate,
 )
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
@@ -263,6 +269,9 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        For a native Pauli matrix exponential or stock Lie or Suzuki product
        formula, the sparse generator proves an operand is diagonal when
        every nonzero term commutes with its ``Z``.
+       A native ``DiagonalGate`` preserves all its operands. A uniformly
+       controlled Pauli rotation preserves its controls and also its target
+       for a Z rotation, subject to any cached definition.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -328,7 +337,15 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         if name in DIAGONAL_1Q_GATES:
             return frozenset({0})
 
-    if type(operation) in (PauliGate, HamiltonianGate, PauliEvolutionGate):
+    if type(operation) in (
+        PauliGate,
+        HamiltonianGate,
+        PauliEvolutionGate,
+        DiagonalGate,
+        UCRXGate,
+        UCRYGate,
+        UCRZGate,
+    ):
         width = operation.num_qubits
         if type(operation) is PauliGate:
             generator = operation.params[0]
@@ -344,17 +361,51 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
             native_positions = (
                 _matrix_diagonal_positions(operation.params[0], width) or frozenset()
             )
-        else:
+        elif type(operation) is PauliEvolutionGate:
             native_positions = _pauli_evolution_diagonal_positions(operation)
+        elif type(operation) is DiagonalGate:
+            if len(operation.params) != 1 << width or not all(
+                isfinite(entry.real) and isfinite(entry.imag)
+                for entry in operation.params
+            ):
+                return frozenset()
+            native_positions = frozenset(range(width))
+        else:
+            axis = operation.rot_axes
+            if (
+                axis not in ("X", "Y", "Z")
+                or len(operation.params) != 1 << (width - 1)
+                or any(finite_phase_angle(angle) is None for angle in operation.params)
+            ):
+                return frozenset()
+            native_positions = frozenset(range(0 if axis == "Z" else 1, width))
         definition = operation._definition
         if native_positions and definition is not None:
             # Qiskit can use the native matrix or the circuit definition.
             # A caller can replace a cached definition, so check both forms.
             if definition.num_qubits != width:
                 return frozenset()
-            return native_positions & _circuit_diagonal_positions(
-                definition, ancestors | {id(operation)}
-            )
+            path = ancestors | {id(operation)}
+            if type(operation) in (UCRXGate, UCRYGate, UCRZGate):
+                # Qiskit packages these decompositions in a single instruction
+                # over the same wires and in the same order as the rotation.
+                if len(definition.data) == 1:
+                    (instruction,) = definition.data
+                    wrapper = instruction.operation
+                    if (
+                        type(wrapper) is Instruction
+                        and instruction.qubits == tuple(definition.qubits)
+                        and not instruction.clbits
+                        and wrapper.definition is not None
+                        and wrapper.definition.num_qubits == width
+                    ):
+                        definition = wrapper.definition
+                        path |= {id(wrapper)}
+                if 0 in native_positions and _ucrz_definition_is_diagonal(
+                    definition, path
+                ):
+                    return native_positions
+            return native_positions & _circuit_diagonal_positions(definition, path)
         return native_positions
 
     if isinstance(operation, UnitaryGate):
@@ -506,6 +557,23 @@ def _circuit_diagonal_positions(
             if position not in diagonal
         )
     return frozenset(set(range(definition.num_qubits)) - disturbed)
+
+
+def _ucrz_definition_is_diagonal(
+    definition: QuantumCircuit, ancestors: frozenset[int]
+) -> bool:
+    """Check cancellation of CNOTs on the rotation target of a cached UCRZ."""
+    target = definition.qubits[0]
+    odd_controls: set[Qubit] = set()
+    for instruction in definition.data:
+        operation = instruction.operation
+        if is_standard_gate(operation, "cx") and instruction.qubits[1] == target:
+            # All other instructions preserve the computational labels, so
+            # the target flips once for each active control with odd parity.
+            odd_controls.symmetric_difference_update((instruction.qubits[0],))
+        elif len(_diagonal_positions(operation, ancestors)) != len(instruction.qubits):
+            return False
+    return not odd_controls
 
 
 def acts_diagonally(operation: Operation | Any, position: int) -> bool:

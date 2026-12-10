@@ -21,7 +21,7 @@ from functools import cache, partial
 from itertools import pairwise
 from math import isfinite, pi, remainder, tau, ulp
 from sys import float_info
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import openqasm3
@@ -35,6 +35,7 @@ from qiskit.circuit import (
     ClassicalRegister,
     Clbit,
     ControlFlowOp,
+    Duration,
     ForLoopOp,
     Gate,
     Parameter,
@@ -92,6 +93,7 @@ _PHASE_VALUE_TYPES = (
     import_types.Float,
     import_types.Angle,
 )
+_TURN_CONSTANT_NAMES = {"pi", "π", "tau", "τ"}
 _PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
     "abs": abs,
     "arccos": math.acos,
@@ -115,7 +117,43 @@ _PHASE_FUNCTION_ALIASES = {
 }
 
 
-class _ScalarPhaseResolver(ValueResolver):
+class _ScalarAngleResolver(ValueResolver):
+    """Identify subexpressions that contribute no named turn."""
+
+    def __init__(self, context: State, ignored_turn_nodes: set[int] | None):
+        super().__init__(context, strict=False)
+        self._ignored_turn_nodes = ignored_turn_nodes
+
+    def visit(
+        self, node: ast.QASMNode, context: None = None
+    ) -> tuple[Any, import_types.Type]:
+        value, value_type = super().visit(node, context)
+        if (
+            self._ignored_turn_nodes is not None
+            and isinstance(value, (int, float))
+            and value == 0
+        ):
+            # A canceled term such as tau - 2*pi contributes no named turn.
+            self._ignored_turn_nodes.add(id(node))
+        return value, value_type
+
+    def visit_Identifier(self, node: ast.Identifier) -> tuple[Any, import_types.Type]:
+        value, value_type = super().visit_Identifier(node)
+        if self._ignored_turn_nodes is not None and node.name in _TURN_CONSTANT_NAMES:
+            symbol = self._context.symbol_table.get(node.name, node)
+            if symbol is not None and symbol.scope is not Scope.BUILTIN:
+                self._ignored_turn_nodes.add(id(node))
+        return value, value_type
+
+    def angle(self, node: ast.Expression) -> float | ParameterExpression:
+        value, value_type = self.resolve(node)
+        if not isinstance(value_type, _PHASE_VALUE_TYPES):
+            raise_from_node(node, "required an angle-like value")
+        angle: float | ParameterExpression = value
+        return angle
+
+
+class _ScalarPhaseResolver(_ScalarAngleResolver):
     """Resolve symbolic phase arithmetic written by the circuit exporter."""
 
     def visit_Identifier(
@@ -216,26 +254,37 @@ _PHASE_SOURCE_OPERATORS = {
 }
 
 
-def _has_turn_constant(node: ast.Expression) -> bool:
+def _has_turn_constant(
+    node: ast.Expression, ignored_turn_nodes: set[int] | None = None
+) -> bool:
+    if ignored_turn_nodes is not None and id(node) in ignored_turn_nodes:
+        return False
     if isinstance(node, ast.Identifier):
-        return node.name in {"pi", "π", "tau", "τ"}
+        return node.name in _TURN_CONSTANT_NAMES
     if isinstance(node, ast.UnaryExpression):
-        return _has_turn_constant(node.expression)
+        return _has_turn_constant(node.expression, ignored_turn_nodes)
     if isinstance(node, ast.BinaryExpression):
-        return _has_turn_constant(node.lhs) or _has_turn_constant(node.rhs)
+        return _has_turn_constant(node.lhs, ignored_turn_nodes) or _has_turn_constant(
+            node.rhs, ignored_turn_nodes
+        )
     if isinstance(node, ast.FunctionCall) and len(node.arguments) == 1:
         name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
         if name in {"abs", "conjugate"}:
             # For real angles these preserve the magnitude without rounding.
-            return _has_turn_constant(node.arguments[0])
+            return _has_turn_constant(node.arguments[0], ignored_turn_nodes)
     return False
 
 
 def _has_raw_phase(
-    node: ast.QuantumPhase, addends: Iterable[float | ParameterExpression]
+    node: ast.QuantumPhase,
+    addends: Iterable[float | ParameterExpression],
+    *,
+    has_turn: bool,
 ) -> bool:
     # An authored expression such as 2*pi + eps means a full turn plus eps.
     # A large decimal literal can instead represent a raw phase gate angle.
+    if has_turn:
+        return False
     argument = node.argument
     signed_literal = (
         not node.modifiers
@@ -246,7 +295,7 @@ def _has_raw_phase(
         isinstance(term, (int, float))
         and (abs(term) >= tau or (term < 0 and signed_literal))
         for term in addends
-    ) and not _has_turn_constant(argument)
+    )
 
 
 def _principal_scalar_phase(
@@ -384,7 +433,9 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
 class _ControlFlowUsage(QASMVisitor):
     """Find real-time unsigned binders used by classical control."""
 
-    def __init__(self, switch_selectors: dict[int, _SwitchSelector]) -> None:
+    def __init__(
+        self, switch_selectors: dict[int, _SwitchSelector], source: str
+    ) -> None:
         self.explicit_uint: set[int] = set()
         self.referenced: set[int] = set()
         self.conditional: set[int] = set()
@@ -392,6 +443,9 @@ class _ControlFlowUsage(QASMVisitor):
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
         self.direct_switches: dict[int, _SwitchSelector] = {}
+        self.duration_repaired = False
+        self.exact_box_durations: set[int] = set()
+        self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
@@ -450,9 +504,35 @@ class _ControlFlowUsage(QASMVisitor):
         self._visit_local(node.block)
 
     def visit_Box(self, node: ast.Box) -> None:
-        if node.duration is not None:
+        if isinstance(node.duration, ast.DurationLiteral):
+            rounded = node.duration.value
+            self.visit(node.duration)
+            if node.duration.value != rounded:
+                self.exact_box_durations.add(id(node.duration))
+        elif node.duration is not None:
             self.visit(node.duration)
         self._visit_local(node.body)
+
+    def visit_DurationLiteral(self, node: ast.DurationLiteral) -> None:
+        span = node.span
+        if node.unit.name != "dt" or node.value < 2**53 or span is None:
+            return
+        # The parser stores duration literals as floats. Recover the exact
+        # count for decimal integers, keeping the SDK's other duration forms.
+        lines = self._lines[span.start_line - 1 : span.end_line]
+        lines[-1] = lines[-1][: span.end_column + 1]
+        lines[0] = lines[0][span.start_column :]
+        spelling = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", "\n".join(lines), flags=re.S)
+        match = re.fullmatch(r"([0-9][0-9_]*)[ \t]*dt", spelling.strip("[]() \t\r\n"))
+        if match is None:
+            return
+        try:
+            value = int(match[1])
+        except ValueError:
+            return
+        if value != node.value:
+            node.value = value
+            self.duration_repaired = True
 
     def visit_CompoundStatement(self, node: ast.CompoundStatement) -> None:
         self._visit_local(node.statements)
@@ -798,6 +878,7 @@ class _CompatibilityConverter(ConvertVisitor):
         ordered_phases: set[int],
         phase_groups: dict[int, int],
         phase_bindings: dict[int, _PhaseBinding],
+        exact_box_durations: set[int],
         exact_numeric: bool = True,
     ) -> None:
         super().__init__()
@@ -812,6 +893,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._ordered_phases = ordered_phases
         self._phase_groups = phase_groups
         self._phase_bindings = phase_bindings
+        self._exact_box_durations = exact_box_durations
         self._symbolic_phase_headers: set[State] = set()
         self._pending_phases: dict[
             int,
@@ -820,6 +902,7 @@ class _CompatibilityConverter(ConvertVisitor):
                     ast.QuantumPhase,
                     float | ParameterExpression,
                     tuple[float | ParameterExpression, ...],
+                    bool,
                 ]
             ],
         ] = {}
@@ -859,6 +942,20 @@ class _CompatibilityConverter(ConvertVisitor):
             return converted
         finally:
             self._last_gate_statement = None
+
+    def _resolve_constant_duration(
+        self, node: ast.Expression, context: State
+    ) -> tuple[Any, str]:
+        duration, unit = super()._resolve_constant_duration(node, context)
+        if (
+            context.scope is Scope.LOCAL
+            and id(node) in self._exact_box_durations
+            and duration < 2**63
+        ):
+            # Qiskit can store numeric box durations via binary64 when it
+            # packs a surrounding scope. A duration literal keeps the ticks.
+            return expr.lift(Duration.dt(duration)), "expr"
+        return duration, unit
 
     def _define_gate(
         self,
@@ -928,7 +1025,15 @@ class _CompatibilityConverter(ConvertVisitor):
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
-        angle = self._resolve_scalar_phase_angle(node.argument, context)
+        has_turn = _has_turn_constant(node.argument)
+        ignored_turn_nodes: set[int] | None = (
+            set() if self._exact_numeric and has_turn else None
+        )
+        angle = self._resolve_scalar_phase_angle(
+            node.argument, context, ignored_turn_nodes=ignored_turn_nodes
+        )
+        if ignored_turn_nodes:
+            has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
         if self._exact_numeric and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
@@ -968,32 +1073,38 @@ class _CompatibilityConverter(ConvertVisitor):
             context.circuit.append(GlobalPhaseGate(angle), [])
             return context
         group = self._phase_groups.get(id(node)) if self._exact_numeric else None
+        # A large raw offset needs its own gate even on SDKs that preserve
+        # small constants in unbound symbolic expressions.
+        may_have_raw_offset = not has_turn and isinstance(angle, ParameterExpression)
         addends: tuple[float | ParameterExpression, ...] = (
             self._phase_addends(node.argument, angle, context)
             if self._preserve_phases
             or group is not None
-            or (self._exact_numeric and node.modifiers)
+            or (self._exact_numeric and (node.modifiers or may_have_raw_offset))
             else (angle,)
         )
         if node.modifiers:
-            addends = self._modify_scalar_phase(node, addends, context)
+            addends = self._modify_scalar_phase(
+                node, addends, context, has_turn=has_turn
+            )
         if group is not None:
             pending = self._pending_phases.setdefault(group, [])
-            pending.append((node, angle, addends))
+            pending.append((node, angle, addends, has_turn))
             if id(node) == group:
                 del self._pending_phases[group]
-                grouped_addends = (term for _, _, items in pending for term in items)
-                raw = any(_has_raw_phase(item, terms) for item, _, terms in pending)
-                raw_group = all(
-                    not _has_turn_constant(item.argument) for item, _, _ in pending
+                grouped_addends = (term for _, _, items, _ in pending for term in items)
+                raw = any(
+                    _has_raw_phase(item, terms, has_turn=authored_turn)
+                    for item, _, terms, authored_turn in pending
                 )
+                raw_group = all(not authored_turn for _, _, _, authored_turn in pending)
                 if not self._set_exact_entry_phase(
                     context, grouped_addends, raw=raw, raw_group=raw_group
                 ):
-                    for statement, resolved, terms in pending:
+                    for statement, resolved, terms, _ in pending:
                         self._apply_scalar_phase(statement, context, resolved, terms)
         else:
-            raw = _has_raw_phase(node, addends)
+            raw = _has_raw_phase(node, addends, has_turn=has_turn)
             if (
                 not self._exact_numeric
                 or ordered
@@ -1269,6 +1380,8 @@ class _CompatibilityConverter(ConvertVisitor):
         node: ast.QuantumPhase,
         addends: tuple[float | ParameterExpression, ...],
         context: State,
+        *,
+        has_turn: bool,
     ) -> tuple[float | ParameterExpression, ...]:
         # Read powers from the gate outwards. An inner principal reduction
         # also needs enough precision for the powers that follow it.
@@ -1304,7 +1417,6 @@ class _CompatibilityConverter(ConvertVisitor):
             powers.append((modifier, exponent))
 
         terms: tuple[float | Fraction | ParameterExpression, ...] = addends
-        has_turn = _has_turn_constant(node.argument)
         for modifier, exponent in powers:
             if modifier.modifier is ast.GateModifierName.inv:
                 terms = tuple(-term for term in terms)
@@ -1390,19 +1502,22 @@ class _CompatibilityConverter(ConvertVisitor):
         return tuple(result)
 
     def _resolve_scalar_phase_angle(
-        self, node: ast.Expression, context: State
+        self,
+        node: ast.Expression,
+        context: State,
+        *,
+        ignored_turn_nodes: set[int] | None = None,
     ) -> float | ParameterExpression:
         try:
-            angle: float | ParameterExpression = self._resolve_angle(node, context)
+            if ignored_turn_nodes is None:
+                return self._resolve_angle(node, context)
+            return _ScalarAngleResolver(context, ignored_turn_nodes).angle(node)
         except ConversionError:
-            resolved, value_type = _ScalarPhaseResolver(context, strict=False).resolve(
-                node
-            )
-            if not isinstance(value_type, _PHASE_VALUE_TYPES):
-                raise_from_node(node, "required an angle-like value")
-            angle = resolved
+            if ignored_turn_nodes is not None:
+                ignored_turn_nodes.clear()
+            angle = _ScalarPhaseResolver(context, ignored_turn_nodes).angle(node)
             self.phase_repaired = True
-        return angle
+            return angle
 
     def _phase_addends(
         self,
@@ -1676,13 +1791,19 @@ class _CompatibilityConverter(ConvertVisitor):
                     offset = self._resolve_operand(index, context)
                     # Leave literal register indices as direct bits. A typed
                     # value has no direct bit to look up through the importer.
-                    if isinstance(offset, (ClassicalRegister, expr.Expr)) or (
+                    if isinstance(offset, (ClassicalRegister, expr.Expr)):
+                        return expr.index(target, offset)
+                    if (
                         isinstance(target, expr.Expr)
                         and isinstance(target.type, types.Uint)
                         and type(offset) is int
-                        and 0 <= offset < target.type.width
                     ):
-                        return expr.index(target, offset)
+                        width = target.type.width
+                        # OpenQASM counts negative bit indices from the high end.
+                        if offset < 0:
+                            offset += width
+                        if 0 <= offset < width:
+                            return expr.index(target, offset)
         if isinstance(node, ast.UnaryExpression):
             if node.op.name == "!":
                 return expr.logic_not(self._resolve_predicate(node.expression, context))
@@ -1824,7 +1945,7 @@ def load_compatible_qasm3(
         if required_comparisons and "switch" in source
         else _ExportedSwitches(set(), {})
     )
-    collector = _ControlFlowUsage(switches.selectors)
+    collector = _ControlFlowUsage(switches.selectors, source)
     collector.visit(program)
     if required_comparisons:
         switches.selectors.update(collector.direct_switches)
@@ -1860,6 +1981,7 @@ def load_compatible_qasm3(
         and not has_reordered_gate
         and not compound_conditions
         and not switches.selectors
+        and not collector.duration_repaired
     ):
         return None
     conversion_errors = (
@@ -1881,6 +2003,7 @@ def load_compatible_qasm3(
         ordered_phases=ordered_phases,
         phase_groups=phase_groups,
         phase_bindings=phase_bindings,
+        exact_box_durations=collector.exact_box_durations,
     )
     try:
         converter = make_converter()
@@ -1911,5 +2034,6 @@ def load_compatible_qasm3(
         or converter.compound_condition_repaired
         or converter.gate_order_repaired
         or switches.selectors
+        or collector.duration_repaired
     )
     return state.circuit if repaired else None

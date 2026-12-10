@@ -247,6 +247,8 @@ unsigned loop index or a register bit indexed by it. QuPort exports wide
 selectors and unsigned literal selectors through a temporary of the original
 width. Constant classical-register indices refer to the selected bit in both
 selector and access checks.
+Negative indices on a fixed-width unsigned expression count from the end of
+that expression's declared width.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -260,6 +262,8 @@ would otherwise erase part of the sum. When a scope has symbolic and numeric
 phase statements, QuPort can accumulate their numeric terms separately while
 preserving the grouping of symbolic terms during later binding. Large finite
 scalar angles retain their unwrapped values through export and reload.
+Canceled uses of named turn constants, such as `pi - pi`, leave the treatment
+of the surrounding scalar phase unchanged.
 If numeric powers produce a final scalar angle too large for a single
 binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
@@ -312,6 +316,8 @@ projector subspace has two eigenphases on that subspace and the scalar
 eigenphase elsewhere. The compiler and verifier can apply ordered powers
 to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
+The same control treatment applies to integer powers of commuting projector
+products and accompanying Pauli sums with an exact product synthesis.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -470,6 +476,9 @@ Field meanings:
   object with `used: true`, independent of the name Qiskit may regenerate.
   A loop's `index_set` is either a list or a compact range with `start`, `last`,
   and `step`.
+  New manifests record a box's numeric duration and unit or its lack of a
+  duration in `box_duration`. Reassembly verifies recorded durations in nested
+  boxes as well.
   Reassembly checks these records and gets the executable operation from the
   mapped circuit. With `source_operands`, the `qubits` records pair each
   physical source qubit used in the body with its original operand slot.
@@ -700,7 +709,8 @@ satisfy whatever the timing:
   combined concurrent transfers, even when the pairs share different links.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
-  to bound the makespan.
+  to bound the makespan. A live cat copy spanning both boundaries of a phase
+  occupies a host port throughout that phase.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows

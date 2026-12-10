@@ -1433,6 +1433,51 @@ def _projector_product_exponential(
     return circuit
 
 
+def _projector_exponential_with_controls(
+    width: int,
+    scalar: Fraction,
+    terms: dict[_PauliWord, Fraction],
+    controls: Sequence[ControlModifier],
+    *,
+    companion: _PauliProduct | None = None,
+) -> QuantumCircuit:
+    """Restrict each sparse rotation to the joint control state."""
+    if not controls:
+        return _projector_product_exponential(
+            width, _CommutingProjectorProduct(scalar, terms, companion)
+        )
+    # Qiskit can miscompile controls attached to the composed circuit.
+    # Outer modifiers prepend wires, including for open controls.
+    control_label = "".join(
+        str((modifier.ctrl_state >> bit) & 1)
+        for modifier in reversed(controls)
+        for bit in range(modifier.num_ctrl_qubits)
+    )
+    num_controls = len(control_label)
+    control_wires = tuple(range(num_controls))
+    controlled = {
+        (
+            control_label + label,
+            control_wires + tuple(wire + num_controls for wire in wires),
+        ): angle
+        for (label, wires), angle in terms.items()
+    }
+    if scalar:
+        controlled[(control_label, control_wires)] = scalar
+    circuit = _projector_product_exponential(
+        width + num_controls, _CommutingProjectorProduct(Fraction(), controlled)
+    )
+    if companion is not None:
+        projector = SparseObservable.from_list([(control_label[::-1], 1.0)])
+        circuit.compose(
+            _pauli_component_exponential(
+                width, Fraction(), *companion, control_projector=projector
+            ),
+            inplace=True,
+        )
+    return circuit
+
+
 def _pauli_product(
     width: int, angles: Mapping[_PauliWord, Fraction]
 ) -> _PauliProduct | None:
@@ -1664,14 +1709,25 @@ def _pauli_component_exponential(
     paulis: tuple[Pauli, ...],
     vector: tuple[Fraction, ...],
     components: Sequence[Sequence[int]],
+    *,
+    control_projector: SparseObservable | None = None,
 ) -> QuantumCircuit:
     """Compose exact evolutions of the mutually commuting component sums."""
-    body = QuantumCircuit(width)
+    num_controls = 0 if control_projector is None else control_projector.num_qubits
+    body = QuantumCircuit(width + num_controls)
     with _decimal_exponential_angles(scalar, vector) as (phase, axes, turn):
         if phase:
-            body.append(GlobalPhaseGate(phase), [])
+            if control_projector is None:
+                body.append(GlobalPhaseGate(phase), [])
+            else:
+                body.append(
+                    PauliEvolutionGate(control_projector, time=-phase),
+                    body.qubits[:num_controls],
+                )
         for component in components:
-            _append_anticommuting_evolution(body, paulis, axes, turn, component)
+            _append_anticommuting_evolution(
+                body, paulis, axes, turn, component, control_projector=control_projector
+            )
     return body
 
 
@@ -1683,6 +1739,7 @@ def _append_anticommuting_evolution(
     component: Sequence[int],
     *,
     central_angle: float | None = None,
+    control_projector: SparseObservable | None = None,
 ) -> None:
     """Conjugate a single Pauli rotation into an anticommuting exponential."""
     pivot = paulis[component[0]]
@@ -1702,11 +1759,24 @@ def _append_anticommuting_evolution(
         rotations.append((generator, angle))
     if central_angle is None:
         central_angle = float(radius.remainder_near(turn))
+    num_controls = 0 if control_projector is None else control_projector.num_qubits
+    targets = body.qubits[num_controls:]
+    # Both basis changes cancel on the inactive control states. Only the
+    # central rotation requires the control projector.
     for generator, angle in rotations:
-        body.append(PauliEvolutionGate(generator, time=-angle), body.qubits)
-    body.append(PauliEvolutionGate(pivot, time=central_angle), body.qubits)
+        body.append(PauliEvolutionGate(generator, time=-angle), targets)
+    if control_projector is None:
+        body.append(PauliEvolutionGate(pivot, time=central_angle), targets)
+    else:
+        observable = SparseObservable.from_sparse_pauli_op(SparsePauliOp(pivot))
+        body.append(
+            PauliEvolutionGate(
+                observable.tensor(control_projector), time=central_angle
+            ),
+            body.qubits,
+        )
     for generator, angle in reversed(rotations):
-        body.append(PauliEvolutionGate(generator, time=angle), body.qubits)
+        body.append(PauliEvolutionGate(generator, time=angle), targets)
 
 
 def _range_reduce_pauli_formula(
@@ -2003,7 +2073,7 @@ def _bound_rotation_power_parts(
 def _integer_rotation_power(
     operation: AnnotatedOperation,
 ) -> tuple[Any, float, int, list[ControlModifier]] | None:
-    """Find a bound rotation with a nontrivial exact integer power."""
+    """Find a bound rotation with a supported exact integer power."""
     parts = _bound_rotation_power_parts(operation)
     if parts is None:
         return None
@@ -2020,9 +2090,32 @@ def _integer_rotation_power(
         if factor != modifier.power:
             return None
         exponent *= factor
-    if abs(exponent) == 1:
+    if abs(exponent) == 1 and not (type(base) is PauliEvolutionGate and controls):
         return None
     return base, angle, exponent, controls
+
+
+def _integer_powered_pauli_evolution(
+    evolution: PauliEvolutionGate, exponent: int, controls: list[ControlModifier]
+) -> tuple[QuantumCircuit, list[ControlModifier]] | None:
+    """Synthesize integer powers, keeping controls on sparse projector terms."""
+    if controls:
+        plan = _pauli_exponential_plan(evolution, power=exponent, large_only=False)
+        if isinstance(plan, _CommutingProjectorProduct) and not isinstance(
+            plan.pauli, _PauliSymmetrySectors
+        ):
+            definition = _projector_exponential_with_controls(
+                evolution.num_qubits,
+                plan.scalar,
+                plan.terms,
+                controls,
+                companion=plan.pauli,
+            )
+            return definition, []
+    if abs(exponent) == 1:
+        return None
+    definition = _range_reduced_evolution(evolution, power=exponent)
+    return None if definition is None else (definition, controls)
 
 
 def _large_fractional_rotation(
@@ -2154,32 +2247,8 @@ def _fractionally_powered_pauli_evolution(
                 projector: outside - (positive + negative) / 2,
                 word: (negative - positive) / 2,
             }
-        width = evolution.num_qubits
-        scalar = -outside
-        if controls:
-            # Include the joint control projector in every rotation, since
-            # Qiskit 2.2 can miscompile controls on the composed circuit.
-            # Outer modifiers prepend wires, including for open controls.
-            control_label = "".join(
-                str((modifier.ctrl_state >> bit) & 1)
-                for modifier in reversed(controls)
-                for bit in range(modifier.num_ctrl_qubits)
-            )
-            num_controls = len(control_label)
-            control_wires = tuple(range(num_controls))
-            updated = {
-                (
-                    control_label + label,
-                    control_wires + tuple(wire + num_controls for wire in wires),
-                ): angle
-                for (label, wires), angle in updated.items()
-            }
-            if scalar:
-                updated[(control_label, control_wires)] = scalar
-            scalar = Fraction()
-            width += num_controls
-        definition = _projector_product_exponential(
-            width, _CommutingProjectorProduct(scalar, updated)
+        definition = _projector_exponential_with_controls(
+            evolution.num_qubits, -outside, updated, controls
         )
         return definition, []
     if not isinstance(plan, tuple):
@@ -2323,9 +2392,10 @@ def _range_reduce_rotation_annotation(
                 return None
             powered = definition.to_gate()
         elif type(base) is PauliEvolutionGate:
-            definition = _range_reduced_evolution(base, power=exponent)
-            if definition is None:
+            result = _integer_powered_pauli_evolution(base, exponent, controls)
+            if result is None:
                 return None
+            definition, controls = result
             powered = definition.to_gate()
         else:
             factor = 2 if type(base) in _PAULI_ROTATIONS else 1

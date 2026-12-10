@@ -1601,6 +1601,23 @@ def test_refinement_ignores_self_loops_when_scoring_a_move() -> None:
     assert sorted(loads) == [0, 2]
 
 
+@pytest.mark.parametrize("incoming_weight", [1.0, 10.0])
+def test_refinement_counts_incoming_arcs_when_scoring_a_move(
+    incoming_weight: float,
+) -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    weights = {(0, 1): 3.0, (2, 0): incoming_weight}
+    part, loads = refine_local_moves(
+        [0, 1, 0], [2, 1], [[(1, 3.0)], [], [(0, incoming_weight)]], 2, seed=0
+    )
+
+    assert cut_weight(weights, part) == min(3.0, incoming_weight)
+    assert loads == [part.count(qpu) for qpu in range(2)]
+    assert max(loads) <= 2
+
+
 def test_refinement_compares_close_gains_before_filling_a_destination() -> None:
     from quport.interaction import cut_weight
     from quport.partition import refine_local_moves

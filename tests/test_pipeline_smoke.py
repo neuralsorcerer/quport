@@ -2367,6 +2367,48 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
     ("label", "weight", "scalar", "time", "powers", "state", "phases"),
     [
         pytest.param(
+            "1IX",
+            8e30,
+            0.0,
+            3e35,
+            (),
+            3,
+            (
+                1.0 + 0.0j,
+                -0.9627557096956343 + 0.2703727860722222j,
+                -0.9627557096956343 - 0.2703727860722222j,
+            ),
+            id="no-power",
+        ),
+        pytest.param(
+            "Y+1",
+            -3e20,
+            5e10,
+            3e35,
+            (10**15 + 1,),
+            3,
+            (
+                -0.9891614631593564 - 0.14683187596854164j,
+                0.9433920318059633 - 0.33167977678028004j,
+                0.8063670935107317 + 0.5914153451704267j,
+            ),
+            id="integer-power",
+        ),
+        pytest.param(
+            "rZl",
+            8e30,
+            5e10,
+            0.125,
+            (-1,),
+            1,
+            (
+                -0.4503245006479457 + 0.8928649640993751j,
+                0.44197315225043426 - 0.8970282786455589j,
+                0.458636635594892 - 0.8886239004720716j,
+            ),
+            id="inverse",
+        ),
+        pytest.param(
             "-Yr",
             -3e20,
             0.125,
@@ -2396,7 +2438,7 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
         ),
     ],
 )
-def test_fractional_projector_evolution_preserves_control_state(
+def test_projector_evolution_preserves_control_state(
     label: str,
     weight: float,
     scalar: float,
@@ -2425,7 +2467,7 @@ def test_fractional_projector_evolution_preserves_control_state(
     modifiers = [PowerModifier(power) for power in powers]
     if nested:
         inner = AnnotatedOperation(
-            evolution, [ControlModifier(1, state >> 1), modifiers[0]]
+            evolution, [ControlModifier(1, state >> 1), *modifiers[:1]]
         )
         operation = AnnotatedOperation(
             inner, [*modifiers[1:], ControlModifier(1, state & 1)]
@@ -2437,15 +2479,17 @@ def test_fractional_projector_evolution_preserves_control_state(
     circuit = QuantumCircuit(5)
     circuit.append(operation, circuit.qubits)
 
-    # The eigenphases come from independent principal powers at 790 decimal digits.
+    # The eigenphases come from independent high-precision principal powers.
     outside, positive, negative = phases
     identity = np.eye(2)
     x = Pauli("X").to_matrix()
     projectors = {
         "0": np.diag([1, 0]),
+        "1": np.diag([0, 1]),
         "+": (identity + x) / 2,
         "-": (identity - x) / 2,
         "r": (identity + Pauli("Y").to_matrix()) / 2,
+        "l": (identity - Pauli("Y").to_matrix()) / 2,
     }
     projector = conditioned = np.ones((1, 1), dtype=complex)
     for symbol in label:
@@ -2460,6 +2504,53 @@ def test_fractional_projector_evolution_preserves_control_state(
     expected[state::4, state::4] = outside * (np.eye(8) - projector) + (
         positive * plus + negative * minus
     )
+    translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
+    reference = circuit.copy_empty_like()
+    reference.unitary(expected, reference.qubits)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=5, comm_qubits_per_qpu=0)
+    )
+    assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
+
+
+@pytest.mark.parametrize("power", [0, 1, -1, -4])
+@pytest.mark.parametrize("anticommuting", [False, True])
+def test_controlled_projector_evolution_with_a_pauli_companion(
+    power: int, anticommuting: bool
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, Pauli, SparseObservable
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    terms = [("0XX", 0.625), ("ZYY", 1.0)]
+    if anticommuting:
+        terms.append(("IYZ", 0.75))
+    evolution = PauliEvolutionGate(
+        SparseObservable.from_list(terms), time=0.125, synthesis=MatrixExponential()
+    )
+    modifiers = [] if power == 1 else [PowerModifier(power)]
+    circuit = QuantumCircuit(5)
+    circuit.append(
+        AnnotatedOperation(evolution, [*modifiers, ControlModifier(2, 2)]),
+        circuit.qubits,
+    )
+
+    generator = 0.625 * np.kron(np.diag([1, 0]), Pauli("XX").to_matrix())
+    for label, coefficient in terms[1:]:
+        generator += coefficient * Pauli(label).to_matrix()
+    eigenvalues, eigenvectors = np.linalg.eigh(generator)
+    expected = np.eye(32, dtype=complex)
+    expected[2::4, 2::4] = (
+        eigenvectors * np.exp(-0.125j * power * eigenvalues)
+    ) @ eigenvectors.conj().T
     translated = _translate_to_basis(circuit, ("u", "cx"), seed=0)
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
     reference = circuit.copy_empty_like()

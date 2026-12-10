@@ -87,6 +87,24 @@ def test_diagonal_pauli_evolution_keeps_a_packet_open(
     assert ebit_cost(decomposition, [0, 1, 1], 2) == 1
 
 
+@pytest.mark.parametrize("multiplexed", [False, True])
+def test_native_diagonal_gate_keeps_a_packet_open(multiplexed: bool) -> None:
+    from qiskit.circuit.library import DiagonalGate, UCRZGate
+
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    if multiplexed:
+        circuit.append(UCRZGate([0.3, -0.7]), [0, 1])
+    else:
+        circuit.append(DiagonalGate([1, -1j]), [0])
+    circuit.cx(0, 2)
+
+    decomposition = build_distributable_packets(circuit)
+    indices = (0, 1, 2) if multiplexed else (0, 2)
+    assert _packet_view(decomposition) == [(0, (1, 2), indices)]
+    assert ebit_cost(decomposition, [0, 1, 1], 2) == 1
+
+
 @pytest.mark.parametrize("breaker", ["x", "h", "sx", "measure_like"])
 def test_non_diagonal_operations_on_the_root_split_a_packet(breaker: str) -> None:
     qc = QuantumCircuit(3, 1)

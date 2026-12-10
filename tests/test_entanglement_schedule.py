@@ -581,6 +581,111 @@ def test_audit_does_not_charge_a_spanning_host_hold_to_one_phase() -> None:
     assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
 
 
+@pytest.mark.parametrize("barrier", ["full", "empty", "single", "scoped"])
+@pytest.mark.parametrize("epr_gen", [0.0, 10.0])
+def test_audit_counts_ports_pinned_through_a_whole_phase(
+    barrier: str, epr_gen: float
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=4, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=0.0,
+        twoq=100.0,
+        epr_gen=epr_gen,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    targets, (root, *_), (first, *_), (second, *_) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.cx(root, targets[0])
+    if barrier == "empty":
+        mapped.append(Barrier(0), [])
+    else:
+        mapped.barrier()
+    mapped.cx(first, targets[1])
+    mapped.x(first)
+    mapped.cx(second, targets[2])
+    mapped.x(second)
+    if barrier == "empty":
+        mapped.append(Barrier(0), [])
+    elif barrier == "full":
+        mapped.barrier()
+    elif barrier == "scoped":
+        mapped.barrier(root)
+    mapped.cx(root, targets[3])
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [len(block.gate_indices) for block in plan.blocks] == [2, 1, 1]
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    whole_phase = barrier in ("full", "empty")
+    assert summary.makespan == (400.0 if whole_phase else 300.0) + 3 * epr_gen
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+    if whole_phase:
+        # The copy occupies one of the host's two ports throughout the middle
+        # phase. The two complete holds in that phase need the other port in turn.
+        claim = 300.0 + 5 * epr_gen
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model, plan=plan) == (
+            f"makespan is {claim}, but gate dependencies and resource holds in "
+            f"phases separated by global barriers need at least {summary.makespan}",
+        )
+
+
+@pytest.mark.parametrize("legacy_rounding", [False, True])
+def test_audit_checks_reported_peak_when_a_phase_pins_a_port(
+    legacy_rounding: bool,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=2.0**55 if legacy_rounding else 250.0,
+        twoq=1.0 if legacy_rounding else 100.0,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    targets, (root, local, _), (middle, *_) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped.cx(root, targets[0])
+    if legacy_rounding:
+        mapped.x(local)
+    mapped.barrier()
+    mapped.cx(middle, targets[1])
+    mapped.barrier()
+    mapped.cx(root, targets[2])
+    if not legacy_rounding:
+        mapped.barrier()
+        mapped.x(local)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.peak_ports_in_use == (2, 0, 0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    lower_peak = replace(summary, peak_ports_in_use=(1, 0, 0))
+    problems = audit_entanglement_schedule(lower_peak, mapped, arch, model)
+    if legacy_rounding:
+        # Earlier clocks could round away the middle hold at this absolute time.
+        assert problems == ()
+    else:
+        # The independent final gate makes the reported busy time fit within
+        # one port's total time, but the two holds overlap in the middle phase.
+        assert problems == (
+            "QPU 0 reports a port peak of 1, but a global barrier phase "
+            "needs at least 2 to overlap",
+        )
+
+
 def test_audit_allows_legacy_subnormal_channel_work_between_barriers() -> None:
     from dataclasses import replace
 

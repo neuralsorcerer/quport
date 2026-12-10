@@ -417,6 +417,66 @@ def test_input_qasm_fractional_power_uses_the_raw_scalar_unitary(
     assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
 
 
+@pytest.mark.parametrize("zero", ["pi - pi", "tau - 2*pi", "0*pi", "abs(pi - pi)"])
+@pytest.mark.parametrize("fractional_power", [False, True])
+def test_input_qasm_canceled_named_turn_preserves_raw_phase(
+    tmp_path: Path, zero: str, fractional_power: bool
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = 1e16
+    modifier = "pow(0.5) @ " if fractional_power else ""
+    trailing_phase = " gphase(0.125);" if fractional_power else ""
+    expected = exp(angle * 1j)
+    if fractional_power:
+        expected = expected**0.5 * exp(0.125j)
+    path = tmp_path / "canceled_named_turn.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; {modifier}gphase({angle} + ({zero}));{trailing_phase}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for candidate in (loaded, _load_qasm_circuit(path)):
+        assert Operator(candidate).data[0, 0] == pytest.approx(
+            expected, rel=0, abs=7e-16
+        )
+
+
+@pytest.mark.parametrize("formal", ["offset", "pi", "τ"])
+def test_input_qasm_preserves_raw_phase_offsets_in_custom_gate_scope(
+    tmp_path: Path, formal: str
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    angle = 1e16
+    path = tmp_path / "shadowed_named_turn.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta;\n'
+        f"gate g({formal}) q {{ gphase({formal} + {angle}); x q; }}\n"
+        "qubit q; g(theta) q;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    for candidate in (loaded, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"theta": 0.125})
+        assert Operator(bound).data[1, 0] == pytest.approx(
+            exp(0.125j) * exp(angle * 1j), rel=0, abs=7e-16
+        )
+
+
 @pytest.mark.parametrize(
     ("modifiers", "integer_power", "outer_power"),
     [
@@ -2050,6 +2110,75 @@ def test_qasm_loader_preserves_a_direct_register_switch(
         (CASE_DEFAULT,),
     ]
     assert [block.data[0].operation.name for block in switch.blocks] == ["x", "h"]
+
+
+@pytest.mark.parametrize("form", ["if", "while", "switch"])
+@pytest.mark.parametrize(
+    ("width", "arithmetic", "offset", "position"),
+    [
+        (4, False, "-1", 3),
+        (4, False, "-4", 0),
+        (4, True, "1 - 3", 2),
+        (5, False, "-1", 4),
+    ],
+)
+def test_qasm_loader_resolves_negative_indices_on_unsigned_expressions(
+    tmp_path: Path, form: str, width: int, arithmetic: bool, offset: str, position: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.distributed import qasm3_text
+
+    target = "uint[4](c)"
+    if width != 4:
+        target = f"uint[{width}]({target})"
+    if arithmetic:
+        target = f"({target} + 1)"
+    read = f"{target}[{offset}]"
+    statement = {
+        "if": f"if ({read}) {{ x q; }}",
+        "while": f"while ({read}) {{ x q; break; }}",
+        "switch": f"switch (uint[1]({read})) {{ case 1 {{ x q; }} }}",
+    }[form]
+    path = tmp_path / "relative-index.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit[4] c; ' + statement,
+        encoding="utf-8",
+    )
+
+    loaded = _load_qasm_circuit(path)
+    value = expr.cast(loaded.cregs[0], types.Uint(4))
+    if width != 4:
+        value = expr.cast(value, types.Uint(width))
+    if arithmetic:
+        value = expr.add(value, 1)
+    indexed = expr.index(value, position)
+    operation = loaded.data[0].operation
+    if form == "switch":
+        assert operation.target == expr.cast(indexed, types.Uint(1))
+    else:
+        assert operation.condition == indexed
+
+    source = qasm3_text(loaded)
+    assert f")[{position}]" in source
+    path.write_text(source, encoding="utf-8")
+    assert qasm3_text(_load_qasm_circuit(path)) == source
+
+
+@pytest.mark.parametrize("offset", [-5, 4])
+def test_qasm_loader_rejects_indices_outside_the_unsigned_expression(
+    tmp_path: Path, offset: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "invalid-index.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit[4] c; '
+        f"switch (uint[1](uint[4](c)[{offset}])) {{ case 1 {{ x q; }} }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize("form", ["if", "while", "switch"])

@@ -2972,7 +2972,9 @@ def audit_entanglement_schedule(
       also constrained by its channel capacity. Each phase separated by a
       global barrier needs time for gate dependencies, link transfers
       (including pairwise conflicting routes) and complete port holds within
-      the phase. The strongest bound in each phase contributes to the makespan;
+      the phase. Live copies that span both phase boundaries use ports
+      throughout the phase. The strongest bound in each phase contributes to
+      the makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3443,6 +3445,7 @@ def _plan_derived_problems(
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
+    phase_host_changes: dict[int, Counter[int]] = {}
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
@@ -3515,13 +3518,20 @@ def _plan_derived_problems(
         if teleport:
             record_port_hold(block.root_qpu, times.return_floor, return_steps, phase)
         host_floor = times.setup_floor + served + times.return_floor
-        # A live cat copy can carry its host hold through a barrier. Only
-        # holds whose blocks finish in their setup phase belong to that phase.
+        # A live copy can carry its hold across a barrier. Count complete holds
+        # in their own phase and reserve their ports throughout interior phases.
         host_phase = None
-        if phase is not None and phase == bisect_left(
-            gate_work.global_barriers, block.end_index
-        ):
-            host_phase = phase
+        if phase is not None:
+            end_phase = bisect_left(gate_work.global_barriers, block.end_index)
+            if phase == end_phase:
+                host_phase = phase
+            elif phase + 1 < end_phase:
+                phase_host_changes.setdefault(phase + 1, Counter())[
+                    block.remote_qpu
+                ] += 1
+                phase_host_changes.setdefault(end_phase, Counter())[
+                    block.remote_qpu
+                ] -= 1
         record_port_hold(
             block.remote_qpu,
             host_floor,
@@ -3612,11 +3622,28 @@ def _plan_derived_problems(
     ]
     if phase_link_windows or phase_port_windows:
         resource_bounds = {}
-        for phase, phase_ports in phase_port_windows.items():
+        pinned_hosts: Counter[int] = Counter()
+        clock_ulp = clock.ticks(math.ulp(makespan))
+        for phase in sorted(phase_port_windows.keys() | phase_host_changes):
+            pinned_hosts.update(phase_host_changes.get(phase, {}))
             best = (0, 0)
-            for qpu, (windows, steps) in phase_ports.items():
-                capacity = occupied_ports[qpu]
-                if capacity and windows.total() > capacity:
+            for qpu, (windows, steps) in phase_port_windows.get(phase, {}).items():
+                pinned = pinned_hosts[qpu]
+                capacity = occupied_ports[qpu] - pinned
+                if (
+                    pinned
+                    and capacity <= 0
+                    and qpu < len(summary.peak_ports_in_use)
+                    and (peak := summary.peak_ports_in_use[qpu]) <= pinned
+                    and max(windows) > steps * clock_ulp
+                ):
+                    # Earlier float clocks could round away a short hold far
+                    # into the schedule. Require an interval that survives.
+                    problems.append(
+                        f"QPU {qpu} reports a port peak of {peak}, but a global "
+                        f"barrier phase needs at least {pinned + 1} to overlap"
+                    )
+                if capacity > 0 and windows.total() > capacity:
                     floor, _ = _resource_window_floor(windows, capacity, clock)
                     best = max(best, (floor, steps))
             if best[0]:

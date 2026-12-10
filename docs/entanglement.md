@@ -57,6 +57,10 @@ which an operation commutes with `Z`. It uses the following rules.
    For a native Pauli matrix exponential or Lie or Suzuki product formula
    with stock atomic evolution, each nonzero generator term must preserve the
    operand's basis label. Any cached definition must agree.
+   Native `DiagonalGate` preserves every operand. Uniformly controlled Pauli
+   rotations preserve their control operands and preserve the target for Z
+   rotations. The analysis checks cached definitions, including CNOT pairs
+   that cancel basis flips in the target of a uniformly controlled Z rotation.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
    diagonal operands of the base gate.

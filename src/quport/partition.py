@@ -571,18 +571,20 @@ def refine_local_moves(
 ) -> tuple[list[int], list[int]]:
     """Greedily relocate vertices when their cut decreases.
 
-    Self-loops never cross a partition boundary and contribute no affinity.
+    Each listed arc contributes to the cut when its endpoints lie on different
+    QPUs. Its weight affects moves of either endpoint. Self-loops contribute
+    no affinity.
     """
     rng = _seeded_rng(seed)
-    exact_nbrs = []
-    for vertex, neighbors in enumerate(nbrs):
-        edges = [
-            (neighbor, weight) for neighbor, weight in neighbors if neighbor != vertex
-        ]
-        _, units = _binary_weight_units(float(weight) for _, weight in edges)
-        exact_nbrs.append(
-            tuple((u, unit) for (u, _), unit in zip(edges, units, strict=True))
+    _, edges = _distance_weight_units(
+        tuple(
+            (vertex, neighbor, float(weight))
+            for vertex, neighbors in enumerate(nbrs)
+            for neighbor, weight in neighbors
+            if vertex != neighbor
         )
+    )
+    exact_nbrs = _build_weighted_adjacency(len(part), edges)
     return _refine_local_moves_with_units(
         part, loads, exact_nbrs, capacity, max_passes, rng
     )

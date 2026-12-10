@@ -24,12 +24,16 @@ from qiskit.circuit.library import (
     CSwapGate,
     CXGate,
     CZGate,
+    DiagonalGate,
     ECRGate,
     PauliEvolutionGate,
     PauliGate,
     RZXGate,
     RZZGate,
     SwapGate,
+    UCRXGate,
+    UCRYGate,
+    UCRZGate,
     UnitaryGate,
     XGate,
     standard_gates,
@@ -185,6 +189,40 @@ def test_explicit_unitary_classifies_only_its_diagonal_operands() -> None:
     controlled_x = UnitaryGate(Operator(CXGate()).data)
 
     assert diagonal_positions(controlled_x) == {0}
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_wide_diagonal_gate_preserves_all_operands(cached: bool) -> None:
+    gate = DiagonalGate([1, -1, 1j, -1j] * 32)
+    if cached:
+        # Materializing the child definitions exposes the CNOTs used to
+        # synthesize the uniformly controlled rotations.
+        for instruction in gate.definition.data:
+            _ = instruction.operation.definition
+
+    assert diagonal_positions(gate) == set(range(7))
+
+
+@pytest.mark.parametrize("family", [UCRXGate, UCRYGate, UCRZGate])
+def test_uniform_pauli_rotation_preserves_control_wires(
+    family: type[UCRXGate | UCRYGate | UCRZGate],
+) -> None:
+    gate = family([0.3, -0.7, 1.1, 0.2])
+    expected = _commuting_positions(gate)
+    assert expected == ({0, 1, 2} if family is UCRZGate else {1, 2})
+    assert diagonal_positions(gate) == expected
+
+
+@pytest.mark.parametrize("family", [DiagonalGate, UCRZGate])
+def test_native_diagonal_gate_respects_an_unmatched_basis_flip(
+    family: type[DiagonalGate | UCRZGate],
+) -> None:
+    gate = family([1.0] * (4 if family is DiagonalGate else 2))
+    replacement = QuantumCircuit(2)
+    replacement.cx(1, 0)
+    gate.definition = replacement
+
+    assert diagonal_positions(gate) == _commuting_positions(gate) == {1}
 
 
 def _instantiable_standard_gates() -> list[Gate]:

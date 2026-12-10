@@ -855,6 +855,7 @@ def _lower_matrix_evolution(
     if type(operation) is AnnotatedOperation:
         from quport.pipeline import (
             _fractionally_powered_pauli_evolution,
+            _integer_powered_pauli_evolution,
             _integer_rotation_power,
             _large_fractional_rotation,
             _range_reduce_rotation_annotation,
@@ -863,9 +864,14 @@ def _lower_matrix_evolution(
         plan = _integer_rotation_power(operation)
         if plan is not None and _is_matrix_exponential(plan[0]):
             evolution, _, exponent, controls = plan
-            powered = _lower_pauli_exponential(evolution, power=exponent)
-            if powered is not None:
-                return AnnotatedOperation(powered, controls) if controls else powered
+            result = _integer_powered_pauli_evolution(evolution, exponent, controls)
+            if result is not None:
+                definition, controls = result
+                powered = _verified_pauli_definition(evolution, definition)
+                if powered is not None:
+                    return (
+                        AnnotatedOperation(powered, controls) if controls else powered
+                    )
         else:
             fractional = _large_fractional_rotation(operation) if plan is None else None
             if fractional is not None and _is_matrix_exponential(fractional[0]):
@@ -900,15 +906,11 @@ def _lower_matrix_evolution(
     return None
 
 
-def _lower_pauli_exponential(
-    operation: PauliEvolutionGate, *, power: int = 1
-) -> Gate | None:
+def _lower_pauli_exponential(operation: PauliEvolutionGate) -> Gate | None:
     """Use the exact dense evolution plan while preserving legacy gate overrides."""
     from quport.pipeline import _range_reduced_evolution
 
-    return _verified_pauli_definition(
-        operation, _range_reduced_evolution(operation, power=power)
-    )
+    return _verified_pauli_definition(operation, _range_reduced_evolution(operation))
 
 
 def _verified_pauli_definition(

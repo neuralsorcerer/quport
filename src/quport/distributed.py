@@ -1575,6 +1575,18 @@ _WIDTH_SENSITIVE_BINARY = (
 )
 
 
+def _qasm_duration_parts(duration: Any, unit: str) -> tuple[Any, str]:
+    """Use the same portable spelling for numeric and literal durations."""
+    if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
+        literal = duration.value
+        duration, unit = literal.value(), literal.unit()
+    if duration is not None and unit == "ps":
+        # OpenQASM spells picoseconds in nanoseconds. Older Qiskit exporters
+        # used the inverse conversion for this unit.
+        return duration / 1000, "ns"
+    return duration, unit
+
+
 def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
     """Export circuit phases and instantiated custom gates with Qiskit's builder."""
     from contextlib import contextmanager
@@ -2028,6 +2040,9 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             if isinstance(condition, expr.Expr):
                 loop.condition = self._build_predicate(condition)
             return loop
+
+        def build_duration(self, duration: Any, unit: str) -> ast.Expression | None:
+            return super().build_duration(*_qasm_duration_parts(duration, unit))
 
         def build_for_loop(
             self, instruction: CircuitInstruction
@@ -4078,6 +4093,20 @@ def _control_record(
             [None if value is CASE_DEFAULT else int(value) for value in labels]
             for labels, _ in operation.cases_specifier()
         ]
+    elif (
+        isinstance(operation, BoxOp)
+        and include_structure
+        and (written_control is None or "box_duration" in written_control)
+    ):
+        duration, unit = _qasm_duration_parts(operation.duration, operation.unit)
+        if duration is None:
+            control["box_duration"] = None
+        elif not isinstance(duration, expr.Expr):
+            # Qiskit versions and OpenQASM parsers can represent the same
+            # integral duration as either an integer or a float.
+            if isinstance(duration, (float, np.floating)) and duration.is_integer():
+                duration = int(duration)
+            control["box_duration"] = {"value": duration, "unit": unit}
     elif isinstance(operation, ForLoopOp):
         values, index, body = operation.params
         phase_indices = (
@@ -5893,7 +5922,7 @@ def _check_manifest_describes(
         if declared != expected:
             raise ValueError(
                 f"remote_ops[{entry}] gives different classical control or scalar phase "
-                f"or body gates from instruction {index}"
+                f"or body gates or box duration from instruction {index}"
             )
 
 
