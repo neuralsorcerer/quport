@@ -586,7 +586,7 @@ def _loses_to_its_seed(n: int, weights: object, cfg: MultiQPUConfig, seed: int) 
     args = (n, weights, cfg.n_qpus, capacity, comm, sp)
     start = tpccap_partition(*args, seed=seed)[0].part  # type: ignore[arg-type]
     annealed = tpccap_sa_partition(*args, seed=seed)[0].part  # type: ignore[arg-type]
-    normalized = _validate_and_normalize_partition_inputs(
+    _, _, _, normalized = _validate_and_normalize_partition_inputs(
         n, weights, cfg.n_qpus, capacity  # type: ignore[arg-type]
     )
 
