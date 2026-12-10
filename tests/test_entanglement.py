@@ -26,16 +26,19 @@ from qiskit.circuit.library import (
     CZGate,
     DiagonalGate,
     ECRGate,
+    MCMTGate,
     PauliEvolutionGate,
     PauliGate,
     RZXGate,
     RZZGate,
     SwapGate,
+    UCGate,
     UCRXGate,
     UCRYGate,
     UCRZGate,
     UnitaryGate,
     XGate,
+    ZGate,
     standard_gates,
 )
 from qiskit.quantum_info import Operator, SparseObservable, SparsePauliOp
@@ -202,6 +205,42 @@ def test_composite_matrix_and_evolution_definition_must_both_preserve_a_label() 
     gate.definition = definition
 
     assert diagonal_positions(gate) == {1}
+
+
+@pytest.mark.parametrize("up_to_diagonal", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_uniformly_controlled_unitary_preserves_its_controls(
+    up_to_diagonal: bool, cached: bool
+) -> None:
+    gate = UCGate([np.eye(2), XGate().to_matrix()], up_to_diagonal=up_to_diagonal)
+    if cached:
+        _ = gate.definition
+
+    claimed = diagonal_positions(gate)
+
+    assert claimed == _commuting_positions(gate) == {1}
+
+
+def test_uniformly_controlled_unitary_respects_overridden_control_operation() -> None:
+    gate = UCGate([np.eye(2), XGate().to_matrix()])
+    definition = QuantumCircuit(2)
+    definition.x(1)
+    gate.definition = definition
+
+    assert diagonal_positions(gate) == frozenset()
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 3])
+def test_wide_multi_target_controlled_gate_preserves_each_diagonal_target(
+    monkeypatch: pytest.MonkeyPatch, ctrl_state: int
+) -> None:
+    def unexpected_definition(_gate: MCMTGate) -> None:
+        raise AssertionError("diagonality forced wide synthesis")
+
+    monkeypatch.setattr(MCMTGate, "_define", unexpected_definition)
+    gate = MCMTGate(ZGate(), 2, 11, ctrl_state=ctrl_state)
+
+    assert diagonal_positions(gate) == set(range(13))
 
 
 @pytest.mark.parametrize("cached", [False, True])

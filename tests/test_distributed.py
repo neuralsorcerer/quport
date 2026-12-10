@@ -3067,7 +3067,7 @@ def test_reassembly_preserves_an_operandless_barrier_in_a_remote_loop(
     assert saved["control"]["nested"][1] == {
         "block": 0,
         "instruction": 1,
-        "control": {"qubits": [[0, 0], [3, 1], [1, 2]]},
+        "control": {"qubits": [[0, 0], [3, 1], [1, 2]], "operation": "barrier"},
     }
     manifest = replace(
         operation, params=tuple(saved["params"]), control=saved["control"]
@@ -3101,6 +3101,70 @@ def test_reassembly_preserves_an_operandless_barrier_in_a_remote_loop(
     )
     with pytest.raises(ValueError, match="different classical control"):
         reassemble_distributed_program(tampered, local, [manifest], arch)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "replacement"), [("reset", "barrier"), ("barrier", "reset")]
+)
+def test_remote_bundle_checks_reset_and_barrier_statements(
+    tmp_path: Path, recorded: str, replacement: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import ForLoopOp
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def source(statement: str) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys, 1)
+        body = QuantumCircuit(2, 1)
+        body.h(0)
+        if statement == "reset":
+            body.reset(0)
+        else:
+            body.barrier(0)
+        body.cx(0, 1)
+        body.measure(1, 0)
+        circuit.append(ForLoopOp(range(2), None, body), [0, other], [0])
+        return circuit
+
+    original = source(recorded)
+    program = split_into_qpus(original, arch)
+    files = write_distributed_program(program, tmp_path)
+    (saved,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    root_control = saved["control"]
+    statement = root_control["nested"][1]["control"]
+    measurement = root_control["nested"][3]["control"]
+    assert statement["operation"] == recorded
+    assert measurement["operation"] == "measure"
+    manifest = replace(
+        program.remote_ops[0], params=saved["params"], control=root_control
+    )
+    local = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
+    reloaded = qasm3.loads(qasm3_text(original))
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert merged.data[0].operation == reloaded.data[0].operation
+
+    changed = qasm3.loads(qasm3_text(source(replacement)))
+    with pytest.raises(ValueError, match="different classical control"):
+        reassemble_distributed_program(changed, local, [manifest], arch)
+
+    del statement["operation"]
+    del measurement["operation"]
+    assert reassemble_distributed_program(reloaded, local, [manifest], arch) == merged
 
 
 def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(

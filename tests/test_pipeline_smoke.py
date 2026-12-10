@@ -2377,13 +2377,23 @@ def test_fractional_projector_evolution_preserves_each_eigenphase(
 
 
 @pytest.mark.parametrize(("width", "controls", "state"), [(3, 2, 1), (12, 1, 0)])
-@pytest.mark.parametrize("projectors", [True, False], ids=["projectors", "pure-paulis"])
+@pytest.mark.parametrize(
+    "terms",
+    [
+        pytest.param([("r0X", 4.0), ("rIX", 8.0), ("l1I", 1.25)], id="projectors"),
+        pytest.param([("YZX", 4.0), ("YIX", 8.0), ("IZI", 1.25)], id="pure-paulis"),
+        pytest.param(
+            [("IXX", 4.0), ("IZZ", 8.0), ("IYY", -0.75), ("ZII", 1.25)],
+            id="mixed-pauli-axes",
+        ),
+    ],
+)
 def test_ordered_powers_use_the_joint_pauli_eigenphases(
     monkeypatch: pytest.MonkeyPatch,
     width: int,
     controls: int,
     state: int,
-    projectors: bool,
+    terms: list[tuple[str, float]],
 ) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -2396,12 +2406,7 @@ def test_ordered_powers_use_the_joint_pauli_eigenphases(
     from quport.pipeline import _translate_to_basis
     from quport.protocol import verify_distributed_program
 
-    terms = (
-        [("r0X", 4.0), ("rIX", 8.0), ("l1I", 1.25)]
-        if projectors
-        else [("YZX", 4.0), ("YIX", 8.0), ("IZI", 1.25)]
-    )
-    terms.append(("III", 0.375))
+    terms = [*terms, ("III", 0.375)]
     evolution = PauliEvolutionGate(
         SparseObservable.from_list(
             [("I" * (width - 3) + label, weight) for label, weight in terms]

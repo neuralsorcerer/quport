@@ -46,6 +46,7 @@ from qiskit.circuit import (
     Parameter,
     ParameterExpression,
     Qubit,
+    Reset,
     Store,
     SwitchCaseOp,
     WhileLoopOp,
@@ -4093,6 +4094,20 @@ def _control_record(
             leaf["qubits"] = wires
         if classical_args:
             leaf["clbits"] = classical_args
+        if (
+            include_structure
+            and wires
+            and (written_control is None or "operation" in written_control)
+        ):
+            # OpenQASM uses the builtin statement even when the instruction
+            # has a different display name in the source circuit.
+            match operation:
+                case Barrier():
+                    leaf["operation"] = "barrier"
+                case Measure():
+                    leaf["operation"] = "measure"
+                case Reset():
+                    leaf["operation"] = "reset"
         if (
             isinstance(operation, Delay)
             and wires

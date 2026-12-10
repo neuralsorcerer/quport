@@ -105,6 +105,26 @@ def test_native_diagonal_gate_keeps_a_packet_open(multiplexed: bool) -> None:
     assert ebit_cost(decomposition, [0, 1, 1], 2) == 1
 
 
+@pytest.mark.parametrize("multiplexer", [False, True])
+def test_native_controlled_gates_keep_a_packet_open(multiplexer: bool) -> None:
+    import numpy as np
+    from qiskit.circuit.library import MCMTGate, UCGate, XGate, ZGate
+
+    circuit = QuantumCircuit(5)
+    circuit.cx(2, 3)
+    if multiplexer:
+        part = [1, 0, 0, 1, 1]
+        circuit.append(UCGate([np.eye(2), XGate().to_matrix()]), [0, 2])
+    else:
+        part = [0, 0, 0, 1, 1]
+        circuit.append(MCMTGate(ZGate(), 1, 2), [0, 1, 2])
+    circuit.cx(2, 4)
+
+    decomposition = build_distributable_packets(circuit)
+
+    assert ebit_cost(decomposition, part, 2) == 1
+
+
 @pytest.mark.parametrize("breaker", ["x", "h", "sx", "measure_like"])
 def test_non_diagonal_operations_on_the_root_split_a_packet(breaker: str) -> None:
     qc = QuantumCircuit(3, 1)

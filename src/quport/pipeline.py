@@ -174,6 +174,7 @@ _BUILTIN_EVOLUTION_SYNTHESIS = (
     _SmallQDrift,
 )
 _LARGE_DENSE_ANGLE = 1 / sqrt(float_info.epsilon)
+_MAX_JOINT_SPECTRUM_QUBITS = 6
 _PAULI_PROJECTORS = {
     "+": ("X", 1),
     "-": ("X", -1),
@@ -2216,7 +2217,7 @@ def _powered_shared_pauli_basis(
                 return None
     # Limit the number of synthesized eigenprojectors by active wires. The
     # global evolution can be much wider than this joint spectrum.
-    if len(axes) > 6:
+    if len(axes) > _MAX_JOINT_SPECTRUM_QUBITS:
         return None
     wires = tuple(sorted(axes))
     bits = {wire: 1 << position for position, wire in enumerate(wires)}
@@ -2254,6 +2255,66 @@ def _powered_shared_pauli_basis(
         if axis != "Z":
             basis.h(wire + offset)
     return basis.compose(definition).compose(basis.inverse())
+
+
+def _powered_commuting_pauli_basis(
+    width: int,
+    scalar: Fraction,
+    terms: Mapping[_PauliWord, Fraction],
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Diagonalize commuting Pauli terms whose local axes differ."""
+    wires = tuple(sorted({wire for _, indices in terms for wire in indices}))
+    if len(wires) > _MAX_JOINT_SPECTRUM_QUBITS:
+        return None
+    positions = {wire: index for index, wire in enumerate(wires)}
+    paulis = SparsePauliOp.from_sparse_list(
+        [
+            (label, [positions[wire] for wire in indices], 1.0)
+            for label, indices in terms
+        ],
+        len(wires),
+    ).paulis
+    basis = QuantumCircuit(len(wires))
+    diagonal_wires: set[int] = set()
+    while (
+        pivot := next((pauli for pauli in paulis if pauli.x.any()), None)
+    ) is not None:
+        support = {
+            index: axis
+            for index, axis in enumerate(reversed(pivot.to_label().removeprefix("-")))
+            if axis != "I" and index not in diagonal_wires
+        }
+        wire = next(iter(support))
+        step = _pauli_symmetry_basis(len(wires), wire, support)
+        paulis = paulis.evolve(Clifford(step), frame="s")
+        basis.compose(step, inplace=True)
+        # Every term commutes with the pivot, whose remaining support is Z
+        # on this wire. Later basis changes can leave the wire untouched.
+        diagonal_wires.add(wire)
+
+    diagonal = {
+        (label, tuple(wires[index] for index in indices)): (
+            angle if sign.real > 0 else -angle
+        )
+        for (label, indices, sign), angle in zip(
+            SparsePauliOp(paulis).to_sparse_list(), terms.values(), strict=True
+        )
+    }
+    definition = _powered_shared_pauli_basis(
+        width, scalar, diagonal, powers, amplification, controls
+    )
+    if definition is None:
+        return None
+    offset = definition.num_qubits - width
+    targets = [wire + offset for wire in wires]
+    circuit = definition.copy_empty_like()
+    circuit.compose(basis, targets, inplace=True)
+    circuit.compose(definition, inplace=True)
+    circuit.compose(basis.inverse(), targets, inplace=True)
+    return circuit
 
 
 def _fractionally_powered_pauli_evolution(
@@ -2325,6 +2386,10 @@ def _fractionally_powered_pauli_evolution(
         definition = _powered_shared_pauli_basis(
             evolution.num_qubits, scalar, terms, powers, amplification, controls
         )
+        if definition is None:
+            definition = _powered_commuting_pauli_basis(
+                evolution.num_qubits, scalar, terms, powers, amplification, controls
+            )
         return None if definition is None else (definition, [])
 
     body = QuantumCircuit(evolution.num_qubits)

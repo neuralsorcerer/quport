@@ -467,6 +467,87 @@ def test_audit_allows_legacy_rounding_after_the_last_transfer() -> None:
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize("prepare_both", [False, True])
+@pytest.mark.parametrize(
+    ("gates", "makespan", "minimum"),
+    [
+        (("cx", "cx"), 245.0, 245.0),
+        (("swap", "swap"), 480.0, 410.0),
+        (("cx", "swap"), 345.0, 310.0),
+    ],
+)
+def test_audit_requires_work_before_the_first_transfer_on_a_link(
+    prepare_both: bool, gates: tuple[str, str], makespan: float, minimum: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, async_classical=False)
+    model = LatencyModel(
+        oneq=40.0,
+        twoq=20.0,
+        swap=20.0,
+        epr_gen=100.0,
+        classical_rtt=10.0,
+        remote_gate_overhead=5.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    left, right = (block.compute for block in arch.all_blocks())
+    for index, (gate, first, second) in enumerate(zip(gates, left, right, strict=True)):
+        if prepare_both or index == 1:
+            # CX starts from its control and SWAP teleports its second operand.
+            mapped.x(first if gate == "cx" else second)
+        getattr(mapped, gate)(first, second)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    before = model.oneq if prepare_both else 0.0
+    assert summary.makespan == makespan + before
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    claim = replace(summary, makespan=minimum)
+    problems = audit_entanglement_schedule(claim, mapped, arch, model)
+    if prepare_both:
+        assert problems == (
+            f"makespan is {minimum}, but link (0, 1) needs at least {minimum + before} "
+            "including the work needed before its first transfer",
+        )
+    else:
+        assert problems == ()
+
+
+def test_audit_allows_legacy_rounding_before_the_first_transfer() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        oneq=0.1, twoq=0.025, epr_gen=0.025, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, targets = (block.compute for block in arch.all_blocks())
+    link_end = last_finish = source_busy = host_busy = 0.0
+    for root, target in zip(roots, targets, strict=True):
+        ready = 0.0
+        for _ in range(10):
+            mapped.x(root)
+            ready += model.oneq
+        mapped.cx(root, target)
+        start = max(ready, link_end)
+        link_end = start + model.epr_gen
+        last_finish = link_end + model.twoq
+        source_busy += link_end - start
+        host_busy += last_finish - start
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert last_finish < summary.makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    legacy = replace(
+        summary, makespan=last_finish, port_busy_time=(source_busy, host_busy)
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize(
     ("gate", "phase_time", "claim", "link_floor"),

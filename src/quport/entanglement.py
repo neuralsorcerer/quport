@@ -75,8 +75,10 @@ from qiskit.circuit import (
 from qiskit.circuit.library import (
     DiagonalGate,
     HamiltonianGate,
+    MCMTGate,
     PauliEvolutionGate,
     PauliGate,
+    UCGate,
     UCRXGate,
     UCRYGate,
     UCRZGate,
@@ -255,8 +257,10 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        controlled gates with intrinsic matrices or still-lazy definitions.
        A controlled gate is block diagonal in its control basis. Each control
        and each diagonal operand of the base gate stays diagonal after
-       adding the controls. Other controlled gates are judged by what they
-       execute, including library gates with definitions a caller may have
+       adding the controls. For a native multi-target controlled gate, a
+       diagonal single-qubit base preserves every target. Other controlled
+       gates are judged by their executed circuit, including library gates
+       with definitions a caller may have
        replaced. Their unitary proves diagonality when they have at most six
        qubits and bound parameters. For wider or unbound gates, examining
        the definition instruction by instruction can leave some diagonal
@@ -271,7 +275,8 @@ def diagonal_positions(operation: Operation | Any) -> frozenset[int]:
        every nonzero term commutes with its ``Z``.
        A native ``DiagonalGate`` preserves all its operands. A uniformly
        controlled Pauli rotation preserves its controls and also its target
-       for a Z rotation, subject to any cached definition.
+       for a Z rotation. A native uniformly controlled unitary preserves
+       its controls. Cached definitions must agree with these proofs.
     5. User-defined gates are checked by their matrix or recursively through
        their definition. Explicit unitary matrices are inspected directly.
 
@@ -325,12 +330,11 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         positions = set(range(num_ctrl))
         base_gate = getattr(operation, "base_gate", None)
         if base_gate is not None:
-            positions.update(
-                num_ctrl + position
-                for position in _diagonal_positions(
-                    base_gate, ancestors | {id(operation)}
-                )
-            )
+            base_positions = _diagonal_positions(base_gate, ancestors | {id(operation)})
+            if type(operation) is MCMTGate and 0 in base_positions:
+                positions.update(range(num_ctrl, operation.num_qubits))
+            else:
+                positions.update(num_ctrl + position for position in base_positions)
         return frozenset(positions)
 
     if _num_qubits(operation) == 1 and isinstance(name, str) and named:
@@ -342,6 +346,7 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
         HamiltonianGate,
         PauliEvolutionGate,
         DiagonalGate,
+        UCGate,
         UCRXGate,
         UCRYGate,
         UCRZGate,
@@ -370,6 +375,10 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
             ):
                 return frozenset()
             native_positions = frozenset(range(width))
+        elif type(operation) is UCGate:
+            # The single-qubit unitary selected by each control word acts on
+            # operand zero. Implementing it up to a diagonal changes no labels.
+            native_positions = frozenset(range(1, width))
         else:
             axis = operation.rot_axes
             if (

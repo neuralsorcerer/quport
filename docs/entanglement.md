@@ -61,11 +61,14 @@ which an operation commutes with `Z`. It uses the following rules.
    while the executed product formula applies its terms separately.
    Native `DiagonalGate` preserves every operand. Uniformly controlled Pauli
    rotations preserve their control operands and preserve the target for Z
-   rotations. The analysis checks cached definitions, including CNOT pairs
+   rotations. Uniformly controlled unitaries preserve their controls even
+   when the synthesis omits a diagonal correction. The analysis checks
+   cached definitions, including CNOT pairs
    that cancel basis flips in the target of a uniformly controlled Z rotation.
 3. For Qiskit's own controlled gates, every control operand is diagonal regardless
    of `ctrl_state`. The relation `C(U) = P_0 (x) I + P_1 (x) U` also preserves the
-   diagonal operands of the base gate.
+   diagonal operands of the base gate. A native multi-target controlled gate
+   with a diagonal single-qubit base preserves each target before synthesis.
 4. For custom gates, including custom controlled gates, QuPort inspects the unitary
    when it can build a matrix of at most six qubits. Otherwise it analyzes their
    definitions recursively. An operand is diagonal if each gate acting on it in

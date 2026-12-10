@@ -768,6 +768,112 @@ def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(
     assert actual == pytest.approx(expected, rel=0, abs=1e-18)
 
 
+@pytest.mark.parametrize("custom_gate", [False, True])
+@pytest.mark.parametrize("offset", [0.0, 0.25])
+def test_input_qasm_keeps_independent_symbolic_phases_through_binding(
+    tmp_path: Path, custom_gate: bool, offset: float
+) -> None:
+    from cmath import exp
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    high, low = ("first", "second") if custom_gate else ("hi", "lo")
+    phases = f"gphase({high}); gphase({low} + {offset}); gphase(-{high}); x q;"
+    if custom_gate:
+        body = f"gate phased(first,second) q {{ {phases} }} qubit q; phased(hi,lo) q;"
+    else:
+        body = f"qubit q; {phases}"
+    path = tmp_path / "independent_phase_terms.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] hi; input float[64] lo;\n" + body,
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = exp((0.125 + offset) * 1j)
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
+        assert Operator(bound).data[1, 0] == pytest.approx(expected, rel=0, abs=7e-16)
+
+
+@pytest.mark.parametrize("controls", [1, 2, 3])
+@pytest.mark.parametrize("negative", [False, True])
+def test_input_qasm_controls_independent_symbolic_phases_separately(
+    tmp_path: Path, controls: int, negative: bool
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    modifier = "negctrl" if negative else "ctrl"
+    control_wires = list(range(1, controls + 1))
+    operands = ", ".join(f"q[{wire}]" for wire in (*control_wires, 0))
+    path = tmp_path / "controlled_phase_terms.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        "input float[64] hi; input float[64] lo;\n"
+        "gate phased(first, second) target {\n"
+        "  gphase(first); gphase(second + 0.25); gphase(-first); x target;\n"
+        "}\n"
+        f"qubit[{controls + 1}] q; {modifier}({controls}) @ phased(hi,lo) {operands};",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    state = 0 if negative else (1 << controls) - 1
+    expected = QuantumCircuit(controls + 1)
+    expected.append(
+        GlobalPhaseGate(0.375).control(controls, ctrl_state=state), control_wires
+    )
+    expected.append(XGate().control(controls, ctrl_state=state), [*control_wires, 0])
+    matrix = Operator(expected).data
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=7e-16)
+
+
+def test_input_qasm_keeps_unmarked_symbolic_phase_outside_tagged_header(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "symbolic_phase_beside_header.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] hi; input float[64] lo; qubit q;\n"
+        "// quport: phase binding header\n"
+        "gphase(hi);\n"
+        "gphase(lo);\n",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    values = {"hi": 1e16, "lo": 0.125}
+    expected = QuantumCircuit(1, global_phase=Parameter("hi"))
+    expected.append(GlobalPhaseGate(Parameter("lo")), [])
+    matrix = Operator(expected.assign_parameters(values)).data
+    for candidate in (before, _load_qasm_circuit(path)):
+        assert {parameter.name for parameter in candidate.global_phase.parameters} == {
+            "hi"
+        }
+        assert Operator(candidate.assign_parameters(values)).data == pytest.approx(
+            matrix, rel=0, abs=7e-16
+        )
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize(
     ("arguments", "first", "second"),
@@ -2313,6 +2419,110 @@ def test_qasm_loader_rejects_unproven_signed_switch_encodings(
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; '
         f"switch (int[{width}](c)) {{ case {label} {{ x q; }} }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("form", "selector", "indices"),
+    [
+        ("unsigned", "uint[2](c[1:2])", (1, 2)),
+        ("unsigned", "uint[4](c[3:-1:0])", (3, 2, 1, 0)),
+        ("unsigned", "uint[2](c[{3,1}])", (3, 1)),
+        ("signed", "int[2](c[3:-2:1])", (3, 1)),
+        ("comparison", "uint[2](c[-2:-1]) == 2", (2, 3)),
+        ("boolean", "bool(c[1:2])", (1, 2)),
+    ],
+)
+def test_persisted_qasm_controls_keep_inline_bit_view_casts(
+    tmp_path: Path, form: str, selector: str, indices: tuple[int, ...]
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    if form in ("unsigned", "signed"):
+        label = -2 if form == "signed" else 2
+        statement = f"switch ({selector}) {{ case {label} {{ cx q[0], q[3]; }} }}"
+    else:
+        statement = f"if ({selector}) {{ cx q[0], q[3]; }}"
+    path = tmp_path / "inline-view.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; ' + statement,
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(path)
+    (register,) = mapped.cregs
+    width = types.Uint(len(indices))
+    low, *high = (expr.cast(register[index], width) for index in indices)
+    first_pair = expr.bit_or(low, expr.shift_left(high[0], 1))
+    expected = first_pair
+    if len(indices) == 4:
+        expected = expr.bit_or(
+            first_pair,
+            expr.bit_or(expr.shift_left(high[1], 2), expr.shift_left(high[2], 3)),
+        )
+    control = mapped.data[0].operation
+    if form in ("unsigned", "signed"):
+        assert control.target == expected
+        assert [labels for labels, _ in control.cases_specifier()] == [(2,)]
+    elif form == "comparison":
+        assert control.condition == expr.equal(expected, 2)
+    else:
+        assert control.condition == expr.cast(expected, types.Bool())
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == sorted(indices)
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    source = qasm3_text(mapped)
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "uint[3](c[1:2])",
+        "uint[2](c[2:9])",
+        "uint[2](c[-9:1])",
+        "uint[2](c[{1,9}])",
+        "int[3](c[1:2])",
+        "uint[2](q[1:2])",
+    ],
+)
+def test_qasm_loader_rejects_unproven_casts_of_inline_bit_views(
+    tmp_path: Path, selector: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    path = tmp_path / "invalid-inline-view.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; '
+        f"switch ({selector}) {{ case 1 {{ x q[0]; }} }}",
         encoding="utf-8",
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):

@@ -13,7 +13,7 @@ import cmath
 import math
 import operator
 import re
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
@@ -42,7 +42,7 @@ from qiskit.circuit import (
     ParameterExpression,
 )
 from qiskit.circuit.classical import expr, types
-from qiskit.circuit.library import GlobalPhaseGate
+from qiskit.circuit.library import GlobalPhaseGate, PhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
 from qiskit_qasm3_import import types as import_types
@@ -882,11 +882,14 @@ class _LegacyGatePhases:
         return corrected
 
 
-class _AliasResolver(ValueResolver):
+class _RegisterViewResolver(ValueResolver):
     """Translate inclusive array ranges after resolving relative endpoints."""
 
-    def __init__(self, context: State, strict: bool) -> None:
+    def __init__(
+        self, context: State, strict: bool, *, check_bounds: bool = False
+    ) -> None:
         super().__init__(context, strict=strict)
+        self._check_bounds = check_bounds
         self.repaired = False
 
     def _index_collection(
@@ -907,28 +910,26 @@ class _AliasResolver(ValueResolver):
             resolved, _ = self.visit(indexer[0])
             size = len(collection)
             step = 1 if resolved.step is None else resolved.step
-            if (
-                resolved.stop is not None
-                and step
-                and (resolved.start is None or -size <= resolved.start < size)
-            ):
-                direction = 1 if step > 0 else -1
-                # Resolve a relative endpoint before turning it into an
-                # exclusive stop. Passing -1 directly to Python would make
-                # it refer to the last element rather than before index 0.
-                end = resolved.stop - direction
-                if end < 0:
-                    end += size
-                if 0 <= end < size:
-                    stop = end + direction
-                    corrected = slice(
-                        resolved.start, None if stop == -1 else stop, resolved.step
-                    )
-                    native_indices = range(*resolved.indices(size))
-                    if range(*corrected.indices(size)) != native_indices:
-                        value = collection[corrected]
-                        self.repaired = True
-                        return value, type(collection_type)(len(value))
+            direction = 1 if step > 0 else -1
+            start = resolved.start
+            # Resolve a relative endpoint before turning it into an
+            # exclusive stop. Passing -1 directly to Python would make
+            # it refer to the last element rather than before index 0.
+            end = None if resolved.stop is None else resolved.stop - direction
+            if end is not None and end < 0:
+                end += size
+            valid_start = start is None or -size <= start < size
+            valid_end = end is None or 0 <= end < size
+            if self._check_bounds and not (valid_start and valid_end):
+                raise_from_node(base, "a bit view endpoint is outside its register")
+            if step and valid_start and valid_end and end is not None:
+                stop = end + direction
+                corrected = slice(start, None if stop == -1 else stop, resolved.step)
+                native_indices = range(*resolved.indices(size))
+                if range(*corrected.indices(size)) != native_indices:
+                    value = collection[corrected]
+                    self.repaired = True
+                    return value, type(collection_type)(len(value))
         value, value_type = super()._index_collection(
             collection, collection_type, indexer, base
         )
@@ -1137,6 +1138,73 @@ class _CompatibilityConverter(ConvertVisitor):
         gate: Gate = GateBuilder(builder._name, template, aliases)(*arguments)
         self.phase_repaired = True
         return gate
+
+    def _apply_gate_modifier(
+        self, modifier: ast.QuantumGateModifier, gate: Gate, context: State
+    ) -> Gate:
+        kind = modifier.modifier
+        if (
+            not self._exact_numeric
+            or kind not in (ast.GateModifierName.ctrl, ast.GateModifierName.negctrl)
+            or type(gate) is not Gate
+            or gate.name not in self._scalar_phase_gates
+            or gate.definition is None
+            or isinstance(gate.definition.global_phase, ParameterExpression)
+            or gate.definition.global_phase != 0
+        ):
+            return super()._apply_gate_modifier(modifier, gate, context)
+
+        body = gate.definition
+        phases = [
+            item.operation
+            for item in body.data
+            if type(item.operation) is GlobalPhaseGate
+        ]
+        if len(phases) <= 1:
+            return super()._apply_gate_modifier(modifier, gate, context)
+        controls = (
+            1
+            if modifier.argument is None
+            else self._resolve_constant_int(modifier.argument, context)
+        )
+        if controls <= 0:
+            return super()._apply_gate_modifier(modifier, gate, context)
+
+        # Qiskit can fuse zero-wire phases before their parameters are bound.
+        # Condition each phase independently on the same control state.
+        residual = body.copy_empty_like()
+        residual.data = [
+            item for item in body.data if type(item.operation) is not GlobalPhaseGate
+        ]
+        controlled = QuantumCircuit(controls + gate.num_qubits, name=f"c{gate.name}")
+        control_wires = range(controls)
+        if kind is ast.GateModifierName.negctrl:
+            controlled.x(control_wires)
+        for phase in phases:
+            conditional = PhaseGate(phase.params[0])
+            if controls > 2:
+                # Keep the primitive gates visible to OpenQASM export. An
+                # exported generic multi-controlled phase can reapply a
+                # compound parameter when loading its nested definition.
+                controlled.compose(
+                    conditional.control(controls - 1).definition,
+                    control_wires,
+                    inplace=True,
+                )
+            else:
+                controlled.append(
+                    conditional if controls == 1 else conditional.control(1),
+                    control_wires,
+                )
+        if residual.data:
+            controlled.append(
+                residual.to_gate().control(controls),
+                range(controlled.num_qubits),
+            )
+        if kind is ast.GateModifierName.negctrl:
+            controlled.x(control_wires)
+        self.phase_repaired = True
+        return controlled.to_gate(label=gate.label)
 
     @staticmethod
     def _dummy_erases_phase(phase: float | ParameterExpression, context: State) -> bool:
@@ -1366,9 +1434,11 @@ class _CompatibilityConverter(ConvertVisitor):
         raw: bool,
         raw_group: bool = False,
     ) -> bool:
-        """Keep raw, mixed, and canceling terms out of the rounded header."""
+        """Preserve independent bindings and numeric phase corrections."""
         circuit = context.circuit
-        terms = [circuit.global_phase, *addends]
+        tagged_header = context in self._symbolic_phase_headers
+        header = circuit.global_phase
+        terms = list(addends) if tagged_header else [header, *addends]
         symbolic = [term for term in terms if isinstance(term, ParameterExpression)]
         numeric = []
         for term in terms:
@@ -1377,21 +1447,17 @@ class _CompatibilityConverter(ConvertVisitor):
                 if angle is None:
                     return False
                 numeric.append(angle)
-        symbolic_phase = symbolic[0] if len(symbolic) == 1 else sum(symbolic, 0.0)
-        separate_symbolic: list[ParameterExpression] = []
-        if len(symbolic) > 1:
-            try:
-                float(symbolic_phase)
-            except TypeError:
-                pass
-            else:
-                # Keep each binding and any individual term's domain when
-                # folding the statements would turn them into a constant.
-                separate_symbolic = symbolic
-                symbolic_phase = 0.0
+        # Binding the sum can erase an independently applied phase, even
+        # when the sum still has parameters or later terms cancel its head.
+        separate_symbolic = symbolic if tagged_header or len(symbolic) > 1 else []
+        symbolic_phase = symbolic[0] if len(symbolic) == 1 else 0.0
+        if tagged_header:
+            symbolic_phase = header
         total = sum(map(Fraction, numeric), Fraction())
         raw = raw or (raw_group and abs(total) >= tau)
-        if not separate_symbolic and not (numeric and (raw or symbolic)):
+        if not separate_symbolic and not (
+            numeric and (raw or symbolic or tagged_header)
+        ):
             return False
         if raw:
             # A rounded full turn cannot accurately range-reduce a raw angle.
@@ -1724,7 +1790,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.Expression, context: State, strict: bool
     ) -> tuple[Any, import_types.Type]:
         if id(node) in self._alias_operands:
-            resolver = _AliasResolver(context, strict)
+            resolver = _RegisterViewResolver(context, strict)
             value, value_type = resolver.resolve(node)
             self.alias_range_repaired |= resolver.repaired
         else:
@@ -1887,11 +1953,17 @@ class _CompatibilityConverter(ConvertVisitor):
         width = switch_selector.unsigned_width
         signed_width = None
         signed_cast = switch_selector.signed_cast
+        target: object
         if signed_cast is not None:
             signed_width = self._resolve_constant_int(signed_cast.type.size, context)
             if signed_width <= 0:
                 raise_from_node(selector, "a signed switch cast width must be positive")
-            target = self._resolve_operand(signed_cast.argument, context)
+            view = self._resolve_bit_view(signed_cast.argument, context, signed_width)
+            target = (
+                view
+                if view is not None
+                else self._resolve_operand(signed_cast.argument, context)
+            )
         else:
             target = self._resolve_operand(selector, context)
         if isinstance(target, bool):
@@ -1969,6 +2041,39 @@ class _CompatibilityConverter(ConvertVisitor):
             node, "a logical operand must be a Boolean or unsigned classical value"
         )
 
+    def _resolve_bit_view(
+        self, node: ast.Expression, context: State, width: int | None
+    ) -> expr.Expr | None:
+        if (
+            not isinstance(node, ast.IndexExpression)
+            or _single_index_operand(node) is not None
+        ):
+            return None
+        resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
+        bits, bit_type = resolver.resolve(node)
+        if (
+            not isinstance(bit_type, import_types.BitArray)
+            or not isinstance(bits, (tuple, list, ClassicalRegister))
+            or not bits
+            or not all(isinstance(bit, Clbit) for bit in bits)
+        ):
+            raise_from_node(
+                node, "an integer or Boolean cast needs a nonempty bit view"
+            )
+        if width is not None and width != len(bits):
+            raise_from_node(node, "an integer cast must preserve the bit view's width")
+
+        # Bit zero of the view is its first selected bit. Read the selected
+        # clbits individually without introducing an overlapping register.
+        uint = types.Uint(len(bits))
+        terms: deque[expr.Expr] = deque()
+        for position, bit in enumerate(bits):
+            term = expr.cast(bit, uint)
+            terms.append(expr.shift_left(term, position) if position else term)
+        while len(terms) > 1:
+            terms.append(expr.bit_or(terms.popleft(), terms.popleft()))
+        return terms[0]
+
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
         if isinstance(node, ast.IndexExpression):
             if (index := _single_index_operand(node)) is not None:
@@ -2023,7 +2128,12 @@ class _CompatibilityConverter(ConvertVisitor):
                         )
                     return _VALUE_BINARIES[operator](left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
-            argument = self._resolve_operand(node.argument, context)
+            view = self._resolve_bit_view(node.argument, context, None)
+            argument = (
+                view
+                if view is not None
+                else self._resolve_operand(node.argument, context)
+            )
             if type(argument) is int and argument < 0:
                 # Qiskit's integer expressions are unsigned, but the truth
                 # value of a negative integer constant is already known.
@@ -2037,6 +2147,9 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an unsigned cast width must be positive")
+            view = self._resolve_bit_view(node.argument, context, width)
+            if view is not None:
+                return view
             return expr.cast(
                 self._resolve_operand(node.argument, context), types.Uint(width)
             )

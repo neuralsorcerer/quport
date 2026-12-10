@@ -21,7 +21,7 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import SupportsIndex
+from typing import Literal, SupportsIndex
 
 import numpy as np
 import pytest
@@ -667,6 +667,53 @@ def test_an_exhausted_search_reports_the_nodes_it_explored() -> None:
     # A budget of exactly the nodes the proof needs still proves it.
     assert exact_budget.proved_optimal
     assert exact_budget.objective == full.objective
+
+
+@pytest.mark.parametrize("objective", ["cut", "ebits"])
+def test_zero_objective_closes_the_proof_at_the_node_limit(
+    objective: Literal["cut", "ebits"],
+) -> None:
+    weights = {(0, 1): 1.0, (1, 2): 1.0, (3, 4): 1.0, (4, 5): 1.0}
+    circuit = QuantumCircuit(6)
+    for first, second in weights:
+        circuit.cx(first, second)
+    packets = build_distributable_packets(circuit)
+
+    # The degree-ordered seed splits both paths. The budget of 19 finishes
+    # the first assignment that keeps each whole path on a single QPU.
+    limited = optimal_partition(
+        6, 2, 3, objective=objective, weights=weights, packets=packets, max_nodes=18
+    )
+    assert not limited.proved_optimal
+    assert limited.objective == 3.0
+
+    for budget in (19, 20):
+        exact = optimal_partition(
+            6,
+            2,
+            3,
+            objective=objective,
+            weights=weights,
+            packets=packets,
+            max_nodes=budget,
+        )
+        assert exact.proved_optimal
+        assert exact.objective == 0.0
+        assert exact.part == (0, 0, 0, 1, 1, 1)
+        assert exact.nodes == 19
+
+    gap = partition_gap(
+        limited.part,
+        2,
+        3,
+        objective=objective,
+        weights=weights,
+        packets=packets,
+        max_nodes=19,
+    )
+    assert gap == PartitionGap(heuristic=3.0, optimal=0.0, proved_optimal=True)
+    assert gap.absolute == 3.0
+    assert gap.relative == math.inf
 
 
 def test_budgeted_cut_search_keeps_exact_degree_ordering() -> None:

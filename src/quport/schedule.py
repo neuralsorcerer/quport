@@ -2725,6 +2725,7 @@ class _GateWork:
     dependency_floor: int
     rounding_steps: int
     block_delays: list[int]
+    block_starts: list[tuple[int, int]]
     global_barriers: list[int]
     scoped_barriers: list[tuple[int, list[int]]]
     phase_bounds: list[tuple[int, int]]
@@ -2745,7 +2746,8 @@ def _gate_work(
     The chain includes gate execution, penalties and protocol phases. It
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
-    each block to bound its host port hold. Global barriers divide the
+    each block to bound its host port hold, and keep each root's readiness
+    before setup to bound the start of its transfers. Global barriers divide the
     dependency chain into phases with their own durations and rounding steps.
     """
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
@@ -2760,6 +2762,7 @@ def _gate_work(
     remote: list[tuple[int, list[int]]] = []
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
+    block_starts = [(0, 0)] * len(blocks)
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
@@ -2822,6 +2825,7 @@ def _gate_work(
         steps += int(duration > 0)
 
         for root, copy, setup in copy_starts.get(index, ()):
+            block_starts[copy - mapped.num_qubits] = ready[root], steps
             steps += _SETUP_ROUNDING_STEPS * int(setup > 0)
             ready[root] += setup
             ready[copy] = ready[root]
@@ -2868,6 +2872,7 @@ def _gate_work(
         dependency_floor,
         steps,
         block_delays,
+        block_starts,
         global_barriers,
         scoped_barriers,
         phase_bounds,
@@ -2969,7 +2974,8 @@ def audit_entanglement_schedule(
       can overlap only while their instruction spans intersect. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
-      also constrained by its channel capacity. The last transfer on a link
+      also constrained by its channel capacity. The first transfer on a link
+      waits for the work on its root before setup. The last transfer on a link
       still needs time for its remaining protocol and gate work. Each phase
       separated by a global barrier needs time for gate dependencies, link transfers
       (including pairwise conflicting routes) and complete port holds within
@@ -3448,6 +3454,7 @@ def _plan_derived_problems(
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
+    link_starts: dict[QpuEdge, tuple[int, int]] = {}
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
@@ -3482,7 +3489,9 @@ def _plan_derived_problems(
             windows[duration] += 1
             phase_ports[qpu] = windows, previous_steps + steps
 
-    for block, times, delays in zip(blocks, block_times, gate_work.block_delays):
+    for block, times, delays, (start, start_steps) in zip(
+        blocks, block_times, gate_work.block_delays, gate_work.block_starts
+    ):
         if times is None:
             continue
         distribute = times.distribution
@@ -3518,6 +3527,8 @@ def _plan_derived_problems(
             links[edge] = links.get(edge, 0) + distribute * trips
             if distribute:
                 link_windows.setdefault(edge, Counter())[distribute] += trips
+                first, most_steps = link_starts.get(edge, (start, start_steps))
+                link_starts[edge] = min(first, start), max(most_steps, start_steps)
                 shortest, most_steps = link_followups.get(
                     edge, (followup, followup_steps)
                 )
@@ -3652,6 +3663,7 @@ def _plan_derived_problems(
         )
 
     makespan = summary.makespan
+    link_start_problems: list[str] = []
     for edge, windows in sorted(link_windows.items()):
         if link_terms[edge] <= link_cap:
             continue
@@ -3662,15 +3674,25 @@ def _plan_derived_problems(
                 f"makespan is {makespan}, but link {edge} needs at least {duration} "
                 f"for its indivisible transfers on {link_cap} channels"
             )
-        else:
-            followup, steps = link_followups[edge]
-            if followup:
-                complete = clock.audit_time(floor + followup)
-                if _below_makespan_floor(makespan, complete, rounds + steps):
-                    problems.append(
-                        f"makespan is {makespan}, but link {edge} needs at least {complete} "
-                        "including the work after its last transfer"
-                    )
+            continue
+        followup, steps = link_followups[edge]
+        completion = clock.audit_time(floor + followup)
+        if followup and _below_makespan_floor(makespan, completion, rounds + steps):
+            problems.append(
+                f"makespan is {makespan}, but link {edge} needs at least {completion} "
+                "including the work after its last transfer"
+            )
+            continue
+        first, first_steps = link_starts[edge]
+        if first:
+            completion = clock.audit_time(first + floor + followup)
+            if _below_makespan_floor(
+                makespan, completion, first_steps + rounds + steps
+            ):
+                link_start_problems.append(
+                    f"makespan is {makespan}, but link {edge} needs at least {completion} "
+                    "including the work needed before its first transfer"
+                )
 
     occupied_ports = [
         (
@@ -3680,6 +3702,7 @@ def _plan_derived_problems(
         )
         for qpu, capacity in enumerate(port_capacities)
     ]
+    phase_problem = None
     if phase_link_windows or phase_port_windows:
         resource_bounds = {}
         pinned_hosts: Counter[int] = Counter()
@@ -3712,7 +3735,7 @@ def _plan_derived_problems(
             bound = _conflicting_route_floor(routes, link_cap, clock)
             if bound[0]:
                 resource_bounds[phase] = max(resource_bounds.get(phase, (0, 0)), bound)
-        problem = _phased_resource_makespan_problem(
+        phase_problem = _phased_resource_makespan_problem(
             makespan,
             gate_work.phase_bounds,
             phase_link_windows,
@@ -3720,8 +3743,12 @@ def _plan_derived_problems(
             resource_bounds,
             clock,
         )
-        if problem is not None:
-            problems.append(problem)
+    # A phase violation already explains why transfers cannot start and
+    # finish that early. Use the link-specific explanation otherwise.
+    if phase_problem is None:
+        problems.extend(link_start_problems)
+    else:
+        problems.append(phase_problem)
 
     if (
         len(route_windows) >= 3

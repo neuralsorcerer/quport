@@ -255,6 +255,8 @@ A direct switch on a same-width signed cast uses the source bits and
 two's-complement encodings of its case labels.
 Register aliases created by `let` preserve the direction of inclusive
 ranges, including relative endpoints.
+Signed, unsigned, and Boolean casts of inline bit views preserve the
+selection order and record the selected bits as their classical reads.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -274,6 +276,8 @@ Unary negation and possible loop exits preserve separately represented
 symbolic phase offsets.
 Custom gate formals and caller inputs with the same name bind in their own
 lexical scopes when the gate applies a scalar phase.
+Independently authored symbolic phases stay separate through parameter binding,
+including phases conditioned by a custom gate's direct control modifier.
 If numeric powers produce a final scalar angle too large for a single
 binary64 value, the loader reduces it at high precision before conversion.
 OpenQASM export writes symbolic phase coefficients with enough digits to
@@ -330,7 +334,8 @@ The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
 For Pauli or projector terms with a common local Pauli basis, the compiler
 can also power their joint spectrum over up to six active wires, including
-in wider circuits.
+in wider circuits. Commuting Pauli sums with mixed local axes use a
+Clifford basis for the same joint-spectrum calculation.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -492,6 +497,8 @@ Field meanings:
   New manifests record a box's numeric duration and unit or its lack of a
   duration in `box_duration`. Reassembly verifies recorded durations in nested
   boxes and verifies literal body delays recorded in `delay_duration`.
+  Portable reset, measurement, and barrier statements record their operation
+  and operands so reassembly can distinguish them.
   Reassembly checks these records and gets the executable operation from the
   mapped circuit. With `source_operands`, the `qubits` records pair each
   physical source qubit used in the body with its original operand slot.
@@ -721,8 +728,8 @@ satisfy whatever the timing:
   which gives another lower bound on the makespan. The audit also checks groups
   of pairwise-conflicting routes. Each pair shares a link that limits their
   combined concurrent transfers, even when the pairs share different links.
-  The last transfer on a link needs time for its remaining protocol and gate
-  work.
+  A contested link needs time for the earliest source preparation before its
+  first transfer and the remaining protocol and gate work after its last.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase
@@ -843,7 +850,8 @@ uniform.
   infeasible, or if it scores below a proved optimum — which would mean one of the
   two implementations is wrong. If the search exhausts its node budget, the
   reported bound includes the cost of the supplied feasible partition. A cost of
-  zero proves optimality for either objective.
+  zero proves optimality for either objective, including on the last
+  permitted search node.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
 exists to calibrate the heuristics, not to compile.

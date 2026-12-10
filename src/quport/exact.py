@@ -524,7 +524,8 @@ def _solve_partition(
     # that depth. An explicit stack lets the node budget bound deep searches
     # without also depending on Python's recursion limit.
     stack = [(iter(range(1)), 0, 0)]
-    while stack:
+    # Both objectives are nonnegative, so a zero incumbent closes the proof.
+    while stack and best_cost > 0:
         depth = len(stack) - 1
         candidates, running, blocks_used = stack[-1]
         qpu = next(candidates, None)
@@ -674,7 +675,7 @@ def partition_gap(
     gap = PartitionGap(
         heuristic=heuristic,
         optimal=min(exact.objective, heuristic),
-        proved_optimal=exact.proved_optimal or heuristic == 0.0,
+        proved_optimal=exact.proved_optimal,
     )
     excess = heuristic_cost - min(heuristic_cost, optimal_cost)
     relative = 0.0
