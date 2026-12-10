@@ -554,22 +554,35 @@ def test_audit_requires_link_time_for_late_transfers(channels: int) -> None:
 
     from quport.schedule import audit_entanglement_schedule
 
-    width = channels + 2
+    shared_link_gates = channels + 2
+    width = shared_link_gates + channels
     arch = _arch(
-        compute_qubits_per_qpu=width, comm_qubits_per_qpu=width, link_capacity=channels
+        n_qpus=3,
+        compute_qubits_per_qpu=width,
+        comm_qubits_per_qpu=width,
+        link_capacity=channels,
     )
     model = LatencyModel(
         oneq=400.0, twoq=5.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
     )
     mapped = QuantumCircuit(arch.n_phys)
-    roots, targets = (block.compute for block in arch.all_blocks())
-    for index, (root, target) in enumerate(zip(roots, targets, strict=True)):
+    roots, targets, other_targets = (block.compute for block in arch.all_blocks())
+    # Exercise enough source ports on another link that the contested link is
+    # the only resource limiting the late transfers.
+    for root, target in zip(
+        roots[shared_link_gates:], other_targets[:channels], strict=True
+    ):
+        mapped.cx(root, target)
+    for index, (root, target) in enumerate(
+        zip(roots[:shared_link_gates], targets[:shared_link_gates], strict=True)
+    ):
         if index:
             mapped.x(root)
         mapped.cx(root, target)
 
     summary = estimate_entanglement_schedule(mapped, arch, model)
     assert summary.makespan == 605.0
+    assert summary.peak_ports_in_use[0] == channels + 1
     assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
     # The first transfer can finish early. The rest each need a 100-unit
     # window from t=400, so at least one channel serves two before the last gate.
@@ -650,6 +663,84 @@ def test_audit_allows_legacy_rounding_with_late_transfers() -> None:
     assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
     legacy = replace(
         summary, makespan=last_finish, port_busy_time=(source_busy, host_busy)
+    )
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("preparation", "ports"), [("delay", 1), ("delay", 2), ("loop", 3)]
+)
+@pytest.mark.parametrize(("direction", "minimum"), [("host", 610.0), ("source", 605.0)])
+def test_audit_requires_port_time_for_late_holds(
+    preparation: str, ports: int, direction: str, minimum: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    width = ports + 2
+    arch = _arch(
+        n_qpus=width + 1, compute_qubits_per_qpu=width, comm_qubits_per_qpu=ports
+    )
+    model = LatencyModel(
+        oneq=400.0, twoq=5.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    shared, *peers = (block.compute for block in arch.all_blocks())
+    for index, (local, (peer, *_)) in enumerate(zip(shared, peers, strict=True)):
+        root, target = (peer, local) if direction == "host" else (local, peer)
+        if index:
+            if preparation == "delay":
+                mapped.delay(2, root)
+            else:
+                with mapped.for_loop(range(1)):
+                    mapped.barrier(root)
+                    mapped.x(root)
+        mapped.cx(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == minimum
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    # All links are distinct. The late transfers have to wait for one of the
+    # common host or source ports even though their links are already free.
+    claim = replace(summary, makespan=505.0)
+    assert audit_entanglement_schedule(claim, mapped, arch, model) == (
+        f"makespan is 505.0, but QPU 0 needs until at least {minimum} "
+        "for port holds starting no earlier than 400.0",
+    )
+
+
+def test_audit_allows_legacy_rounding_with_late_port_holds() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4)
+    model = LatencyModel(
+        oneq=0.1, twoq=0.025, epr_gen=0.025, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots, *targets = (block.compute for block in arch.all_blocks())
+    port_end = last_finish = source_busy = 0.0
+    host_busy = []
+    for index, (root, (target, *_)) in enumerate(zip(roots, targets, strict=True)):
+        ready = 0.0
+        if index:
+            for _ in range(10):
+                mapped.x(root)
+                ready += model.oneq
+        mapped.cx(root, target)
+        start = max(ready, port_end)
+        port_end = start + model.epr_gen
+        last_finish = port_end + model.twoq
+        source_busy += port_end - start
+        host_busy.append(last_finish - start)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert last_finish < summary.makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    legacy = replace(
+        summary, makespan=last_finish, port_busy_time=(source_busy, *host_busy)
     )
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 

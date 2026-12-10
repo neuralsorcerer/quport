@@ -51,8 +51,10 @@ from qiskit.circuit.library import (
     DiagonalGate,
     GlobalPhaseGate,
     HamiltonianGate,
+    HGate,
     PauliEvolutionGate,
     PhaseGate,
+    QFTGate,
     RXGate,
     RXXGate,
     RYGate,
@@ -575,6 +577,7 @@ def _needs_operation_expansion(
         base = operation.base_op
         return (
             in_control_flow
+            or _finite_order_gate_exponent(operation) is not None
             or _integer_rotation_power(operation) is not None
             or _fractional_rotation(operation) is not None
             or _ordered_principal_powers(operation) is not None
@@ -2327,6 +2330,26 @@ def _powered_commuting_pauli_basis(
     return circuit
 
 
+def _expand_joint_projector_terms(
+    width: int, scalar: Fraction, terms: Mapping[_PauliWord, Fraction]
+) -> tuple[Fraction, dict[_PauliWord, Fraction]] | None:
+    """Expand compatible projectors on the bounded joint support."""
+    support = {wire for _, wires in terms for wire in wires}
+    if len(support) > _MAX_JOINT_SPECTRUM_QUBITS:
+        return None
+    expanded: dict[_PauliWord, Fraction] = {}
+    for (label, wires), coefficient in terms.items():
+        atom = SparseObservable.from_sparse_list([(label, list(wires), 1.0)], width)
+        for part, positions, weight in atom.as_paulis().to_sparse_list():
+            angle = coefficient * Fraction(float(weight.real))
+            if part:
+                word = (part, tuple(positions))
+                expanded[word] = expanded.get(word, Fraction()) + angle
+            else:
+                scalar += angle
+    return scalar, {word: angle for word, angle in expanded.items() if angle}
+
+
 def _fractionally_powered_pauli_components(
     width: int,
     scalar: Fraction,
@@ -2334,13 +2357,17 @@ def _fractionally_powered_pauli_components(
     powers: Sequence[Fraction],
     amplification: Fraction,
     controls: list[ControlModifier],
+    *,
+    projectors: Mapping[_PauliWord, Fraction] | None = None,
 ) -> QuantumCircuit | None:
     """Apply a joint principal power to mutually commuting components."""
     paulis, vector, components = product
     pivots: list[Pauli] = []
     radii: list[Fraction] = []
     rotations: list[tuple[Pauli, float]] = []
-    peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
+    terms = {} if projectors is None else dict(projectors)
+    bound = abs(scalar) + sum(map(abs, vector)) + sum(map(abs, terms.values()))
+    peak = max(Fraction(8), bound) * amplification
     with localcontext(Context(prec=_principal_phase_precision(peak))):
         axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
         for component in components:
@@ -2354,16 +2381,26 @@ def _fractionally_powered_pauli_components(
                 radii.append(Fraction(radius))
                 rotations.extend(change)
 
-    # Each component's basis change commutes with every other component.
-    # Power the combined spectrum after reducing each component to its pivot.
-    terms: dict[_PauliWord, Fraction] = {}
-    sparse = SparsePauliOp(PauliList(pivots)).to_sparse_list()
-    for (label, wires, _), coefficient in zip(sparse, radii, strict=True):
-        word = (label, tuple(wires))
-        terms[word] = terms.get(word, Fraction()) + coefficient
+    # Each basis change commutes with the other components and projector
+    # terms. Power the combined spectrum after reducing to the pivots.
+    if pivots:
+        sparse = SparsePauliOp(PauliList(pivots)).to_sparse_list()
+        for (label, wires, _), coefficient in zip(sparse, radii, strict=True):
+            word = (label, tuple(wires))
+            terms[word] = terms.get(word, Fraction()) + coefficient
     definition = _powered_shared_pauli_basis(
         width, scalar, terms, powers, amplification, controls
     )
+    if definition is None and projectors is not None:
+        # Compatible terms agree on shared projector axes. Expanding a
+        # factor into identity and Pauli parts therefore preserves commutation.
+        expanded = _expand_joint_projector_terms(width, scalar, terms)
+        if expanded is None:
+            return None
+        scalar, terms = expanded
+        definition = _powered_shared_pauli_basis(
+            width, scalar, terms, powers, amplification, controls
+        )
     if definition is None:
         definition = _powered_commuting_pauli_basis(
             width, scalar, terms, powers, amplification, controls
@@ -2390,8 +2427,19 @@ def _fractionally_powered_pauli_evolution(
     """Power a sparse exponential and return any remaining outer controls."""
     plan = _pauli_exponential_plan(evolution, large_only=False)
     if isinstance(plan, _CommutingProjectorProduct):
-        if plan.pauli is not None:
+        if isinstance(plan.pauli, _PauliSymmetrySectors):
             return None
+        if plan.pauli is not None:
+            definition = _fractionally_powered_pauli_components(
+                evolution.num_qubits,
+                plan.scalar,
+                plan.pauli,
+                powers,
+                amplification,
+                controls,
+                projectors=plan.terms,
+            )
+            return None if definition is None else (definition, [])
         if len(plan.terms) != 1:
             definition = _powered_shared_pauli_basis(
                 evolution.num_qubits,
@@ -2539,10 +2587,70 @@ def _fractionally_powered_rotation(
     return body.to_gate()
 
 
+def _finite_order_gate_exponent(
+    operation: AnnotatedOperation,
+) -> tuple[Gate, int, list[ControlModifier]] | None:
+    """Reduce native Hadamard and Fourier exponents using their exact periods."""
+    parts = _annotation_power_parts(operation)
+    if parts is None:
+        return None
+    base, powers, controls = parts
+    if not powers:
+        return None
+    if type(base) in (HGate, type(HGate())):
+        period = 2
+    elif type(base) is QFTGate:
+        period = 4
+    else:
+        return None
+
+    residue = 1
+    for modifier in powers:
+        if isinstance(modifier, InverseModifier):
+            residue = -residue % period
+        else:
+            try:
+                factor = int(modifier.power)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if factor != modifier.power:
+                return None
+            residue = residue * (factor % period) % period
+
+    return base, residue, controls
+
+
+def _finite_order_gate_power(
+    operation: AnnotatedOperation,
+) -> Gate | AnnotatedOperation | None:
+    plan = _finite_order_gate_exponent(operation)
+    if plan is None:
+        return None
+    base, residue, controls = plan
+    if residue == 0:
+        return QuantumCircuit(operation.num_qubits).to_gate()
+    powered: Gate
+    if isinstance(base, HGate):
+        powered = HGate(label=base.label)
+    else:
+        # The native Fourier matrix has period four. Use its compact circuit
+        # before adding controls, including at widths that preclude a matrix.
+        definition = QFTGate(base.num_qubits).definition.copy(name="fourier_power")
+        if residue == 2:
+            definition = definition.compose(definition)
+        elif residue == 3:
+            definition = definition.inverse()
+        powered = definition.to_gate(label=base.label)
+    return AnnotatedOperation(powered, controls) if controls else powered
+
+
 def _range_reduce_rotation_annotation(
     operation: AnnotatedOperation, *, respect_definition: bool = False
 ) -> Gate | AnnotatedOperation | None:
-    """Power a rotation before rounding its angle or adding controls."""
+    """Power a supported gate before rounding its angle or adding controls."""
+    periodic = _finite_order_gate_power(operation)
+    if periodic is not None:
+        return periodic
     plan = _integer_rotation_power(operation)
     if plan is None:
         fractional = _fractional_rotation(operation)

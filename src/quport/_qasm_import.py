@@ -42,7 +42,7 @@ from qiskit.circuit import (
     ParameterExpression,
 )
 from qiskit.circuit.classical import expr, types
-from qiskit.circuit.library import GlobalPhaseGate, PhaseGate
+from qiskit.circuit.library import GlobalPhaseGate, MCPhaseGate, PhaseGate
 from qiskit.qasm3.exceptions import QASM3ImporterError
 from qiskit_qasm3_import import ConversionError
 from qiskit_qasm3_import import types as import_types
@@ -84,6 +84,15 @@ _VALUE_BINARIES = {
     "*": expr.mul,
     "/": expr.div,
 }
+_DURATION_BINARIES = _VALUE_BINARIES | _COMPARISONS | _LOGICAL_BINARIES
+_DURATION_UNITS = {
+    "dt": Duration.dt,
+    "ns": Duration.ns,
+    "us": Duration.us,
+    "ms": Duration.ms,
+    "s": Duration.s,
+}
+_INTEGER_TICK_LITERAL = re.compile(r"([0-9][0-9_]*)[ \t]*dt")
 _PREDICATE_BINARY_OPERATORS = (
     _COMPARISONS.keys() | _LOGICAL_BINARIES.keys() | _VALUE_BINARIES.keys()
 )
@@ -275,6 +284,45 @@ def _has_turn_constant(
     return False
 
 
+def _phase_turn_fraction(
+    node: ast.Expression, ignored_turn_nodes: set[int] | None
+) -> tuple[Fraction, bool] | None:
+    """Resolve rational expressions in multiples of pi or pure integers."""
+    if isinstance(node, ast.IntegerLiteral):
+        return Fraction(node.value), False
+    if isinstance(node, ast.Identifier):
+        if node.name not in _TURN_CONSTANT_NAMES or (
+            ignored_turn_nodes is not None and id(node) in ignored_turn_nodes
+        ):
+            return None
+        return Fraction(1 if node.name in {"pi", "π"} else 2), True
+    if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+        term = _phase_turn_fraction(node.expression, ignored_turn_nodes)
+        return (-term[0], term[1]) if term is not None else None
+    if isinstance(node, ast.FunctionCall) and len(node.arguments) == 1:
+        name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        if name in {"abs", "conjugate"}:
+            term = _phase_turn_fraction(node.arguments[0], ignored_turn_nodes)
+            if term is not None and term[1]:
+                return (abs(term[0]), True) if name == "abs" else term
+    if isinstance(node, ast.BinaryExpression):
+        left = _phase_turn_fraction(node.lhs, ignored_turn_nodes)
+        right = _phase_turn_fraction(node.rhs, ignored_turn_nodes)
+        if left is None or right is None:
+            return None
+        lhs, lhs_turn = left
+        rhs, rhs_turn = right
+        if node.op.name == "+" and lhs_turn == rhs_turn:
+            return lhs + rhs, lhs_turn
+        if node.op.name == "-" and lhs_turn == rhs_turn:
+            return lhs - rhs, lhs_turn
+        if node.op.name == "*" and not (lhs_turn and rhs_turn):
+            return lhs * rhs, lhs_turn or rhs_turn
+        if node.op.name == "/" and lhs_turn and not rhs_turn and rhs:
+            return lhs / rhs, True
+    return None
+
+
 def _has_raw_phase(
     node: ast.QuantumPhase,
     addends: Iterable[float | ParameterExpression],
@@ -455,6 +503,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.alias_operands: set[int] = set()
         self.direct_switches: dict[int, _SwitchSelector] = {}
         self.duration_repaired = False
+        self.compound_durations = False
         self.exact_box_durations: set[int] = set()
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
@@ -523,8 +572,15 @@ class _ControlFlowUsage(QASMVisitor):
             if node.duration.value != rounded:
                 self.exact_box_durations.add(id(node.duration))
         elif node.duration is not None:
+            if isinstance(node.duration, ast.BinaryExpression | ast.UnaryExpression):
+                self.compound_durations = True
             self.visit(node.duration)
         self._visit_local(node.body)
+
+    def visit_DelayInstruction(self, node: ast.DelayInstruction) -> None:
+        if isinstance(node.duration, ast.BinaryExpression | ast.UnaryExpression):
+            self.compound_durations = True
+        self.generic_visit(node)
 
     def visit_DurationLiteral(self, node: ast.DurationLiteral) -> None:
         span = node.span
@@ -532,11 +588,17 @@ class _ControlFlowUsage(QASMVisitor):
             return
         # The parser stores duration literals as floats. Recover the exact
         # count for decimal integers, keeping the SDK's other duration forms.
-        lines = self._lines[span.start_line - 1 : span.end_line]
-        lines[-1] = lines[-1][: span.end_column + 1]
-        lines[0] = lines[0][span.start_column :]
-        spelling = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", "\n".join(lines), flags=re.S)
-        match = re.fullmatch(r"([0-9][0-9_]*)[ \t]*dt", spelling.strip("[]() \t\r\n"))
+        # A literal inside an expression can have a span covering only the
+        # first character of its token. A whole duration can include brackets.
+        match = _INTEGER_TICK_LITERAL.match(
+            self._lines[span.start_line - 1][span.start_column :]
+        )
+        if match is None:
+            lines = self._lines[span.start_line - 1 : span.end_line]
+            lines[-1] = lines[-1][: span.end_column + 1]
+            lines[0] = lines[0][span.start_column :]
+            spelling = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", "\n".join(lines), flags=re.S)
+            match = _INTEGER_TICK_LITERAL.fullmatch(spelling.strip("[]() \t\r\n"))
         if match is None:
             return
         try:
@@ -694,6 +756,11 @@ def _exported_switches(program: ast.Program) -> _ExportedSwitches:
 
 def _fits_uint(value: int, width: int) -> bool:
     return value >= 0 and value.bit_length() <= width
+
+
+def _fits_int(value: int, width: int) -> bool:
+    magnitude = value if value >= 0 else -value - 1
+    return magnitude.bit_length() < width
 
 
 @dataclass(frozen=True)
@@ -963,6 +1030,89 @@ class _SeparatedScalarControl:
     state: int
 
 
+def _compound_duration_node(node: ast.Expression) -> expr.Expr | None:
+    """Recover the expression tree of a constant timing operand."""
+    if isinstance(node, ast.DurationLiteral):
+        magnitude = node.value
+        if not math.isfinite(magnitude):
+            return None
+        unit = node.unit.name
+        if unit == "dt":
+            if magnitude != int(magnitude):
+                return None
+            magnitude = int(magnitude)
+        return expr.lift(_DURATION_UNITS[unit](magnitude))
+    if isinstance(node, ast.IntegerLiteral | ast.BooleanLiteral):
+        return expr.lift(node.value)
+    if isinstance(node, ast.FloatLiteral):
+        return expr.lift(node.value) if math.isfinite(node.value) else None
+    if isinstance(node, ast.BinaryExpression):
+        operator = _DURATION_BINARIES.get(node.op.name)
+        if operator is None:
+            return None
+        # Let Qiskit infer the width of a bare integer from the typed operand.
+        # Lifting it first would insert an extra cast from its minimal width.
+        left = (
+            node.lhs.value
+            if isinstance(node.lhs, ast.IntegerLiteral)
+            else _compound_duration_node(node.lhs)
+        )
+        right = (
+            node.rhs.value
+            if isinstance(node.rhs, ast.IntegerLiteral)
+            else _compound_duration_node(node.rhs)
+        )
+        return None if left is None or right is None else operator(left, right)
+    if isinstance(node, ast.UnaryExpression):
+        operand = _compound_duration_node(node.expression)
+        if operand is None:
+            return None
+        match node.op.name:
+            case "~":
+                return expr.bit_not(operand)
+            case "!":
+                return expr.logic_not(operand)
+            case "-":
+                if isinstance(operand, expr.Value):
+                    if isinstance(operand.value, Duration):
+                        value = operand.value
+                        return expr.lift(_DURATION_UNITS[value.unit()](-value.value()))
+                    if type(operand.value) is float:
+                        return expr.lift(-operand.value)
+                negate = getattr(expr, "negate", None)
+                return None if negate is None else negate(operand)
+        return None
+    if isinstance(node, ast.Cast):
+        operand = _compound_duration_node(node.argument)
+        if operand is None:
+            return None
+        target = node.type
+        if isinstance(target, ast.UintType) and isinstance(
+            target.size, ast.IntegerLiteral
+        ):
+            width = target.size.value
+            if width <= 0:
+                return None
+            unsigned = types.Uint(width)
+            if (
+                isinstance(operand, expr.Value)
+                and isinstance(operand.type, types.Uint)
+                and _fits_uint(operand.value, width)
+            ):
+                # The exporter uses a cast to preserve a literal's width.
+                return expr.Value(operand.value, unsigned)
+            return expr.cast(operand, unsigned)
+        if isinstance(target, ast.FloatType) and (
+            target.size is None
+            or isinstance(target.size, ast.IntegerLiteral)
+            and target.size.value == 64
+        ):
+            return expr.cast(operand, types.Float())
+        if isinstance(target, ast.BoolType):
+            return expr.cast(operand, types.Bool())
+    return None
+
+
 class _CompatibilityConverter(ConvertVisitor):
     def __init__(
         self,
@@ -1017,6 +1167,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self.numeric_phase_repaired = False
         self.compound_condition_repaired = False
         self.alias_range_repaired = False
+        self.duration_expression_repaired = False
         self.gate_order_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
@@ -1049,7 +1200,24 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_constant_duration(
         self, node: ast.Expression, context: State
     ) -> tuple[Any, str]:
-        duration, unit = super()._resolve_constant_duration(node, context)
+        try:
+            duration, unit = super()._resolve_constant_duration(node, context)
+        except ConversionError as error:
+            if isinstance(node, ast.BinaryExpression | ast.UnaryExpression):
+                compound = _compound_duration_node(node)
+                if compound is not None and compound.type.kind is types.Duration:
+                    from quport.schedule import _constant_duration_value
+
+                    try:
+                        value = _constant_duration_value(compound)
+                    except ZeroDivisionError:
+                        raise error from None
+                    except (OverflowError, ValueError, RecursionError):
+                        value = None
+                    if value is None or value[0] >= 0:
+                        self.duration_expression_repaired = True
+                        return compound, "expr"
+            raise
         if (
             context.scope is Scope.LOCAL
             and id(node) in self._exact_box_durations
@@ -1174,10 +1342,6 @@ class _CompatibilityConverter(ConvertVisitor):
         if type(gate) is not Gate or gate.definition is None:
             return [], gate
         body = gate.definition
-        if isinstance(body.global_phase, ParameterExpression) or body.global_phase != 0:
-            # A circuit header has different binding semantics.
-            return [], gate
-
         phases: list[GlobalPhaseGate] = []
         instructions = []
         for item in body.data:
@@ -1195,8 +1359,14 @@ class _CompatibilityConverter(ConvertVisitor):
             instructions.append(item)
         if not phases:
             return [], gate
-        if not instructions:
+        if (
+            not instructions
+            and not isinstance(body.global_phase, ParameterExpression)
+            and body.global_phase == 0
+        ):
             return phases, None
+        # A circuit header has different binding semantics from a zero-wire
+        # gate. Retain it in the residual circuit even when it has no gates.
         residual_body = body.copy_empty_like()
         residual_body.data = instructions
         return phases, residual_body.to_gate(label=gate.label)
@@ -1272,10 +1442,20 @@ class _CompatibilityConverter(ConvertVisitor):
                     control_wires,
                 )
         if residual is not None:
-            controlled.append(
-                residual.control(controls),
-                range(controlled.num_qubits),
-            )
+            controlled_residual = residual.control(controls)
+            definition = getattr(controlled_residual, "definition", None)
+            if (
+                controls > 1
+                and definition is not None
+                and any(type(item.operation) is MCPhaseGate for item in definition.data)
+            ):
+                # Controlling a residual header can generate another generic
+                # phase. Export its primitive gates for the same reason.
+                controlled.compose(
+                    definition.decompose(gates_to_decompose="mcphase"), inplace=True
+                )
+            else:
+                controlled.append(controlled_residual, range(controlled.num_qubits))
         if open_controls:
             controlled.x(open_controls)
         self.phase_repaired = True
@@ -1370,7 +1550,11 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         if node.modifiers:
             addends = self._modify_scalar_phase(
-                node, addends, context, has_turn=has_turn
+                node,
+                addends,
+                context,
+                has_turn=has_turn,
+                ignored_turn_nodes=ignored_turn_nodes,
             )
         if group is not None:
             pending = self._pending_phases.setdefault(group, [])
@@ -1673,6 +1857,7 @@ class _CompatibilityConverter(ConvertVisitor):
         context: State,
         *,
         has_turn: bool,
+        ignored_turn_nodes: set[int] | None,
     ) -> tuple[float | ParameterExpression, ...]:
         # Read powers from the gate outwards. An inner principal reduction
         # also needs enough precision for the powers that follow it.
@@ -1708,6 +1893,23 @@ class _CompatibilityConverter(ConvertVisitor):
             powers.append((modifier, exponent))
 
         terms: tuple[float | Fraction | ParameterExpression, ...] = addends
+        if (
+            self._exact_numeric
+            and has_turn
+            and len(addends) == 1
+            and isinstance(addends[0], (int, float))
+            and isfinite(addends[0])
+            and any(
+                isinstance(exponent, ParameterExpression) or exponent != int(exponent)
+                for _, exponent in powers
+            )
+        ):
+            # Recover exact authored turn fractions before a principal
+            # reduction. Rounding pi/11 before multiplying by 11 can move
+            # a half turn to the opposite side of that branch cut.
+            multiple = _phase_turn_fraction(node.argument, ignored_turn_nodes)
+            if multiple is not None and multiple[1]:
+                terms = (multiple[0] * Fraction(pi),)
         for modifier, exponent in powers:
             if modifier.modifier is ast.GateModifierName.inv:
                 terms = tuple(-term for term in terms)
@@ -2028,6 +2230,39 @@ class _CompatibilityConverter(ConvertVisitor):
         converted: State = self.generic_visit(node, context)
         return converted
 
+    def _resolve_switch_constant(
+        self, node: ast.Expression, context: State
+    ) -> tuple[int, import_types.Int | import_types.Uint]:
+        if (
+            isinstance(node, ast.Cast)
+            and isinstance(node.type, (ast.IntType, ast.UintType))
+            and node.type.size is not None
+        ):
+            width = self._resolve_constant_int(node.type.size, context)
+            if width <= 0:
+                raise_from_node(node, "an integer cast width must be positive")
+            value, source_type = self._resolve_switch_constant(node.argument, context)
+            signed = isinstance(node.type, ast.IntType)
+            if source_type.size == width:
+                # Same-width signed and unsigned casts keep the bit pattern.
+                if signed and isinstance(source_type, import_types.Uint):
+                    if value.bit_length() == width:
+                        value -= 1 << width
+                elif not signed and value < 0:
+                    value += 1 << width
+            fits = _fits_int if signed else _fits_uint
+            if not fits(value, width):
+                raise_from_node(node, "a constant must fit its integer cast width")
+            result_type = import_types.Int if signed else import_types.Uint
+            return value, result_type(const=True, size=width)
+        value, value_type = self._resolve_generic(node, context, strict=True)
+        if (
+            not isinstance(value_type, (import_types.Int, import_types.Uint))
+            or not value_type.const
+        ):
+            raise_from_node(node, "required a constant integer")
+        return value, value_type
+
     def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
         switch_selector = self._switches.selectors.get(id(node))
         if switch_selector is None:
@@ -2044,14 +2279,35 @@ class _CompatibilityConverter(ConvertVisitor):
             signed_width = self._resolve_constant_int(signed_cast.type.size, context)
             if signed_width <= 0:
                 raise_from_node(selector, "a signed switch cast width must be positive")
-            view = self._resolve_bit_view(signed_cast.argument, context, signed_width)
-            target = (
-                view
-                if view is not None
-                else self._resolve_operand(signed_cast.argument, context)
-            )
+            try:
+                value, _ = self._resolve_switch_constant(signed_cast, context)
+            except ConversionError:
+                view = self._resolve_bit_view(
+                    signed_cast.argument, context, signed_width
+                )
+                target = (
+                    view
+                    if view is not None
+                    else self._resolve_operand(signed_cast.argument, context)
+                )
+            else:
+                if value < 0:
+                    value += 1 << signed_width
+                target = expr.Value(value, types.Uint(signed_width))
         else:
-            target = self._resolve_operand(selector, context)
+            try:
+                target = self._resolve_operand(selector, context)
+            except ConversionError:
+                if switch_selector.temporary or not isinstance(selector, ast.Cast):
+                    raise
+                # The expression IR cannot represent a nested signed cast.
+                value, constant_type = self._resolve_switch_constant(selector, context)
+                if (
+                    not isinstance(constant_type, import_types.Uint)
+                    or constant_type.size is None
+                ):
+                    raise
+                target = expr.Value(value, types.Uint(constant_type.size))
         if isinstance(target, bool):
             target = expr.lift(target)
         elif (
@@ -2103,10 +2359,9 @@ class _CompatibilityConverter(ConvertVisitor):
             for labels, branch in node.cases:
                 values = []
                 for label in labels:
-                    value = self._resolve_constant_int(label, context)
+                    value, _ = self._resolve_switch_constant(label, context)
                     if signed_width is not None:
-                        magnitude = value if value >= 0 else -value - 1
-                        if magnitude.bit_length() >= signed_width:
+                        if not _fits_int(value, signed_width):
                             raise_from_node(label, "a case must fit the signed width")
                         # Same-width signed casts keep the two's-complement bits.
                         if value < 0:
@@ -2383,6 +2638,7 @@ def load_compatible_qasm3(
         and not switches.selectors
         and not collector.alias_operands
         and not collector.duration_repaired
+        and not collector.compound_durations
     ):
         return None
     conversion_errors = (
@@ -2439,5 +2695,6 @@ def load_compatible_qasm3(
         or converter.gate_order_repaired
         or switches.selectors
         or collector.duration_repaired
+        or converter.duration_expression_repaired
     )
     return state.circuit if repaired else None

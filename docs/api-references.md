@@ -252,7 +252,9 @@ selector and access checks.
 Negative indices on a fixed-width unsigned expression count from the end of
 that expression's declared width.
 A direct switch on a same-width signed cast uses the source bits and
-two's-complement encodings of its case labels.
+two's-complement encodings of its case labels. Constant casts in selectors
+and case labels preserve the declared width and the bit pattern of same-width
+signed and unsigned conversions.
 Register aliases created by `let` preserve the direction of inclusive
 ranges, including relative endpoints.
 Signed, unsigned, and Boolean casts of inline bit views preserve the
@@ -279,7 +281,8 @@ symbolic phase offsets.
 Custom gate formals and caller inputs with the same name bind in their own
 lexical scopes when the gate applies a scalar phase.
 Independently authored symbolic phases stay separate through parameter binding,
-including phases applied by nested custom gates with empty phase headers.
+including in nested custom gates with their own numeric or symbolic phase
+headers.
 Stacks of positive controls, negative controls, and inverses preserve the
 selected control state for these phases.
 If numeric powers produce a final scalar angle too large for a single
@@ -307,7 +310,8 @@ functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
 inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
 Numeric modifiers retain correction terms when the powered angle requires
 more than one binary64 value. Chained modifiers preserve the precision of
-intermediate fractional angles that later powers amplify.
+intermediate fractional angles that later powers amplify. Supported rational
+multiples of named turns use their exact value at principal branch cuts.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -341,7 +345,10 @@ can also power their joint spectrum over up to six active wires, including
 in wider circuits. Commuting Pauli sums with mixed local axes use a
 Clifford basis for the same joint-spectrum calculation. When several
 commuting components each contain mutually anticommuting terms, the
-compiler first rotates each component to a single Pauli axis.
+compiler first rotates each component to a single Pauli axis. Compatible
+projector terms can share that joint spectrum with the rotated Pauli terms.
+Integral powers of native Hadamard and Fourier gates use their exact
+periods before adding controls.
 For built-in Lie–Trotter and Suzuki–Trotter synthesis, basis translation also
 reduces large finite angles before decomposing each Pauli rotation. It keeps
 the synthesis algorithm's order and step count. For large atoms, QuPort
@@ -596,7 +603,9 @@ Control blocks retain otherwise idle quantum operands through zero-duration
 delays in the exported body.
 The writer uses a duration literal for supported constant arithmetic in
 boxes and delays when one portable literal preserves the exact duration and
-the scheduler's zero classification.
+the scheduler's zero classification. The loader reconstructs supported
+constant duration expressions that need to retain their arithmetic, including
+exact integer literals in device cycles.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process
@@ -741,6 +750,8 @@ satisfy whatever the timing:
   first transfer and the remaining protocol and gate work after its last.
   Groups of later-ready transfers need enough time after their own source
   preparation as well.
+  Later-ready holds at the same QPU also need enough time on its communication
+  ports, even when the transfers use different links.
   Global barriers separate phases. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
   to bound the makespan. A live cat copy spanning both boundaries of a phase

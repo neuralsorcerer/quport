@@ -2972,7 +2972,8 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. When a
+      can overlap only while their instruction spans intersect. Holds for
+      later-ready roots need enough time on their QPU's ports. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. The first transfer on a link
@@ -3457,12 +3458,13 @@ def _plan_derived_problems(
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}
     link_starts: dict[QpuEdge, tuple[int, int]] = {}
-    late_link_transfers: dict[QpuEdge, list[_LinkTransfer]] = {}
+    late_link_transfers: dict[QpuEdge, list[_ReadyWindow]] = {}
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
+    late_port_holds: dict[int, list[_ReadyWindow]] = {}
     port_steps = [0] * n_qpus
     phase_port_windows: dict[int, dict[int, tuple[Counter[int], int]]] = {}
     phase_host_changes: dict[int, Counter[int]] = {}
@@ -3480,12 +3482,25 @@ def _plan_derived_problems(
     longest_hold = (0, 0)
 
     def record_port_hold(
-        qpu: int, duration: int, steps: int, phase: int | None
+        qpu: int,
+        duration: int,
+        steps: int,
+        phase: int | None,
+        ready_at: tuple[int, int],
+        *,
+        followup: tuple[int, int] = (0, 0),
     ) -> None:
         if not duration:
             return
         port_windows[qpu][duration] += 1
         port_steps[qpu] += steps
+        start, start_steps = ready_at
+        if start:
+            window = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
+            if window:
+                late_port_holds.setdefault(qpu, []).append(
+                    _ReadyWindow(start, start_steps, window, steps, 1, *followup)
+                )
         if phase is not None:
             phase_ports = phase_port_windows.setdefault(phase, {})
             windows, previous_steps = phase_ports.get(qpu, (Counter(), 0))
@@ -3497,6 +3512,7 @@ def _plan_derived_problems(
     ):
         if times is None:
             continue
+        ready_at = start, start_steps
         distribute = times.distribution
         teleport = block.protocol == "teleport"
         trips = 2 if teleport else 1
@@ -3523,8 +3539,8 @@ def _plan_derived_problems(
         )
         late_transfer = None
         if start and window:
-            late_transfer = _LinkTransfer(
-                start, start_steps, window, trips, followup, followup_steps
+            late_transfer = _ReadyWindow(
+                start, start_steps, window, trips, trips, followup, followup_steps
             )
         phase = (
             bisect_left(gate_work.global_barriers, block.start_index)
@@ -3566,9 +3582,25 @@ def _plan_derived_problems(
         source_hold = entangler + (return_time if teleport else 0)
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
-        record_port_hold(block.root_qpu, times.setup_floor, setup_steps, phase)
+        # A cat's gates and final message follow its source hold without
+        # requiring that source port again.
+        source_followup = (
+            (0, 0)
+            if teleport
+            else (served + times.return_floor, served_steps + return_steps)
+        )
+        record_port_hold(
+            block.root_qpu,
+            times.setup_floor,
+            setup_steps,
+            phase,
+            ready_at,
+            followup=source_followup,
+        )
         if teleport:
-            record_port_hold(block.root_qpu, times.return_floor, return_steps, phase)
+            record_port_hold(
+                block.root_qpu, times.return_floor, return_steps, phase, ready_at
+            )
         host_floor = times.setup_floor + served + times.return_floor
         # A live copy can carry its hold across a barrier. Count complete holds
         # in their own phase and reserve their ports throughout interior phases.
@@ -3610,6 +3642,7 @@ def _plan_derived_problems(
             host_floor,
             setup_steps + served_steps + return_steps,
             host_phase,
+            ready_at,
         )
         source_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
@@ -3706,7 +3739,7 @@ def _plan_derived_problems(
                 )
                 continue
         if edge in late_link_transfers:
-            interval = _late_link_work_interval(
+            interval = _late_resource_work_interval(
                 late_link_transfers[edge], link_cap, makespan, clock
             )
             if interval is not None:
@@ -3794,6 +3827,16 @@ def _plan_derived_problems(
                 f"makespan is {makespan}, but QPU {qpu} needs at least {duration} "
                 f"for its port holds on {capacity} ports"
             )
+        elif phase_problem is None and qpu in late_port_holds:
+            interval = _late_resource_work_interval(
+                late_port_holds[qpu], capacity, makespan, clock
+            )
+            if interval is not None:
+                start_time, end_time = interval
+                problems.append(
+                    f"makespan is {makespan}, but QPU {qpu} needs until at least "
+                    f"{end_time} for port holds starting no earlier than {start_time}"
+                )
 
     gate_time = gate_work.local_work.copy()
     work_counts = gate_work.local_counts.copy()
@@ -3971,48 +4014,52 @@ def _resource_window_floor(
 
 
 @dataclass(frozen=True)
-class _LinkTransfer:
-    """Readiness, occupancy and follow-up work for a block's transfers."""
+class _ReadyWindow:
+    """Readiness, occupancy and follow-up work for identical resource windows."""
 
     start: int
     start_steps: int
     duration: int
-    trips: int
+    duration_steps: int
+    count: int
     followup: int
     followup_steps: int
 
 
-def _late_link_work_interval(
-    transfers: Sequence[_LinkTransfer],
+def _late_resource_work_interval(
+    windows: Sequence[_ReadyWindow],
     capacity: int,
     makespan: float,
     clock: _EntanglementClock,
 ) -> tuple[float, float] | None:
-    """Find a late group of transfers whose required duration exceeds the deadline."""
-    if sum(transfer.trips for transfer in transfers) <= capacity:
+    """Find late windows whose required duration exceeds the deadline."""
+    if sum(window.count for window in windows) <= capacity:
         return None
 
-    by_start = sorted(transfers, key=lambda transfer: transfer.start, reverse=True)
+    by_start = sorted(windows, key=lambda window: window.start, reverse=True)
     short_window = by_start[0].duration
     short_followup = by_start[0].followup
-    count = work = start_steps = followup_steps = 0
+    count = work = start_steps = duration_steps = followup_steps = 0
     strongest = begin = 0
-    for start, group in groupby(by_start, key=lambda transfer: transfer.start):
-        # Every transfer seen so far must fit after this readiness threshold.
-        for transfer in group:
-            count += transfer.trips
-            work += transfer.duration * transfer.trips
-            short_window = min(short_window, transfer.duration)
-            short_followup = min(short_followup, transfer.followup)
-            start_steps = max(start_steps, transfer.start_steps)
-            followup_steps = max(followup_steps, transfer.followup_steps)
+    for start, group in groupby(by_start, key=lambda window: window.start):
+        # Every window seen so far must fit after this readiness threshold.
+        for window in group:
+            count += window.count
+            work += window.duration * window.count
+            short_window = min(short_window, window.duration)
+            short_followup = min(short_followup, window.followup)
+            start_steps = max(start_steps, window.start_steps)
+            duration_steps += window.duration_steps
+            followup_steps = max(followup_steps, window.followup_steps)
         if count <= capacity:
             continue
         rounds = (count + capacity - 1) // capacity
         average = (work + capacity - 1) // capacity
         end = start + max(average, rounds * short_window) + short_followup
         if end > strongest and _below_makespan_floor(
-            makespan, clock.audit_time(end), start_steps + count + followup_steps
+            makespan,
+            clock.audit_time(end),
+            start_steps + duration_steps + followup_steps,
         ):
             strongest, begin = end, start
     if strongest:

@@ -451,6 +451,39 @@ def test_input_qasm_fractional_power_uses_the_raw_scalar_unitary(
     assert Operator(loaded).data[0, 0] == pytest.approx(expected, rel=0, abs=5e-16)
 
 
+@pytest.mark.parametrize(
+    ("exponent", "angle"),
+    [
+        ("0.5", "pi / 11"),
+        ("0.5", "τ / (2 * 11)"),
+        ("0.5", "abs(-pi / 11)"),
+        ("0.5", "pi / 11 + (tau - 2*pi)"),
+        ("theta", "π / 11"),
+    ],
+)
+def test_input_qasm_keeps_an_authored_fractional_turn_on_the_power_branch_cut(
+    tmp_path: Path, exponent: str, angle: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    declaration = "input float[64] theta; " if exponent == "theta" else ""
+    path = tmp_path / "anchored_phase_power.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; {declaration}qubit q; pow({exponent}) @ pow(11) @ gphase({angle});",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = (
+            candidate.assign_parameters({"theta": 0.5}) if declaration else candidate
+        )
+        assert Operator(bound).data[0, 0] == pytest.approx(1j, rel=0, abs=5e-16)
+
+
 @pytest.mark.parametrize("zero", ["pi - pi", "tau - 2*pi", "0*pi", "abs(pi - pi)"])
 @pytest.mark.parametrize("fractional_power", [False, True])
 def test_input_qasm_canceled_named_turn_preserves_raw_phase(
@@ -898,6 +931,81 @@ def test_input_qasm_preserves_scalar_phases_in_gate_modifier_compositions(
     matrix = Operator(expected).data
     for candidate in (before, _load_qasm_circuit(path)):
         bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=2e-15)
+
+
+@pytest.mark.parametrize(
+    ("header", "nested", "target_gate", "modifiers", "controls", "state", "sign"),
+    [
+        ("0.25", False, False, "ctrl @", 1, 1, 1),
+        ("0.25", True, True, "ctrl @ inv @", 1, 1, -1),
+        ("headarg", False, True, "ctrl @", 1, 1, 1),
+        ("headarg", True, True, "negctrl @ ctrl @", 2, 2, 1),
+        ("-headarg", True, True, "ctrl @ inv @ negctrl @", 2, 1, -1),
+        ("-headarg", False, False, "ctrl(3) @", 3, 7, 1),
+    ],
+)
+def test_input_qasm_preserves_controlled_phases_beside_tagged_header(
+    tmp_path: Path,
+    header: str,
+    nested: bool,
+    target_gate: bool,
+    modifiers: str,
+    controls: int,
+    state: int,
+    sign: int,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    inputs = "input float[64] hi; input float[64] lo;"
+    formals, actuals = "a,b", "hi,lo"
+    values = {"hi": 1e16, "lo": 0.125}
+    if "headarg" in header:
+        inputs += " input float[64] anchor;"
+        formals, actuals = "a,b,headarg", "hi,lo,anchor"
+        values["anchor"] = 0.25
+    declaration = (
+        f"gate leaf({formals}) t {{\n"
+        "// quport: phase binding header\n"
+        f"gphase({header});\n"
+        "gphase(a); gphase(b); gphase(-a);\n"
+        + ("x t;\n" if target_gate else "")
+        + "}\n"
+    )
+    if nested:
+        declaration += f"gate outer({formals}) t {{ h t; leaf({formals}) t; h t; }}\n"
+    gate_name = "outer" if nested else "leaf"
+    control_wires = list(range(1, controls + 1))
+    all_wires = [*control_wires, 0]
+    operands = ", ".join(f"q[{wire}]" for wire in all_wires)
+    path = tmp_path / "controlled_tagged_header.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc";\n'
+        f"{inputs}\n{declaration}"
+        f"qubit[{controls + 1}] q; {modifiers} {gate_name}({actuals}) {operands};",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+
+    expected = QuantumCircuit(controls + 1)
+    if nested:
+        expected.h(0)
+    angle = sign * (-0.125 if header.startswith("-") else 0.375)
+    expected.append(
+        GlobalPhaseGate(angle).control(controls, ctrl_state=state), control_wires
+    )
+    if target_gate:
+        expected.append(XGate().control(controls, ctrl_state=state), all_wires)
+    if nested:
+        expected.h(0)
+    matrix = Operator(expected).data
+    for candidate in (before, _load_qasm_circuit(path)):
+        bound = candidate.assign_parameters(values)
         assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=2e-15)
 
 
@@ -2441,6 +2549,80 @@ def test_qasm_loader_preserves_same_width_signed_switch_cases(
     dumped = qasm3_text(loaded)
     path.write_text(dumped, encoding="utf-8")
     assert qasm3_text(_load_qasm_circuit(path)) == dumped
+
+
+@pytest.mark.parametrize(
+    ("selector", "cases", "labels", "constant_target"),
+    [
+        ("uint[4](c)", "uint[4](2), uint[4](int[4](-1))", (2, 15), None),
+        ("int[4](c)", "int[4](-8), int[4](uint[4](15))", (8, 15), None),
+        ("int[4](int[5](-1))", "int[4](uint[4](15))", (15,), 15),
+        ("int[4](1 + 2)", "uint[3](1 + 2)", (3,), 3),
+        ("uint[4](int[4](-1))", "15", (15,), 15),
+    ],
+    ids=[
+        "unsigned",
+        "signed",
+        "negative-selector",
+        "positive-selector",
+        "unsigned-selector",
+    ],
+)
+def test_qasm_loader_preserves_sized_constant_switch_casts(
+    tmp_path: Path,
+    selector: str,
+    cases: str,
+    labels: tuple[int, ...],
+    constant_target: int | None,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "constant-switch.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; '
+        f"switch ({selector}) {{ case {cases} {{ x q; }} default {{ h q; }} }}",
+        encoding="utf-8",
+    )
+
+    loaded = _load_qasm_circuit(path)
+    switch = loaded.data[0].operation
+    if constant_target is not None:
+        assert switch.target == expr.Value(constant_target, types.Uint(4))
+    elif selector.startswith("int"):
+        assert switch.target == loaded.cregs[0]
+    else:
+        assert switch.target == expr.cast(loaded.cregs[0], types.Uint(4))
+    assert [group for group, _ in switch.cases_specifier()] == [
+        labels,
+        (CASE_DEFAULT,),
+    ]
+    assert [block.data[0].operation.name for block in switch.blocks] == ["x", "h"]
+
+    source = qasm3_text(loaded)
+    path.write_text(source, encoding="utf-8")
+    assert qasm3_text(_load_qasm_circuit(path)) == source
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["uint[4](-1)", "uint[4](int[5](-1))", "int[4](8)", "int[4](c)", "uint[0](0)"],
+)
+def test_qasm_loader_rejects_unproven_constant_switch_casts(
+    tmp_path: Path, label: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "constant-switch.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; '
+        f"switch (uint[4](c)) {{ case {label} {{ x q; }} }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize("sliced", [False, True], ids=["whole", "slice"])

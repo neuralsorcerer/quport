@@ -2645,6 +2645,74 @@ def test_wide_fourier_transform_uses_exact_compact_synthesis(
     assert verify_distributed_program(mapped, {0: expected}, (), arch)
 
 
+@pytest.mark.parametrize(
+    ("kind", "exponent"),
+    [
+        ("hadamard", 1e16),
+        ("hadamard", 10**50 + 1),
+        ("fourier", 1e16),
+        ("fourier", 10**50 + 2),
+        ("fourier", -(10**50) - 3),
+        ("fourier", -(10**50) - 1),
+    ],
+)
+def test_compiler_and_verifier_reduce_exact_finite_order_powers(
+    kind: str, exponent: int | float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import HGate, QFTGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import verify_distributed_program
+
+    if kind == "hadamard":
+        base = HGate()
+        primitive = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+        period = 2
+    else:
+        base = QFTGate(2)
+        indices = np.arange(4)
+        primitive = np.exp(0.5j * np.pi * np.outer(indices, indices)) / 2
+        period = 4
+    # The outer control is wire zero, and the inner one is wire one. Only
+    # control state 01 applies the inverse power of the primitive matrix.
+    inner = AnnotatedOperation(base, [ControlModifier(1, 0), InverseModifier()])
+    operation = AnnotatedOperation(inner, [PowerModifier(exponent), ControlModifier(1)])
+    width = operation.num_qubits
+    mapped = QuantumCircuit(width)
+    mapped.append(operation, mapped.qubits)
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    matrix = np.eye(1 << width, dtype=complex)
+    active = np.arange(1, 1 << width, 4)
+    residue = -int(exponent) % period
+    matrix[np.ix_(active, active)] = np.linalg.matrix_power(primitive, residue)
+    expected = QuantumCircuit(width)
+    expected.unitary(matrix, expected.qubits)
+
+    assert verify_distributed_program(mapped, {0: expected}, (), arch)
+    if residue:
+        assert not verify_distributed_program(
+            mapped, {0: QuantumCircuit(width)}, (), arch
+        )
+
+    original_power = QuantumCircuit.power
+
+    def bounded_power(circuit, power, *args, **kwargs):
+        assert abs(power) <= 4, "native synthesis received an unreduced power"
+        return original_power(circuit, power, *args, **kwargs)
+
+    monkeypatch.setattr(QuantumCircuit, "power", bounded_power)
+    translated = _translate_to_basis(mapped, ("u", "cx"), 0)
+    np.testing.assert_allclose(Operator(translated).data, matrix, atol=6e-13, rtol=0)
+
+
 @pytest.mark.parametrize("power", [34, -33, 45, 10**60 + 3])
 @pytest.mark.parametrize("controlled", [False, True])
 def test_wide_integer_permutation_power_uses_compact_synthesis(

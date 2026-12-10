@@ -530,8 +530,11 @@ def accumulate_traffic(
     updates: list[tuple[int, int, float, float]] = []
     for a, by_destination in enumerate(by_source):
         for b, weights in by_destination.items():
-            previous_forward, previous_backward = traffic[a][b], traffic[b][a]
             try:
+                # Compare normalized numbers so a NumPy integer is not rounded
+                # to a float by equality before deciding whether to reuse a sum.
+                previous_forward = _coerce_binary_weight(traffic[a][b])
+                previous_backward = _coerce_binary_weight(traffic[b][a])
                 forward = _sum_finite_weights(
                     [previous_forward, *weights] if previous_forward else weights
                 )

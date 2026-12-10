@@ -52,6 +52,8 @@ def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
 
 def _coerce_binary_weight(value: SupportsFloat | SupportsIndex | str) -> int | float:
     """Use a float unless it would round a supplied integer."""
+    if type(value) is float:
+        return value
     if isinstance(value, Integral):
         integer = int(value)
         rounded = float(integer)
@@ -105,9 +107,15 @@ def _sum_finite_floats(terms: Sequence[float]) -> float:
 
 def _sum_finite_weights(terms: Sequence[int | float]) -> float:
     """Round an interaction-weight sum once, even for large integer terms."""
-    if any(isinstance(term, int) and term != float(term) for term in terms):
+    if any(
+        type(term) is not float
+        and isinstance(term, Integral)
+        and int(term) != float(term)
+        for term in terms
+    ):
         exact = (
-            Fraction(term if isinstance(term, int) else float(term)) for term in terms
+            Fraction(int(term) if isinstance(term, Integral) else float(term))
+            for term in terms
         )
         return float(sum(exact, Fraction()))
     return _sum_finite_floats(terms)

@@ -1182,11 +1182,6 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
             # its definition from the current label before synthesizing it.
             exponent %= 2
             base = _compact_builtin_gate(base)
-    elif integer_power and type(base) is QFTGate:
-        # The square of the Fourier transform negates the basis index modulo
-        # the dimension. Its fourth power is exactly the identity.
-        exponent = (exponent + 1) % 4 - 1
-        base = _compact_builtin_gate(base)
     elif integer_power and type(base) is PermutationGate:
         pattern = PermutationGate(base.pattern).pattern.tolist()
         if len(pattern) == base.num_qubits:

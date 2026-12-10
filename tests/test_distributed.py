@@ -5879,6 +5879,105 @@ def test_qasm_keeps_constant_duration_without_an_exact_literal() -> None:
     assert "delay[0.1ns + 0.2ns]" in qasm3_text(circuit)
 
 
+@pytest.mark.parametrize(
+    "form", ["sum", "division", "large-ticks", "mixed-units", "unsigned-order", "cast"]
+)
+def test_bundle_reloads_compound_duration_expression_trees(
+    tmp_path: Path, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BoxOp, Delay, Duration, ForLoopOp
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.config import LatencyModel
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+    from quport.schedule import estimate_parallel_makespan_layered
+
+    if form == "sum":
+        duration = expr.add(Duration.ns(0.1), Duration.ns(0.2))
+    elif form == "division":
+        duration = expr.div(Duration.ns(10), 3)
+    elif form == "large-ticks":
+        duration = expr.div(Duration.dt(2**53 + 1), 2)
+    elif form == "mixed-units":
+        duration = expr.sub(
+            expr.add(Duration.us(1.25), Duration.ns(750)), Duration.us(2)
+        )
+    elif form == "unsigned-order":
+        one, two = (expr.lift(value, types.Uint(8)) for value in (1, 2))
+        duration = expr.mul(Duration.ns(1), expr.add(expr.sub(one, two), two))
+    else:
+        scalar = expr.sub(expr.cast(2**53 + 1, types.Float()), float(2**53 - 2))
+        duration = expr.mul(Duration.ns(1), scalar)
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    source = QuantumCircuit(arch.n_phys)
+    local_body = QuantumCircuit(1)
+    local_body.h(0)
+    loop_body = QuantumCircuit(1)
+    loop_body.append(BoxOp(local_body, duration=duration, unit="expr"), [0])
+    source.append(ForLoopOp(range(2), None, loop_body), [0])
+    source.append(Delay(duration, unit="expr"), [1])
+    remote_body = QuantumCircuit(2)
+    remote_body.append(Delay(duration, unit="expr"), [0])
+    remote_body.cx(0, 1)
+    source.append(BoxOp(remote_body, duration=duration, unit="expr"), [0, other])
+
+    program = split_into_qpus(source, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=record["params"], control=record["control"]
+    )
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+
+    local_loop, local_delay, remote_box = (item.operation for item in merged.data)
+    local_box = local_loop.blocks[0].data[0].operation
+    remote_delay = remote_box.blocks[0].data[0].operation
+    for operation in (local_box, local_delay, remote_box, remote_delay):
+        assert operation.unit == "expr"
+        assert operation.duration == duration
+    model = LatencyModel()
+    assert estimate_parallel_makespan_layered(
+        merged, arch, model
+    ) == estimate_parallel_makespan_layered(source, arch, model)
+
+
+@pytest.mark.parametrize(
+    "duration", ["uint[8](2) * 3", "scale * 3ns", "1ns - 2ns", "5ns / uint[2](0)"]
+)
+def test_qasm_duration_expression_requires_a_constant_duration(
+    tmp_path: Path, duration: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from typer import BadParameter
+
+    from quport.cli import _load_qasm_circuit
+
+    path = tmp_path / "delay.qasm"
+    path.write_text(
+        f"OPENQASM 3.0;\ninput float[64] scale;\nqubit q;\ndelay[{duration}] q;\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BadParameter, match="Unable to parse OpenQASM 3 input"):
+        _load_qasm_circuit(path)
+
+
 def test_qasm_fold_preserves_mixed_duration_zero_boundaries() -> None:
     parser = pytest.importorskip("openqasm3.parser")
     pytest.importorskip("qiskit_qasm3_import")

@@ -1781,6 +1781,38 @@ def test_accumulate_traffic_is_additive_into_an_existing_matrix() -> None:
     assert traffic == [[0.0, 4.0], [4.0, 0.0]]
 
 
+@pytest.mark.parametrize("integer", [np.int64, np.uint64])
+def test_accumulate_traffic_rounds_large_integral_edges_after_summing(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    from quport.network import accumulate_traffic
+
+    large = 2**53
+    weights = {(0, 1): integer(large + 1), (1, 0): 1.0}
+    edges = [(i, j, weight) for (i, j), weight in weights.items()]
+    traffic = [[0.0, 0.0], [0.0, 0.0]]
+
+    accumulate_traffic(iter(edges), [0, 1], traffic)
+
+    load = float(large + 2)
+    assert traffic == compute_traffic_matrix(weights, [0, 1], 2)
+    assert traffic == [[0.0, load], [load, 0.0]]
+
+
+@pytest.mark.parametrize("integer", [np.int64, np.uint64])
+def test_accumulate_traffic_preserves_distinct_integral_initial_loads(
+    integer: Callable[[int], SupportsIndex],
+) -> None:
+    from quport.network import accumulate_traffic
+
+    large = 2**53
+    traffic = [[0.0, integer(large + 1)], [float(large), 0.0]]
+
+    accumulate_traffic([(0, 1, 1.0)], [0, 1], traffic)
+
+    assert traffic == [[0.0, float(large + 2)], [float(large), 0.0]]
+
+
 def test_accumulate_traffic_keeps_a_matrix_with_shared_rows_routable() -> None:
     from quport.network import accumulate_traffic
 
