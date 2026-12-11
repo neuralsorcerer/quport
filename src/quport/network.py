@@ -28,12 +28,12 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from numbers import Integral
 from sys import float_info
-from typing import Literal, SupportsFloat, SupportsIndex, TypeGuard, cast, get_args
+from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
 
 from quport._validation import (
     _coerce_binary_weight,
+    _is_integral_index,
     _sum_finite_weights,
     _validate_interaction_weight,
     is_boolean,
@@ -64,17 +64,11 @@ def _as_nonstring_sequence(value: object, *, label: str) -> Sequence[object]:
     return cast(Sequence[object], value)
 
 
-def _is_integral_index(value: object) -> TypeGuard[Integral]:
-    return type(value) is int or (
-        type(value) is not bool and isinstance(value, Integral)
-    )
-
-
 def _coerce_int(value: object, *, label: str) -> int:
     """Coerce runtime config values to ints with strict typing."""
     if type(value) is bool:
         raise ValueError(f"{label} must be an integer, not boolean")
-    if not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     return int(value)
 

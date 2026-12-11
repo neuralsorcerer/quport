@@ -13,7 +13,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import combinations
-from numbers import Integral
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 
@@ -21,7 +20,12 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 # `ebit_objective` re-validates the partition and distance table on every call,
 # which the annealing loop invokes thousands of times per run. Inputs are
 # validated once at the public partitioner boundary instead.
-from quport._validation import _coerce_binary_weight, _sum_finite_weights, is_boolean
+from quport._validation import (
+    _coerce_binary_weight,
+    _is_integral_index,
+    _sum_finite_weights,
+    is_boolean,
+)
 from quport.hypergraph import PacketDecomposition, _ebit_objective_fast
 from quport.interaction import _iter_validated_weights, cut_weight
 from quport.network import (
@@ -29,7 +33,6 @@ from quport.network import (
     QpuEdge,
     QpuShortestPaths,
     RoutingTables,
-    _is_integral_index,
     _route_exact_link_pairs,
     accumulate_boundary_counts,
     accumulate_traffic,
@@ -137,7 +140,7 @@ def _validate_seed(seed: object) -> int | None:
     neither is what a caller means, so both are settled here, as
     :func:`quport.temporal.optimize_temporal_partition` settles them.
     """
-    if seed is not None and (is_boolean(seed) or not isinstance(seed, Integral)):
+    if seed is not None and not _is_integral_index(seed):
         raise ValueError("seed must be an integer or None")
     return None if seed is None else int(seed)
 
@@ -1085,7 +1088,7 @@ def _normalize_shortest_paths(
             raise ValueError("shortest-path dimensions do not match n_qpus")
         normalized: list[int] = []
         for distance in row:
-            if is_boolean(distance) or not isinstance(distance, Integral):
+            if not _is_integral_index(distance):
                 raise ValueError("shortest-path distances must contain integers")
             value = int(distance)
             if value < 0:

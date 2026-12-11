@@ -680,14 +680,20 @@ def _qasm3_renamed_gate(original: str, exported: str) -> bool:
         or not _QASM3_IDENTIFIER.fullmatch(exported)
     ):
         return False
-    if _qasm3_needs_safe_identifier(original):
-        stems = {_qasm3_symbol_alias(original)}
-    else:
-        stems = _qasm3_name_stems(original)
-        if any(
-            stem.lstrip("_").startswith(_QASM3_GATE_PARAMETER_PREFIX) for stem in stems
-        ):
-            stems.update(_qasm3_name_stems("_" + original))
+    candidates = [original]
+    if any(
+        stem.lstrip("_").startswith(_QASM3_GATE_PARAMETER_PREFIX)
+        for stem in _qasm3_name_stems(original)
+    ):
+        # The exporter avoids its gate-argument prefix before escaping the
+        # declaration. Its collision-dependent prefix can start with underscores.
+        candidates.append("_" + original)
+    stems: set[str] = set()
+    for name in candidates:
+        if _qasm3_needs_safe_identifier(name):
+            stems.add(_qasm3_symbol_alias(name))
+        else:
+            stems.update(_qasm3_name_stems(name))
     stem, _, suffix = exported.rpartition("_")
     return exported in stems or (
         stem in stems

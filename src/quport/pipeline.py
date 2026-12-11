@@ -2264,6 +2264,8 @@ def _powered_shared_pauli_basis(
     powers: Sequence[Fraction],
     amplification: Fraction,
     controls: list[ControlModifier],
+    *,
+    reference_phase: Fraction | None = None,
 ) -> QuantumCircuit | None:
     """Apply ordered powers to the joint spectrum in a shared Pauli basis."""
     axes: dict[int, str] = {}
@@ -2293,7 +2295,10 @@ def _powered_shared_pauli_basis(
             if state & projected == negative:
                 phases[state] += angle if (state & pauli).bit_count() % 2 else -angle
 
+    if reference_phase is not None:
+        phases.append(reference_phase)
     reduced = _principal_rotation_phases(phases, powers, amplification)
+    reference = Fraction() if reference_phase is None else reduced.pop()
     common = reduced[0]
     projectors = {
         (format(state, f"0{len(wires)}b")[::-1], wires): common - phase
@@ -2301,7 +2306,7 @@ def _powered_shared_pauli_basis(
         if phase != common
     }
     definition = _projector_exponential_with_controls(
-        width, -common, projectors, controls
+        width, reference - common, projectors, controls
     )
     basis = definition.copy_empty_like()
     offset = definition.num_qubits - width
@@ -2321,6 +2326,8 @@ def _powered_commuting_pauli_basis(
     powers: Sequence[Fraction],
     amplification: Fraction,
     controls: list[ControlModifier],
+    *,
+    reference_phase: Fraction | None = None,
 ) -> QuantumCircuit | None:
     """Reduce commuting Pauli terms to independent Z axes."""
     wires = tuple(sorted({wire for _, indices in terms for wire in indices}))
@@ -2366,7 +2373,13 @@ def _powered_commuting_pauli_basis(
         )
     }
     definition = _powered_shared_pauli_basis(
-        width, scalar, diagonal, powers, amplification, controls
+        width,
+        scalar,
+        diagonal,
+        powers,
+        amplification,
+        controls,
+        reference_phase=reference_phase,
     )
     if definition is None:
         return None
@@ -2568,6 +2581,97 @@ def _powered_pauli_sectors(
     return circuit
 
 
+def _fractionally_powered_common_projector(
+    width: int,
+    scalar: Fraction,
+    terms: Mapping[_PauliWord, Fraction],
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Factor a common projector out of a sum of commuting Pauli words."""
+    factors: dict[int, str] = {}
+    for label, wires in terms:
+        projection = {
+            wire: symbol
+            for symbol, wire in zip(label, wires, strict=True)
+            if symbol in _PAULI_PROJECTORS
+        }
+        if not projection or (factors and factors != projection):
+            return None
+        factors = projection
+
+    projector_wires = sorted(factors)
+    data_wires = [wire for wire in range(width) if wire not in factors]
+    positions = {wire: index for index, wire in enumerate(data_wires)}
+    block_scalar = scalar
+    block_terms: dict[_PauliWord, Fraction] = {}
+    for (label, wires), coefficient in terms.items():
+        tail = [
+            (symbol, positions[wire])
+            for symbol, wire in zip(label, wires, strict=True)
+            if wire in positions
+        ]
+        if tail:
+            word = (
+                "".join(symbol for symbol, _ in tail),
+                tuple(wire for _, wire in tail),
+            )
+            block_terms[word] = block_terms.get(word, Fraction()) + coefficient
+        else:
+            block_scalar += coefficient
+
+    state = sum(
+        1 << index
+        for index, wire in enumerate(projector_wires)
+        if _PAULI_PROJECTORS[factors[wire]][1] < 0
+    )
+    joint_controls = [ControlModifier(len(projector_wires), state), *controls]
+    # Subtract the outside eigenphase in the same exact phase reduction as
+    # the inside phases. Only the relative correction needs the projector.
+    definition = _powered_shared_pauli_basis(
+        len(data_wires),
+        block_scalar,
+        block_terms,
+        powers,
+        amplification,
+        joint_controls,
+        reference_phase=-scalar,
+    )
+    if definition is None:
+        definition = _powered_commuting_pauli_basis(
+            len(data_wires),
+            block_scalar,
+            block_terms,
+            powers,
+            amplification,
+            joint_controls,
+            reference_phase=-scalar,
+        )
+    if definition is None:
+        return None
+
+    (outside,) = _principal_rotation_phases((-scalar,), powers, amplification)
+    circuit = _projector_exponential_with_controls(width, -outside, {}, controls)
+    offset = circuit.num_qubits - width
+    basis = circuit.copy_empty_like()
+    for wire in projector_wires:
+        axis, _ = _PAULI_PROJECTORS[factors[wire]]
+        if axis == "Y":
+            basis.sdg(wire + offset)
+        if axis != "Z":
+            basis.h(wire + offset)
+    operands = [
+        *range(offset),
+        *(wire + offset for wire in projector_wires),
+        *(wire + offset for wire in data_wires),
+    ]
+    circuit.compose(basis, inplace=True)
+    circuit.compose(definition, operands, inplace=True)
+    circuit.compose(basis.inverse(), inplace=True)
+    return circuit
+
+
 def _fractionally_powered_pauli_evolution(
     evolution: PauliEvolutionGate,
     powers: Sequence[Fraction],
@@ -2600,6 +2704,15 @@ def _fractionally_powered_pauli_evolution(
                 controls,
                 projectors=plan.terms,
             )
+            if definition is None and (plan.pauli is None or not plan.pauli[0]):
+                definition = _fractionally_powered_common_projector(
+                    evolution.num_qubits,
+                    plan.scalar,
+                    plan.terms,
+                    powers,
+                    amplification,
+                    controls,
+                )
             return None if definition is None else (definition, [])
         ((word, angle),) = plan.terms.items()
         label, wires = word

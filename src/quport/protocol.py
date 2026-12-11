@@ -115,7 +115,13 @@ from quport.distributed import (
     _MissingLocalMeasurement,
     reassemble_distributed_program,
 )
-from quport.entanglement import is_directive, is_standard_gate
+from quport.entanglement import (
+    _has_custom_matrix,
+    _standard_gate_array_overridden,
+    _uses_stored_unitary,
+    is_directive,
+    is_standard_gate,
+)
 
 __all__ = [
     "TelegateProgram",
@@ -1080,6 +1086,11 @@ def _base_for_annotation_synthesis(
             return base
         return AnnotatedOperation(child, base.modifiers)
 
+    if in_definition and (is_standard_gate(base) or _uses_stored_unitary(base)):
+        # The circuit packs these instructions in their native representation.
+        # Their Python matrix methods apply only when read as bare operands.
+        return base
+
     to_matrix = getattr(base, "to_matrix", None)
     uses_gate_method = getattr(to_matrix, "__func__", None) is Gate.to_matrix
     has_array = hasattr(base, "__array__")
@@ -1091,6 +1102,7 @@ def _base_for_annotation_synthesis(
         if (
             uses_gate_method
             and is_standard_gate(base)
+            and not _standard_gate_array_overridden(base)
             and (base.base_class.__module__ or "").startswith(
                 "qiskit.circuit.library.standard_gates."
             )
@@ -1225,7 +1237,12 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     lowered = QuantumCircuit(operation.num_qubits)
     if exponent == 0:
         return lowered.to_gate()
-    if controls or exponent < 0:
+    if (
+        controls
+        or exponent < 0
+        or _standard_gate_array_overridden(base)
+        or (hasattr(base, "__array__") and _has_custom_matrix(base, bare=True))
+    ):
         base = _base_for_annotation_synthesis(base)
         if base is None:
             return None

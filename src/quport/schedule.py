@@ -2465,7 +2465,7 @@ def estimate_entanglement_schedule(
             link_busy[edge] = link_busy.get(edge, 0) + duration
         return start
 
-    def establish(ordinal: int, gate_duration: int, *, sole_block: bool) -> None:
+    def establish(ordinal: int, gate_duration: int) -> None:
         block = blocks[ordinal]
         state = runtime[ordinal]
         source = block.root_qpu
@@ -2491,13 +2491,10 @@ def estimate_entanglement_schedule(
         # measurement, and one classical message) plus the protocol overhead.
         distribute = state.distribution
         setup_time = distribute + clock.classical + overhead
-        if (
-            not (setup_time or gate_duration)
-            and sole_block
-            and block.start_index == block.end_index
-        ):
+        if not (setup_time or gate_duration) and block.start_index == block.end_index:
             # The entire protocol can happen when the gate's inputs are
-            # ready. Preserve the route without occupying a host interval.
+            # ready, including any other blocks that gather this gate.
+            # Preserve the route without occupying a host interval.
             state.ready = reserve_links(state.edges, root_ready, 0)
             return
 
@@ -2590,7 +2587,7 @@ def estimate_entanglement_schedule(
         if ordinals is not None:
             duration = swap if is_standard_gate(operation, "swap") else twoq
             for ordinal in starts.get(index, ()):
-                establish(ordinal, duration, sole_block=len(ordinals) == 1)
+                establish(ordinal, duration)
             remote_gates += 1
             host = blocks[ordinals[0]].remote_qpu
             if any(not runtime[ordinal].feasible for ordinal in ordinals):

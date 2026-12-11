@@ -546,7 +546,7 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
     if isinstance(node, ast.BinaryExpression):
         return node.op.name in _PREDICATE_BINARY_OPERATORS
     if isinstance(node, ast.IndexExpression):
-        return _single_index_operand(node) is not None
+        return _single_index_operand(node) is not None or _is_bit_view(node)
     return False
 
 
@@ -710,8 +710,7 @@ class _ControlFlowUsage(QASMVisitor):
             self.register_view_operands.update(
                 id(operand)
                 for operand in (condition.lhs, condition.rhs)
-                if isinstance(operand, ast.IndexExpression)
-                and _is_range_index(operand.index)
+                if isinstance(operand, ast.IndexExpression) and _is_bit_view(operand)
             )
         if isinstance(condition, ast.Identifier) or _contains_condition_extension(
             condition
@@ -2000,25 +1999,28 @@ class _CompatibilityConverter(ConvertVisitor):
                     return parameter, (*factors, int(value))
         return None
 
-    def _portable_deferred_phase_call(
+    def _portable_deferred_phase_base(
         self, node: ast.Expression, context: State, angle: ParameterExpression
     ) -> tuple[ParameterExpression, int | None] | None:
-        """Preserve a portable unary function's input before applying its scale."""
-        if not isinstance(node, ast.FunctionCall) or len(node.arguments) != 1:
-            return None
-        name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
-        if name not in _PORTABLE_DEFERRED_PHASE_FUNCTIONS:
-            return None
-        argument = node.arguments[0]
-        if isinstance(argument, ast.Identifier):
-            return (
-                (angle, None)
-                if isinstance(
-                    self._resolve_scalar_phase_angle(argument, context), Parameter
+        """Preserve an attenuated input or unary function before outer scaling."""
+        name = None
+        if isinstance(node, ast.FunctionCall):
+            name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+            if (
+                name not in _PORTABLE_DEFERRED_PHASE_FUNCTIONS
+                or len(node.arguments) != 1
+            ):
+                return None
+            node = node.arguments[0]
+            if isinstance(node, ast.Identifier):
+                return (
+                    (angle, None)
+                    if isinstance(
+                        self._resolve_scalar_phase_angle(node, context), Parameter
+                    )
+                    else None
                 )
-                else None
-            )
-        attenuation = _phase_binary_divisor(argument)
+        attenuation = _phase_binary_divisor(node)
         if attenuation is None or not isinstance(attenuation[0], ast.Identifier):
             return None
         input_node, divisor = attenuation
@@ -2031,7 +2033,9 @@ class _CompatibilityConverter(ConvertVisitor):
         # Binary64 multiplication by the reciprocal has the same rounding as
         # division by this power of two. Keep the integer division in the SDK's
         # symbolic expression so it cannot discard a real factor on binding.
-        result: ParameterExpression = getattr(value / divisor, name)()
+        result = value / divisor
+        if name is not None:
+            result = getattr(result, name)()
         return result, None
 
     def _scalar_phase_powers(
@@ -2129,11 +2133,11 @@ class _CompatibilityConverter(ConvertVisitor):
                             and not overflows
                             and context.scope is not Scope.GATE
                         ):
-                            call = self._portable_deferred_phase_call(
+                            portable = self._portable_deferred_phase_base(
                                 node.argument, context, term
                             )
-                            if call is not None:
-                                base, sqrt_divisor = call
+                            if portable is not None:
+                                base, sqrt_divisor = portable
                                 factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
@@ -2476,8 +2480,12 @@ class _CompatibilityConverter(ConvertVisitor):
             id(operand) in self._register_view_operands
             for operand in (node.lhs, node.rhs)
         ):
-            # The native importer can turn a nonempty slice into an empty register.
-            condition = self._resolve_comparison(node, context)
+            # The native importer can produce an empty or overlapping register.
+            try:
+                condition = self._resolve_comparison(node, context)
+            except ConversionError as exc:
+                # Preserve the view diagnostic even if the SDK accepted it.
+                raise QASM3ImporterError(str(exc)) from exc
             self._record_loop_index_uses(expr.iter_vars(condition))
             self.compound_condition_repaired = True
             return condition
@@ -2706,7 +2714,7 @@ class _CompatibilityConverter(ConvertVisitor):
             or not isinstance(register_bits, (tuple, list, ClassicalRegister))
             or not all(isinstance(bit, Clbit) for bit in register_bits)
         ):
-            raise_from_node(node, "an integer or Boolean cast needs a bit view")
+            raise_from_node(node, "a classical value needs a view of bits")
         return tuple(register_bits)
 
     def _resolve_bit_view(
@@ -2716,9 +2724,7 @@ class _CompatibilityConverter(ConvertVisitor):
             return None
         bits = self._resolve_view_bits(node, context)
         if not bits:
-            raise_from_node(
-                node, "an integer or Boolean cast needs a nonempty bit view"
-            )
+            raise_from_node(node, "a bit view used as a value must be nonempty")
         if width is not None and width != len(bits):
             raise_from_node(node, "an integer cast must preserve the bit view's width")
         return self._pack_view_bits(bits)
@@ -2821,6 +2827,8 @@ class _CompatibilityConverter(ConvertVisitor):
                             if isinstance(target, ClassicalRegister):
                                 return target[offset]
                             return expr.index(target, offset)
+            elif (view := self._resolve_bit_view(node, context, None)) is not None:
+                return view
         if isinstance(node, ast.UnaryExpression):
             if node.op.name == "!":
                 return expr.logic_not(self._resolve_predicate(node.expression, context))
@@ -2888,19 +2896,7 @@ class _CompatibilityConverter(ConvertVisitor):
         signed_casts = tuple(_sized_signed_cast(operand) for operand in operands)
         if any(cast is not None for cast in signed_casts):
             return self._resolve_signed_comparison(node, signed_casts, context)
-        values = []
-        for operand in operands:
-            # Comparisons can also be nested inside another condition or selector.
-            view = (
-                self._resolve_bit_view(operand, context, None)
-                if node.op.name in ("==", "!=")
-                and isinstance(operand, ast.IndexExpression)
-                and _is_range_index(operand.index)
-                else None
-            )
-            values.append(
-                self._resolve_operand(operand, context) if view is None else view
-            )
+        values = [self._resolve_operand(operand, context) for operand in operands]
         if not all(
             isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
             for value in values
@@ -2920,7 +2916,7 @@ class _CompatibilityConverter(ConvertVisitor):
                     if not _fits_uint(value, width):
                         raise_from_node(
                             node,
-                            "a comparison operand does not fit the loop variable type",
+                            "a comparison constant does not fit the unsigned operand width",
                         )
                     values[position] = expr.Value(value, types.Uint(width))
         return _COMPARISONS[node.op.name](*values)

@@ -10,7 +10,7 @@ import math
 from collections.abc import Sequence
 from fractions import Fraction
 from numbers import Integral
-from typing import SupportsFloat, SupportsIndex, cast
+from typing import SupportsFloat, SupportsIndex, TypeGuard, cast
 
 import numpy as np
 
@@ -23,6 +23,16 @@ def is_boolean(value: object) -> bool:
     to check for both before converting.
     """
     return isinstance(value, bool | np.bool_)
+
+
+def _is_integral_index(value: object) -> TypeGuard[Integral]:
+    """Require an integer index, excluding booleans and unit-bearing durations."""
+    # NumPy registers timedelta64 as Integral, but durations cannot be indices.
+    return type(value) is int or (
+        type(value) is not bool
+        and isinstance(value, Integral)
+        and isinstance(value, SupportsIndex)
+    )
 
 
 def validate_nonnegative_integral(value: object, *, label: str) -> int:

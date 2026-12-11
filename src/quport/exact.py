@@ -52,9 +52,9 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from numbers import Integral
 from typing import ClassVar, Literal, Protocol
 
+from quport._validation import _is_integral_index
 from quport.hypergraph import PacketDecomposition, _ebit_cost_fast
 from quport.interaction import WeightValue, _iter_validated_weights, cut_weight
 
@@ -322,7 +322,7 @@ class _EbitCost:
 
 
 def _validate_positive_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     out = int(value)
     if out <= 0:
@@ -331,7 +331,7 @@ def _validate_positive_int(value: object, *, label: str) -> int:
 
 
 def _validate_nonnegative_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     out = int(value)
     if out < 0:
@@ -607,7 +607,7 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
     assignments: list[int] = []
     loads: dict[int, int] = {}
     for index, label in enumerate(part):
-        if type(label) is bool or not isinstance(label, Integral):
+        if not _is_integral_index(label):
             raise ValueError(f"part[{index}] must be an integer QPU index")
         qpu = int(label)
         if qpu < 0 or qpu >= n_qpus:

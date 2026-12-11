@@ -3134,6 +3134,104 @@ def test_wide_annotation_respects_bare_and_embedded_matrix_precedence(
     assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
 
 
+@pytest.mark.parametrize("stored_unitary", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_wide_annotation_of_a_manual_definition_uses_stored_instructions(
+    stored_unitary: bool, wrapped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
+    from qiskit.circuit.library import SGate, UnitaryGate, XGate, ZGate
+    from qiskit.quantum_info import Operator
+
+    from quport import protocol
+
+    class MarkedOverride(SGate):
+        def to_matrix(self):
+            return XGate().to_matrix()
+
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(XGate(), dtype=dtype)
+
+    class StoredOverride(UnitaryGate):
+        def to_matrix(self):
+            return XGate().to_matrix()
+
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(XGate(), dtype=dtype)
+
+    native = ZGate() if stored_unitary else SGate()
+    base: Gate = (
+        StoredOverride(native.to_matrix()) if stored_unitary else MarkedOverride()
+    )
+    if wrapped:
+        body = QuantumCircuit(1)
+        body.append(base, [0], copy=False)
+        # Constructing the enclosing definition directly retains the Python
+        # subclass in body.data, even when execution uses the packed gate.
+        base = Gate("manual_wrapper", 1, [])
+        base.definition = body
+
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(AnnotatedOperation(base, ControlModifier(2, 0)), mapped.qubits)
+    expected, other = (native, XGate()) if wrapped else (XGate(), native)
+    reference = mapped.copy_empty_like()
+    reference.append(
+        expected.control(2, ctrl_state=0, annotated=False), reference.qubits
+    )
+    different = mapped.copy_empty_like()
+    different.append(other.control(2, ctrl_state=0, annotated=False), different.qubits)
+    np.testing.assert_allclose(
+        Operator(mapped).data, Operator(reference).data, atol=1e-14
+    )
+
+    def no_dense_annotation(_operation):
+        pytest.fail("the wide annotation should use its small base circuit")
+
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", no_dense_annotation)
+    np.testing.assert_allclose(
+        Operator(protocol._lower_for_statevector(mapped)).data,
+        Operator(reference).data,
+        atol=1e-14,
+        rtol=0,
+    )
+    assert protocol.verify_distributed_program(mapped, {0: reference}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
+
+
+@pytest.mark.parametrize("power", [1, 3])
+def test_wide_uncontrolled_power_preserves_bare_array_override(
+    power: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, PowerModifier
+    from qiskit.circuit.library import UnitaryGate, XGate, ZGate
+
+    from quport import protocol
+
+    class ArrayOverride(UnitaryGate):
+        def __array__(self, dtype=None, copy=None):
+            matrix = np.kron(np.eye(4), XGate().to_matrix())
+            return np.asarray(matrix, dtype=dtype)
+
+    stored = np.kron(np.eye(4), ZGate().to_matrix())
+    arch = _arch(n_qpus=1, compute=3, comm=0)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(
+        AnnotatedOperation(ArrayOverride(stored), PowerModifier(power)), mapped.qubits
+    )
+    reference = mapped.copy_empty_like()
+    reference.x(0)
+    different = mapped.copy_empty_like()
+    different.z(0)
+
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    assert protocol.verify_distributed_program(mapped, {0: reference}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: different}, (), arch)
+
+
 @pytest.mark.parametrize(
     ("wrapper", "matrix_kind"),
     [

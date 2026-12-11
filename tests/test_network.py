@@ -1303,6 +1303,19 @@ def test_all_pairs_shortest_paths_rejects_bool_index() -> None:
         all_pairs_shortest_paths([[True], [0]])
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_routing_rejects_numpy_durations_as_geometry(unit: str) -> None:
+    index = np.timedelta64(1, unit)
+    size = np.timedelta64(2, unit)
+    with pytest.raises(ValueError, match="integer indices"):
+        all_pairs_shortest_paths([[index], [0]])
+    paths = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match="integer QPU indices"):
+        paths.path(0, index)
+    with pytest.raises(ValueError, match="routing table size must be an integer"):
+        prepare_routing_tables(paths, size)
+
+
 def test_all_pairs_shortest_paths_deduplicates_and_strips_self_loops() -> None:
     sp = all_pairs_shortest_paths([[0, 1, 1], [0, 1]])
     assert sp.adj is not None

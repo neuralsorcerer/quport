@@ -2607,6 +2607,83 @@ def test_wide_commuting_pauli_powers_use_independent_parities(
     assert verify_distributed_program(translated, {0: reference}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize("mixed_axes", [False, True], ids=["shared-axes", "mixed-axes"])
+def test_fractional_power_factors_a_wide_common_projector(
+    monkeypatch: pytest.MonkeyPatch, mixed_axes: bool
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparseObservable, Statevector
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    projectors = "0r+1l0r+"
+    pauli = "XXXX" if mixed_axes else "ZZZZ"
+    generator = SparseObservable.from_sparse_list(
+        [
+            (projectors + pauli, list(range(12)), 4.0),
+            (projectors + "ZZ", [*range(8), 10, 11], 8.0),
+            ("", [], 0.375),
+        ],
+        12,
+    )
+    evolution = PauliEvolutionGate(generator, time=0.25, synthesis=MatrixExponential())
+    source = QuantumCircuit(14)
+    source.append(
+        AnnotatedOperation(
+            evolution,
+            [
+                ControlModifier(1, 0),
+                PowerModifier(4),
+                PowerModifier(0.5),
+                ControlModifier(1, 1),
+                PowerModifier(-3),
+            ],
+        ),
+        source.qubits,
+    )
+    preparation = source.copy_empty_like()
+    for wire in range(14):
+        preparation.ry(0.19 * (wire + 1), wire)
+        preparation.rz(0.23 * (wire + 1), wire)
+
+    # Compute the reference on the active external control slice in a known
+    # eigenbasis of the eight projectors and the two remaining Pauli words.
+    eigenbasis = QuantumCircuit(12)
+    for wire, symbol in enumerate(projectors):
+        if symbol in "rl+":
+            eigenbasis.h(wire)
+        if symbol in "rl":
+            eigenbasis.s(wire)
+    if mixed_axes:
+        eigenbasis.h(8)
+        for wire in range(9, 12):
+            eigenbasis.cx(8, wire)
+    expected = Statevector(preparation).data.copy()
+    active = Statevector(expected[1::4]).evolve(eigenbasis.inverse()).data
+    for basis in range(1 << 12):
+        energy = 0.375
+        if basis & 255 == (1 << 3) | (1 << 4):
+            first = ((basis >> 8) & 1) if mixed_axes else (basis >> 8).bit_count()
+            second = (basis >> 10).bit_count()
+            energy += 4 * (-1) ** first + 8 * (-1) ** second
+        active[basis] *= np.exp(-1.5j * np.angle(np.exp(-1j * energy)))
+    expected[1::4] = Statevector(active).evolve(eigenbasis).data
+
+    def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a factored joint spectrum formed a full-width matrix")
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    actual = Statevector(preparation.compose(translated)).data
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-13)
+
+
 @pytest.mark.parametrize("nested", [True, False], ids=["stacked", "combined"])
 @pytest.mark.parametrize(
     ("label", "weight", "scalar", "time", "powers", "state", "phases"),

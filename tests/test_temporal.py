@@ -553,6 +553,30 @@ def test_temporal_optimizer_normalizes_integral_geometry_and_controls() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_temporal_placement_rejects_numpy_durations_as_indices(unit: str) -> None:
+    import numpy as np
+
+    zero = np.timedelta64(0, unit)
+    one = np.timedelta64(1, unit)
+    with pytest.raises(ValueError, match="window stop must be an integer"):
+        TemporalWindow(0, one)  # type: ignore[arg-type]
+
+    windows = (TemporalWindow(0, 1),)
+    with pytest.raises(ValueError, match="integer QPU index"):
+        static_temporal_partition([zero, 1], windows)  # type: ignore[list-item]
+    plan = TemporalPartition(windows, ((zero, 1),))  # type: ignore[arg-type]
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    with pytest.raises(ValueError, match="assignment 0 entry 0 must be an integer"):
+        temporal_ebit_cost(packets, plan, 2)
+    with pytest.raises(ValueError, match="max_passes must be an integer"):
+        optimize_temporal_partition(
+            packets, [0, 1], 2, 1, windows, max_passes=one  # type: ignore[arg-type]
+        )
+
+
 def test_windows_must_be_contiguous():
     decomposition = build_distributable_packets(_shifting_neighbourhood(2))
     partition = TemporalPartition(

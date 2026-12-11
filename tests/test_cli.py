@@ -862,6 +862,7 @@ def test_input_qasm_defers_large_integer_scales_for_a_single_phase_input(
             )
 
 
+@pytest.mark.parametrize("apply_sine", [False, True])
 @pytest.mark.parametrize(
     ("argument", "divisor"),
     [
@@ -872,8 +873,8 @@ def test_input_qasm_defers_large_integer_scales_for_a_single_phase_input(
         ("theta / 1048576.0", 1048576),
     ],
 )
-def test_input_qasm_defers_a_phase_function_of_a_scaled_input(
-    tmp_path: Path, argument: str, divisor: int
+def test_input_qasm_defers_an_attenuated_phase_input(
+    tmp_path: Path, argument: str, divisor: int, apply_sine: bool
 ) -> None:
     from cmath import exp
     from math import sin
@@ -884,16 +885,19 @@ def test_input_qasm_defers_a_phase_function_of_a_scaled_input(
     from quport.distributed import qasm3_text
 
     path = tmp_path / "scaled_input_phase_function.qasm"
+    phase = f"sin({argument})" if apply_sine else argument
     path.write_text(
         "OPENQASM 3.0; input float[64] theta; qubit q;\n"
-        f"pow(1e308) @ gphase(sin({argument}));",
+        f"pow(1e308) @ gphase({phase});",
         encoding="utf-8",
     )
     before = _load_qasm_circuit(path)
     path.write_text(qasm3_text(before), encoding="utf-8")
     for candidate in (before, _load_qasm_circuit(path)):
         for theta in (-5e-309, 5e-309, 5e-324):
-            expected = exp(1j * (sin(theta / divisor) * 1e308))
+            attenuated = theta / divisor
+            angle = sin(attenuated) if apply_sine else attenuated
+            expected = exp(1j * (angle * 1e308))
             bound = candidate.assign_parameters({"theta": theta})
             actual = Operator(bound).data[0, 0]
             assert actual.real == pytest.approx(expected.real, abs=5e-16, rel=0)
@@ -3347,7 +3351,9 @@ def test_qasm_loader_rejects_unproven_signed_comparisons(
         ("unsigned", "uint[2](c[{3,1}])", (3, 1), "register"),
         ("signed", "int[2](c[3:-2:1])", (3, 1), "register"),
         ("comparison", "uint[2](c[-2:-1]) == 2", (2, 3), "register"),
+        ("comparison", "c[/* selection */ {3,1}] == 2", (3, 1), "register"),
         ("bitstring-comparison", 'c[2:-1:0] == "001"', (2, 1, 0), "register"),
+        ("bitstring-comparison", 'c[{3,1}] == "01"', (3, 1), "register"),
         ("boolean", "bool(c[1:2])", (1, 2), "register"),
         ("unsigned", "uint[2](c[-3:-1][{2,0}])", (3, 1), "register"),
         ("unsigned", "uint[2](uint[4](c)[1:2])", (1, 2), "typed-value"),
@@ -3453,6 +3459,37 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
             "uint[1](bool(2 == (uint[2](c[0]) | uint[2](c[1]) << 1)))",
             [0, 1],
         ),
+        (
+            "switch",
+            "c[{3,1}]",
+            "switch_dummy = uint[2](c[3]) | uint[2](c[1]) << 1;",
+            [1, 3],
+        ),
+        (
+            "switch",
+            "c[3:-2:0]",
+            "switch_dummy = uint[2](c[3]) | uint[2](c[1]) << 1;",
+            [1, 3],
+        ),
+        ("if", "c[3:-2:0]", "if (uint[2](c[3]) | uint[2](c[1]) << 1)", [1, 3]),
+        (
+            "if",
+            "c[3:-2:0] < 3",
+            "if ((uint[2](c[3]) | uint[2](c[1]) << 1) < 3)",
+            [1, 3],
+        ),
+        (
+            "if",
+            "c[{3,3}] == 3",
+            "if ((uint[2](c[3]) | uint[2](c[3]) << 1) == 3)",
+            [3],
+        ),
+        (
+            "while",
+            "(c[{3,1}] != 1) && c[0]",
+            "while ((uint[2](c[3]) | uint[2](c[1]) << 1) != 1 && c[0])",
+            [0, 1, 3],
+        ),
         ("if", "c[3:-1:0][3]", "if (c[0])", [0]),
         ("if", "c[3:-1:0][3] == true", "if (c[0])", [0]),
         ("if", "true != c[3:-1:0][3]", "if (!c[0])", [0]),
@@ -3528,6 +3565,8 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
         "c[3:-1:0][uint[3](4)]",
         "c[2:1][0]",
         "c[9:-1:0][0]",
+        "c[{3,4}] == 1",
+        "c[2:1]",
     ],
 )
 def test_qasm_loader_rejects_invalid_nested_bit_views(
@@ -3542,6 +3581,28 @@ def test_qasm_loader_rejects_invalid_nested_bit_views(
         encoding="utf-8",
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("predicate", "message"),
+    [
+        ("c[0:7] == 0", "outside its register"),
+        ("c[1:0] == 0", "must be nonempty"),
+        ("c[{3,1}] == 7", "does not fit the unsigned operand width"),
+    ],
+)
+def test_qasm_loader_rejects_invalid_direct_bit_views(
+    tmp_path: Path, predicate: str, message: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    path = tmp_path / "invalid-direct-bit-view.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit q; bit[4] c; if ({predicate}) {{ reset q; }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match=message):
         _load_qasm_circuit(path)
 
 

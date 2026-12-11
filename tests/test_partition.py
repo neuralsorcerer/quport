@@ -1212,6 +1212,18 @@ def test_partition_capacity_product_is_computed_after_integer_normalization() ->
     assert result.cut == 0.0
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_partitioners_reject_numpy_durations_as_integer_controls(unit: str) -> None:
+    count = np.timedelta64(1, unit)
+    with pytest.raises(ValueError, match="capacity must be an integer"):
+        balanced_greedy_partition(1, {}, 1, count)
+    with pytest.raises(ValueError, match="seed must be an integer"):
+        balanced_greedy_partition(1, {}, 1, 1, seed=count)
+    paths = QpuShortestPaths(dist=[[0, count], [count, 0]], next_hop=[[0, 1], [0, 1]])
+    with pytest.raises(ValueError, match="distances must contain integers"):
+        tpccap_partition(2, {(0, 1): 1.0}, 2, 1, 1, paths)
+
+
 def test_balanced_greedy_partition_rejects_invalid_alpha_balance() -> None:
     with pytest.raises(ValueError, match="alpha_balance must be non-negative"):
         balanced_greedy_partition(

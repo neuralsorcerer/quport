@@ -245,6 +245,8 @@ Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
 Equality and inequality preserve inclusive classical bit slices in compound
 predicates and switch targets, including slices written in descending order.
+A discrete bit selection uses the written order in predicates and switch
+targets, including when it reads the same source bit more than once.
 A constant index into a reordered slice reads just its selected source bit.
 A runtime index over a supported unsigned view uses the view's declared order.
 Nested casts and assignment values retain the width of each read. Assignment
@@ -341,8 +343,9 @@ until binding when the scale's magnitude exceeds `2**53`, even when the scale
 is finite in binary64.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
-These functions can also take one real input attenuated by a literal power of
-two. For a square root, binding rounds the attenuation before taking the root.
+One real input attenuated by a literal power of two can also defer its scale,
+either directly or through one of these functions. For a square root, binding
+rounds the attenuation before taking the root.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. Controlling a custom gate with a deferred scale requires its phase
@@ -389,6 +392,8 @@ compiler first rotates each component to a single Pauli axis. Compatible
 projector terms can share that joint spectrum with the rotated Pauli terms.
 Each eligible projector term expands over at most six projector factors before
 the joint basis is reduced to independent parity axes.
+Terms with identical projector factors can share that projection, allowing the
+compiler and verifier to solve the remaining Pauli spectrum on its support.
 Integral powers of native Hadamard and Fourier gates use their exact
 periods before adding controls.
 Integral powers of binary linear gates with phase-free CX and SWAP
@@ -755,8 +760,9 @@ layer-based estimators it imposes no global barrier between layers and charges o
 transaction per block rather than per gate, so its makespan is not comparable with
 theirs.
 A zero-duration transfer or port reservation preserves the resource's previous
-next free time. A gate served by one fully instantaneous single-gate block
-uses its dependency-ready time and adds no occupancy interval to the host port.
+next free time. A fully instantaneous single-gate block runs when the gate's
+inputs and any other blocks serving the gate are ready. It adds no interval to
+the host port's occupancy.
 
 `plan` defaults to `aggregate_remote_operations(mapped, arch, ports_per_qpu=...)`.
 A supplied plan has to fit the schedule's port budget, as one built with that same
@@ -1047,8 +1053,10 @@ raises `ValueError` for mid-circuit measurement, reset, and classical control
 in the mapped reference, including measurements and resets inside custom
 definitions. It identifies these operations by their Qiskit classes.
 The verifiers simulate wide annotations with controls, inverses, and small
-integer powers using synthesized circuits. Other powers can require a dense
-Qiskit operator within the same qubit limit.
+integer powers using synthesized circuits when possible. A custom array on a
+bare annotated gate takes precedence, while an instruction inside its
+definition uses Qiskit's stored native matrix when applicable. Some matrices
+and powers require a dense Qiskit operator within the same qubit limit.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
 qubit, so instructions on disjoint qubits may run in either order, and two QPUs

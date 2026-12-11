@@ -11,7 +11,6 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from itertools import chain
-from numbers import Integral
 from sys import float_info
 from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
 
@@ -19,6 +18,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
 from quport._validation import (
+    _is_integral_index,
     _sum_finite_weights,
     _validate_interaction_weight,
     is_boolean,
@@ -41,9 +41,9 @@ def _iter_validated_weights(
         if not isinstance(edge, tuple) or len(edge) != 2:
             raise ValueError("weights keys must be 2-tuples of logical indices")
         i_raw, j_raw = edge
-        if type(i_raw) is bool or not isinstance(i_raw, Integral):
+        if not _is_integral_index(i_raw):
             raise ValueError("weights keys must contain integer logical indices")
-        if type(j_raw) is bool or not isinstance(j_raw, Integral):
+        if not _is_integral_index(j_raw):
             raise ValueError("weights keys must contain integer logical indices")
         i = int(i_raw)
         j = int(j_raw)
@@ -170,7 +170,7 @@ def cut_weight(
     if not isinstance(part, list):
         raise ValueError("part must be a list of integer QPU indices")
     for idx, qpu in enumerate(part):
-        if type(qpu) is bool or not isinstance(qpu, Integral):
+        if not _is_integral_index(qpu):
             raise ValueError(f"part[{idx}] must be an integer QPU index")
         if int(qpu) < 0:
             raise ValueError(f"part[{idx}] must be non-negative")

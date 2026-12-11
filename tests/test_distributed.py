@@ -3245,7 +3245,15 @@ def test_persisted_remote_branch_checks_gate_names_and_numeric_angles(
 
 
 @pytest.mark.parametrize(
-    "name", ["2wrapper", "test-gate", "cx", "quport_gate_arg_custom"]
+    "name",
+    [
+        "2wrapper",
+        "test-gate",
+        "cx",
+        "quport_gate_arg_custom",
+        "quport_gate_arg_\u037e",
+        "quport_gate_arg_\u0661",
+    ],
 )
 def test_persisted_remote_gate_keeps_its_definition_through_a_qasm_rename(
     tmp_path: Path, name: str
@@ -3290,6 +3298,10 @@ def test_persisted_remote_gate_keeps_its_definition_through_a_qasm_rename(
     with pytest.raises(ValueError, match="names gate"):
         reassemble_distributed_program(
             reloaded, local, [replace(saved, name="different_gate")], arch
+        )
+    with pytest.raises(ValueError, match="names gate"):
+        reassemble_distributed_program(
+            reloaded, local, [replace(saved, definition_sha256=None)], arch
         )
 
 

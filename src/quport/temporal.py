@@ -55,8 +55,8 @@ import random
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from numbers import Integral
 
+from quport._validation import _is_integral_index
 from quport.hypergraph import PacketDecomposition, ebit_cost
 
 __all__ = [
@@ -73,7 +73,7 @@ __all__ = [
 
 def _temporal_integer(value: object, *, label: str) -> int:
     """Normalize an integer before comparing coordinates or pricing moves."""
-    if type(value) is bool or not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     return int(value)
 
@@ -125,12 +125,7 @@ class TemporalPartition:
         ):
             assignments = tuple(
                 tuple(
-                    (
-                        int(qpu)
-                        if type(qpu) is not bool and isinstance(qpu, Integral)
-                        else qpu
-                    )
-                    for qpu in assignment
+                    (int(qpu) if _is_integral_index(qpu) else qpu) for qpu in assignment
                 )
                 for assignment in self.assignments
             )
@@ -506,7 +501,7 @@ def static_temporal_partition(
     caller never gave.
     """
     for index, qpu in enumerate(part):
-        if type(qpu) is bool or not isinstance(qpu, Integral):
+        if not _is_integral_index(qpu):
             raise ValueError(f"part[{index}] must be an integer QPU index")
     assignment = tuple(int(qpu) for qpu in part)
     if not windows:
@@ -600,7 +595,7 @@ def optimize_temporal_partition(
     n_qubits = decomposition.n_qubits
     if seed is not None:
         # random.Random accepts True as 1 and refuses a NumPy integer.
-        if type(seed) is bool or not isinstance(seed, Integral):
+        if not _is_integral_index(seed):
             raise ValueError("seed must be an integer or None")
         seed = int(seed)
     seed_partition = static_temporal_partition(part, windows)

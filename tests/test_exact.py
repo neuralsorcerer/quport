@@ -623,6 +623,19 @@ def test_packet_qubit_count_must_match():
         optimal_partition(4, 2, 2, objective="ebits", packets=packets)
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_exact_partitioning_rejects_numpy_durations_as_indices(unit: str) -> None:
+    count = np.timedelta64(2, unit)
+    label = np.timedelta64(0, unit)
+    weights = {(0, 1): 1.0}
+    with pytest.raises(ValueError, match="n must be an integer"):
+        optimal_partition(count, 2, 1, weights=weights)
+    with pytest.raises(ValueError, match="integer logical indices"):
+        optimal_partition(2, 2, 1, weights={(label, 1): 1.0})
+    with pytest.raises(ValueError, match="integer QPU index"):
+        partition_gap([label, 1], 2, 1, weights=weights)
+
+
 @pytest.mark.parametrize(
     "args, message",
     [

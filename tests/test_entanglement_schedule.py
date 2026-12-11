@@ -333,6 +333,68 @@ def test_widening_upstream_ports_preserves_an_instant_host_protocol() -> None:
         )
 
 
+@pytest.mark.parametrize("instant_first", [False, True])
+@pytest.mark.parametrize("late_input", [False, True])
+def test_instant_teleport_can_share_a_gate_with_a_positive_transfer(
+    instant_first: bool, late_input: bool
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return {1: 10.0, 2: 100.0, 3: 0.0}[hops]
+
+    arch = _arch(
+        n_qpus=6,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=2,
+        inter_topology="ring",
+        link_capacity=2,
+    )
+    model = CustomLatency(
+        oneq=50.0, twoq=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    occupied_target, wide_target = arch.block_of_qpu(0).compute
+    positive = arch.block_of_qpu(1).compute[0]
+    occupied_source = arch.block_of_qpu(2).compute[0]
+    instant = arch.block_of_qpu(3).compute[0]
+    if late_input:
+        mapped.x(instant)
+    mapped.cx(occupied_source, occupied_target)
+    order = (instant, positive) if instant_first else (positive, instant)
+    wide_index = len(mapped.data)
+    mapped.ccx(wide_target, *order)
+    mapped.x(positive)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    members = plan.blocks_by_gate_index()[wide_index]
+    assert [
+        (block.root_phys, block.remote_qpu, block.protocol) for block in members
+    ] == [(root, 0, "teleport") for root in order]
+    summary = estimate_entanglement_schedule(mapped, arch, model, plan=plan)
+    # The positive member occupies the other host port throughout its round
+    # trip. A late instant member still delays the gate and that return.
+    assert summary.makespan == (110.0 if late_input else 100.0)
+    assert summary.port_busy_time == (
+        160.0 if late_input else 120.0,
+        20.0,
+        100.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+    assert summary.peak_ports_in_use == (2, 1, 1, 0, 0, 0)
+    assert summary.epr_pairs == 5
+    assert summary.link_busy_time == (((0, 1), 120.0), ((1, 2), 100.0), ((2, 3), 0.0))
+    assert audit_entanglement_schedule(summary, mapped, arch, model, plan=plan) == ()
+
+    with pytest.raises(ValueError, match="exceeds the schedule's comm-port budget"):
+        estimate_entanglement_schedule(
+            mapped, arch, model, plan=plan, ports_per_qpu=(1, 2, 2, 2, 2, 2)
+        )
+
+
 def test_entanglement_keeps_finite_setup_with_partly_hidden_messages() -> None:
     from sys import float_info
 

@@ -166,6 +166,7 @@ _QASM2_DECLARATION_RE = re.compile(
     rf"(?:\((?:\s*(?P<params>{_QASM2_NAMES}))?\s*\)\s*)?"
     rf"(?P<qubits>{_QASM2_NAMES})\s*;"
 )
+_QASM3_DISCRETE_VIEW_RE = re.compile(r"\[(?:\s|//[^\r\n]*|/\*(?:[^*]|\*(?!/))*\*/)*\{")
 
 
 def _qasm2_declarations(
@@ -319,8 +320,11 @@ def _load_qasm_circuit(
 
     def parse_qasm3() -> QuantumCircuit:
         # Keep the source prefilter broad enough for comments between tokens.
-        # Only a parsed register operand can trigger the inclusive-range repair.
+        # The converter checks the parsed operands before replacing any view.
         may_have_wire_ranges = "[" in source and ":" in source
+        may_have_discrete_view = (
+            "{" in source and _QASM3_DISCRETE_VIEW_RE.search(source) is not None
+        )
 
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
             may_have_control = required_comparisons and (
@@ -331,6 +335,7 @@ def _load_qasm_circuit(
                 and "gphase" not in source
                 and not may_have_control
                 and not may_have_wire_ranges
+                and not may_have_discrete_view
                 and re.search(r"\b(?:box|delay|gate|let|for)\b", source) is None
             ):
                 return None
@@ -383,6 +388,12 @@ def _load_qasm_circuit(
                 and isinstance(exc, CircuitError)
                 and exc.message == "register size error"
             )
+            # A re-read bit can be packed without constructing an SDK register.
+            repeated_bit_error = (
+                may_have_discrete_view
+                and isinstance(exc, CircuitError)
+                and exc.message == "Register bits must not be duplicated."
+            )
             # The SDK can bind a scalar phase before the gate's formals and
             # the caller's same-named inputs have been separated.
             phase_binding_conflict = (
@@ -396,6 +407,7 @@ def _load_qasm_circuit(
                 or alias_index_error
                 or range_index_error
                 or range_size_error
+                or repeated_bit_error
                 or phase_binding_conflict
             ):
                 raise
