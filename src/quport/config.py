@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from quport._artifacts import open_text_output
 from quport._validation import (
+    _is_integral_index,
     _sum_finite_floats,
     validate_finite_result,
     validate_nonnegative_finite_float,
@@ -168,6 +169,8 @@ class MultiQPUConfig:
                 and not isinstance(value, bool)
                 and type(value) is not int
             ):
+                if not _is_integral_index(value):
+                    raise ValueError(f"{name} must be an integer")
                 object.__setattr__(self, name, int(value))
         if not isinstance(self.async_classical, bool):
             raise ValueError("async_classical must be a boolean")

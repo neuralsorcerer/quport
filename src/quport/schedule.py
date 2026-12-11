@@ -2995,8 +2995,10 @@ def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
     return floor - reported > steps * math.ulp(floor)
 
 
-def _budget_over(count: int, makespan: float, *, scale: int = 1) -> float:
-    """Bound occupancy using the upper edge of the reported makespan's rounding bin."""
+def _budget_over(
+    count: int, makespan: float, *, scale: int = 1, start_ticks: int = 0
+) -> float:
+    """Bound occupancy from start_ticks to the upper edge of the makespan bin."""
     makespan = float(makespan)
     ticks = _time_ticks(makespan)
     next_time = math.nextafter(makespan, math.inf)
@@ -3008,7 +3010,7 @@ def _budget_over(count: int, makespan: float, *, scale: int = 1) -> float:
     # an even significand can round down to the reported makespan.
     odd_significand = int(bool(ticks & spacing))
     upper = ticks * scale + (spacing * scale - odd_significand) // 2
-    return _audit_time(int(count) * upper, scale=scale)
+    return _audit_time(int(count) * max(0, upper - start_ticks), scale=scale)
 
 
 def audit_entanglement_schedule(
@@ -3028,7 +3030,7 @@ def audit_entanglement_schedule(
     satisfy whatever the timing:
 
     - a QPU cannot hold more ports at once than its budget or accrue more than
-      its peak port count times the makespan in port-busy time; a link with
+      its peak port count times the time available for its holds; a link with
       ``C`` channels cannot accrue more than ``C * makespan``. Each port hold
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
@@ -3552,6 +3554,7 @@ def _plan_derived_problems(
     route_timings: dict[tuple[QpuEdge, ...], _RouteTiming] = {}
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
+    port_starts: dict[int, tuple[int, int]] = {}
     late_port_holds: dict[int, list[_ReadyWindow]] = {}
     early_port_holds: dict[int, list[_ReadyWindow]] = {}
     scoped_port_holds: dict[int, list[tuple[int, int, int, int]]] = {}
@@ -3571,6 +3574,11 @@ def _plan_derived_problems(
     host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
+
+    def record_port_start(qpu: int, ready_at: tuple[int, int]) -> None:
+        start, steps = ready_at
+        earliest, most_steps = port_starts.get(qpu, ready_at)
+        port_starts[qpu] = min(earliest, start), max(most_steps, steps)
 
     def record_port_hold(
         qpu: int,
@@ -3705,6 +3713,12 @@ def _plan_derived_problems(
         return_time = times.return_time
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
+        if entangler:
+            record_port_start(block.root_qpu, ready_at)
+        if teleport and return_time:
+            record_port_start(block.root_qpu, return_ready_at)
+        # Even a host with zero intrinsic work could wait for its gate.
+        record_port_start(block.remote_qpu, ready_at)
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
         # The setup hold ends before the gates and disentangler or return.
@@ -4101,6 +4115,39 @@ def _plan_derived_problems(
                 f"are occupied for {duration}"
             )
         else:
+            first_ready, ready_steps = port_starts.get(qpu, (0, 0))
+            if (
+                phase_problem is None
+                and host_acquisitions[qpu]
+                and first_ready
+                and busy
+                and occupied_ports[qpu]
+            ):
+                # Earlier clocks could round readiness, interval subtraction
+                # and the reported sum before publishing these aggregates.
+                time_ulp = math.ulp(makespan)
+                start_slack = (
+                    ready_steps * clock.ticks(time_ulp)
+                    if time_ulp > math.ulp(0.0)
+                    else 0
+                )
+                available = _budget_over(
+                    occupied_ports[qpu],
+                    makespan,
+                    scale=clock.scale,
+                    start_ticks=max(0, first_ready - start_slack),
+                )
+                busy_ulp = math.ulp(max(makespan, busy))
+                acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
+                tally_slack = (
+                    2 * acquisitions * busy_ulp if busy_ulp > math.ulp(0.0) else 0.0
+                )
+                if busy - available > tally_slack:
+                    problems.append(
+                        f"QPU {qpu} accrues {busy} port-busy time, but its first "
+                        f"hold cannot start before {clock.audit_time(first_ready)} "
+                        f"in a {makespan} makespan"
+                    )
             extension, extension_steps = pinned_port_extensions[qpu]
             if extension:
                 windows = port_windows[qpu]

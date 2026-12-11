@@ -718,7 +718,7 @@ _NON_UNITARY_KINDS = (
 
 
 def _unsupported_simulation_work(
-    operation: Any, ancestors: frozenset[int] = frozenset()
+    operation: Any, ancestors: frozenset[int] = frozenset(), *, bare: bool = False
 ) -> tuple[str, str] | None:
     """Identify work the verifier cannot simulate, including inside definitions."""
     if id(operation) in ancestors:
@@ -735,7 +735,9 @@ def _unsupported_simulation_work(
     # Stored unitary and Hamiltonian gates run from their matrices. Reading
     # their definitions would synthesize decompositions the simulator ignores.
     if (
-        isinstance(operation, (UnitaryGate, *_STATE_NEUTRAL_OPERATIONS))
+        isinstance(operation, _STATE_NEUTRAL_OPERATIONS)
+        or _uses_stored_unitary(operation)
+        or (bare and isinstance(operation, UnitaryGate))
         or type(operation) is HamiltonianGate
         or is_standard_gate(operation)
         or (
@@ -756,15 +758,35 @@ def _unsupported_simulation_work(
     else:
         definition = getattr(operation, "definition", None)
         if isinstance(definition, QuantumCircuit):
+            if _simulation_matrix_gate(operation, bare=bare) is not None:
+                return None
             nested = (instruction.operation for instruction in definition.data)
     parents = ancestors | {id(operation)}
     for child in nested:
-        if unsupported := _unsupported_simulation_work(child, parents):
+        if unsupported := _unsupported_simulation_work(
+            child, parents, bare=type(operation) is AnnotatedOperation
+        ):
             category, name = unsupported
             return category, f"{name} (inside {operation.name})"
     if operation.num_clbits:
         return "controlled", operation.name
     return None
+
+
+def _simulation_matrix_gate(operation: Any, *, bare: bool = False) -> Gate | None:
+    """Resolve an effective custom matrix before inspecting its fallback circuit."""
+    if operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS or not _has_custom_matrix(
+        operation, bare=bare
+    ):
+        return None
+    from quport.pipeline import _custom_gate_unitary
+
+    unitary = _custom_gate_unitary(operation, bare=bare)
+    if unitary is not None and unitary.num_qubits != operation.num_qubits:
+        raise ValueError(
+            f"cannot verify {operation.name}: its matrix does not match the instruction width"
+        )
+    return unitary
 
 
 def _require_bound_parameters(circuit: QuantumCircuit) -> None:
@@ -1008,9 +1030,9 @@ def _lower_for_statevector(circuit: QuantumCircuit) -> QuantumCircuit:
 
 
 def _with_lowered_simulation_definition(operation: Any) -> Any:
-    """Copy an operation only when a child needs stable simulation."""
+    """Use the instruction matrix or lower its effective definition."""
     if (
-        isinstance(operation, UnitaryGate)
+        _uses_stored_unitary(operation)
         or type(operation) is HamiltonianGate
         or is_standard_gate(operation)
     ):
@@ -1018,6 +1040,9 @@ def _with_lowered_simulation_definition(operation: Any) -> Any:
     definition = getattr(operation, "definition", None)
     if not isinstance(definition, QuantumCircuit):
         return None
+    stored = _simulation_matrix_gate(operation)
+    if stored is not None:
+        return stored
     rewritten = _lower_for_statevector(definition)
     if rewritten is definition:
         return None

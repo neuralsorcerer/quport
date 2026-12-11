@@ -46,6 +46,7 @@ from qiskit.circuit import (
     Measure,
     Parameter,
     ParameterExpression,
+    ParameterVectorElement,
     Qubit,
     Reset,
     Store,
@@ -326,6 +327,8 @@ class RemoteOp:
     index_without_phases: int | None = None
     # Exact portable definition of a fully bound custom gate, when available.
     definition_sha256: str | None = None
+    # Source and emitted input names used in a symbolically parameterized gate.
+    qasm_input_aliases: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable, JSON-safe representation of this remote operation."""
@@ -422,6 +425,8 @@ class RemoteOp:
             payload["index_without_phases"] = index_without_phases
         if digest is not None:
             payload["definition_sha256"] = digest
+        if aliases := _manifest_qasm_input_aliases(self.qasm_input_aliases):
+            payload["qasm_input_aliases"] = aliases
         return payload
 
 
@@ -672,13 +677,26 @@ def _qasm3_symbol_alias(name: str) -> str:
     return f"quport_symbol_{name.encode('utf-8', errors='surrogatepass').hex()}"
 
 
+def _qasm3_input_alias(name: str) -> str:
+    return f"quport_input_{name.encode('utf-8', errors='surrogatepass').hex()}"
+
+
+def _qasm3_export_spelling(exported: str, stems: set[str]) -> bool:
+    stem, _, suffix = exported.rpartition("_")
+    return _QASM3_IDENTIFIER.fullmatch(exported) is not None and (
+        exported in stems
+        or (
+            stem in stems
+            and suffix.isascii()
+            and suffix.isdecimal()
+            and (suffix == "0" or not suffix.startswith("0"))
+        )
+    )
+
+
 def _qasm3_renamed_gate(original: str, exported: str) -> bool:
     """Identify a possible exporter spelling, including collision suffixes."""
-    if (
-        not isinstance(original, str)
-        or not original
-        or not _QASM3_IDENTIFIER.fullmatch(exported)
-    ):
+    if not isinstance(original, str) or not original:
         return False
     candidates = [original]
     if any(
@@ -694,13 +712,7 @@ def _qasm3_renamed_gate(original: str, exported: str) -> bool:
             stems.add(_qasm3_symbol_alias(name))
         else:
             stems.update(_qasm3_name_stems(name))
-    stem, _, suffix = exported.rpartition("_")
-    return exported in stems or (
-        stem in stems
-        and suffix.isascii()
-        and suffix.isdecimal()
-        and (suffix == "0" or not suffix.startswith("0"))
-    )
+    return _qasm3_export_spelling(exported, stems)
 
 
 def _qasm3_name_conflicts(stems: set[str], taken: set[str]) -> bool:
@@ -865,8 +877,7 @@ def _qasm_safe_inputs(
     for parameter in invalid:
         if parameter not in free:
             continue
-        encoded = parameter.name.encode("utf-8", errors="surrogatepass").hex()
-        name = _fresh_register_name(f"quport_input_{encoded}", taken)
+        name = _fresh_register_name(_qasm3_input_alias(parameter.name), taken)
         taken.add(name)
         bindings[parameter] = Parameter(name)
     if not bindings:
@@ -6146,6 +6157,113 @@ def _qasm_phase_input_names(circuit: QuantumCircuit) -> dict[Parameter, str]:
     }
 
 
+def _gate_input_parameters(operation: object) -> set[Parameter]:
+    if not isinstance(operation, Gate):
+        return set()
+    return {
+        parameter
+        for value in operation.params
+        if isinstance(value, ParameterExpression)
+        for parameter in value.parameters
+    }
+
+
+def _remote_qasm_input_aliases(
+    operation: object, names: Callable[[], Mapping[Parameter, str]]
+) -> dict[str, str] | None:
+    parameters = _gate_input_parameters(operation)
+    if not parameters:
+        return None
+    exported = names()
+    if not parameters <= exported.keys():
+        return None
+    aliases = {parameter.name: exported[parameter] for parameter in parameters}
+    return (
+        aliases
+        if any(source != emitted for source, emitted in aliases.items())
+        else None
+    )
+
+
+def _manifest_qasm_input_aliases(value: object) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping) or not value:
+        raise ValueError("remote operation input aliases must be a nonempty mapping")
+    aliases: dict[str, str] = {}
+    for source, exported in value.items():
+        if not isinstance(source, str) or not source or not isinstance(exported, str):
+            raise ValueError("remote operation input aliases must name OpenQASM inputs")
+        stems = (
+            {_qasm3_input_alias(source)}
+            if _qasm3_needs_safe_identifier(source)
+            else _qasm3_name_stems(source)
+        )
+        if not _qasm3_export_spelling(exported, stems):
+            raise ValueError(
+                f"invalid OpenQASM input alias {exported!r} for {source!r}"
+            )
+        aliases[source] = exported
+    if len(set(aliases.values())) != len(aliases):
+        raise ValueError(
+            "multiple remote operation inputs use the same OpenQASM input alias"
+        )
+    if all(source == exported for source, exported in aliases.items()):
+        raise ValueError("remote operation input aliases record no renamed input")
+    return dict(sorted(aliases.items()))
+
+
+def _source_gate_arguments(
+    operation: object,
+    arguments: tuple[Any, ...],
+    aliases: Mapping[str, str],
+    phase_names: Callable[[], Mapping[Parameter, str]],
+) -> tuple[Any, ...]:
+    used = {
+        parameter.name: parameter for parameter in _gate_input_parameters(operation)
+    }
+    if used.keys() == aliases.keys():
+        exported = phase_names()
+        if all(
+            exported.get(parameter) == aliases[name] for name, parameter in used.items()
+        ):
+            return arguments
+    if used.keys() != set(aliases.values()):
+        raise ValueError(
+            "remote operation input aliases do not match the instruction's inputs"
+        )
+
+    bindings = {
+        used[exported]: Parameter(source)
+        for source, exported in aliases.items()
+        if source != exported
+    }
+    restored = []
+    for value in arguments:
+        if isinstance(value, Parameter):
+            value = bindings.get(value, value)
+        elif isinstance(value, ParameterExpression):
+            value = value.subs(
+                {p: bindings[p] for p in value.parameters & bindings.keys()}
+            )
+        restored.append(value)
+    return tuple(restored)
+
+
+def _aliased_gate_parameter(value: object) -> object:
+    """Compare a vector element by the input name OpenQASM preserves."""
+    if isinstance(value, ParameterVectorElement):
+        return {"type": "Parameter", "repr": value.name}
+    if (
+        isinstance(value, Mapping)
+        and value.keys() == {"type", "repr"}
+        and value["type"] == "ParameterVectorElement"
+        and isinstance(value["repr"], str)
+    ):
+        return {"type": "Parameter", "repr": value["repr"]}
+    return value
+
+
 def _rebind_qasm_parameters(
     circuit: QuantumCircuit, source: QuantumCircuit
 ) -> QuantumCircuit:
@@ -6319,6 +6437,12 @@ def _check_manifest_describes(
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
+    if aliases := _manifest_qasm_input_aliases(op.qasm_input_aliases):
+        restored = _source_gate_arguments(
+            source.operation, params, aliases, phase_names
+        )
+        params = tuple(map(_aliased_gate_parameter, restored))
+        named_params = tuple(map(_aliased_gate_parameter, named_params))
     if not _params_match(named_params, params) and not (
         digest is not None
         and _params_match(
@@ -7427,6 +7551,7 @@ def split_into_qpus(
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
                         definition_sha256=_portable_gate_definition_digest(op),
+                        qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
                 )
                 # Barriers mark the synchronization points.  They carry a
@@ -7485,6 +7610,7 @@ def split_into_qpus(
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
                         definition_sha256=_portable_gate_definition_digest(op),
+                        qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
                 )
                 label = remote_barrier_label(len(remote_ops) - 1)

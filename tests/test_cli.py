@@ -871,6 +871,10 @@ def test_input_qasm_defers_large_integer_scales_for_a_single_phase_input(
         ("0.5 * theta", 2),
         ("theta * 0.25", 4),
         ("theta / 1048576.0", 1048576),
+        ("theta / -2.0", -2),
+        ("-0.5 * theta", -2),
+        ("theta * -0.25", -4),
+        ("(-theta) / 2", -2),
     ],
 )
 def test_input_qasm_defers_an_attenuated_phase_input(
@@ -904,9 +908,18 @@ def test_input_qasm_defers_an_attenuated_phase_input(
             assert actual.imag == pytest.approx(expected.imag, abs=0, rel=1e-15)
 
 
-@pytest.mark.parametrize("argument", ["theta / 2", "theta / 2.0", "0.5 * theta"])
+@pytest.mark.parametrize(
+    ("argument", "divisor"),
+    [
+        ("theta / 2", 2),
+        ("theta / 2.0", 2),
+        ("0.5 * theta", 2),
+        ("theta / -2.0", -2),
+        ("(-theta) / 2", -2),
+    ],
+)
 def test_input_qasm_defers_square_root_after_rounding_its_argument(
-    tmp_path: Path, argument: str
+    tmp_path: Path, argument: str, divisor: int
 ) -> None:
     from cmath import exp
     from fractions import Fraction
@@ -926,8 +939,9 @@ def test_input_qasm_defers_square_root_after_rounding_its_argument(
     before = _load_qasm_circuit(path)
     path.write_text(qasm3_text(before), encoding="utf-8")
     for candidate in (before, _load_qasm_circuit(path)):
-        for theta in (-5e-324, 5e-324, 1e-323, 1.5e-323, 0.125):
-            angle = Fraction(sqrt(theta / 2)) * int(1e162)
+        for value in (-5e-324, 5e-324, 1e-323, 1.5e-323, 0.125):
+            theta = -value if divisor < 0 else value
+            angle = Fraction(sqrt(theta / divisor)) * int(1e162)
             head = float(angle)
             tail = float(angle - Fraction(head))
             expected = exp(1j * head) * exp(1j * tail)
@@ -3490,6 +3504,21 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
             "while ((uint[2](c[3]) | uint[2](c[1]) << 1) != 1 && c[0])",
             [0, 1, 3],
         ),
+        (
+            "while",
+            "bool(int[2](c[3:-2:0]))",
+            "while (bool(uint[2](c[3]) | uint[2](c[1]) << 1))",
+            [1, 3],
+        ),
+        (
+            "switch",
+            "uint[2](int[2](c[3:-2:0]))",
+            "switch_dummy = uint[2](uint[2](c[3]) | uint[2](c[1]) << 1);",
+            [1, 3],
+        ),
+        ("if", "bool(int[4](0))", "if (bool(0))", []),
+        ("if", "bool(int[4](-1))", "if (bool(15))", []),
+        ("if", "~uint[4](int[4](0)) == 15", "if (~uint[4](0) == 15)", []),
         ("if", "c[3:-1:0][3]", "if (c[0])", [0]),
         ("if", "c[3:-1:0][3] == true", "if (c[0])", [0]),
         ("if", "true != c[3:-1:0][3]", "if (!c[0])", [0]),
@@ -3541,7 +3570,7 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
     program = split_into_qpus(mapped, arch)
     files = write_distributed_program(program, tmp_path / "bundle")
     (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
-    assert record["control"]["classical_accesses"] == accesses
+    assert record["control"].get("classical_accesses", []) == accesses
     manifest = replace(
         program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
     )
@@ -3567,6 +3596,8 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
         "c[9:-1:0][0]",
         "c[{3,4}] == 1",
         "c[2:1]",
+        "bool(int[3](c))",
+        "uint[3](int[4](c)) == 2",
     ],
 )
 def test_qasm_loader_rejects_invalid_nested_bit_views(

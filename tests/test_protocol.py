@@ -345,6 +345,90 @@ def test_small_annotation_keeps_a_custom_matrix_over_its_definition() -> None:
     assert verify_distributed_program(mapped, {0: expected}, [], arch)
 
 
+@pytest.mark.parametrize("annotated", [False, True])
+@pytest.mark.parametrize("matrix_kind", ["method", "bare-array", "fallback"])
+def test_verifiers_check_a_fallback_only_when_the_matrix_is_unavailable(
+    annotated: bool, matrix_kind: str
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
+    from qiskit.circuit.library import XGate
+    from qiskit.exceptions import QiskitError
+    from qiskit.quantum_info import Operator
+
+    from quport.protocol import verify_distributed_program
+
+    class MatrixGate(Gate):
+        def to_matrix(self):
+            if matrix_kind == "method":
+                return XGate().to_matrix()
+            raise QiskitError("use the fallback definition")
+
+    class ArrayGate(MatrixGate):
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(XGate(), dtype=dtype)
+
+    width = 2 if annotated else 1
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    gate_type = ArrayGate if matrix_kind == "bare-array" else MatrixGate
+    gate = gate_type("matrix_or_reset", 1, [])
+    fallback = QuantumCircuit(1)
+    fallback.reset(0)
+    gate.definition = fallback
+    mapped = QuantumCircuit(width)
+    expected = mapped.copy_empty_like()
+    if annotated:
+        mapped.append(AnnotatedOperation(gate, ControlModifier(1)), mapped.qubits)
+        expected.cx(0, 1)
+    else:
+        mapped.append(gate, [0])
+        expected.x(0)
+
+    if matrix_kind == "method" or (matrix_kind == "bare-array" and annotated):
+        np.testing.assert_array_equal(Operator(mapped).data, Operator(expected).data)
+        assert verify_telegate_equivalence(mapped, arch)
+        assert verify_distributed_program(mapped, {0: expected}, (), arch)
+        different = expected.copy_empty_like()
+        assert not verify_distributed_program(mapped, {0: different}, (), arch)
+    else:
+        with pytest.raises(ValueError, match="mid-circuit reset"):
+            verify_telegate_equivalence(mapped, arch)
+        with pytest.raises(ValueError, match="mid-circuit reset"):
+            verify_distributed_program(mapped, {0: expected}, (), arch)
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_verifiers_check_the_fallback_of_a_renamed_unitary(renamed: bool) -> None:
+    from qiskit.circuit.library import UnitaryGate, XGate
+    from qiskit.exceptions import QiskitError
+
+    from quport.protocol import verify_distributed_program
+
+    class FallbackUnitary(UnitaryGate):
+        def to_matrix(self):
+            raise QiskitError("use the fallback definition")
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    gate = FallbackUnitary(XGate().to_matrix())
+    fallback = QuantumCircuit(1)
+    fallback.reset(0)
+    gate.definition = fallback
+    if renamed:
+        gate.name = "renamed_with_reset"
+    mapped = QuantumCircuit(1)
+    mapped.append(gate, [0])
+    expected = QuantumCircuit(1)
+    expected.x(0)
+    if renamed:
+        with pytest.raises(ValueError, match="mid-circuit reset"):
+            verify_telegate_equivalence(mapped, arch)
+        with pytest.raises(ValueError, match="program containing reset"):
+            verify_distributed_program(expected, {0: mapped}, (), arch)
+    else:
+        assert verify_telegate_equivalence(mapped, arch)
+        assert verify_distributed_program(expected, {0: mapped}, (), arch)
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_small_annotation_lowers_a_definition_when_a_custom_matrix_is_unavailable(
     raises: bool,

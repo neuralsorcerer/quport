@@ -137,27 +137,40 @@ _PORTABLE_DEFERRED_PHASE_FUNCTIONS = {
     "sqrt",
     "tan",
 }
+_ODD_DEFERRED_PHASE_FUNCTIONS = {"arcsin", "arctan", "sin", "tan"}
 
 
 def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | None:
-    """Recognize exact attenuation by a literal power of two."""
+    """Recognize exact attenuation by a signed literal power of two."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name not in {"/", "*"}:
         return None
-    operand, constant = node.lhs, node.rhs
-    if node.op.name == "*" and isinstance(
-        operand, (ast.IntegerLiteral, ast.FloatLiteral)
-    ):
-        operand, constant = constant, operand
-    if not isinstance(constant, (ast.IntegerLiteral, ast.FloatLiteral)):
+
+    def literal(expression: ast.Expression) -> int | float | None:
+        sign = 1
+        if isinstance(expression, ast.UnaryExpression) and expression.op.name == "-":
+            sign = -1
+            expression = expression.expression
+        if isinstance(expression, (ast.IntegerLiteral, ast.FloatLiteral)):
+            value: int | float = expression.value
+            return sign * value
         return None
-    factor = constant.value
-    if factor <= 0 or (isinstance(factor, float) and not isfinite(factor)):
+
+    operand = node.lhs
+    factor = literal(node.rhs)
+    if factor is None and node.op.name == "*":
+        operand, factor = node.rhs, literal(node.lhs)
+    if not factor or (isinstance(factor, float) and not isfinite(factor)):
         return None
     denominator = Fraction(factor)
     if node.op.name == "*":
         denominator = 1 / denominator
     divisor = denominator.numerator
-    if denominator.denominator != 1 or divisor >= 1 << 63 or divisor & (divisor - 1):
+    magnitude = abs(divisor)
+    if (
+        denominator.denominator != 1
+        or magnitude >= 1 << 63
+        or magnitude & (magnitude - 1)
+    ):
         return None
     return operand, divisor
 
@@ -2021,22 +2034,33 @@ class _CompatibilityConverter(ConvertVisitor):
                     else None
                 )
         attenuation = _phase_binary_divisor(node)
-        if attenuation is None or not isinstance(attenuation[0], ast.Identifier):
+        if attenuation is None:
             return None
         input_node, divisor = attenuation
+        if isinstance(input_node, ast.UnaryExpression) and input_node.op.name == "-":
+            input_node, divisor = input_node.expression, -divisor
+        if not isinstance(input_node, ast.Identifier):
+            return None
         # An integer denominator must still select real division on reload.
         value, kind = _ScalarAngleResolver(context, None).visit(input_node)
         if not isinstance(value, Parameter) or not isinstance(kind, import_types.Float):
             return None
+        # Normalize odd and even functions before the SDK can rewrite the
+        # signed argument differently across versions.
+        base: ParameterExpression = value
+        negate = divisor < 0 and name in _ODD_DEFERRED_PHASE_FUNCTIONS
+        if divisor < 0 and not negate and name != "cos":
+            base = -base
+        divisor = abs(divisor)
         if name == "sqrt":
-            return value, divisor
+            return base, divisor
         # Binary64 multiplication by the reciprocal has the same rounding as
         # division by this power of two. Keep the integer division in the SDK's
         # symbolic expression so it cannot discard a real factor on binding.
-        result = value / divisor
+        result = base / divisor
         if name is not None:
             result = getattr(result, name)()
-        return result, None
+        return (-result if negate else result), None
 
     def _scalar_phase_powers(
         self, node: ast.QuantumPhase, context: State
@@ -2862,12 +2886,11 @@ class _CompatibilityConverter(ConvertVisitor):
                         )
                     return _VALUE_BINARIES[operator](left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
-            view = self._resolve_bit_view(node.argument, context, None)
-            argument = (
-                view
-                if view is not None
-                else self._resolve_operand(node.argument, context)
-            )
+            if (signed := _sized_signed_cast(node.argument)) is not None:
+                bits, _ = self._resolve_signed_cast_bits(signed, context)
+                # The encoded value is zero exactly when the signed value is zero.
+                return expr.cast(bits, types.Bool())
+            argument = self._resolve_operand(node.argument, context)
             if type(argument) is int and argument < 0:
                 # Qiskit's integer expressions are unsigned, but the truth
                 # value of a negative integer constant is already known.
@@ -2881,6 +2904,18 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an unsigned cast width must be positive")
+            if (signed := _sized_signed_cast(node.argument)) is not None:
+                try:
+                    value, _ = self._resolve_integer_constant(node, context)
+                except ConversionError:
+                    bits, signed_width = self._resolve_signed_cast_bits(signed, context)
+                    if width != signed_width:
+                        raise_from_node(
+                            node,
+                            "an unsigned cast must preserve its signed operand's width",
+                        )
+                    return expr.cast(bits, types.Uint(width))
+                return expr.Value(value, types.Uint(width))
             view = self._resolve_bit_view(node.argument, context, width)
             if view is not None:
                 return view

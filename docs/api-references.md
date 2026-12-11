@@ -46,6 +46,8 @@ Primary architecture/transpiler configuration. Use `total_physical_qubits()` and
 `capacity_per_qpu()` to derive aggregate sizes. The dataclass validates fields that
 can be checked locally in `__post_init__`, while topology-specific validation occurs
 when graph/coupling-map builders are invoked.
+Hardware counts and physical or QPU indices require integer scalars that
+support indexing, including NumPy integers.
 
 ### `LatencyModel`
 
@@ -249,6 +251,8 @@ A discrete bit selection uses the written order in predicates and switch
 targets, including when it reads the same source bit more than once.
 A constant index into a reordered slice reads just its selected source bit.
 A runtime index over a supported unsigned view uses the view's declared order.
+Boolean casts test signed views for a nonzero value. A same-width unsigned cast
+of a signed view preserves its bit pattern and bit order.
 Nested casts and assignment values retain the width of each read. Assignment
 targets retain their writable register or bit form.
 It loads direct switches on Boolean and unsigned expressions and reloads
@@ -344,8 +348,9 @@ is finite in binary64.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
 One real input attenuated by a literal power of two can also defer its scale,
-either directly or through one of these functions. For a square root, binding
-rounds the attenuation before taking the root.
+either directly or through one of these functions. This includes signed
+power-of-two divisors and reciprocals. For a square root, binding rounds the
+attenuation before taking the root.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. Controlling a custom gate with a deferred scale requires its phase
@@ -394,6 +399,8 @@ Each eligible projector term expands over at most six projector factors before
 the joint basis is reduced to independent parity axes.
 Terms with identical projector factors can share that projection, allowing the
 compiler and verifier to solve the remaining Pauli spectrum on its support.
+Compatible companion Pauli terms can contribute to the inside and outside
+spectra in the same reduced basis before their phase difference is rounded.
 Integral powers of native Hadamard and Fourier gates use their exact
 periods before adding controls.
 Integral powers of binary linear gates with phase-free CX and SWAP
@@ -530,7 +537,7 @@ registers only.
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
          qpu0_marker=None, qpu1_marker=None, operands=(), markers=(),
          control=None, source_operands=(), index_without_phases=None,
-         definition_sha256=None)
+         definition_sha256=None, qasm_input_aliases=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -553,6 +560,9 @@ Field meanings:
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
   in the JSON record and the OpenQASM call.
+- `qasm_input_aliases` records the source and exported input names for a remote
+  gate whose symbolic arguments use renamed inputs. Reassembly checks the
+  names before comparing the complete parameter expressions.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -813,9 +823,10 @@ no trace — so instead of replaying events, this checks what the aggregates mus
 satisfy whatever the timing:
 
 - A QPU with `P` ports can use at most `P` simultaneously. Its port-busy time
-  is bounded by peak usage times the makespan. A link with `C` channels can
-  accrue at most `C * makespan` of link-busy time. The audit accounts for
-  rounding in the reported times.
+  is bounded by peak usage times the makespan. When the first possible host
+  hold starts later, the audit accounts for that dependency window. A link
+  with `C` channels can accrue at most `C * makespan` of link-busy time. The
+  audit accounts for rounding in the reported times.
 - `entanglement_time` is the total occupation of all links before rounding
   the link totals for `link_busy_time`. The audit verifies both against the
   plan's link traffic. Each transfer needs one channel for its full duration,
@@ -1051,7 +1062,9 @@ Each measured bit and each active qubit count toward the 24-qubit simulation
 limit. Barriers and delays may follow a terminating measurement. The verifier
 raises `ValueError` for mid-circuit measurement, reset, and classical control
 in the mapped reference, including measurements and resets inside custom
-definitions. It identifies these operations by their Qiskit classes.
+definitions. It identifies these operations by their Qiskit classes. A small
+custom gate whose matrix takes precedence can be verified directly from that
+matrix. An effective fallback circuit is still checked for unsupported work.
 The verifiers simulate wide annotations with controls, inverses, and small
 integer powers using synthesized circuits when possible. A custom array on a
 bare annotated gate takes precedence, while an instruction inside its

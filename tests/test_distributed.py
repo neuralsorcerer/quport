@@ -3305,6 +3305,152 @@ def test_persisted_remote_gate_keeps_its_definition_through_a_qasm_rename(
         )
 
 
+@pytest.mark.parametrize(
+    ("original", "other_name"),
+    [
+        ("rx", "rx_0"),
+        ("2gain", "rx_0"),
+        ("hot-cold", "rx_0"),
+        ("the-angle", "the angle"),
+    ],
+)
+def test_persisted_remote_gate_replays_renamed_symbolic_inputs(
+    tmp_path: Path, original: str, other_name: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, second = Parameter(original), Parameter(other_name)
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(first / 2 + second, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    record["operands"] = [(item["qpu"], item["phys"]) for item in record["operands"]]
+    record["markers"] = [(item["qpu"], item["marker"]) for item in record["markers"]]
+    saved = RemoteOp(**record)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    assert reassemble_distributed_program(mapped, local, [saved], arch) == mapped
+
+    aliases = record["qasm_input_aliases"]
+    assert aliases[original] != original
+    numbers = {original: 0.125, second.name: 0.5}
+    bound = merged.assign_parameters(
+        {aliases[name]: value for name, value in numbers.items()}
+    )
+    assert bound.data[0].operation.params == [0.5625]
+    assert Operator(bound).equiv(Operator(mapped.assign_parameters(numbers)))
+    legacy = replace(saved, qasm_input_aliases=None)
+    assert reassemble_distributed_program(mapped, local, [legacy], arch) == mapped
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(reloaded, local, [legacy], arch)
+
+    swapped = replace(
+        saved,
+        qasm_input_aliases={
+            original: aliases[second.name],
+            second.name: aliases[original],
+        },
+    )
+    duplicate = replace(
+        saved,
+        qasm_input_aliases={
+            original: aliases[original],
+            second.name: aliases[original],
+        },
+    )
+    if other_name == "the angle":
+        # Both source spellings have the same escaped stem. Only the argument
+        # comparison identifies the correct association after import.
+        swapped.to_dict()
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(reloaded, local, [swapped], arch)
+    else:
+        with pytest.raises(ValueError, match="input alias"):
+            swapped.to_dict()
+        with pytest.raises(ValueError, match="input alias"):
+            reassemble_distributed_program(reloaded, local, [swapped], arch)
+    with pytest.raises(ValueError, match="input alias"):
+        duplicate.to_dict()
+    with pytest.raises(ValueError, match="input alias"):
+        reassemble_distributed_program(reloaded, local, [duplicate], arch)
+    missing = replace(saved, qasm_input_aliases={original: aliases[original]})
+    with pytest.raises(ValueError, match="input aliases do not match"):
+        reassemble_distributed_program(reloaded, local, [missing], arch)
+
+    updated = mapped.copy_empty_like()
+    updated.rzz(first + second / 2, 0, arch.block_of_qpu(1).compute[0])
+    path.write_text(qasm3_text(updated), encoding="utf-8")
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(_load_qasm_circuit(path), local, [saved], arch)
+
+
+def test_persisted_remote_gate_replays_a_standalone_vector_input(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import ParameterVector
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    angle = ParameterVector("angle", 3)[2]
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(angle, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["params"] == [{"type": "ParameterVectorElement", "repr": "angle[2]"}]
+    saved = replace(
+        program.remote_ops[0],
+        params=tuple(record["params"]),
+        qasm_input_aliases=record["qasm_input_aliases"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    alias = record["qasm_input_aliases"][angle.name]
+    assert merged.assign_parameters({alias: 0.125}).data[0].operation.params == [0.125]
+    assert reassemble_distributed_program(mapped, local, [saved], arch) == mapped
+
+    wrong = replace(
+        saved, params=({"type": "ParameterVectorElement", "repr": "angle[1]"},)
+    )
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(reloaded, local, [wrong], arch)
+
+
 @pytest.mark.parametrize("precision", ["decimal", "full"])
 def test_persisted_remote_gate_reloads_an_exact_closed_argument(
     tmp_path: Path, precision: str

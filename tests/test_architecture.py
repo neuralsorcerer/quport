@@ -378,6 +378,20 @@ def test_qpu_of_phys_maps_valid_physical_indices() -> None:
     assert [arch.qpu_of_phys(i) for i in range(4)] == [0, 0, 1, 1]
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_architecture_rejects_numpy_durations_as_selectors(unit: str) -> None:
+    import numpy as np
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    selector = np.timedelta64(2, unit)
+    with pytest.raises(ValueError, match="physical qubit index must be an integer"):
+        arch.qpu_of_phys(selector)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="qpu_id must be an integer"):
+        arch.block_of_qpu(selector)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("qpu_id", [-1, 2, True, 1.5, "1"])
 def test_block_of_qpu_rejects_invalid_qpu_ids(qpu_id: object) -> None:
     arch = MultiQPUArchitecture(

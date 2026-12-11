@@ -9,11 +9,11 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from numbers import Integral
 from typing import get_args
 
 from qiskit.transpiler import CouplingMap
 
+from quport._validation import _is_integral_index
 from quport.config import InterTopology, IntraTopology, MultiQPUConfig
 from quport.network import QpuShortestPaths, all_pairs_shortest_paths, build_qpu_graph
 
@@ -23,7 +23,7 @@ _SUPPORTED_INTER_TOPOLOGIES = frozenset(get_args(InterTopology))
 
 def _coerce_integral(value: object, *, label: str) -> int:
     """Return an integer value, rejecting bools and non-integral objects."""
-    if type(value) is bool or not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     return int(value)
 

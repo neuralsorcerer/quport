@@ -2608,8 +2608,11 @@ def test_wide_commuting_pauli_powers_use_independent_parities(
 
 
 @pytest.mark.parametrize("mixed_axes", [False, True], ids=["shared-axes", "mixed-axes"])
+@pytest.mark.parametrize(
+    "companion", [False, True], ids=["projector-only", "companion"]
+)
 def test_fractional_power_factors_a_wide_common_projector(
-    monkeypatch: pytest.MonkeyPatch, mixed_axes: bool
+    monkeypatch: pytest.MonkeyPatch, mixed_axes: bool, companion: bool
 ) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -2622,14 +2625,14 @@ def test_fractional_power_factors_a_wide_common_projector(
 
     projectors = "0r+1l0r+"
     pauli = "XXXX" if mixed_axes else "ZZZZ"
-    generator = SparseObservable.from_sparse_list(
-        [
-            (projectors + pauli, list(range(12)), 4.0),
-            (projectors + "ZZ", [*range(8), 10, 11], 8.0),
-            ("", [], 0.375),
-        ],
-        12,
-    )
+    terms = [
+        (projectors + pauli, list(range(12)), 4.0),
+        (projectors + "ZZ", [*range(8), 10, 11], 8.0),
+        ("", [], 0.375),
+    ]
+    if companion:
+        terms.extend([("ZZZ", [3, 10, 11], 5.0), ("ZZ", [10, 11], 2.0)])
+    generator = SparseObservable.from_sparse_list(terms, 12)
     evolution = PauliEvolutionGate(generator, time=0.25, synthesis=MatrixExponential())
     source = QuantumCircuit(14)
     source.append(
@@ -2666,10 +2669,12 @@ def test_fractional_power_factors_a_wide_common_projector(
     active = Statevector(expected[1::4]).evolve(eigenbasis.inverse()).data
     for basis in range(1 << 12):
         energy = 0.375
+        second = (-1) ** (basis >> 10).bit_count()
         if basis & 255 == (1 << 3) | (1 << 4):
             first = ((basis >> 8) & 1) if mixed_axes else (basis >> 8).bit_count()
-            second = (basis >> 10).bit_count()
-            energy += 4 * (-1) ** first + 8 * (-1) ** second
+            energy += 4 * (-1) ** first + 8 * second
+        if companion:
+            energy += (5 * (-1) ** ((basis >> 3) & 1) + 2) * second
         active[basis] *= np.exp(-1.5j * np.angle(np.exp(-1j * energy)))
     expected[1::4] = Statevector(active).evolve(eigenbasis).data
 

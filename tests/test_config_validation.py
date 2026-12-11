@@ -28,6 +28,15 @@ def test_rejects_invalid_fields(field: str, value: object, msg: str) -> None:
         MultiQPUConfig(**kwargs)
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_numpy_durations_do_not_become_hardware_counts(unit: str) -> None:
+    import numpy as np
+
+    for field in ("n_qpus", "comm_qubits_per_qpu", "grid_rows", "optimization_level"):
+        with pytest.raises(ValueError, match=f"{field} must be an integer"):
+            MultiQPUConfig(**{field: np.timedelta64(2, unit)})  # type: ignore[arg-type]
+
+
 def test_rejects_non_boolean_async_classical() -> None:
     with pytest.raises(ValueError, match="async_classical must be a boolean"):
         MultiQPUConfig(async_classical=1)  # type: ignore[arg-type]
