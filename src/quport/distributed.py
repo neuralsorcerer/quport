@@ -71,10 +71,10 @@ from quport._artifacts import (
     verify_output_directory,
 )
 from quport._classical import (
-    _INDEX_BITWISE_OPERATORS,
+    _INDEX_SAME_WIDTH_OPERATORS,
     _SHIFT_OPERATORS,
+    _binary_index_value,
     _negated_index_value,
-    _shifted_index_value,
     _UnusedUintDeclaration,
     iter_expression_wires,
 )
@@ -581,6 +581,8 @@ _QASM3_UNESCAPED_KEYWORDS = frozenset(
 _QASM3_GATE_PARAMETER_PREFIX = "quport_gate_arg_"
 _QASM_COORDINATED_INPUTS = "// quport coordinated-inputs"
 _QASM_COORDINATED_INPUTS_KEY = "quport_coordinated_inputs"
+_QASM_GATE_MATH_COMMENT = "// quport gate-argument-math"
+_QASM_GATE_MATH_SYNTAX = re.compile(r"\*\*|\w\s*\(")
 
 
 @cache
@@ -1646,12 +1648,16 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
 
 
 def _qasm_gate_argument_text(value: ParameterExpression) -> str:
-    """Preserve exact coefficients and legacy gate argument grouping."""
+    """Preserve exact coefficients and grouping in emitted gate arguments."""
     if hasattr(value, "_symbol_expr"):
         # The legacy display can distribute a quotient across its sum, even
         # when that would leave a standalone integer division in OpenQASM.
         return _qasm_phase_arithmetic_text(value, _qasm_phase_text(value), legacy=True)
-    return str(value)
+    source = str(value)
+    if _QASM_GATE_MATH_SYNTAX.search(source):
+        source = _QASM_PHASE_INTEGER_TOKEN.sub(_qasm_phase_real_literal, source)
+        return _qasm_phase_arithmetic_text(value, source)
+    return source
 
 
 def _gate_argument_manifest_value(value: object) -> object:
@@ -2413,6 +2419,17 @@ def _qasm3_dumps_with_phase(
             return statement
 
     class PhasePrinter(BasicPrinter):
+        def _visit_QuantumGateCall(self, node: ast.QuantumGateCall) -> None:
+            if any(
+                isinstance(parameter, ast.StringifyAndPray)
+                and isinstance(parameter.obj, str)
+                and _QASM_GATE_MATH_SYNTAX.search(parameter.obj)
+                for parameter in node.parameters
+            ):
+                self._start_line()
+                self.stream.write(_QASM_GATE_MATH_COMMENT + "\n")
+            super()._visit_QuantumGateCall(node)
+
         def _visit_UnsignedForLoop(self, node: UnsignedForLoop) -> None:
             self._start_line()
             self.stream.write(f"for uint[{node.width}] ")
@@ -3535,7 +3552,7 @@ def reassemble_distributed_program(
                 source_measurements[qpu, accesses[0]] += 1
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
-            replayed = _routed_for_loop_measurements(
+            replayed = _routed_structured_measurements(
                 instruction, clbit_at, routed, pending_local
             )
             if replayed is None:
@@ -3735,8 +3752,8 @@ def reassemble_distributed_program(
             f"program for QPU {qpu} is missing a mapped measurement "
             f"into classical bit {bit}"
         )
-    # A measurement-only loop fixes the accesses even when the QPU owns the
-    # bit in a single run. Both retained and unrolled loops are checked.
+    # Deterministic measurement loops and boxes fix the accesses even when
+    # the QPU owns the bit in a single run.
     for qpu, bit in sorted(verified_loop_accesses - other_source_accesses):
         if unmatched[qpu][bit] or (
             local_measurements[qpu, bit] > source_measurements[qpu, bit]
@@ -4109,7 +4126,7 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
 
 
 def _constant_index_value(record: object, index_bits: int) -> int | None:
-    """Authenticate a literal bit index through exact casts and bitwise operations."""
+    """Authenticate a literal bit index through typed classical operations."""
     if not isinstance(record, Mapping):
         return None
     fields = {"kind", "type"}
@@ -4165,13 +4182,11 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
             or left_operand.get("width") != width
         ):
             return None
-        shift_width = None
         if operator_name in _SHIFT_OPERATORS:
             if width is None or right_operand.get("type") != "Uint":
                 return None
-            shift_width = width
         elif (
-            operator_name not in _INDEX_BITWISE_OPERATORS
+            operator_name not in _INDEX_SAME_WIDTH_OPERATORS
             or right_operand.get("type") != record["type"]
             or right_operand.get("width") != width
         ):
@@ -4180,11 +4195,7 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
         right = _constant_index_value(right_operand, index_bits)
         if left is None or right is None:
             return None
-        if shift_width is not None:
-            return _shifted_index_value(
-                operator_name, left, right, shift_width, index_bits
-            )
-        return _INDEX_BITWISE_OPERATORS[operator_name](left, right)
+        return _binary_index_value(operator_name, left, right, width, index_bits)
     else:
         return None
     if type(value) is int and value >= 0 and value.bit_length() <= width:
@@ -6954,8 +6965,17 @@ def _gate_expression_key(node: ast.expr, inputs: set[str]) -> tuple[object, ...]
         operand = _gate_expression_key(node.operand, inputs)
         if operand is not None:
             return (type(node.op).__name__, operand)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        operand = _gate_expression_key(node.args[0], inputs)
+        if operand is not None:
+            return ("function", node.func.id, operand)
     if isinstance(node, ast.BinOp) and isinstance(
-        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
     ):
         left = _gate_expression_key(node.left, inputs)
         right = _gate_expression_key(node.right, inputs)
@@ -7708,11 +7728,11 @@ def _operation_signature(operation: Any) -> _OperationSignature:
 
 
 def _structured_measurement_counts(
-    operation: ForLoopOp | BoxOp,
+    operation: object,
     clbits: Sequence[Clbit],
     positions: Mapping[Clbit, int],
 ) -> Counter[int] | None:
-    """Count executed writes through static loops and boxes."""
+    """Count executed writes through static loops, boxes and definitions."""
     iterations = 1
     if isinstance(operation, ForLoopOp):
         indexset = operation.params[0]
@@ -7724,7 +7744,19 @@ def _structured_measurement_counts(
             if isinstance(indexset, range)
             else len(indexset)
         )
-    (body,) = operation.blocks
+    if isinstance(operation, (ForLoopOp, BoxOp)):
+        (body,) = operation.blocks
+        check_operands = False
+    else:
+        if not clbits or isinstance(
+            operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
+        ):
+            return None
+        definition = getattr(operation, "definition", None)
+        if not isinstance(definition, QuantumCircuit):
+            return None
+        body = definition
+        check_operands = True
     outside = {
         local: positions[outer]
         for local, outer in zip(body.clbits, clbits, strict=True)
@@ -7733,21 +7765,23 @@ def _structured_measurement_counts(
     for item in body.data:
         if isinstance(item.operation, Measure):
             measurements[outside[item.clbits[0]]] += 1
-        elif isinstance(item.operation, (ForLoopOp, BoxOp)):
+        elif item.clbits or isinstance(
+            item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
+        ):
             nested = _structured_measurement_counts(
                 item.operation, item.clbits, outside
             )
             if nested is None:
                 return None
             measurements.update(nested)
-        elif isinstance(
-            item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)
-        ) or _executed_classical_accesses(item):
-            return None
+    # An opaque instruction occupies even its idle formal classical operands
+    # in the access queues. Match it by write counts only when all are written.
+    if check_operands and measurements.keys() != set(outside.values()):
+        return None
     return Counter({bit: count * iterations for bit, count in measurements.items()})
 
 
-def _routed_for_loop_measurements(
+def _routed_structured_measurements(
     instruction: CircuitInstruction,
     positions: Mapping[Clbit, int],
     routed: Sequence[CircuitInstruction],
@@ -7755,15 +7789,38 @@ def _routed_for_loop_measurements(
 ) -> tuple[list[int], Counter[int]] | None:
     """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
-    if not isinstance(operation, ForLoopOp) or not (
+    if not isinstance(operation, (ForLoopOp, BoxOp)) or not (
         measurements := _structured_measurement_counts(
             operation, instruction.clbits, positions
         )
     ):
         return None
 
+    if isinstance(operation, BoxOp):
+        # A box can be rewritten internally, but it remains a single event
+        # across its classical wires. It cannot borrow a neighboring write.
+        queues = [unmatched.get(bit) for bit in measurements]
+        first = queues[0]
+        actual = None
+        if first and all(queue and queue[0] == first[0] for queue in queues):
+            item = routed[first[0]]
+            if isinstance(item.operation, BoxOp):
+                actual = _structured_measurement_counts(
+                    item.operation, item.clbits, positions
+                )
+        if actual is None or measurements - actual:
+            raise _MissingLocalMeasurement(
+                "a routed local box is missing a mapped measurement"
+            )
+        if actual != measurements:
+            raise ValueError("a routed local box has an unexpected measurement")
+        for queue in queues:
+            assert queue
+            queue.popleft()
+        return list(measurements), Counter()
+
     # Consume each routed event on each bit exactly once. A retained loop or
-    # box can perform several writes while remaining one ordered event.
+    # instruction can perform several writes while remaining one ordered event.
     accesses = []
     primitive: Counter[int] = Counter()
     inner_counts: dict[int, Counter[int] | None] = {}
@@ -7775,15 +7832,13 @@ def _routed_for_loop_measurements(
             if isinstance(item.operation, Measure):
                 count = 1
                 primitive[bit] += 1
-            elif isinstance(item.operation, (ForLoopOp, BoxOp)):
+            else:
                 if index not in inner_counts:
                     inner_counts[index] = _structured_measurement_counts(
                         item.operation, item.clbits, positions
                     )
                 writes = inner_counts[index]
                 count = 0 if writes is None else writes[bit]
-            else:
-                break
             if not 0 < count <= remaining:
                 break
             queue.popleft()

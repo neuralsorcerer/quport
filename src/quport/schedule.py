@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import groupby
+from itertools import chain, groupby
 from numbers import Real
 from sys import float_info
 from typing import Any, TypeAlias, cast
@@ -2734,6 +2734,7 @@ class _GateWork:
     local_counts: list[int]
     remote: list[tuple[int, list[int]]]
     host_operands: dict[int, tuple[int, ...]]
+    local_host_times: dict[int, tuple[int, int]]
     dependency_floor: int
     rounding_steps: int
     block_delays: list[int]
@@ -2812,7 +2813,10 @@ def _gate_work(
     counts = [0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
     host_operands: dict[int, tuple[int, ...]] = {}
-    spans_multiple_gates = any(len(block.gate_indices) > 1 for block in blocks)
+    local_host_times: dict[int, tuple[int, int]] = {}
+    spanning_hosts = {
+        block.remote_qpu for block in blocks if len(block.gate_indices) > 1
+    }
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
     block_scoped_holds = [(0, 0)] * len(blocks)
@@ -2943,7 +2947,7 @@ def _gate_work(
         if penalized and substitutions is not None:
             # Failure advances both the physical operands and their copies.
             operands.extend(substitutions)
-        if spans_multiple_gates and is_remote and not penalized:
+        if is_remote and not penalized and host_of[index] in spanning_hosts:
             host_operands[index] = tuple(
                 qubit for qubit in operands if qubit < mapped.num_qubits
             )
@@ -2989,6 +2993,9 @@ def _gate_work(
                 qpu = qpus.pop()
                 work[qpu] += duration
                 counts[qpu] += int(duration > 0)
+                if duration and qpu in spanning_hosts:
+                    host_operands[index] = tuple(qubits)
+                    local_host_times[index] = qpu, duration
         for root, copy, return_time in copy_ends.get(index, ()):
             ordinal = copy - mapped.num_qubits
             block_release_loads.append((ordinal, (load[root], load_steps[root])))
@@ -3009,6 +3016,7 @@ def _gate_work(
         counts,
         remote,
         host_operands,
+        local_host_times,
         dependency_floor,
         steps,
         block_delays,
@@ -3116,9 +3124,9 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. During a
-      positive-duration hosted gate, the operands' holds coexist with holds
-      spanning it on a shared physical host wire. Later-ready roots need
+      can overlap only while their instruction spans intersect. A timed
+      operation on a host wire can pin overlapping holds, including the
+      copies used by a remote gate. Later-ready roots need
       enough time on their QPU's ports. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
@@ -3502,7 +3510,7 @@ def _barrier_port_peak_bounds(
 def _host_gate_hold_counts(
     blocks: Sequence[RemoteBlock], host_operands: dict[int, tuple[int, ...]]
 ) -> dict[int, int]:
-    """Count distinct live host holds that span each gate on its physical wires."""
+    """Count distinct live host holds spanning each operation on its wires."""
     if not host_operands:
         return {}
     changes: dict[int, list[tuple[int, int, bool]]] = {}
@@ -3521,7 +3529,7 @@ def _host_gate_hold_counts(
     events = iter(sorted(changes.items()))
     pending = next(events, None)
     counts = {}
-    # The operands are recorded in instruction order. Only gates on a
+    # The operands are recorded in instruction order. Only operations on a
     # shared physical host wire must respect the order of those endpoints.
     for gate, wires in host_operands.items():
         while pending is not None and pending[0] <= gate:
@@ -4231,27 +4239,37 @@ def _plan_derived_problems(
         else None
     )
     host_gate_peaks = [(0, 0)] * n_qpus
+    local_host_busy = [(0, 0, 0)] * n_qpus
     held_on_host_wires = _host_gate_hold_counts(blocks, gate_work.host_operands)
-    for gate, (during, before) in host_gate_holds.items():
+    for gate in chain(host_gate_holds, gate_work.local_host_times):
+        during, before = host_gate_holds.get(gate, (0, 0))
         during = max(during, held_on_host_wires.get(gate, 0))
-        if during < 2:
+        local_time = gate_work.local_host_times.get(gate)
+        if not during or (during < 2 and local_time is None):
             continue
-        duration = gate_duration(gate)
+        if local_time is not None:
+            host, duration = local_time
+        else:
+            host, duration = host_of[gate], gate_duration(gate)
         floor = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
-        # The operands' copies and any holds spanning this gate on a common
-        # wire coexist. An instantaneous gate only proves setup overlap.
+        if local_time is not None and during * floor > local_host_busy[host][0]:
+            local_host_busy[host] = during * floor, during, gate
+        # Operand copies and any holds spanning this operation on a common
+        # wire coexist. A remote gate that can round away only proves the
+        # overlap from setup intervals with demonstrably positive width.
         required = during if 2 * floor > clock_ulp else before
-        host = host_of[gate]
-        if required > host_gate_peaks[host][0]:
+        if during >= 2 and required > host_gate_peaks[host][0]:
             host_gate_peaks[host] = required, gate
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
         required, gate = host_gate_peaks[qpu]
         if required > peak:
             peak_conflicts.add(qpu)
-            problems.append(
-                f"QPU {qpu} reports a port peak of {peak}, but remote gate {gate} "
-                f"needs at least {required} host ports at once"
+            reason = (
+                f"local instruction {gate} overlaps at least {required} host holds"
+                if gate in gate_work.local_host_times
+                else f"remote gate {gate} needs at least {required} host ports at once"
             )
+            problems.append(f"QPU {qpu} reports a port peak of {peak}, but {reason}")
             continue
         acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
         if peak > acquisitions:
@@ -4380,6 +4398,26 @@ def _plan_derived_problems(
                         f"QPU {qpu} accrues {busy} port-busy time, the plan needs at "
                         f"least {clock.audit_time(pinned)} including holds through {barriers}"
                     )
+                    continue
+            volume, held_ports, gate = local_host_busy[qpu]
+            if volume:
+                # Compare the strongest single local anchor independently:
+                # two local operations can cover the same time and holds.
+                # Allow for legacy rounding of the instruction boundary,
+                # subtraction of hold endpoints, and the sum of busy times.
+                busy_ulp = math.ulp(max(makespan, busy))
+                acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
+                slack = (
+                    clock.ticks(busy_ulp) * (2 * held_ports + acquisitions)
+                    if busy_ulp > math.ulp(0.0)
+                    else 0
+                )
+                if busy < clock.audit_time(max(0, volume - slack)):
+                    problems.append(
+                        f"QPU {qpu} accrues {busy} port-busy time, but its holds "
+                        f"through local instruction {gate} need at least "
+                        f"{clock.audit_time(volume)}"
+                    )
     hold, hold_steps = longest_hold
     hold_duration = clock.audit_time(hold)
     if _below_makespan_floor(makespan, hold_duration, hold_steps):
@@ -4393,20 +4431,20 @@ def _plan_derived_problems(
         if block.protocol == "cat":
             for gate_index in block.gate_indices:
                 cat_roots_of.setdefault(gate_index, set()).add(block.root_phys)
-    chain = [work + held for work, held in zip(load, root_work)]
+    qubit_chain = [work + held for work, held in zip(load, root_work)]
     for gate_index, qubits in gate_work.remote:
         if gate_index not in host_of or gate_index in failed:
             rounding_steps += 1
             for qubit in qubits:
-                chain[qubit] += penalty
+                qubit_chain[qubit] += penalty
             continue
         gate_ticks = gate_duration(gate_index)
         rounding_steps += int(gate_ticks > 0)
         cat_roots = cat_roots_of.get(gate_index, ())
         for qubit in qubits:
             if qubit not in cat_roots:
-                chain[qubit] += gate_ticks
-    busiest = clock.audit_time(max(chain, default=0))
+                qubit_chain[qubit] += gate_ticks
+    busiest = clock.audit_time(max(qubit_chain, default=0))
     if _below_makespan_floor(makespan, busiest, rounding_steps):
         problems.append(
             f"makespan is {makespan}, below the {busiest} of gates, entanglers, "

@@ -42,6 +42,7 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
+from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
 from qiskit.circuit.library import (
     CPhaseGate,
     CRXGate,
@@ -426,7 +427,7 @@ def _translate_to_basis(
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
     Preserve the circuit's behavior on arbitrary input states.
     """
-    circuit = _normalize_basis_input(qc)
+    circuit = _normalize_basis_input(qc, basis_gates=basis_gates)
     target = _loop_control_target(circuit, basis_gates)
     return _transpile_preserving_residual_phases(
         circuit,
@@ -444,6 +445,7 @@ def _translate_to_basis(
 def _normalize_basis_input(
     circuit: QuantumCircuit,
     *,
+    basis_gates: Sequence[str] = ("u", "cx"),
     in_control_flow: bool = False,
     phase_terms: list[float] | None = None,
 ) -> QuantumCircuit:
@@ -482,6 +484,7 @@ def _normalize_basis_input(
             instruction.operation,
             list(instruction.qubits),
             list(instruction.clbits),
+            basis_gates=basis_gates,
             in_control_flow=in_control_flow,
             phase_terms=phase_terms,
         )
@@ -693,6 +696,7 @@ def _append_expanded(
     qubits: list[Any],
     clbits: list[Any],
     *,
+    basis_gates: Sequence[str],
     in_control_flow: bool,
     phase_terms: list[float] | None,
 ) -> None:
@@ -711,7 +715,7 @@ def _append_expanded(
     if isinstance(operation, ControlFlowOp):
         original_blocks = operation.blocks
         blocks = [
-            _normalize_basis_input(block, in_control_flow=True)
+            _normalize_basis_input(block, basis_gates=basis_gates, in_control_flow=True)
             for block in original_blocks
         ]
         if any(
@@ -746,8 +750,8 @@ def _append_expanded(
         if isinstance(operation, AnnotatedOperation):
             definition = _scalar_control_definition(operation)
         if definition is None and in_control_flow:
-            # Older Qiskit leaves diagonal gates and symbolic multi-controlled
-            # phases untranslated inside blocks without an explicit basis.
+            # Older Qiskit leaves unsupported instructions inside control-flow
+            # blocks unless synthesis knows which definitions it must unroll.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
             parts = _annotation_power_parts(operation)
@@ -759,7 +763,11 @@ def _append_expanded(
                 if ordered is not None
                 or scaled is not None
                 or has_matrix_or_scalar_base
-                else HighLevelSynthesis()
+                else HighLevelSynthesis(
+                    basis_gates=list(basis_gates),
+                    equivalence_library=SessionEquivalenceLibrary,
+                    qubits_initially_zero=False,
+                )
             )
             synthesized = PassManager(synthesis).run(annotated)
             if any(
@@ -767,7 +775,9 @@ def _append_expanded(
                 for item in synthesized.data
             ):
                 raise TranspilerError("Unable to synthesize annotation")
-            definition = _normalize_basis_input(synthesized, in_control_flow=True)
+            definition = _normalize_basis_input(
+                synthesized, basis_gates=basis_gates, in_control_flow=True
+            )
     elif _needs_operation_expansion(
         operation,
         in_control_flow=in_control_flow,
@@ -776,6 +786,7 @@ def _append_expanded(
     ):
         definition = _normalize_basis_input(
             _definition_to_expand(operation),
+            basis_gates=basis_gates,
             in_control_flow=in_control_flow,
             phase_terms=(
                 phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None

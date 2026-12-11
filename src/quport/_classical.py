@@ -16,6 +16,15 @@ _INDEX_BITWISE_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "BIT_OR": operator.or_,
     "BIT_XOR": operator.xor,
 }
+_INDEX_ARITHMETIC_OPERATORS: dict[str, Callable[[int, int], int]] = {
+    "ADD": operator.add,
+    "SUB": operator.sub,
+    "MUL": operator.mul,
+    "DIV": operator.floordiv,
+}
+_INDEX_SAME_WIDTH_OPERATORS = (
+    _INDEX_BITWISE_OPERATORS.keys() | _INDEX_ARITHMETIC_OPERATORS.keys()
+)
 _SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
 
 
@@ -60,8 +69,31 @@ def _shifted_index_value(
     return value << distance
 
 
+def _binary_index_value(
+    operator_name: str, left: int, right: int, width: int | None, index_bits: int
+) -> int | None:
+    if (bitwise := _INDEX_BITWISE_OPERATORS.get(operator_name)) is not None:
+        return bitwise(left, right)
+    if width is None:
+        return None
+    if operator_name in _SHIFT_OPERATORS:
+        return _shifted_index_value(operator_name, left, right, width, index_bits)
+    if operator_name == "DIV" and not right:
+        return None
+    arithmetic = _INDEX_ARITHMETIC_OPERATORS.get(operator_name)
+    if arithmetic is None:
+        return None
+    value = arithmetic(left, right)
+    if value >= 0 and value.bit_length() <= width:
+        return value
+    if value < 0 and width > max(index_bits, left.bit_length(), right.bit_length()):
+        # Unsigned underflow would add high bits beyond the index range.
+        return None
+    return value & ((1 << width) - 1)
+
+
 def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
-    """Recover literal indices through exact casts and bitwise operations."""
+    """Recover literal indices through typed Boolean and unsigned operations."""
     if isinstance(node, expr.Cast):
         value = _constant_index_value(node.operand, index_bits)
         if value is not None and node.type.kind is types.Bool:
@@ -89,15 +121,13 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
         operator_name = node.op.name
         if node.left.type != node.type:
             return None
-        shift_width = None
         if operator_name in _SHIFT_OPERATORS:
             if not isinstance(node.type, types.Uint) or not isinstance(
                 node.right.type, types.Uint
             ):
                 return None
-            shift_width = node.type.width
         elif (
-            operator_name not in _INDEX_BITWISE_OPERATORS
+            operator_name not in _INDEX_SAME_WIDTH_OPERATORS
             or node.right.type != node.type
         ):
             return None
@@ -105,11 +135,8 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
         right = _constant_index_value(node.right, index_bits)
         if left is None or right is None:
             return None
-        if shift_width is not None:
-            return _shifted_index_value(
-                operator_name, left, right, shift_width, index_bits
-            )
-        return _INDEX_BITWISE_OPERATORS[operator_name](left, right)
+        width = node.type.width if isinstance(node.type, types.Uint) else None
+        return _binary_index_value(operator_name, left, right, width, index_bits)
     else:
         return None
     if (

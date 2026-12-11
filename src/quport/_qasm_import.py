@@ -64,6 +64,7 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
+from quport.distributed import _QASM_GATE_MATH_COMMENT
 
 if TYPE_CHECKING:
     from quport.distributed import _QasmPhaseDivisorSource
@@ -584,6 +585,20 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
     return False
 
 
+def _uses_gate_math(node: ast.Expression) -> bool:
+    if isinstance(node, ast.FunctionCall):
+        return True
+    if isinstance(node, ast.BinaryExpression):
+        return (
+            node.op.name == "**"
+            or _uses_gate_math(node.lhs)
+            or _uses_gate_math(node.rhs)
+        )
+    if isinstance(node, ast.UnaryExpression):
+        return _uses_gate_math(node.expression)
+    return False
+
+
 class _ControlFlowUsage(QASMVisitor):
     """Find real-time unsigned binders used by classical control."""
 
@@ -602,6 +617,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.duration_repaired = False
         self.compound_durations = False
         self.exact_box_durations: set[int] = set()
+        self.gate_math_arguments: set[int] = set()
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
@@ -668,6 +684,19 @@ class _ControlFlowUsage(QASMVisitor):
     ) -> None:
         if isinstance(node.target, ast.IndexedIdentifier):
             self.register_view_operands.add(id(node.target))
+        self.generic_visit(node)
+
+    def visit_QuantumGate(self, node: ast.QuantumGate) -> None:
+        span = node.span
+        if (
+            span is not None
+            and span.start_line >= 2
+            and not self._lines[span.start_line - 1][: span.start_column].strip()
+            and self._lines[span.start_line - 2].strip() == _QASM_GATE_MATH_COMMENT
+        ):
+            self.gate_math_arguments.update(
+                id(argument) for argument in node.arguments if _uses_gate_math(argument)
+            )
         self.generic_visit(node)
 
     def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
@@ -1285,6 +1314,7 @@ class _CompatibilityConverter(ConvertVisitor):
         phase_groups: dict[int, int],
         phase_bindings: dict[int, _PhaseBinding],
         exact_box_durations: set[int],
+        gate_math_arguments: set[int],
         exact_numeric: bool = True,
     ) -> None:
         super().__init__()
@@ -1301,6 +1331,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._phase_groups = phase_groups
         self._phase_bindings = phase_bindings
         self._exact_box_durations = exact_box_durations
+        self._gate_math_arguments = gate_math_arguments
         self._symbolic_phase_headers: set[State] = set()
         self._pending_phases: dict[
             int,
@@ -1628,6 +1659,13 @@ class _CompatibilityConverter(ConvertVisitor):
             result, tuple(phases), residual, controls, state
         )
         return result
+
+    def _resolve_angle(
+        self, node: ast.Expression, context: State
+    ) -> float | ParameterExpression:
+        if id(node) in self._gate_math_arguments:
+            return _ScalarPhaseResolver(context, None).angle(node)
+        return super()._resolve_angle(node, context)
 
     def visit_QuantumGate(self, node: ast.QuantumGate, context: State) -> State:
         try:
@@ -3269,6 +3307,7 @@ def load_compatible_qasm3(
         and not collector.sized_integer_loops
         and not collector.duration_repaired
         and not collector.compound_durations
+        and not collector.gate_math_arguments
     ):
         return None
     conversion_errors = (
@@ -3293,6 +3332,7 @@ def load_compatible_qasm3(
         phase_groups=phase_groups,
         phase_bindings=phase_bindings,
         exact_box_durations=collector.exact_box_durations,
+        gate_math_arguments=collector.gate_math_arguments,
     )
     try:
         converter = make_converter()
@@ -3326,5 +3366,6 @@ def load_compatible_qasm3(
         or switches.selectors
         or collector.duration_repaired
         or converter.duration_expression_repaired
+        or collector.gate_math_arguments
     )
     return state.circuit if repaired else None

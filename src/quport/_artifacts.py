@@ -124,19 +124,23 @@ def _stage_regular_output(
         with _open_existing_output(destination, existing):
             pass
 
-    try:
-        staging = tempfile.TemporaryDirectory(prefix=".quport-file-", dir=parent)
-    except PermissionError:
-        if existing is None:
-            raise
-        with _stage_in_place(
-            path, existing, published=published, recover_partial=recover_partial
-        ) as staged:
-            yield staged
-        return
+    with ExitStack() as staging:
+        try:
+            work = staging.enter_context(
+                tempfile.TemporaryDirectory(prefix=".quport-file-", dir=parent)
+            )
+            staged = _staging_file(Path(work), path.name)
+        except OSError as exc:
+            if existing is None or not (
+                isinstance(exc, PermissionError) or _path_too_long(exc)
+            ):
+                raise
+            with _stage_in_place(
+                path, existing, published=published, recover_partial=recover_partial
+            ) as staged:
+                yield staged
+            return
 
-    with staging as work:
-        staged = _staging_file(Path(work), path.name)
         yield staged
         if existing is not None:
             staged.chmod(stat.S_IMODE(existing.st_mode))
@@ -202,14 +206,23 @@ def _physical_output_entry(path: Path) -> Path:
     return Path(os.path.realpath(path.parent, strict=True)) / path.name
 
 
+def _path_too_long(error: OSError) -> bool:
+    return error.errno == errno.ENAMETOOLONG or getattr(error, "winerror", None) == 206
+
+
 def _staging_file(directory: Path, filename: str) -> Path:
     """Keep a short private name when the staging prefix extends the path too far."""
     candidate = directory / filename
     try:
         candidate.lstat()
     except OSError as exc:
-        if exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206:
-            return directory / "data"
+        if _path_too_long(exc):
+            candidate = directory / "f"
+            try:
+                candidate.lstat()
+            except OSError as compact_error:
+                if _path_too_long(compact_error):
+                    raise
     return candidate
 
 
@@ -517,6 +530,15 @@ def _ignore_missing_cleanup_entry(
         raise error
 
 
+def _new_backup_file(directory: Path | None, prefix: str, filename: str) -> Path:
+    staging = Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+    try:
+        return _staging_file(staging, filename)
+    except OSError:
+        shutil.rmtree(staging, onexc=_ignore_missing_cleanup_entry)
+        raise
+
+
 @contextmanager
 def _restore_on_error(
     path: Path,
@@ -553,17 +575,20 @@ def _restore_on_error(
     backup = None
     remove_backup = True
     if previous is not None:
-        staging = None
         if not follow_link:
-            try:
-                staging = Path(
-                    tempfile.mkdtemp(prefix=".quport-rollback-", dir=destination.parent)
-                )
-            except PermissionError:
-                pass  # A read-only parent can still allow an in-place write.
-        if staging is None:
-            staging = Path(tempfile.mkdtemp(prefix="quport-rollback-"))
-        backup = _staging_file(staging, path.name)
+            # Retry with a name as short as the publication directory before
+            # falling back to a backup that might be on another filesystem.
+            for prefix in (".quport-rollback-", ".quport-save-"):
+                try:
+                    backup = _new_backup_file(destination.parent, prefix, path.name)
+                    break
+                except PermissionError:
+                    break  # A read-only parent can still allow an in-place write.
+                except OSError as exc:
+                    if not _path_too_long(exc):
+                        raise
+        if backup is None:
+            backup = _new_backup_file(None, "quport-rollback-", path.name)
 
     primary_failure: BaseException | None = None
     try:

@@ -2245,6 +2245,119 @@ def test_reassembly_orders_boxed_loop_writes_before_a_remote_read(
         assert UnrollForLoops()(body).count_ops() == {"measure": 3}
 
 
+@pytest.mark.parametrize("representation", ["retained", "unrolled", "decomposed"])
+def test_reassembly_orders_loop_write_definitions_before_a_remote_read(
+    representation: str,
+) -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    readout = QuantumCircuit(2, 2, name="readout")
+    readout.measure(0, 0)
+    readout.measure(1, 0)
+    readout.measure(1, 1)
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    with mapped.for_loop(range(2)):
+        mapped.append(readout.to_instruction(), [0, 1], [0, 1])
+    with mapped.if_test((mapped.cregs[0], 1)):
+        mapped.cx(0, other)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    before = ["for_loop"]
+    if representation != "retained":
+        local[0] = UnrollForLoops()(local[0])
+        before = ["readout"] * 2
+    if representation == "decomposed":
+        local[0] = local[0].decompose(gates_to_decompose="readout")
+        before = ["measure"] * 6
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+
+    merged = reassemble_distributed_program(mapped, local, ops, arch)
+    assert [item.operation.name for item in merged.data] == [
+        *before,
+        "if_else",
+        "measure",
+    ]
+
+
+@pytest.mark.parametrize("difference", [-1, 0, 1])
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_checks_writes_at_the_boundary_of_a_retained_box(
+    tmp_path: Path, difference: int, reload_programs: bool
+) -> None:
+    from qiskit.circuit import BoxOp
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(2)):
+        mapped.measure(0, 0)
+    with mapped.box(), mapped.for_loop(range(2)):
+        mapped.x(0)
+        mapped.measure(0, 0)
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.cx(0, other)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    unroll = UnrollForLoops()
+    local[0] = unroll(local[0])
+    source = local[0].data[2]
+    assert isinstance(source.operation, BoxOp)
+    body = unroll(source.operation.blocks[0])
+    if difference < 0:
+        del body.data[-1]
+    elif difference > 0:
+        body.x(0)
+        body.measure(0, 0)
+    local[0].data[2] = source.replace(
+        operation=source.operation.replace_blocks((body,))
+    )
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        files = write_distributed_program(DistributedProgram(local, ops), tmp_path)
+        local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in local}
+        mapped = qasm3.loads(qasm3_text(mapped))
+
+    if difference:
+        diagnostic = (
+            "missing a mapped measurement"
+            if difference < 0
+            else "unexpected measurement"
+        )
+        with pytest.raises(ValueError, match=diagnostic):
+            reassemble_distributed_program(mapped, local, ops, arch)
+    else:
+        merged = reassemble_distributed_program(mapped, local, ops, arch)
+        assert [item.operation.name for item in merged.data] == [
+            "measure",
+            "measure",
+            "box",
+            "if_else",
+            "measure",
+        ]
+
+
 @pytest.mark.parametrize("depth", [1, 2])
 def test_reassembly_rejects_an_extra_retained_measurement_loop(depth: int) -> None:
     from qiskit.transpiler.passes import UnrollForLoops
@@ -4437,6 +4550,98 @@ def test_saved_gate_argument_preserves_grouped_arithmetic(
         )
         with pytest.raises(ValueError, match="gives parameters"):
             reassemble_distributed_program(mapped, local, [changed], arch)
+
+
+@pytest.mark.parametrize("kind", ["local", "remote", "definition"])
+@pytest.mark.parametrize("form", ["function", "power", "signed-zero"])
+def test_saved_gate_math_reloads_exact_bound_angles(
+    tmp_path: Path, kind: str, form: str
+) -> None:
+    import json
+    from dataclasses import replace
+    from math import copysign
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from typer import BadParameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    a, b, c, base = map(Parameter, ("a", "b", "c", "base"))
+    if form == "function":
+        argument = (a * (b * c)).sin()
+        bindings = {"a": 1e16, "b": 0.1, "c": 0.1}
+    elif form == "power":
+        argument = (a - (b + c)) ** 2
+        bindings = {"a": 0.125, "b": 1e16, "c": -1e16}
+    else:
+        argument = (base**a).assign(base, -0.0)
+        bindings = {"a": 3}
+
+    arch = _wide_gate_arch(2, 1)
+    native = QuantumCircuit(arch.n_phys)
+    other = arch.block_of_qpu(1).compute[0]
+    if kind == "definition":
+        body = QuantumCircuit(2, name="rotation")
+        body.rzz(argument, 0, 1)
+        native.append(body.to_gate(), [0, other])
+    elif kind == "remote":
+        native.rzz(argument, 0, other)
+    else:
+        native.rx(argument, 0)
+
+    def bound_angle(circuit: QuantumCircuit) -> float:
+        operation = circuit.assign_parameters(bindings).data[0].operation
+        if kind == "definition":
+            operation = operation.definition.data[0].operation
+        angle = float(operation.params[0])
+        if form == "signed-zero":
+            assert copysign(1.0, angle) == -1.0
+        return angle
+
+    expected = bound_angle(native)
+    program = split_into_qpus(native, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    records = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    manifest = [
+        replace(op, params=tuple(record["params"]))
+        for op, record in zip(program.remote_ops, records, strict=True)
+    ]
+    if kind == "remote":
+        (parameter,) = records[0]["params"]
+        spelling = parameter["repr"]
+        manifest[0] = replace(
+            manifest[0], params=({**parameter, "repr": f"({spelling})"},)
+        )
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    text = qasm3_text(native)
+    path.write_text(text, encoding="utf-8")
+    mapped = _load_qasm_circuit(path)
+    assert bound_angle(mapped) == expected
+    for source in (native, mapped):
+        restored = reassemble_distributed_program(source, local, manifest, arch)
+        assert bound_angle(restored) == expected
+
+    if kind == "remote" and form == "function":
+        altered = {**parameter, "repr": spelling.replace("sin(", "cos(")}
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(
+                mapped, local, [replace(manifest[0], params=(altered,))], arch
+            )
+        path.write_text(text.replace("sin(", "unknown_math("), encoding="utf-8")
+        with pytest.raises(BadParameter, match="FunctionCall"):
+            _load_qasm_circuit(path)
+        path.write_text(text + "rzz(sin(a)) q[0], q[1];\n", encoding="utf-8")
+        with pytest.raises(BadParameter, match="FunctionCall"):
+            _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize(

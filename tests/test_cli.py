@@ -2992,6 +2992,12 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("uint[2](3) << 1", 2),
         ("uint[2](3) << 2", 0),
         ("uint[2](3) >> 1000000000", 0),
+        ("uint[2](1) + uint[2](0)", 1),
+        ("uint[2](3) + uint[2](2)", 1),
+        ("uint[2](2) - uint[2](1)", 1),
+        ("uint[2](0) - uint[2](1)", 3),
+        ("uint[2](3) * uint[2](3)", 1),
+        ("uint[2](3) / uint[2](2)", 1),
     ],
 )
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
@@ -3086,6 +3092,13 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
             reassemble_distributed_program(
                 mapped, reloaded, [replace(manifest, control=edited)], arch
             )
+    if legacy["condition"]["index"].get("operator") == "DIV":
+        edited = deepcopy(legacy)
+        edited["condition"]["index"]["right"]["operand"]["value"] = 0
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, reloaded, [replace(manifest, control=edited)], arch
+            )
 
 
 @pytest.mark.parametrize(
@@ -3100,6 +3113,7 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
         "register-index",
         "negated-index",
         "shifted-index",
+        "arithmetic-index",
     ],
 )
 def test_persisted_qasm_bundle_preserves_runtime_classical_index(
@@ -3148,6 +3162,8 @@ def test_persisted_qasm_bundle_preserves_runtime_classical_index(
             offset = expr.bit_not(offset)
         elif form == "shifted-index":
             offset = expr.shift_left(expr.cast(1, types.Uint(1)), offset)
+        elif form == "arithmetic-index":
+            offset = expr.add(offset, expr.cast(1, types.Uint(1)))
         indexed = expr.index(target, offset)
         if form == "comparison":
             return expr.equal(indexed, True)

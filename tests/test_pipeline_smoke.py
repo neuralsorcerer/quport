@@ -2108,6 +2108,72 @@ def test_public_pipelines_keep_symbolic_controlled_phases_inside_blocks(
             )
 
 
+@pytest.mark.parametrize("form", ["open-x", "phase", "rxx"])
+def test_scoped_annotation_synthesis_keeps_the_configured_basis(form: str) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, IfElseOp, Parameter
+    from qiskit.circuit.library import PhaseGate, RXXGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    parameter = Parameter("angle")
+    if form == "open-x":
+        base = reference = XGate()
+        controls = ControlModifier(1, 0)
+        basis = ("x", "cx")
+    else:
+        gate = PhaseGate if form == "phase" else RXXGate
+        base, reference = gate(parameter), gate(-0.31)
+        controls = ControlModifier(2, 0)
+        basis = ("rz", "sx", "x", "cx")
+    operation = AnnotatedOperation(base, controls)
+    width = operation.num_qubits
+    circuit = QuantumCircuit(width, 1)
+    body = circuit.copy_empty_like()
+    body.append(operation, body.qubits)
+    circuit.append(
+        IfElseOp((circuit.clbits[0], 0), body), circuit.qubits, circuit.clbits
+    )
+    cfg = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=width, comm_qubits_per_qpu=0, basis_gates=basis
+    )
+
+    def branch_program(result: QuantumCircuit) -> QuantumCircuit:
+        if form != "open-x":
+            assert tuple(result.parameters) == (parameter,)
+            result = result.assign_parameters({parameter: -0.31})
+        (conditional,) = result.data
+        (branch,) = conditional.operation.blocks
+        program = result.copy_empty_like()
+        program.compose(branch, conditional.qubits, conditional.clbits, inplace=True)
+        program._layout = result.layout
+        return program
+
+    expected = Operator(AnnotatedOperation(reference, controls)).data
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        np.testing.assert_allclose(
+            Operator.from_circuit(branch_program(result)).data,
+            expected,
+            rtol=0,
+            atol=1e-12,
+        )
+    routed = branch_program(distributed.local_routed[0])
+    physical = branch_program(distributed.physical_circuit)
+    np.testing.assert_allclose(
+        Operator.from_circuit(routed).data, Operator(physical).data, rtol=0, atol=1e-12
+    )
+    assert set(routed.count_ops()) <= set(basis) | {"global_phase"}
+
+
 @pytest.mark.parametrize(
     "form",
     [

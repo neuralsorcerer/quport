@@ -3851,6 +3851,107 @@ def test_audit_counts_distinct_holds_across_wide_gates_host_wires(
         )
 
 
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("operation", ["delay", "zero_delay", "x", "swap"])
+@pytest.mark.parametrize("shared_wire", [False, True])
+def test_audit_counts_holds_spanning_a_local_host_instruction(
+    unit: float, operation: str, shared_wire: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, comm_qubits_per_qpu=2, async_classical=False)
+    host, auxiliary, disjoint = arch.block_of_qpu(0).compute
+    first, second, padding = [arch.block_of_qpu(qpu).compute[0] for qpu in range(1, 4)]
+    second_target = host if shared_wire else disjoint
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=0.0,
+        swap=100 * unit,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(first, host)
+    mapped.cx(second, second_target)
+    local_index = len(mapped.data)
+    if operation in ("delay", "zero_delay"):
+        mapped.delay(int(operation == "delay"), host)
+    elif operation == "x":
+        mapped.x(host)
+    else:
+        mapped.swap(host, auxiliary)
+    mapped.cx(first, host)
+    mapped.cx(second, second_target)
+    for _ in range(4):
+        mapped.x(padding)
+
+    # All remote gates and protocol steps are instantaneous. Only a timed
+    # operation on their actual host wires can keep these holds open.
+    peak = (2 if shared_wire else 1) if operation != "zero_delay" else 0
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 400 * unit
+    assert summary.peak_ports_in_use[0] == peak
+    assert summary.port_busy_time[0] == peak * 100 * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if peak == 2:
+        forged = replace(summary, peak_ports_in_use=(1, *summary.peak_ports_in_use[1:]))
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 reports a port peak of 1, but local instruction {local_index} "
+            "overlaps at least 2 host holds",
+        )
+        forged = replace(
+            summary, port_busy_time=(100 * unit, *summary.port_busy_time[1:])
+        )
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 accrues {100 * unit} port-busy time, but its holds through "
+            f"local instruction {local_index} need at least {200 * unit}",
+        )
+
+
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+def test_audit_does_not_add_parallel_local_anchors_of_the_same_hold(
+    unit: float,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=3, comm_qubits_per_qpu=1, async_classical=False)
+    first, second, _ = arch.block_of_qpu(0).compute
+    root = arch.block_of_qpu(1).compute[0]
+    padding = arch.block_of_qpu(2).compute[0]
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=0.0,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(root, first)
+    mapped.cx(root, second)
+    mapped.x(first)
+    mapped.x(second)
+    mapped.cx(root, first)
+    mapped.cx(root, second)
+    mapped.x(padding)
+    mapped.x(padding)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 200 * unit
+    assert summary.peak_ports_in_use[0] == 1
+    assert summary.port_busy_time[0] == 100 * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    forged = replace(summary, port_busy_time=(50 * unit, *summary.port_busy_time[1:]))
+    assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+        f"QPU 0 accrues {50 * unit} port-busy time, but its holds through "
+        f"local instruction 2 need at least {100 * unit}",
+    )
+
+
 def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     """Blocks are the plan's unit of work; ``unschedulable_gates`` counts gates.
 

@@ -45,6 +45,7 @@ from quport.config import (
     optional_module_available,
 )
 from quport.distributed import (
+    _QASM_GATE_MATH_COMMENT,
     _attach_coordinated_qasm_inputs,
     _local_routing_permutation,
     _preflight_bundle_output,
@@ -334,6 +335,7 @@ def _load_qasm_circuit(
             if (
                 "uint" not in source
                 and "gphase" not in source
+                and _QASM_GATE_MATH_COMMENT not in source
                 and not may_have_control
                 and not may_have_wire_ranges
                 and not may_have_discrete_view

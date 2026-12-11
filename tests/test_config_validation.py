@@ -389,11 +389,14 @@ def test_config_keeps_previous_file_if_publication_fails(
     assert list(tmp_path.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("kind", ["new", "regular", "hardlink"])
+@pytest.mark.parametrize(
+    "kind", ["new", "regular", "hardlink", "short-name", "short-name-interrupted"]
+)
 def test_dump_config_uses_a_short_stage_for_a_long_output_path(
-    tmp_path: Path, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     import os
+    import shutil
 
     from quport.config import dump_config, load_config
 
@@ -401,7 +404,8 @@ def test_dump_config_uses_a_short_stage_for_a_long_output_path(
         pytest.skip("filesystem path-length limits are unavailable")
     tmp_path = tmp_path.resolve()
     limit = os.pathconf(tmp_path, "PC_PATH_MAX")
-    name = "config-" + "x" * 180 + ".json"
+    short_name = kind.startswith("short-name")
+    name = "f.json" if short_name else "config-" + "x" * 180 + ".json"
     remaining = limit - 4 - len(os.fsencode(tmp_path)) - len(name) - 1
     if remaining < 2:
         pytest.skip("cannot construct a valid path near the filesystem limit")
@@ -414,7 +418,9 @@ def test_dump_config_uses_a_short_stage_for_a_long_output_path(
         parent /= "p" * (remaining - 1)
     parent.mkdir(parents=True)
     target = parent / name
-    target.write_bytes(b"ordinary native write")
+    original = b"ordinary native write"
+    target.write_bytes(original)
+    observed = target.stat()
     peer = tmp_path / "peer.json"
     if kind == "new":
         target.unlink()
@@ -424,12 +430,32 @@ def test_dump_config_uses_a_short_stage_for_a_long_output_path(
         except OSError as exc:
             pytest.skip(f"this filesystem does not support hard links: {exc}")
 
+    if kind == "short-name-interrupted":
+        copy = shutil.copyfileobj
+        failed = False
+
+        def interrupt_output(source, output, length=0):
+            nonlocal failed
+            if not failed and os.path.samestat(observed, os.fstat(output.fileno())):
+                failed = True
+                output.write(source.read(5))
+                raise OSError("write interrupted")
+            copy(source, output, length)
+
+        with monkeypatch.context() as patches:
+            patches.setattr(shutil, "copyfileobj", interrupt_output)
+            with pytest.raises(OSError, match="write interrupted"):
+                dump_config(MultiQPUConfig(n_qpus=2), target)
+        assert failed and target.read_bytes() == original
+
     dump_config(MultiQPUConfig(n_qpus=2), target)
 
     assert load_config(target).n_qpus == 2
     assert list(parent.iterdir()) == [target]
     if kind == "hardlink":
         assert target.samefile(peer)
+    if short_name:
+        assert os.path.samestat(observed, target.stat())
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
