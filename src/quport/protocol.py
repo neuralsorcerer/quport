@@ -63,7 +63,6 @@ import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from numbers import Integral
 from typing import Any, SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
@@ -97,7 +96,11 @@ from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
-from quport._validation import is_boolean, validate_nonnegative_integral
+from quport._validation import (
+    _is_integral_index,
+    is_boolean,
+    validate_nonnegative_integral,
+)
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
@@ -735,12 +738,32 @@ def _unsupported_simulation_work(
     if isinstance(operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)):
         return "controlled", operation.name
     custom_array = bare and _standard_gate_array_overridden(operation)
-    # Stored unitary and Hamiltonian gates run from their matrices. Reading
-    # their definitions would synthesize decompositions the simulator ignores.
+    # Qiskit can construct a stored unitary with its input check disabled.
+    # Check small matrices even when errors in separate gates could cancel.
+    if (bare and type(operation) is UnitaryGate) or (
+        not bare and _uses_stored_unitary(operation)
+    ):
+        from qiskit.quantum_info.operators.predicates import is_unitary_matrix
+
+        matrix = operation.params[0]
+        width = 1 << operation.num_qubits
+        if getattr(matrix, "shape", None) != (width, width):
+            raise ValueError(
+                f"cannot verify {operation.name}: its stored matrix does not match the instruction width"
+            )
+        if (
+            operation.num_qubits <= _MAX_DENSE_SIMULATION_QUBITS
+            and not is_unitary_matrix(matrix)
+        ):
+            raise ValueError(
+                f"cannot verify {operation.name}: its stored matrix is not unitary"
+            )
+        return None
+
+    # Reading Hamiltonian definitions would synthesize decompositions the
+    # simulator ignores when it uses their matrices.
     if (
         isinstance(operation, _STATE_NEUTRAL_OPERATIONS)
-        or (not bare and _uses_stored_unitary(operation))
-        or (bare and type(operation) is UnitaryGate)
         or type(operation) is HamiltonianGate
         or (is_standard_gate(operation) and not custom_array)
         or (
@@ -1486,7 +1509,7 @@ def _random_product_state(n_qubits: int, seed: int) -> QuantumCircuit:
     tolerance at the simulation width limit. The phase and probability are
     sampled independently. Different circuits can still agree on this input.
     """
-    if is_boolean(seed) or not isinstance(seed, Integral):
+    if not _is_integral_index(seed):
         raise ValueError("seed must be an integer")
     rng = random.Random(int(seed))
     circuit = QuantumCircuit(QuantumRegister(n_qubits, "q"))

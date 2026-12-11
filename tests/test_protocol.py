@@ -1055,6 +1055,23 @@ def test_verification_seed_must_be_an_integer() -> None:
         verify_telegate_equivalence(qc, arch, seed=True)
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_verification_rejects_numpy_durations_as_seeds(unit: str) -> None:
+    import numpy as np
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    circuit = QuantumCircuit(1)
+    circuit.h(0)
+    duration = np.timedelta64(1, unit)
+    with pytest.raises(ValueError, match="seed must be an integer"):
+        verify_telegate_equivalence(circuit, arch, seed=duration)
+    with pytest.raises(ValueError, match="seed must be an integer"):
+        verify_distributed_program(circuit, {0: circuit}, (), arch, seed=duration)
+    assert verify_telegate_equivalence(circuit, arch, seed=np.int64(-1))
+
+
 # ---------------------------------------------------------------------------
 # Distributed-program reassembly
 # ---------------------------------------------------------------------------
@@ -3727,9 +3744,9 @@ def test_both_verifiers_report_control_flow_hidden_in_a_definition(
 
 @pytest.mark.parametrize("measured", [False, True])
 @pytest.mark.parametrize("scale", [0.5, 2.0, 1.0 + 2e-8])
-@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("native", [False, True])
 def test_verifiers_require_normalized_outputs(
-    monkeypatch: pytest.MonkeyPatch, measured: bool, scale: float, wide: bool
+    monkeypatch: pytest.MonkeyPatch, measured: bool, scale: float, native: bool
 ) -> None:
     import numpy as np
     from qiskit.circuit import Gate
@@ -3738,18 +3755,18 @@ def test_verifiers_require_normalized_outputs(
 
     from quport import protocol
 
-    width = 2 if wide else 1
+    width = 2
     matrix = scale * np.eye(2**width)
-    if wide:
-        monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 1)
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 1)
+    if native:
+        gate = UnitaryGate(matrix, check_input=False)
+    else:
 
         class OpaqueGate(Gate):
             def to_matrix(self):
                 return matrix
 
         gate = OpaqueGate("opaque_scaled_identity", width, [])
-    else:
-        gate = UnitaryGate(matrix, check_input=False)
 
     arch = _arch(n_qpus=1, compute=width, comm=0)
     reference = QuantumCircuit(width, int(measured))
@@ -3769,6 +3786,30 @@ def test_verifiers_require_normalized_outputs(
         protocol.verify_distributed_program(actual, {0: reference}, (), arch, atol=0.99)
         is normalized
     )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_verifiers_reject_nonunitary_native_matrices_that_cancel(nested: bool) -> None:
+    import numpy as np
+    from qiskit.circuit.library import UnitaryGate
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    identity = QuantumCircuit(1)
+    operations = QuantumCircuit(1)
+    for scale in (0.5, 2.0):
+        operations.append(UnitaryGate(scale * np.eye(2), check_input=False), [0])
+    if nested:
+        actual = identity.copy()
+        actual.append(operations.to_gate(), [0])
+    else:
+        actual = operations
+
+    with pytest.raises(ValueError, match="stored matrix is not unitary"):
+        verify_telegate_equivalence(actual, arch)
+    with pytest.raises(ValueError, match="stored matrix is not unitary"):
+        verify_distributed_program(identity, {0: actual}, (), arch)
 
 
 def _fan_out_bundle():

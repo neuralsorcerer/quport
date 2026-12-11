@@ -487,5 +487,5 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
                     "config as YAML or give the field a finite value"
                 )
         text = json.dumps(data, indent=2, allow_nan=False)
-    with open_text_output(Path(path)) as output:
+    with open_text_output(path) as output:
         output.write(text)

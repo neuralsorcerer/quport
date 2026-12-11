@@ -3560,6 +3560,7 @@ def _plan_derived_problems(
     link_windows: dict[QpuEdge, Counter[int]] = {}
     link_starts: dict[QpuEdge, tuple[int, int]] = {}
     late_link_transfers: dict[QpuEdge, list[_ReadyWindow]] = {}
+    early_link_transfers: dict[QpuEdge, list[_ReadyWindow]] = {}
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
@@ -3669,10 +3670,12 @@ def _plan_derived_problems(
             served_ticks = penalty if gate in failed else gate_duration(gate)
             served += served_ticks
             served_steps += int(served_ticks > 0)
-        # A teleport's outward transfer precedes a return on the same route.
-        # When a teleport is last on an edge, only its final message remains.
-        followup = classical_floor
-        followup_steps = _RETURN_ROUNDING_STEPS * int(followup > 0)
+        # Both trips must finish before the block releases the root for its
+        # remaining local work. A teleport's last trip has only a final message
+        # left, which is also a conservative bound for its outward trip.
+        tail, tail_steps = local_tail
+        followup = classical_floor + tail
+        followup_steps = _RETURN_ROUNDING_STEPS * int(classical_floor > 0) + tail_steps
         if not teleport:
             followup += classical_floor + overhead + served
             followup_steps += served_steps + _SETUP_ROUNDING_STEPS * int(
@@ -3681,14 +3684,23 @@ def _plan_derived_problems(
         edges = tuple(path_edges(sp, block.root_qpu, block.remote_qpu))
         window = (
             _legacy_phase_floor(clock, distribute, clock.audit_time(distribute))
-            if distribute and (start or return_ready_at[0] or len(edges) > 1)
+            if distribute and (start or return_ready_at[0] or tail or len(edges) > 1)
             else 0
         )
+        transfer_starts = (ready_at, return_ready_at) if teleport else (ready_at,)
         late_transfers = [
             _ReadyWindow(at, steps, window, 1, 1, followup, followup_steps)
-            for at, steps in (ready_at, return_ready_at)
+            for at, steps in transfer_starts
             if at and window
         ]
+        early_transfers = (
+            [
+                _ReadyWindow(followup, followup_steps, window, 1, 1, at, steps)
+                for at, steps in transfer_starts
+            ]
+            if tail and window
+            else []
+        )
         phase = (
             bisect_left(gate_work.global_barriers, block.start_index)
             if gate_work.global_barriers
@@ -3707,6 +3719,8 @@ def _plan_derived_problems(
                 link_starts[edge] = min(first, start), max(most_steps, start_steps)
                 if late_transfers:
                     late_link_transfers.setdefault(edge, []).extend(late_transfers)
+                if early_transfers:
+                    early_link_transfers.setdefault(edge, []).extend(early_transfers)
                 shortest, most_steps = link_followups.get(
                     edge, (followup, followup_steps)
                 )
@@ -3878,7 +3892,7 @@ def _plan_derived_problems(
         )
 
     makespan = summary.makespan
-    link_start_problems: list[str] = []
+    link_window_problems: list[str] = []
     for edge, windows in sorted(link_windows.items()):
         if link_terms[edge] <= link_cap:
             continue
@@ -3904,7 +3918,7 @@ def _plan_derived_problems(
             if _below_makespan_floor(
                 makespan, completion, first_steps + rounds + steps
             ):
-                link_start_problems.append(
+                link_window_problems.append(
                     f"makespan is {makespan}, but link {edge} needs at least {completion} "
                     "including the work needed before its first transfer"
                 )
@@ -3915,9 +3929,20 @@ def _plan_derived_problems(
             )
             if interval is not None:
                 start_time, end_time = interval
-                link_start_problems.append(
+                link_window_problems.append(
                     f"makespan is {makespan}, but link {edge} needs until at least "
                     f"{end_time} for transfers starting no earlier than {start_time}"
+                )
+                continue
+        if edge in early_link_transfers:
+            interval = _late_resource_work_interval(
+                early_link_transfers[edge], link_cap, makespan, clock
+            )
+            if interval is not None:
+                followup_time, end_time = interval
+                link_window_problems.append(
+                    f"makespan is {makespan}, but link {edge} needs at least {end_time} "
+                    f"for transfers followed by {followup_time} or more of work"
                 )
 
     occupied_ports = [
@@ -3972,7 +3997,7 @@ def _plan_derived_problems(
     # A phase violation already explains why transfers cannot start and
     # finish that early. Use the link-specific explanation otherwise.
     if phase_problem is None:
-        problems.extend(link_start_problems)
+        problems.extend(link_window_problems)
     else:
         problems.append(phase_problem)
 

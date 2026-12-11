@@ -3455,11 +3455,21 @@ def test_persisted_local_only_bundle_uses_mapped_qasm_input_names(
         [0.75],
     ]
     assert Operator(from_live.assign_parameters(values)).equiv(Operator(bound))
+    if share_first:
+        partly_bound = local[0].assign_parameters({source_input_names[first]: 0.125})
+        replayed = reassemble_distributed_program(
+            mapped, {0: partly_bound, 1: local[1]}, manifest, arch
+        )
+        assert Operator(replayed.assign_parameters({second: 0.75})).equiv(
+            Operator(bound)
+        )
 
     changed = local[1].assign_parameters(
         {next(iter(local[1].parameters)): Parameter(source_input_names[first])}
     )
-    with pytest.raises(ValueError, match="cannot uniquely identify"):
+    with pytest.raises(
+        ValueError, match="provenance does not match the program inputs"
+    ):
         reassemble_distributed_program(
             reloaded, {0: local[0], 1: changed}, manifest, arch
         )
@@ -3487,10 +3497,11 @@ def test_bundle_rejects_a_local_input_outside_the_mapped_namespace(
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
-def test_reassembly_refuses_an_ambiguous_coordinated_input_subset(
+def test_reassembly_checks_provenance_for_a_coordinated_input_subset(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
     from qiskit.circuit import Parameter
     from qiskit.circuit.library import RYGate
     from qiskit.transpiler import PassManager
@@ -3523,19 +3534,142 @@ def test_reassembly_refuses_an_ambiguous_coordinated_input_subset(
     (local_input,) = local[1].parameters
     assert local_input.name == removed.name
 
+    names = program.qasm_input_names
+    assert names is not None
+    bound = reassemble_distributed_program(mapped, local, [], arch).assign_parameters(
+        {first: 0.125, kept: 0.75}
+    )
+    assert [item.operation.params for item in bound.data] == [[0.125], [0.75]]
+    local_bound = local[1].assign_parameters({names[kept]: 0.75})
+    partly_bound = reassemble_distributed_program(
+        mapped, {0: local[0], 1: local_bound}, [], arch
+    ).assign_parameters({first: 0.125})
+    assert partly_bound == bound
+
+    raw = {
+        qpu: qasm3.loads(files[f"qpu_{qpu}"].read_text(encoding="utf-8"))
+        for qpu in program.local_circuits
+    }
     with pytest.raises(
         ValueError, match="cannot uniquely identify local OpenQASM inputs"
     ):
-        reassemble_distributed_program(mapped, local, [], arch)
+        reassemble_distributed_program(mapped, raw, [], arch)
 
     path = tmp_path / "mapped.qasm"
     path.write_text(qasm3_text(mapped), encoding="utf-8")
     reloaded = _load_qasm_circuit(path)
     merged = reassemble_distributed_program(reloaded, local, [], arch)
-    names = program.qasm_input_names
-    assert names is not None
     bound = merged.assign_parameters({names[first]: 0.125, names[kept]: 0.75})
     assert [item.operation.params for item in bound.data] == [[0.125], [0.75]]
+
+
+@pytest.mark.parametrize("edit", ["malformed", "duplicate", "undeclared", "swapped"])
+def test_coordinated_qasm_input_provenance_is_checked(
+    tmp_path: Path, edit: str
+) -> None:
+    import json
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from typer import BadParameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        _QASM_COORDINATED_INPUTS,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, second = Parameter("the-angle"), Parameter("the angle")
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(first + 2 * second, 0)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    path = files["qpu_0"]
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    original = lines[1].removeprefix(_QASM_COORDINATED_INPUTS).strip()
+    aliases = json.loads(bytes.fromhex(original).decode("ascii"))
+    if edit == "duplicate":
+        aliases[1][0] = aliases[0][0]
+    elif edit == "undeclared":
+        aliases[1][1] = "_the_angle_99"
+    elif edit == "swapped":
+        aliases[0][0], aliases[1][0] = aliases[1][0], aliases[0][0]
+    payload = (
+        "invalid" if edit == "malformed" else json.dumps(aliases).encode("ascii").hex()
+    )
+    lines[1] = f"{_QASM_COORDINATED_INPUTS} {payload}\n"
+    path.write_text("".join(lines), encoding="utf-8")
+    if edit != "swapped":
+        with pytest.raises(BadParameter, match="coordinated OpenQASM input provenance"):
+            _load_qasm_circuit(path)
+        return
+
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    with pytest.raises(ValueError, match="provenance does not match the mapped source"):
+        reassemble_distributed_program(mapped, local, [], arch)
+
+
+def test_coordinated_qasm_replays_an_input_with_an_empty_original_name(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    angle = Parameter("")
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(angle, 0)
+    files = write_distributed_program(split_into_qpus(mapped, arch), tmp_path)
+    local = _load_qasm_circuit(files["qpu_0"])
+    assert [parameter.name for parameter in local.parameters] == ["_"]
+    merged = reassemble_distributed_program(mapped, {0: local}, [], arch)
+    assert merged.assign_parameters({angle: 0.375}).data[0].operation.params == [0.375]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["case", "default", "false", "im", "nop", "readonly", "switch", "true", "void"],
+)
+def test_qasm_circuit_escapes_reserved_identifiers_missing_from_qiskit(
+    name: str,
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    angle = Parameter(name)
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(angle, 0, arch.block_of_qpu(1).compute[0])
+    source = qasm3_text(mapped)
+    current = qasm3.loads(source)
+    (current_input,) = current.parameters
+    assert current_input.name == f"quport_input_{name.encode().hex()}"
+
+    program = split_into_qpus(mapped, arch)
+    (record,) = program.remote_ops
+    legacy_alias = f"{name}_0"
+    legacy = replace(record, qasm_input_aliases={name: legacy_alias})
+    assert legacy.to_dict()["qasm_input_aliases"] == {name: legacy_alias}
+    reloaded = qasm3.loads(source.replace(current_input.name, legacy_alias))
+    merged = reassemble_distributed_program(
+        reloaded, program.local_circuits, [legacy], arch
+    )
+    assert merged == reloaded
 
 
 def test_persisted_bundle_rebinds_independently_exported_local_inputs(

@@ -938,8 +938,54 @@ def test_input_qasm_defers_a_nondyadic_phase_quotient(
             assert actual == pytest.approx(expected, rel=0, abs=5e-16)
 
 
+@pytest.mark.parametrize("zero", [False, True])
+@pytest.mark.parametrize(
+    ("expression", "divisor", "square_root"),
+    [
+        ("theta / 2.5", 2.5, False),
+        ("theta / -2.5", -2.5, False),
+        ("theta / 2.0", 2, False),
+        ("0.5 * theta", 2, False),
+        ("sqrt(theta / 2.5)", 2.5, True),
+    ],
+)
+def test_input_qasm_defers_quotients_with_overflowing_power_prefixes(
+    tmp_path: Path, zero: bool, expression: str, divisor: int | float, square_root: bool
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+    from math import sqrt
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "overflowing_phase_quotient.qasm"
+    powers = "pow(0) @ pow(2) @ pow(1e308)" if zero else "pow(2) @ pow(1e308)"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        f"{powers} @ gphase({expression});",
+        encoding="utf-8",
+    )
+    source = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    scale = 0 if zero else 2 * int(1e308)
+    for circuit in (source, _load_qasm_circuit(path)):
+        for value in (5e-324, -5e-309, 5e-309, 0.125):
+            theta = abs(value) if square_root else value
+            quotient = theta / divisor
+            phase = Fraction(sqrt(quotient) if square_root else quotient) * scale
+            head = float(phase)
+            tail = float(phase - Fraction(head))
+            expected = exp(1j * head) * exp(1j * tail)
+            actual = Operator(circuit.assign_parameters({"theta": theta})).data[0, 0]
+            assert actual == pytest.approx(expected, abs=5e-16, rel=0)
+
+
+@pytest.mark.parametrize("scale", [1, 2])
 def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
-    tmp_path: Path,
+    tmp_path: Path, scale: int
 ) -> None:
     from cmath import exp
     from dataclasses import replace
@@ -959,7 +1005,7 @@ def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
     path.write_text(
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
         "bit flag; qubit[6] q; "
-        "if (flag) { pow(1e308) @ gphase(theta / 2.5); cx q[0], q[3]; }",
+        f"if (flag) {{ pow({scale}) @ pow(1e308) @ gphase(theta / 2.5); cx q[0], q[3]; }}",
         encoding="utf-8",
     )
     source = _load_qasm_circuit(path)
@@ -969,7 +1015,9 @@ def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
     program = split_into_qpus(source, arch)
     (operation,) = program.remote_ops
     saved = json.loads(json.dumps(operation.to_dict()))
-    assert saved["control"]["deferred_phases"][0]["evaluation"] == "binary64-division"
+    (record,) = saved["control"]["deferred_phases"]
+    assert record["evaluation"] == "binary64-division"
+    assert record["scale"] == hex(scale * int(1e308))
     manifest = replace(
         operation, params=tuple(saved["params"]), control=saved["control"]
     )
@@ -982,7 +1030,7 @@ def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
     theta = 5e-309
     block = loaded.assign_parameters({"theta": theta}).data[0].operation.blocks[0]
     assert Operator(block).data[0, 0] == pytest.approx(
-        exp(1j * (theta / 2.5 * 1e308)), rel=0, abs=5e-16
+        exp(1j * (theta / 2.5 * 1e308 * scale)), rel=0, abs=5e-16
     )
 
     for edited in (
@@ -4595,6 +4643,7 @@ def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> Non
     [
         ("bit c;", "c", "if", 0, "if (_bit0)"),
         ("bit[4] c;", "c[3:-1:0][1]", "switch", 2, "switch_dummy = c[2];"),
+        ("bit[4] c;", "c[int[4](-2):int[4](-1)][0]", "if", 2, "if (c[2])"),
         ("bit[4] c;", "c[int[2](-1)]", "if", 3, "if (c[3])"),
         ("bit[4] c;", "c[uint[2](1)]", "if", 1, "if (c[1])"),
     ],
@@ -4702,8 +4751,9 @@ def test_qasm_loader_rejects_unproven_scalar_alias_indices(
         ("-2:-1", "0:1", ((0, 1), (1, 2))),
         ("1:2", "0:1", ((0, 1), (1, 2))),
         ("2:1", "2:1", ()),
+        ("int[2](-1)", "1", ((1, 2),)),
     ],
-    ids=["reverse", "mixed", "relative", "relative-target", "forward", "empty"],
+    ids=["reverse", "mixed", "relative", "relative-target", "forward", "empty", "cast"],
 )
 def test_qasm_loader_preserves_direct_measurement_ranges(
     tmp_path: Path, target: str, operand: str, bits: tuple[tuple[int, int], ...]
@@ -4724,6 +4774,96 @@ def test_qasm_loader_preserves_direct_measurement_ranges(
     assert list(loaded.data) == list(expected.data)
     path.write_text(qasm3_text(loaded), encoding="utf-8")
     assert list(_load_qasm_circuit(path).data) == list(expected.data)
+
+
+@pytest.mark.parametrize(
+    ("measurement", "predicate", "pairs"),
+    [
+        ("c[int[2](-1)] = measure q[1];", "c[3]", [(1, 3)]),
+        ("measure q[1] -> c[uint[2](2)];", "c[2]", [(1, 2)]),
+        ("c[3:-1:0][uint[2](1)] = measure q[1];", "c[2]", [(1, 2)]),
+        (
+            "c[int[4](-2):int[4](-1)] = measure q[0:1];",
+            "c[int[4](-2):int[4](-1)] == 1",
+            [(0, 2), (1, 3)],
+        ),
+        (
+            "c[{int[4](-2),uint[2](1)}] = measure q[0:1];",
+            "c[{int[4](-2),uint[2](1)}] != 1",
+            [(0, 2), (1, 1)],
+        ),
+    ],
+)
+def test_persisted_qasm_keeps_typed_measurement_and_predicate_indices(
+    tmp_path: Path, measurement: str, predicate: str, pairs: list[tuple[int, int]]
+) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    path = tmp_path / "typed-measurement.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; '
+        f"{measurement} if ({predicate}) {{ cx q[0], q[3]; }}",
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(path)
+    assert [
+        (mapped.find_bit(item.qubits[0]).index, mapped.find_bit(item.clbits[0]).index)
+        for item in mapped.data
+        if item.operation.name == "measure"
+    ] == pairs
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == sorted(bit for _, bit in pairs)
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    source = qasm3_text(mapped)
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(reloaded, local, [manifest], arch)
+    assert qasm3_text(reloaded) == qasm3_text(merged) == source
+
+
+@pytest.mark.parametrize(
+    ("target", "operand"),
+    [
+        ("int[2](3)", "0"),
+        ("uint[4](5)", "0"),
+        ("int[4](-5):int[4](-1)", "0:3"),
+        ("uint[2](c[0])", "0"),
+        ("uint[3](0) - uint[3](1)", "0"),
+    ],
+)
+def test_qasm_loader_rejects_unproven_typed_measurement_targets(
+    tmp_path: Path, target: str, operand: str
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    path = tmp_path / "invalid-typed-measurement.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[4] q; bit[4] c; c[{target}] = measure q[{operand}];",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize(
@@ -5502,6 +5642,83 @@ def test_cli_bundle_keeps_mapped_names_for_local_only_inputs(
     binding = dict(zip(mapped.parameters, (0.21, 0.73), strict=True))
     assert Operator(merged.assign_parameters(binding)).equiv(
         mapped.assign_parameters(binding)
+    )
+
+
+def test_compile_dist_bundle_replays_a_surviving_alias_against_live_mapped_circuit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qiskit import qasm3
+    from qiskit.circuit import Parameter
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig, dump_config
+    from quport.distributed import reassemble_distributed_program
+    from quport.protocol import verify_distributed_program
+
+    pytest.importorskip("qiskit_qasm3_import")
+    config = tmp_path / "cfg.json"
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0, optimization_level=2
+    )
+    dump_config(cfg, config)
+    circuit = QuantumCircuit(2, 1)
+    first, kept, removed = (Parameter(name) for name in ("rx", "rx_0", "rx_0_1"))
+    circuit.rx(first, 0)
+    circuit.rx(kept, 1)
+    circuit.rz(removed, 1)
+    circuit.measure(1, 0)
+    result = compile_distributed(circuit, cfg, seed=0, strategy="balanced")
+    assert set(result.physical_circuit.parameters) == {first, kept, removed}
+    assert set(result.program.local_circuits[1].parameters) == {kept, removed}
+    assert list(result.local_routed[1].parameters) == [kept]
+
+    monkeypatch.setattr("quport.cli._load_or_random_circuit", lambda **_: circuit)
+    bundle = tmp_path / "bundle"
+    _run(
+        [
+            "compile-dist",
+            "--config",
+            str(config),
+            "--strategy",
+            "balanced",
+            "--out-dir",
+            str(bundle),
+        ]
+    )
+    paths = {qpu: bundle / f"qpu_{qpu}_routed.qasm" for qpu in (0, 1)}
+    assert json.loads((bundle / "remote_ops.json").read_text(encoding="utf-8")) == []
+    arch = MultiQPUArchitecture(cfg)
+    standalone_qasm = {
+        qpu: qasm3.loads(path.read_text(encoding="utf-8"))
+        for qpu, path in paths.items()
+    }
+    with pytest.raises(
+        ValueError, match="cannot uniquely identify local OpenQASM inputs"
+    ):
+        reassemble_distributed_program(
+            result.physical_circuit, standalone_qasm, (), arch
+        )
+
+    loaded = {qpu: _load_qasm_circuit(str(path)) for qpu, path in paths.items()}
+    merged = reassemble_distributed_program(result.physical_circuit, loaded, (), arch)
+    assert set(merged.parameters) == {first, kept}
+    inputs = {first: 0.21, kept: 0.73, removed: 0.39}
+    names = result.program.qasm_input_names
+    assert names is not None
+    named_inputs = {names[parameter]: value for parameter, value in inputs.items()}
+    bound = {
+        qpu: program.assign_parameters(
+            {
+                parameter: named_inputs[parameter.name]
+                for parameter in program.parameters
+            }
+        )
+        for qpu, program in loaded.items()
+    }
+    assert verify_distributed_program(
+        result.physical_circuit.assign_parameters(inputs), bound, (), arch
     )
 
 

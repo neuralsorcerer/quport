@@ -536,8 +536,7 @@ def write_remote_ops_json(remote_ops: Iterable[RemoteOp], path: _PathLike) -> No
     NaN/Infinity dialect.
     """
     text = _render_remote_ops_json(remote_ops)
-    out_path = _coerce_output_path(path, label="path")
-    with open_text_output(out_path) as output:
+    with open_text_output(path) as output:
         output.write(text)
 
 
@@ -565,7 +564,13 @@ _QASM3_DESCENDING_LOOP = re.compile(
 _QASM3_IDENTIFIER = re.compile(r"[a-zA-Z_\u0370-\u03ff][a-zA-Z_0-9\u0370-\u03ff]*")
 _QASM3_NON_IDENTIFIER = re.compile(r"[^a-zA-Z_0-9\u0370-\u03ff]")
 _QASM3_CONSTANT_NAMES = frozenset({"pi", "π", "tau", "τ", "euler", "ℇ"})
+# The supported Qiskit exporters do not escape these lexer keywords.
+_QASM3_UNESCAPED_KEYWORDS = frozenset(
+    {"case", "default", "false", "im", "nop", "readonly", "switch", "true", "void"}
+)
 _QASM3_GATE_PARAMETER_PREFIX = "quport_gate_arg_"
+_QASM_COORDINATED_INPUTS = "// quport coordinated-inputs"
+_QASM_COORDINATED_INPUTS_KEY = "quport_coordinated_inputs"
 
 
 @cache
@@ -656,7 +661,9 @@ def _qasm3_needs_safe_identifier(name: str) -> bool:
     # Old exporters let word characters through, including Unicode numbers.
     # Newer versions also let the punctuation in the Greek block through.
     # OpenQASM identifiers use letters, underscores and ASCII digits.
-    return name in _QASM3_CONSTANT_NAMES or any(
+    if name in _QASM3_CONSTANT_NAMES or name in _QASM3_UNESCAPED_KEYWORDS:
+        return True
+    return any(
         stem[0].isdigit()
         or any(
             char != "_"
@@ -686,7 +693,18 @@ def _qasm3_input_alias(name: str) -> str:
     return f"quport_input_{name.encode('utf-8', errors='surrogatepass').hex()}"
 
 
+def _qasm3_input_stems(name: str) -> set[str]:
+    if _qasm3_needs_safe_identifier(name):
+        stems = {_qasm3_input_alias(name)}
+        if name in _QASM3_UNESCAPED_KEYWORDS:
+            stems.add(name)  # older records can already have a valid numeric suffix
+        return stems
+    return _qasm3_name_stems(name)
+
+
 def _qasm3_export_spelling(exported: str, stems: set[str]) -> bool:
+    if exported in _QASM3_UNESCAPED_KEYWORDS:
+        return False
     stem, _, suffix = exported.rpartition("_")
     return _QASM3_IDENTIFIER.fullmatch(exported) is not None and (
         exported in stems
@@ -715,6 +733,8 @@ def _qasm3_renamed_gate(original: str, exported: str) -> bool:
     for name in candidates:
         if _qasm3_needs_safe_identifier(name):
             stems.add(_qasm3_symbol_alias(name))
+            if name in _QASM3_UNESCAPED_KEYWORDS:
+                stems.add(name)
         else:
             stems.update(_qasm3_name_stems(name))
     return _qasm3_export_spelling(exported, stems)
@@ -968,6 +988,15 @@ def qasm3_text(
         source = _QASM3_DESCENDING_LOOP.sub(
             lambda match: f"{match[1]}{int(match[2]) + 2}", source
         )
+    if aliases:
+        inputs = sorted(
+            (originals.get(parameter, parameter).name, exported)
+            for parameter, exported in aliases.items()
+        )
+        # Keep the comment free of QASM-like punctuation so it cannot affect
+        # the importer's feature detection.
+        payload = json.dumps(inputs, ensure_ascii=True).encode("ascii").hex()
+        source = source.replace("\n", f"\n{_QASM_COORDINATED_INPUTS} {payload}\n", 1)
     return source
 
 
@@ -3349,11 +3378,21 @@ def reassemble_distributed_program(
         circuit = local_routed[qpu]
         if not isinstance(circuit, QuantumCircuit):
             raise ValueError(f"local_routed[{qpu!r}] must be a QuantumCircuit")
+        input_claim = None
+        if _QASM_COORDINATED_INPUTS_KEY in circuit.metadata:
+            if inputs := _qasm_free_parameters(circuit):
+                input_claim = _coordinated_qasm_input_claim(
+                    circuit.metadata[_QASM_COORDINATED_INPUTS_KEY],
+                    inputs,
+                    allow_bound=True,
+                )
         # Routing can unroll a custom instruction into a store of its own.
         reject_classical_storage(circuit, what="reassemble_distributed_program")
         if any(bit not in clbit_at for bit in circuit.clbits):
             circuit = _rebind_qasm_clbits(circuit, mapped)
-        if any(parameter not in mapped_parameters for parameter in circuit.parameters):
+        if input_claim is not None or any(
+            parameter not in mapped_parameters for parameter in circuit.parameters
+        ):
             if original_program is None:
                 original_program = split_into_qpus(mapped, arch)
             circuit = _rebind_qasm_parameters(
@@ -3361,6 +3400,7 @@ def reassemble_distributed_program(
                 original_program.local_circuits[qpu],
                 source_input_names,
                 original_program.qasm_input_names or {},
+                input_claim,
             )
         # Use the rebound phase so symbolic inputs match the merged gates.
         if _has_qasm3_phase(circuit):
@@ -6203,6 +6243,57 @@ def _qasm_free_parameters(circuit: QuantumCircuit) -> list[Parameter]:
     return _qasm_parameter_scopes(circuit)[0] if circuit.parameters else []
 
 
+def _coordinated_qasm_input_claim(
+    value: object, parameters: Sequence[Parameter], *, allow_bound: bool = False
+) -> dict[str, str]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("invalid coordinated OpenQASM input provenance")
+    claims: dict[str, str] = {}
+    originals: set[str] = set()
+    for pair in value:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid coordinated OpenQASM input provenance")
+        original, exported = pair
+        if (
+            not isinstance(original, str)
+            or not isinstance(exported, str)
+            or original in originals
+            or exported in claims
+            or not _qasm3_export_spelling(exported, _qasm3_input_stems(original))
+        ):
+            raise ValueError("invalid coordinated OpenQASM input provenance")
+        originals.add(original)
+        claims[exported] = original
+    names = {parameter.name for parameter in parameters}
+    if not names <= claims.keys() or (not allow_bound and names != claims.keys()):
+        raise ValueError(
+            "coordinated OpenQASM input provenance does not match the program inputs"
+        )
+    return {name: claims[name] for name in names}
+
+
+def _attach_coordinated_qasm_inputs(
+    circuit: QuantumCircuit, source: str
+) -> QuantumCircuit:
+    """Read QuPort's coordinated-input comment at the top of a QPU program."""
+    header, _, rest = source.partition("\n")
+    comment, _, rest = rest.partition("\n")
+    if header.rstrip("\r") != "OPENQASM 3.0;" or not comment.startswith(
+        _QASM_COORDINATED_INPUTS
+    ):
+        return circuit
+    payload = comment.removeprefix(_QASM_COORDINATED_INPUTS)
+    if not payload.startswith(" ") or rest.startswith(_QASM_COORDINATED_INPUTS):
+        raise ValueError("invalid coordinated OpenQASM input provenance")
+    try:
+        value = json.loads(bytes.fromhex(payload).decode("ascii"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid coordinated OpenQASM input provenance") from exc
+    _coordinated_qasm_input_claim(value, _qasm_free_parameters(circuit))
+    circuit.metadata[_QASM_COORDINATED_INPUTS_KEY] = value
+    return circuit
+
+
 def _qasm_phase_input_names(circuit: QuantumCircuit) -> dict[Parameter, str]:
     safe, originals = _qasm_safe_inputs(circuit)
     exported = _qasm_export_view(safe)
@@ -6251,12 +6342,7 @@ def _manifest_qasm_input_aliases(value: object) -> dict[str, str]:
     for source, exported in value.items():
         if not isinstance(source, str) or not source or not isinstance(exported, str):
             raise ValueError("remote operation input aliases must name OpenQASM inputs")
-        stems = (
-            {_qasm3_input_alias(source)}
-            if _qasm3_needs_safe_identifier(source)
-            else _qasm3_name_stems(source)
-        )
-        if not _qasm3_export_spelling(exported, stems):
+        if not _qasm3_export_spelling(exported, _qasm3_input_stems(source)):
             raise ValueError(
                 f"invalid OpenQASM input alias {exported!r} for {source!r}"
             )
@@ -6322,11 +6408,45 @@ def _aliased_gate_parameter(value: object) -> object:
     return value
 
 
+def _verified_qasm_input_bindings(
+    imported: Sequence[Parameter],
+    source_parameters: set[Parameter],
+    source_names: Mapping[Parameter, str],
+    coordinated_names: Mapping[Parameter, str],
+    claim: Mapping[str, str],
+) -> dict[Parameter, Parameter] | None:
+    mismatch = "coordinated OpenQASM input provenance does not match the mapped source"
+    if not source_parameters <= coordinated_names.keys():
+        raise ValueError(mismatch)
+    coordinated = {
+        coordinated_names[parameter]: parameter for parameter in source_parameters
+    }
+    if not claim.keys() <= coordinated.keys():
+        raise ValueError(mismatch)
+    bindings: dict[Parameter, Parameter] = {}
+    normalized = False
+    for parameter in imported:
+        target = coordinated[parameter.name]
+        if parameter in source_parameters and parameter != target:
+            raise ValueError(mismatch)
+        original = claim[parameter.name]
+        if original not in (source_names.get(target, target.name), target.name):
+            if target in source_names or target.name != parameter.name:
+                raise ValueError(mismatch)
+            # The mapped file already uses its exported names, and no remote
+            # record recovers this original name. Do not grant the claim weight.
+            normalized = True
+        if parameter != target:
+            bindings[parameter] = target
+    return None if normalized else bindings
+
+
 def _rebind_qasm_parameters(
     circuit: QuantumCircuit,
     source: QuantumCircuit,
     source_names: Mapping[Parameter, str],
     coordinated_names: Mapping[Parameter, str],
+    input_claim: Mapping[str, str] | None,
 ) -> QuantumCircuit:
     """Reconnect imported symbolic inputs to the corresponding source objects."""
     imported_parameters = _qasm_free_parameters(circuit)
@@ -6334,6 +6454,16 @@ def _rebind_qasm_parameters(
         return circuit
     free, source_indices = _qasm_parameter_scopes(source)
     source_parameters = set(free)
+    if input_claim is not None:
+        verified = _verified_qasm_input_bindings(
+            imported_parameters,
+            source_parameters,
+            source_names,
+            coordinated_names,
+            input_claim,
+        )
+        if verified is not None:
+            return circuit.assign_parameters(verified) if verified else circuit
     candidates: list[dict[Parameter, Parameter]] = []
     partial: dict[Parameter, Parameter] | None = None
     if source_parameters <= coordinated_names.keys():

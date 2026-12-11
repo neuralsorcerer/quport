@@ -1032,6 +1032,69 @@ def test_audit_allows_legacy_rounding_when_teleport_returns_contend() -> None:
 
 
 @pytest.mark.parametrize(
+    ("protocol", "single_channel", "two_channels", "claimed", "tail"),
+    [
+        ("cat", 170, 140, 155, 110),
+        ("teleport", 220, 190, 200, 100),
+        ("mixed", 190, 160, 180, 100),
+    ],
+)
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_audit_bounds_shared_link_transfers_with_root_deadlines(
+    protocol: str,
+    single_channel: int,
+    two_channels: int,
+    claimed: int,
+    tail: int,
+    unit: float,
+    channels: int,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=8, inter_topology="ring", async_classical=False, link_capacity=channels
+    )
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=10 * unit,
+        swap=0.0,
+        epr_gen=10 * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for qpu in range(3):
+        root = arch.block_of_qpu(qpu).compute[0]
+        host = arch.block_of_qpu(qpu + 3).compute[0]
+        if protocol == "teleport" or (protocol == "mixed" and qpu == 1):
+            mapped.swap(host, root)
+        else:
+            mapped.cx(root, host)
+        if qpu < 2:
+            mapped.x(root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert (
+        summary.makespan == (single_channel if channels == 1 else two_channels) * unit
+    )
+    assert dict(summary.link_busy_time)[2, 3] == 30 * summary.epr_pairs * unit
+    assert max(summary.peak_ports_in_use) == 1
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if channels == 1:
+        # Each send or return takes 30 on the shared link, although endpoint
+        # ports are independent. The first two roots both need work after release.
+        forged = replace(summary, makespan=claimed * unit)
+        problems = audit_entanglement_schedule(forged, mapped, arch, model)
+        assert (
+            f"makespan is {claimed * unit}, but link (2, 3) needs at least "
+            f"{single_channel * unit} for transfers followed by {tail * unit} or more of work"
+        ) in problems
+
+
+@pytest.mark.parametrize(
     ("ports", "short_followup"), [(1, False), (2, False), (3, False), (1, True)]
 )
 def test_audit_requires_time_after_outward_source_holds(

@@ -330,6 +330,43 @@ def test_config_round_trips_path_objects_and_coercible_overlap(
     assert load_config(path).async_overlap == config.async_overlap == 0.25
 
 
+@pytest.mark.parametrize("artifact", ["config", "remote-ops"])
+@pytest.mark.parametrize("suffix", ["separator", "dot"])
+@pytest.mark.parametrize("pathlike", [False, True], ids=["string", "pathlike"])
+def test_text_artifact_writers_refuse_directory_spelling(
+    tmp_path: Path, artifact: str, suffix: str, pathlike: bool
+) -> None:
+    import os
+
+    from quport.config import dump_config
+    from quport.distributed import write_remote_ops_json
+
+    target = tmp_path / "new" / "output.json"
+    spelling = f"{target}{os.sep}{'.' if suffix == 'dot' else ''}"
+
+    class LiteralPath:
+        def __fspath__(self) -> str:
+            return spelling
+
+    def write(path: str | os.PathLike[str]) -> None:
+        if artifact == "config":
+            dump_config(MultiQPUConfig(), path)
+        else:
+            write_remote_ops_json([], path)
+
+    path = LiteralPath() if pathlike else spelling
+    with pytest.raises(IsADirectoryError):
+        write(path)
+    assert not target.parent.exists()
+
+    write(target)
+    assert target.is_file()
+    target.write_bytes(b"previous output")
+    with pytest.raises(IsADirectoryError):
+        write(path)
+    assert target.read_bytes() == b"previous output"
+
+
 def test_config_keeps_previous_file_if_publication_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

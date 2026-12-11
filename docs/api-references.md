@@ -256,6 +256,8 @@ A constant index into a reordered slice reads just its selected source bit.
 An alias declared with `let` can name a single classical bit selected by a
 constant index, including from a reordered view. Measurements and controls
 through the alias use that bit in its original register.
+Measurement targets and classical views also accept fixed indices and range
+endpoints written as sized integer casts, such as `c[uint[2](2)]`.
 A runtime index over a supported unsigned view uses the view's declared order.
 Boolean casts test signed views for a nonzero value. A same-width unsigned cast
 of a signed view preserves its bit pattern and bit order.
@@ -395,6 +397,8 @@ projector subspace has two eigenphases on that subspace and the scalar
 eigenphase elsewhere. The compiler and verifier can apply ordered powers
 to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
+Controlled powers that fall back to a dense matrix preserve the unitary on
+arbitrary input states when translated to the requested basis.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
 For terms with a common local Pauli basis, the compiler can power their
@@ -627,6 +631,8 @@ Field meanings:
   intervals separated by possible exits.
   An entry with `evaluation` set to `binary64-division` divides the bound input
   by its literal divisor in binary64 before applying the exact integer scale.
+  Supported input quotients and square roots of quotients preserve integer
+  power stacks even when an intermediate scale exceeds binary64 range.
   With `phase_encoding` set to `2`, it also records exact numeric entry
   phases, including the unwrapped sum for entries with large scalar angles.
   New entries use `raw_entry` for the exact unwrapped sum or `null` when
@@ -1078,9 +1084,9 @@ Each measured bit and each active qubit count toward the 24-qubit simulation
 limit. Barriers and delays may follow a terminating measurement. The verifier
 raises `ValueError` for mid-circuit measurement, reset, and classical control
 in the mapped reference, including measurements and resets inside custom
-definitions. It identifies these operations by their Qiskit classes. For a small
-custom gate, the verifier checks the effective matrix for the correct width and
-unitarity before inspecting a fallback circuit.
+definitions. It identifies these operations by their Qiskit classes. The
+verifiers check the effective matrix for width and unitarity on custom gates
+and Qiskit `UnitaryGate` matrices of up to ten qubits.
 The verifiers simulate wide annotations with controls, inverses, and small
 integer powers using synthesized circuits when possible. A custom array on a
 bare annotated gate takes precedence, while an instruction inside its
@@ -1119,8 +1125,11 @@ reuse the mapped circuit's OpenQASM input names in each per-QPU file. An input
 has the same name even when it appears on just one QPU and the manifest is
 empty. Reassembly restores the original Qiskit parameters, including
 parameter-vector elements, when the exported names identify them unambiguously.
-If local optimization removes an input and its name collides with another
-input's exported alias, use the saved mapped OpenQASM as the reference.
+New QPU exports record the original input names in an OpenQASM comment. The
+QuPort loader retains this information so reassembly against a live mapped
+circuit can match surviving aliases after local optimization removes inputs.
+For a file loaded without that information, supply the saved mapped OpenQASM
+as the reference if the live input names are ambiguous.
 OpenQASM omits the routing permutation. After reloading the per-QPU programs,
 pass `routing_permutation=layout["routing_permutation"]`, where `layout` is
 the decoded `layout.json`. Entry `i` gives the final physical position of

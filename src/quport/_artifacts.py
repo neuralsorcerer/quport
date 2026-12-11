@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -574,10 +575,18 @@ def _restore_on_error(
 
 
 @contextmanager
-def open_text_output(path: Path, *, newline: str | None = None) -> Iterator[TextIO]:
+def open_text_output(
+    path: str | os.PathLike[str], *, newline: str | None = None
+) -> Iterator[TextIO]:
     """Write UTF-8 and publish after a successful close when possible."""
+    if not isinstance(path, str | os.PathLike):
+        raise ValueError("path must be a filesystem path")
+    name = os.fspath(path)
+    # Inspect the spelling before Path drops trailing separators or a final dot.
+    if os.path.basename(name) in ("", ".", "..") and not is_windows_null(name):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), name)
     with (
-        stage_output(path, stage_linked_files=True) as staged,
+        stage_output(Path(name), stage_linked_files=True) as staged,
         staged.open("w", encoding="utf-8", newline=newline) as stream,
     ):
         yield stream

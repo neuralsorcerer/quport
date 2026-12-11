@@ -2257,6 +2257,54 @@ def test_large_fractional_pauli_evolution_preserves_both_eigenphases(form: str) 
     assert verify_distributed_program(circuit, {0: reference}, (), arch, atol=1e-12)
 
 
+def test_basis_translation_of_a_controlled_dense_power_preserves_data_wires() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+
+    terms = [("ZYI", -1.0), ("ZYY", 1.0), ("IXI", -1.0), ("YYZ", -1.0)]
+    evolution = PauliEvolutionGate(
+        SparsePauliOp.from_list(terms), time=0.375, synthesis=MatrixExponential()
+    )
+    source = QuantumCircuit(5)
+    source.append(
+        AnnotatedOperation(
+            evolution,
+            [
+                ControlModifier(1, 0),
+                PowerModifier(4),
+                PowerModifier(0.5),
+                PowerModifier(-3),
+                ControlModifier(1, 0),
+            ],
+        ),
+        source.qubits,
+    )
+
+    matrices = {
+        "I": np.eye(2),
+        "X": np.array([[0, 1], [1, 0]]),
+        "Y": np.array([[0, -1j], [1j, 0]]),
+        "Z": np.diag([1, -1]),
+    }
+    hamiltonian = sum(
+        weight * np.kron(matrices[left], np.kron(matrices[middle], matrices[right]))
+        for (left, middle, right), weight in terms
+    )
+    eigenvalues, eigenvectors = np.linalg.eigh(hamiltonian)
+    angles = np.angle(np.exp(-1.5j * eigenvalues))
+    expected = np.eye(32, dtype=complex)
+    expected[::4, ::4] = (eigenvectors * np.exp(-1.5j * angles)) @ eigenvectors.conj().T
+
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-12)
+
+
 @pytest.mark.parametrize(
     ("width", "weight", "powers", "outside", "positive", "negative"),
     [

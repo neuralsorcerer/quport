@@ -746,9 +746,13 @@ def _append_expanded(
             operation = AnnotatedOperation(powered, controls) if controls else powered
         if isinstance(operation, AnnotatedOperation):
             definition = _scalar_control_definition(operation)
-        if definition is None and in_control_flow:
-            # Older Qiskit also leaves the diagonal gates created by controlled
-            # unitary synthesis inside blocks. Lower these before entering one.
+        ordered_controls = ordered is not None and isinstance(
+            operation, AnnotatedOperation
+        )
+        if definition is None and (in_control_flow or ordered_controls):
+            # Resolve controls on the computed power without assuming its
+            # data wires start at zero. Older Qiskit also needs controlled
+            # unitary synthesis lowered explicitly inside control-flow blocks.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
             synthesis = (
@@ -761,8 +765,10 @@ def _append_expanded(
                 isinstance(item.operation, AnnotatedOperation)
                 for item in synthesized.data
             ):
-                raise TranspilerError("Unable to synthesize annotation in control flow")
-            definition = _normalize_basis_input(synthesized, in_control_flow=True)
+                raise TranspilerError("Unable to synthesize annotation")
+            definition = _normalize_basis_input(
+                synthesized, in_control_flow=in_control_flow
+            )
     elif _needs_operation_expansion(
         operation,
         in_control_flow=in_control_flow,

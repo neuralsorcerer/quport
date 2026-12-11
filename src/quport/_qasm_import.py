@@ -660,6 +660,13 @@ class _ControlFlowUsage(QASMVisitor):
             self.register_view_operands.add(id(node))
         self.generic_visit(node)
 
+    def visit_QuantumMeasurementStatement(
+        self, node: ast.QuantumMeasurementStatement
+    ) -> None:
+        if isinstance(node.target, ast.IndexedIdentifier):
+            self.register_view_operands.add(id(node.target))
+        self.generic_visit(node)
+
     def visit_BranchingStatement(self, node: ast.BranchingStatement) -> None:
         self._select(node.condition)
         self.visit(node.condition)
@@ -1075,11 +1082,33 @@ class _RegisterViewResolver(ValueResolver):
     """Translate inclusive array ranges after resolving relative endpoints."""
 
     def __init__(
-        self, context: State, strict: bool, *, check_bounds: bool = False
+        self,
+        context: State,
+        strict: bool,
+        *,
+        integer_constant: Callable[
+            [ast.Cast], tuple[int, import_types.Int | import_types.Uint]
+        ],
+        check_bounds: bool = False,
     ) -> None:
         super().__init__(context, strict=strict)
+        self._integer_constant = integer_constant
         self._check_bounds = check_bounds
+        self._index_casts: set[int] = set()
         self.repaired = False
+
+    def visit_Cast(
+        self, node: ast.Cast
+    ) -> tuple[int, import_types.Int | import_types.Uint]:
+        if (
+            id(node) not in self._index_casts
+            or not isinstance(node.type, (ast.IntType, ast.UintType))
+            or node.type.size is None
+        ):
+            raise_from_node(node, "a bit view index cast needs a sized integer type")
+        value, value_type = self._integer_constant(node)
+        self.repaired = True
+        return value, value_type
 
     def bit_indices(self, node: ast.IndexExpression, width: int) -> Sequence[int]:
         """Use array indexing rules without allocating the underlying bits."""
@@ -1096,15 +1125,28 @@ class _RegisterViewResolver(ValueResolver):
         indexer: ast.IndexElement,
         base: ast.QASMNode,
     ) -> tuple[Any, import_types.Type]:
+        range_operand = None
+        operands: Iterable[ast.Expression | ast.RangeDefinition | None]
+        if isinstance(indexer, ast.DiscreteSet):
+            operands = indexer.values
+        elif len(indexer) == 1 and isinstance(indexer[0], ast.RangeDefinition):
+            range_operand = indexer[0]
+            operands = (range_operand.start, range_operand.step, range_operand.end)
+        else:
+            operands = indexer
+        # Fold casts directly in selector positions. The ordinary resolver's
+        # arithmetic cannot model overflow at a declared integer width.
+        index_casts = {
+            id(operand) for operand in operands if isinstance(operand, ast.Cast)
+        }
+        self._index_casts.update(index_casts)
         if (
             isinstance(
                 collection_type, (import_types.BitArray, import_types.QubitArray)
             )
-            and isinstance(indexer, list)
-            and len(indexer) == 1
-            and isinstance(indexer[0], ast.RangeDefinition)
+            and range_operand is not None
         ):
-            resolved, _ = self.visit(indexer[0])
+            resolved, _ = self.visit(range_operand)
             size = len(collection)
             step = 1 if resolved.step is None else resolved.step
             direction = 1 if step > 0 else -1
@@ -1117,7 +1159,7 @@ class _RegisterViewResolver(ValueResolver):
                 end += size
             valid_start = start is None or -size <= start < size
             valid_end = end is None or 0 <= end < size
-            if self._check_bounds and not (valid_start and valid_end):
+            if (self._check_bounds or index_casts) and not (valid_start and valid_end):
                 raise_from_node(base, "a bit view endpoint is outside its register")
             if step and valid_start and valid_end and end is not None:
                 stop = end + direction
@@ -2048,7 +2090,12 @@ class _CompatibilityConverter(ConvertVisitor):
         return None
 
     def _portable_deferred_phase_base(
-        self, node: ast.Expression, context: State, angle: ParameterExpression
+        self,
+        node: ast.Expression,
+        context: State,
+        angle: ParameterExpression,
+        *,
+        overflowing_scale: bool,
     ) -> tuple[ParameterExpression, _DeferredPhaseDivision | None] | None:
         """Preserve an attenuated input or unary function before outer scaling."""
         name = None
@@ -2071,7 +2118,7 @@ class _CompatibilityConverter(ConvertVisitor):
         attenuation: tuple[ast.Expression, int | float] | None = _phase_binary_divisor(
             node
         )
-        ordered_division = name == "sqrt"
+        ordered_division = name == "sqrt" or (name is None and overflowing_scale)
         if attenuation is None and (ordered_division or name is None):
             attenuation = _literal_phase_quotient(node)
             ordered_division = True
@@ -2193,17 +2240,19 @@ class _CompatibilityConverter(ConvertVisitor):
                         factored = self._scalar_phase_integer_factors(
                             node.argument, context
                         )
-                        if (
-                            factored is None
-                            and not overflows
-                            and context.scope is not Scope.GATE
-                        ):
+                        if factored is None and context.scope is not Scope.GATE:
                             portable = self._portable_deferred_phase_base(
-                                node.argument, context, term
+                                node.argument,
+                                context,
+                                term,
+                                overflowing_scale=overflows,
                             )
                             if portable is not None:
                                 base, division = portable
-                                factored = base, ()
+                                # Ordered division evaluates a finite input
+                                # without ever binding the overflowing scale.
+                                if not overflows or division is not None:
+                                    factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
                             "an overflowing scalar phase scale requires an unscaled input parameter"
@@ -2411,12 +2460,22 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.Expression, context: State, strict: bool
     ) -> tuple[Any, import_types.Type]:
         if id(node) in self._register_view_operands:
-            resolver = _RegisterViewResolver(context, strict)
+            resolver = self._register_view_resolver(context, strict)
             value, value_type = resolver.resolve(node)
             self.register_view_repaired |= resolver.repaired
         else:
             value, value_type = super()._resolve_generic(node, context, strict)
         return value, value_type
+
+    def _register_view_resolver(
+        self, context: State, strict: bool, *, check_bounds: bool = False
+    ) -> _RegisterViewResolver:
+        return _RegisterViewResolver(
+            context,
+            strict,
+            integer_constant=partial(self._resolve_integer_constant, context=context),
+            check_bounds=check_bounds,
+        )
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -2427,7 +2486,9 @@ class _CompatibilityConverter(ConvertVisitor):
             isinstance(reference, ast.IndexExpression)
             and (index := _single_index_operand(reference)) is not None
         ):
-            resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
+            resolver = self._register_view_resolver(
+                context, strict=True, check_bounds=True
+            )
             collection, value_type = resolver.resolve(reference.collection)
             if isinstance(value_type, import_types.BitArray):
                 position, _ = self._resolve_integer_constant(index, context)
@@ -2800,7 +2861,7 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_view_bits(
         self, node: ast.IndexExpression, context: State
     ) -> tuple[Clbit | expr.Expr, ...]:
-        resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
+        resolver = self._register_view_resolver(context, strict=True, check_bounds=True)
         try:
             register_bits, bit_type = resolver.resolve(node)
         except ConversionError:
