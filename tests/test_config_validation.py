@@ -555,6 +555,58 @@ def test_dump_config_keeps_backup_when_linked_recovery_is_interrupted(
     assert backup.read_bytes() == original
 
 
+@pytest.mark.parametrize("interrupted", [False, True], ids=["published", "restored"])
+def test_dump_config_handles_a_backup_already_removed_at_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    import os
+    import shutil
+
+    from quport.config import dump_config, load_config
+
+    target = tmp_path / "config.json"
+    alias = tmp_path / "current.json"
+    dump_config(MultiQPUConfig(n_qpus=2), target)
+    try:
+        alias.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support hard links: {exc}")
+    original = target.read_bytes()
+    observed = target.stat()
+    removed = []
+    remove_tree = shutil.rmtree
+    copy = shutil.copyfileobj
+    failed = False
+
+    def remove_just_before_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith(".quport-rollback-"):
+            remove_tree(path)
+            removed.append(path)
+        return remove_tree(path, *args, **kwargs)
+
+    def fail_first_output_copy(source, output, length=0):
+        nonlocal failed
+        if not failed and os.path.samestat(observed, os.fstat(output.fileno())):
+            failed = True
+            output.write(source.read(5))
+            raise OSError("config write interrupted")
+        return copy(source, output, length)
+
+    monkeypatch.setattr(shutil, "rmtree", remove_just_before_cleanup)
+    if interrupted:
+        monkeypatch.setattr(shutil, "copyfileobj", fail_first_output_copy)
+        with pytest.raises(OSError, match="config write interrupted"):
+            dump_config(MultiQPUConfig(n_qpus=3), alias)
+        assert failed and target.read_bytes() == original
+    else:
+        dump_config(MultiQPUConfig(n_qpus=3), alias)
+        assert load_config(target).n_qpus == 3
+
+    assert len(removed) == 1
+    assert alias.samefile(target)
+    assert set(tmp_path.iterdir()) == {alias, target}
+
+
 def test_dump_config_accepts_the_windows_null_device_path() -> None:
     import os
 

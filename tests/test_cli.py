@@ -2983,6 +2983,10 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("uint[2](1) | uint[2](0)", 1),
         ("uint[2](3) & uint[2](1)", 1),
         ("uint[2](true & true)", 1),
+        ("~uint[2](2)", 1),
+        ("~uint[3](7)", 0),
+        ("uint[2](~false)", 1),
+        ("uint[2](!false)", 1),
     ],
 )
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
@@ -3062,9 +3066,11 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
                 mapped, reloaded, [replace(manifest, control=edited)], arch
             )
 
-    if legacy["condition"]["index"]["kind"] == "binary":
+    index_kind = legacy["condition"]["index"]["kind"]
+    if index_kind in ("binary", "unary"):
         edited = deepcopy(legacy)
-        edited["condition"]["index"]["left"]["width"] += 1
+        operand_key = "left" if index_kind == "binary" else "operand"
+        edited["condition"]["index"][operand_key]["width"] += 1
         with pytest.raises(ValueError, match="different classical control"):
             reassemble_distributed_program(
                 mapped, reloaded, [replace(manifest, control=edited)], arch
@@ -3073,7 +3079,16 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
 
 @pytest.mark.parametrize(
     "form",
-    ["if", "while", "switch", "comparison", "logical", "cast-array", "register-index"],
+    [
+        "if",
+        "while",
+        "switch",
+        "comparison",
+        "logical",
+        "cast-array",
+        "register-index",
+        "negated-index",
+    ],
 )
 def test_persisted_qasm_bundle_preserves_runtime_classical_index(
     tmp_path: Path, form: str
@@ -3117,6 +3132,8 @@ def test_persisted_qasm_bundle_preserves_runtime_classical_index(
             if form == "register-index"
             else expr.cast(position[0], types.Uint(1))
         )
+        if form == "negated-index":
+            offset = expr.bit_not(offset)
         indexed = expr.index(target, offset)
         if form == "comparison":
             return expr.equal(indexed, True)

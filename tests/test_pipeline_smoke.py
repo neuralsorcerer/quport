@@ -1999,6 +1999,62 @@ def test_public_pipelines_use_an_annotation_array_only_as_a_base(form: str) -> N
         )
 
 
+@pytest.mark.parametrize("author", ["matrix", "array"])
+@pytest.mark.parametrize("control_state", [0, 1])
+def test_public_pipelines_keep_a_custom_scalar_annotation(
+    author: str, control_state: int
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    scalar = np.array([[np.exp(1j * 3 * np.pi / 4)]])
+
+    class MatrixScalar(AnnotatedOperation):
+        def to_matrix(self) -> np.ndarray:
+            return scalar
+
+    class ArrayScalar(AnnotatedOperation):
+        def __array__(
+            self, dtype: np.dtype | None = None, copy: bool | None = None
+        ) -> np.ndarray:
+            array = np.asarray(scalar, dtype=dtype)
+            return array.copy() if copy else array
+
+    annotation = MatrixScalar if author == "matrix" else ArrayScalar
+    base = annotation(GlobalPhaseGate(0), InverseModifier())
+    operation = AnnotatedOperation(
+        base, [PowerModifier(2), ControlModifier(1, control_state), PowerModifier(0.5)]
+    )
+    circuit = QuantumCircuit(1)
+    circuit.append(operation, [0])
+
+    expected = np.eye(2, dtype=complex)
+    expected[control_state, control_state] = np.exp(-1j * np.pi / 4)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        np.testing.assert_allclose(
+            Operator.from_circuit(result).data, expected, rtol=0, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize(
     "form",
     [

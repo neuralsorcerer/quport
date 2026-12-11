@@ -2733,6 +2733,7 @@ class _GateWork:
     local_work: list[int]
     local_counts: list[int]
     remote: list[tuple[int, list[int]]]
+    host_operands: dict[int, tuple[int, ...]]
     dependency_floor: int
     rounding_steps: int
     block_delays: list[int]
@@ -2810,6 +2811,8 @@ def _gate_work(
     work = [0] * arch.cfg.n_qpus
     counts = [0] * arch.cfg.n_qpus
     remote: list[tuple[int, list[int]]] = []
+    host_operands: dict[int, tuple[int, ...]] = {}
+    spans_multiple_gates = any(len(block.gate_indices) > 1 for block in blocks)
     ready = [0] * mapped.num_qubits
     block_delays = [0] * len(blocks)
     block_scoped_holds = [(0, 0)] * len(blocks)
@@ -2940,6 +2943,10 @@ def _gate_work(
         if penalized and substitutions is not None:
             # Failure advances both the physical operands and their copies.
             operands.extend(substitutions)
+        if spans_multiple_gates and is_remote and not penalized:
+            host_operands[index] = tuple(
+                qubit for qubit in operands if qubit < mapped.num_qubits
+            )
         if type(operation) is Delay:
             copies = open_copies.get(qubits[0], ())
             operands = [*operands, *copies]
@@ -3001,6 +3008,7 @@ def _gate_work(
         work,
         counts,
         remote,
+        host_operands,
         dependency_floor,
         steps,
         block_delays,
@@ -3108,9 +3116,10 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. A gate that
-      uses several live copies requires their host holds to coexist. Holds for
-      later-ready roots need enough time on their QPU's ports. When a
+      can overlap only while their instruction spans intersect. During a
+      positive-duration hosted gate, the operands' holds coexist with holds
+      spanning it on a shared physical host wire. Later-ready roots need
+      enough time on their QPU's ports. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
       also constrained by its channel capacity. The first transfer on a link
@@ -3488,6 +3497,37 @@ def _barrier_port_peak_bounds(
             active_hosts += hosts[phase]
             peaks[qpu] = max(peaks[qpu], active_hosts + len(sources.get(phase, ())))
     return peaks
+
+
+def _host_gate_hold_counts(
+    blocks: Sequence[RemoteBlock], host_operands: dict[int, tuple[int, ...]]
+) -> dict[int, int]:
+    """Find live host holds that must overlap gates on a common physical wire."""
+    if not host_operands:
+        return {}
+    changes: dict[int, Counter[int]] = {}
+    for block in blocks:
+        spans: dict[int, tuple[int, int]] = {}
+        for gate in block.gate_indices:
+            for wire in host_operands.get(gate, ()):
+                first, _ = spans.get(wire, (gate, gate))
+                spans[wire] = first, gate
+        for wire, (first, last) in spans.items():
+            changes.setdefault(first, Counter())[wire] += 1
+            changes.setdefault(last + 1, Counter())[wire] -= 1
+
+    active: Counter[int] = Counter()
+    events = iter(sorted(changes.items()))
+    pending = next(events, None)
+    counts = {}
+    # The operands are recorded in instruction order. Only gates on a
+    # shared physical host wire must respect the order of those endpoints.
+    for gate, wires in host_operands.items():
+        while pending is not None and pending[0] <= gate:
+            active.update(pending[1])
+            pending = next(events, None)
+        counts[gate] = max((active[wire] for wire in wires), default=0)
+    return counts
 
 
 def _scoped_port_hold_floor(
@@ -4179,13 +4219,15 @@ def _plan_derived_problems(
         else None
     )
     host_gate_peaks = [(0, 0)] * n_qpus
+    held_on_host_wires = _host_gate_hold_counts(blocks, gate_work.host_operands)
     for gate, (during, before) in host_gate_holds.items():
+        during = max(during, held_on_host_wires.get(gate, 0))
         if during < 2:
             continue
         duration = gate_duration(gate)
         floor = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
-        # All of the copies coexist during the hosted gate. With a gate
-        # that can round away, only count holds with a positive setup span.
+        # The operands' copies and any holds spanning this gate on a common
+        # wire coexist. An instantaneous gate only proves setup overlap.
         required = during if 2 * floor > clock_ulp else before
         host = host_of[gate]
         if required > host_gate_peaks[host][0]:

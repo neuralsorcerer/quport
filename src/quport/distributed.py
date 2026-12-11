@@ -72,6 +72,7 @@ from quport._artifacts import (
 )
 from quport._classical import (
     _INDEX_BITWISE_OPERATORS,
+    _negated_index_value,
     _UnusedUintDeclaration,
     iter_expression_wires,
 )
@@ -3539,9 +3540,11 @@ def reassemble_distributed_program(
                 if not isinstance(operation, Measure):
                     other_source_accesses.update((qpu, bit) for bit in accesses)
             else:
-                accesses = expanded
-                source_measurements.update((qpu, bit) for bit in expanded)
-                expanded_measurements.update((qpu, bit) for bit in expanded)
+                accesses, primitive = expanded
+                source_measurements.update(
+                    {(qpu, bit): count for bit, count in primitive.items()}
+                )
+                expanded_measurements.update((qpu, bit) for bit in accesses)
         else:
             owner = ("remote", ordinal)
         for bit in accesses:
@@ -3727,13 +3730,15 @@ def reassemble_distributed_program(
             f"program for QPU {qpu} is missing a mapped measurement "
             f"into classical bit {bit}"
         )
-    # A proven unrolled loop, together with any direct source measurements,
-    # fixes the write count even when this QPU owns the bit in a single run.
+    # A proven unrolled loop fixes the accesses even when the QPU owns the
+    # bit in a single run. This also catches an extra retained inner loop.
     for qpu, bit in sorted(expanded_measurements - other_source_accesses):
-        if local_measurements[qpu, bit] > source_measurements[qpu, bit]:
+        if unmatched[qpu][bit] or (
+            local_measurements[qpu, bit] > source_measurements[qpu, bit]
+        ):
             raise ValueError(
-                f"program for QPU {qpu} has an unexpected measurement "
-                f"into classical bit {bit}"
+                f"program for QPU {qpu} has an unexpected measurement or other "
+                f"access to classical bit {bit}"
             )
 
     _merge_local_phases(out, phases, scalar_phases)
@@ -4098,7 +4103,7 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
     }
 
 
-def _constant_index_value(record: object) -> int | None:
+def _constant_index_value(record: object, index_bits: int) -> int | None:
     """Authenticate a literal bit index through exact casts and bitwise operations."""
     if not isinstance(record, Mapping):
         return None
@@ -4123,9 +4128,24 @@ def _constant_index_value(record: object) -> int | None:
         and record["kind"] == "cast"
         and type(record["implicit"]) is bool
     ):
-        value = _constant_index_value(record["operand"])
+        value = _constant_index_value(record["operand"], index_bits)
         if width is None:
             return int(value != 0) if value is not None else None
+    elif (
+        record.keys() == fields | {"operator", "operand"} and record["kind"] == "unary"
+    ):
+        operator_name, operand = record["operator"], record["operand"]
+        if (
+            not isinstance(operator_name, str)
+            or not isinstance(operand, Mapping)
+            or operand.get("type") != record["type"]
+            or operand.get("width") != width
+        ):
+            return None
+        value = _constant_index_value(operand, index_bits)
+        if value is not None:
+            return _negated_index_value(operator_name, value, width, index_bits)
+        return None
     elif (
         record.keys() == fields | {"operator", "left", "right"}
         and record["kind"] == "binary"
@@ -4142,7 +4162,9 @@ def _constant_index_value(record: object) -> int | None:
             for operand in operands
         ):
             return None
-        left, right = map(_constant_index_value, operands)
+        left, right = (
+            _constant_index_value(operand, index_bits) for operand in operands
+        )
         return combine(left, right) if left is not None and right is not None else None
     else:
         return None
@@ -4192,7 +4214,6 @@ def _canonical_selector_record(
             and target["type"] == "Uint"
             and isinstance(index, Mapping)
             and index.get("type") == "Uint"
-            and (slot := _constant_index_value(index)) is not None
         ):
             bits = target["indices"]
             if (
@@ -4201,6 +4222,8 @@ def _canonical_selector_record(
                 and target["width"] >= len(bits)
                 and all(type(bit) is int and bit >= 0 for bit in bits)
                 and tuple(bits) in register_layouts
+                and (slot := _constant_index_value(index, (len(bits) - 1).bit_length()))
+                is not None
                 and slot < len(bits)
             ):
                 indexed_register_bits.update(bits)
@@ -6900,6 +6923,70 @@ def _legacy_gate_parameter(value: object, expected: object) -> object:
     return value
 
 
+def _gate_expression_key(node: ast.expr, inputs: set[str]) -> tuple[object, ...] | None:
+    if isinstance(node, ast.Name) and node.id in inputs:
+        return ("input", node.id)
+    if isinstance(node, ast.Constant):
+        if type(node.value) is int:
+            return ("integer", node.value)
+        if type(node.value) is float and math.isfinite(node.value):
+            return ("float", node.value.hex())
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _gate_expression_key(node.operand, inputs)
+        if operand is not None:
+            return (type(node.op).__name__, operand)
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+    ):
+        left = _gate_expression_key(node.left, inputs)
+        right = _gate_expression_key(node.right, inputs)
+        if left is not None and right is not None:
+            operation = type(node.op).__name__
+            # Older SDKs print x - 0.5 where others print -0.5 + x.
+            if isinstance(node.op, ast.Sub) and isinstance(node.right, ast.Constant):
+                operation = "Add"
+                right = ("USub", right)
+            if operation in {"Add", "Mult"} and repr(left) > repr(right):
+                left, right = right, left
+            return (operation, left, right)
+    return None
+
+
+def _same_gate_expression(named: object, actual: object) -> bool:
+    """Accept SDK operand-order differences without reassociating arithmetic."""
+    if not (
+        isinstance(actual, ParameterExpression)
+        and not isinstance(actual, Parameter)
+        and isinstance(named, Mapping)
+        and named.keys() == {"type", "repr"}
+        and named["type"] == type(actual).__name__
+        and isinstance(named["repr"], str)
+    ):
+        return False
+    inputs = {parameter.name for parameter in actual.parameters}
+    # Raw source parameter names are allowed to look like an expression. The
+    # saved text cannot prove a different spelling of those ambiguous names.
+    if not inputs or any(
+        not name.isascii() or not name.isidentifier() for name in inputs
+    ):
+        return False
+    keys = []
+    for spelling in (named["repr"], _qasm_gate_argument_text(actual)):
+        if len(spelling) > 4096:
+            return False
+        try:
+            tree = ast.parse(spelling, mode="eval").body
+            if sum(1 for _ in ast.walk(tree)) > 128:
+                return False
+            key = _gate_expression_key(tree, inputs)
+        except (RecursionError, SyntaxError, ValueError):
+            return False
+        if key is None:
+            return False
+        keys.append(key)
+    return keys[0] == keys[1]
+
+
 def _check_manifest_describes(
     entry: int,
     op: RemoteOp,
@@ -6985,18 +7072,26 @@ def _check_manifest_describes(
     if aliases:
         params = tuple(map(_aliased_gate_parameter, params))
         named_params = tuple(map(_aliased_gate_parameter, named_params))
-    params = tuple(map(_gate_argument_manifest_value, params))
+    written_params = tuple(map(_gate_argument_manifest_value, params))
     named_params = tuple(map(_gate_argument_manifest_value, named_params))
-    if not _params_match(named_params, params) and not (
+    matched = _params_match(named_params, written_params)
+    if not matched and gate_arguments and len(named_params) == len(params):
+        matched = all(
+            _param_matches(named, written) or _same_gate_expression(named, actual)
+            for named, written, actual in zip(
+                named_params, written_params, params, strict=True
+            )
+        )
+    if not matched and not (
         digest is not None
         and _params_match(
             tuple(map(_written_gate_parameter, named_params)),
-            tuple(map(_closed_gate_parameter, params)),
+            tuple(map(_closed_gate_parameter, written_params)),
         )
     ):
         raise ValueError(
             f"remote_ops[{entry}] gives parameters {_manifest_parameter_text(named_params)}, "
-            f"but instruction {index} takes {_manifest_parameter_text(params)}"
+            f"but instruction {index} takes {_manifest_parameter_text(written_params)}"
         )
     clbits = [mapped.find_bit(clbit).index for clbit in source.clbits]
     manifest_clbits = [
@@ -7598,18 +7693,36 @@ def _loop_measurement_counts(
     clbits: Sequence[Clbit],
     positions: Mapping[Clbit, int],
 ) -> Counter[int] | None:
-    """Count explicit measurements in one iteration of a flat loop body."""
+    """Count executed writes in a static loop with measurement-only effects."""
+    indexset = loop.params[0]
+    if not indexset:
+        return Counter()
     (body,) = loop.blocks
-    outside = dict(zip(body.clbits, clbits, strict=True))
+    outside = {
+        local: positions[outer]
+        for local, outer in zip(body.clbits, clbits, strict=True)
+    }
     measurements: Counter[int] = Counter()
     for item in body.data:
         if isinstance(item.operation, Measure):
-            measurements[positions[outside[item.clbits[0]]]] += 1
+            measurements[outside[item.clbits[0]]] += 1
+        elif isinstance(item.operation, ForLoopOp):
+            nested = _loop_measurement_counts(item.operation, item.clbits, outside)
+            if nested is None:
+                return None
+            measurements.update(nested)
         elif isinstance(
             item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)
         ) or _executed_classical_accesses(item):
             return None
-    return measurements
+    # Range lengths can exceed Python's sequence length limit. This keeps the
+    # count exact without expanding the range or rejecting a retained loop.
+    iterations = (
+        (indexset[-1] - indexset.start) // indexset.step + 1
+        if isinstance(indexset, range)
+        else len(indexset)
+    )
+    return Counter({bit: count * iterations for bit, count in measurements.items()})
 
 
 def _expanded_for_loop_measurements(
@@ -7618,8 +7731,8 @@ def _expanded_for_loop_measurements(
     positions: Mapping[Clbit, int],
     routed: Sequence[CircuitInstruction],
     unmatched: Mapping[int, deque[int]],
-) -> list[int] | None:
-    """Account for an unrolled local loop with explicit measurement accesses."""
+) -> tuple[list[int], Counter[int]] | None:
+    """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
     if not isinstance(operation, ForLoopOp) or not (
         measurements := _loop_measurement_counts(
@@ -7642,33 +7755,39 @@ def _expanded_for_loop_measurements(
         ):
             return None
 
-    try:
-        iterations = len(indexset)
-    except OverflowError:
-        raise _MissingLocalMeasurement(
-            "an unrolled local for loop exceeds the routed measurement count"
-        ) from None
-
-    # Match each classical wire's emitted occurrences in program order. The
-    # merge uses those same queues to enforce any intervening remote read.
+    # Consume each routed event on each bit exactly once, including a retained
+    # inner loop that writes the same bit more than once.
     accesses = []
-    for bit, per_iteration in measurements.items():
-        count = per_iteration * iterations
+    primitive: Counter[int] = Counter()
+    inner_counts: dict[int, Counter[int] | None] = {}
+    for bit, remaining in measurements.items():
         queue = unmatched.get(bit)
-        if (
-            queue is None
-            or len(queue) < count
-            or any(
-                not isinstance(routed[queue.popleft()].operation, Measure)
-                for _ in range(count)
-            )
-        ):
+        while remaining and queue:
+            index = queue[0]
+            item = routed[index]
+            if isinstance(item.operation, Measure):
+                count = 1
+                primitive[bit] += 1
+            elif isinstance(item.operation, ForLoopOp):
+                if index not in inner_counts:
+                    inner_counts[index] = _loop_measurement_counts(
+                        item.operation, item.clbits, positions
+                    )
+                writes = inner_counts[index]
+                count = 0 if writes is None else writes[bit]
+            else:
+                break
+            if not 0 < count <= remaining:
+                break
+            queue.popleft()
+            accesses.append(bit)
+            remaining -= count
+        if remaining:
             raise _MissingLocalMeasurement(
                 f"an unrolled local for loop is missing a mapped measurement "
                 f"into classical bit {bit}"
             )
-        accesses.extend([bit] * count)
-    return accesses
+    return accesses, primitive
 
 
 def _routed_classical_accesses(

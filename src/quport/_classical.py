@@ -27,10 +27,22 @@ class _UnusedUintDeclaration:
     width: int
 
 
-def _constant_index_value(node: expr.Expr) -> int | None:
+def _negated_index_value(
+    operator_name: str, value: int, width: int | None, index_bits: int
+) -> int | None:
+    if width is None:
+        return int(not value) if operator_name in ("BIT_NOT", "LOGIC_NOT") else None
+    if operator_name != "BIT_NOT" or width > max(index_bits, value.bit_length()):
+        # A new high bit outside the register's index range cannot prove a
+        # dependency. Avoid allocating a mask based only on the cast width.
+        return None
+    return value ^ ((1 << width) - 1)
+
+
+def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
     """Recover literal indices through exact casts and bitwise operations."""
     if isinstance(node, expr.Cast):
-        value = _constant_index_value(node.operand)
+        value = _constant_index_value(node.operand, index_bits)
         if value is not None and node.type.kind is types.Bool:
             return int(value != 0)
     elif isinstance(node, expr.Value):
@@ -41,12 +53,23 @@ def _constant_index_value(node: expr.Expr) -> int | None:
             and value in (0, 1)
         ):
             return int(bool(value))
+    elif isinstance(node, expr.Unary):
+        if node.type != node.operand.type or node.type.kind not in (
+            types.Bool,
+            types.Uint,
+        ):
+            return None
+        operand = _constant_index_value(node.operand, index_bits)
+        width = node.type.width if isinstance(node.type, types.Uint) else None
+        if operand is not None:
+            return _negated_index_value(node.op.name, operand, width, index_bits)
+        return None
     elif isinstance(node, expr.Binary):
         combine = _INDEX_BITWISE_OPERATORS.get(node.op.name)
         if combine is None or not node.left.type == node.type == node.right.type:
             return None
-        left = _constant_index_value(node.left)
-        right = _constant_index_value(node.right)
+        left = _constant_index_value(node.left, index_bits)
+        right = _constant_index_value(node.right, index_bits)
         return combine(left, right) if left is not None and right is not None else None
     else:
         return None
@@ -72,14 +95,15 @@ def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
             isinstance(node.target, expr.Var)
             and isinstance(node.target.var, ClassicalRegister)
             and isinstance(node.index.type, types.Uint)
-            and (index := _constant_index_value(node.index)) is not None
-            and index < len(node.target.var)
         ):
-            # A constant register index reads the selected bit only.
-            yield node.target.var[index]
-        else:
-            yield from iter_expression_wires(node.target)
-            yield from iter_expression_wires(node.index)
+            register = node.target.var
+            index = _constant_index_value(node.index, (len(register) - 1).bit_length())
+            if index is not None and index < len(register):
+                # A constant register index reads the selected bit only.
+                yield register[index]
+                return
+        yield from iter_expression_wires(node.target)
+        yield from iter_expression_wires(node.index)
     else:
         for variable in expr.iter_vars(node):
             if isinstance(variable.var, Clbit):

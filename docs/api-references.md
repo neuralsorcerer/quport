@@ -297,7 +297,8 @@ of the expression, including after arithmetic on the value.
 Bitstring literals keep their declared width when used in complements, shifts,
 and indexed reads in compound conditions.
 Literal bitwise AND, OR, and XOR indices with matching operand widths record
-the selected bit as the dependency.
+the selected bit as the dependency. The same applies to unsigned complements
+and Boolean negations that resolve to a literal index.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -915,10 +916,11 @@ satisfy whatever the timing:
   ports, the audit checks its total busy time against setup and return times.
   Host holds, source setups, and returns must also fit as uninterrupted
   reservations within the reported peak. Host holds for copies serving the
-  same gate must coexist when they occupy a common interval. Source reservations
-  on one physical qubit cannot overlap. Host reservations for a root must account for
-  the order in which that root releases its copies. Barriers also bound the
-  overlap of reservations when their scope covers the relevant roots.
+  same gate must coexist when they occupy a common interval. A positive-duration
+  gate also overlaps holds that span it on a shared physical host wire. Source
+  reservations on one physical qubit cannot overlap. Host reservations for a
+  root must account for the order in which it releases its copies. Barriers also
+  bound the overlap of reservations when their scope covers the relevant roots.
 
 `plan` and `ports_per_qpu` must be whatever the schedule was produced with; the
 defaults rebuild the plan and read the architecture's port budget, as the
@@ -1123,6 +1125,8 @@ earlier access to that bit, including accesses through control-flow conditions
 and switch targets. Statically empty loop bodies contribute no runtime accesses.
 When a local static `for` loop is unrolled and its only classical effects are
 measurements, each emitted measurement counts as a separate write to its bit.
+This includes nested loops. A retained inner loop is one ordered access on
+each bit it uses, with its write count derived from its static bounds.
 Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.

@@ -2557,6 +2557,104 @@ def test_wide_inherited_annotation_does_not_materialize_its_matrix(
     assert not verify_distributed_program(mapped, {0: wrong}, (), arch, atol=1e-12)
 
 
+@pytest.mark.parametrize("array_base", [False, True])
+def test_verifiers_preserve_ordered_powers_of_authored_scalar_annotations(
+    monkeypatch: pytest.MonkeyPatch, array_base: bool
+) -> None:
+    from math import pi
+
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport import protocol
+
+    class ScalarAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+    class ScalarMatrix(ScalarAnnotation):
+        def to_matrix(self):
+            return np.asarray([[np.exp(0.75j * pi)]])
+
+    class ScalarArray(ScalarAnnotation):
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray([[np.exp(0.75j * pi)]], dtype=dtype)
+
+    # Exercise compact lowering without building a large test reference.
+    width = 4
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    base_type = ScalarArray if array_base else ScalarMatrix
+    base = base_type(GlobalPhaseGate(0.13), [])
+    inner = AnnotatedOperation(base, [PowerModifier(2), ControlModifier(2, 0)])
+    operation = AnnotatedOperation(inner, [ControlModifier(2, 3), PowerModifier(0.5)])
+    mapped = QuantumCircuit(width)
+    mapped.append(operation, mapped.qubits)
+
+    def readout(angle: float) -> QuantumCircuit:
+        circuit = QuantumCircuit(width)
+        circuit.x(range(2, width))
+        circuit.mcp(angle, list(range(width - 1)), width - 1)
+        circuit.x(range(2, width))
+        return circuit
+
+    sdk_matrix = AnnotatedOperation.to_matrix
+
+    def bounded_matrix(annotation):
+        assert annotation.num_qubits < width
+        return sdk_matrix(annotation)
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", bounded_matrix)
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert protocol.verify_distributed_program(mapped, {0: readout(-pi / 4)}, (), arch)
+    assert not protocol.verify_distributed_program(
+        mapped, {0: readout(3 * pi / 4)}, (), arch
+    )
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_wide_control_of_a_definition_with_a_scalar_matrix(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import GlobalPhaseGate, UnitaryGate
+
+    from quport import protocol
+
+    phase = 0.7
+    matrix = np.asarray([[np.exp(1j * phase)]])
+
+    class ScalarAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+        def to_matrix(self):
+            return matrix
+
+    scalar = UnitaryGate(matrix) if native else ScalarAnnotation(GlobalPhaseGate(0), [])
+    body = QuantumCircuit(1)
+    body.append(scalar, [])
+    body.x(0)
+
+    width = 4
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    controls = list(range(width - 1))
+    mapped = QuantumCircuit(width)
+    mapped.append(AnnotatedOperation(body.to_gate(), ControlModifier(3)), mapped.qubits)
+
+    wrong = QuantumCircuit(width)
+    wrong.mcx(controls, width - 1)
+    reference = wrong.copy()
+    reference.mcp(phase, controls[:-1], controls[-1])
+
+    monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 2)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert protocol.verify_distributed_program(mapped, {0: reference}, (), arch)
+    assert not protocol.verify_distributed_program(mapped, {0: wrong}, (), arch)
+
+
 @pytest.mark.parametrize("powers", [(2.0,), (2, -3), (0,)])
 def test_wide_integer_annotation_powers_match_an_independent_readout(
     powers: tuple[int | float, ...], monkeypatch: pytest.MonkeyPatch
@@ -3849,6 +3947,27 @@ def test_verifiers_require_normalized_outputs(
         protocol.verify_distributed_program(actual, {0: reference}, (), arch, atol=0.99)
         is normalized
     )
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_distributed_verifier_checks_both_circuit_global_phases(measured: bool) -> None:
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    reference = QuantumCircuit(1, int(measured))
+    reference.h(0)
+    if measured:
+        reference.measure(0, 0)
+
+    phased = reference.copy()
+    phased.global_phase = 0.25
+    assert verify_distributed_program(reference, {0: phased}, (), arch)
+
+    invalid = reference.copy()
+    invalid.global_phase = float("nan")
+    assert not verify_telegate_equivalence(invalid, arch)
+    assert not verify_distributed_program(reference, {0: invalid}, (), arch)
+    assert not verify_distributed_program(invalid, {0: reference}, (), arch)
 
 
 @pytest.mark.parametrize("nested", [False, True])

@@ -84,6 +84,7 @@ from qiskit.circuit import (
     Store,
 )
 from qiskit.circuit.library import (
+    GlobalPhaseGate,
     HamiltonianGate,
     Initialize,
     PauliEvolutionGate,
@@ -1146,10 +1147,14 @@ def _base_for_annotation_synthesis(
             return base
         return AnnotatedOperation(child, base.modifiers)
 
-    if in_definition and (is_standard_gate(base) or _uses_stored_unitary(base)):
+    if in_definition:
         # The circuit packs these instructions in their native representation.
         # Their Python matrix methods apply only when read as bare operands.
-        return base
+        stored_unitary = _uses_stored_unitary(base)
+        if stored_unitary and not base.num_qubits:
+            return _unitary_definition_gate(base)
+        if stored_unitary or is_standard_gate(base):
+            return base
 
     to_matrix = getattr(base, "to_matrix", None)
     uses_gate_method = getattr(to_matrix, "__func__", None) is Gate.to_matrix
@@ -1184,7 +1189,7 @@ def _base_for_annotation_synthesis(
         try:
             unitary = UnitaryGate(matrix)
             if unitary.num_qubits == base.num_qubits:
-                return unitary.definition.to_gate()
+                return _unitary_definition_gate(unitary)
         except QiskitError:
             pass
         return None
@@ -1211,6 +1216,14 @@ def _base_for_annotation_synthesis(
         return replacement.to_gate()
     except QiskitError:
         return None
+
+
+def _unitary_definition_gate(unitary: UnitaryGate) -> Gate:
+    """Use a scalar phase directly, including on SDKs that cannot define it."""
+    if not unitary.num_qubits:
+        value = unitary.params[0][0, 0]
+        return GlobalPhaseGate(math.atan2(value.imag, value.real), label=unitary.label)
+    return unitary.definition.to_gate()
 
 
 def _synthesize_verification_controls(circuit: QuantumCircuit) -> QuantumCircuit:
@@ -1287,8 +1300,7 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
         try:
             powered = AnnotatedOperation(base, powers)
             powered = _lower_annotated_definition(powered) or powered
-            unitary = UnitaryGate(powered.to_matrix())
-            base = unitary.definition.to_gate()
+            base = _unitary_definition_gate(UnitaryGate(powered.to_matrix()))
         except QiskitError:
             return None
         # Additional controls are prepended to the operand list, so their
@@ -1562,7 +1574,7 @@ def _measurements_into_ancillas(
     circuit: QuantumCircuit, total: int, outcome_slots: Mapping[Any, int]
 ) -> QuantumCircuit:
     """Defer each readout by copying its outcome into a zeroed ancilla."""
-    out = QuantumCircuit(QuantumRegister(total, "q"))
+    out = QuantumCircuit(QuantumRegister(total, "q"), global_phase=circuit.global_phase)
     position = {qubit: index for index, qubit in enumerate(circuit.qubits)}
     for instruction in circuit.data:
         operation = instruction.operation

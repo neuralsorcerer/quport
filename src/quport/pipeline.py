@@ -3383,7 +3383,7 @@ def _scale_scalar_annotation(
         (max(Fraction(1), abs(power)) for power in powers), start=Fraction(1)
     )
     (phase,) = _principal_rotation_phases((angle,), powers, amplification)
-    powered = GlobalPhaseGate(float(phase), label=base.label)
+    powered = GlobalPhaseGate(float(phase), label=getattr(base, "label", None))
     return AnnotatedOperation(powered, controls) if controls else powered
 
 

@@ -3743,6 +3743,64 @@ def test_audit_requires_overlapping_host_ports_for_a_wide_gate(
         )
 
 
+@pytest.mark.parametrize("protocol", ["cat", "teleport"])
+@pytest.mark.parametrize("pinned", [1, 2])
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("shared_target", [False, True])
+def test_audit_counts_holds_spanning_a_gate_on_the_same_host_wire(
+    protocol: str, pinned: int, unit: float, shared_target: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=pinned + 3, comm_qubits_per_qpu=pinned + 1, async_classical=False
+    )
+    host, independent, _ = arch.block_of_qpu(0).compute
+    roots = [arch.block_of_qpu(qpu).compute[0] for qpu in range(1, pinned + 1)]
+    newcomer = arch.block_of_qpu(pinned + 1).compute[0]
+    padding = arch.block_of_qpu(pinned + 2).compute[0]
+    model = LatencyModel(
+        oneq=300 * unit,
+        twoq=10 * unit,
+        swap=10 * unit,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+
+    mapped = QuantumCircuit(arch.n_phys)
+    for root in roots:
+        mapped.cx(root, host)
+    mapped.x(newcomer)
+    gate_index = len(mapped.data)
+    target = host if shared_target else independent
+    if protocol == "cat":
+        mapped.cx(newcomer, target)
+    else:
+        mapped.swap(target, newcomer)
+    for root in roots:
+        mapped.cx(root, host)
+    mapped.x(padding)
+    mapped.x(padding)
+
+    # When the newcomer uses the other host wire, the original holds can
+    # all finish before its gate despite spanning it in instruction order.
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 600 * unit
+    assert summary.peak_ports_in_use[0] == pinned + shared_target
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if shared_target:
+        forged = replace(
+            summary, peak_ports_in_use=(pinned, *summary.peak_ports_in_use[1:])
+        )
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 reports a port peak of {pinned}, but remote gate {gate_index} "
+            f"needs at least {pinned + 1} host ports at once",
+        )
+
+
 def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     """Blocks are the plan's unit of work; ``unschedulable_gates`` counts gates.
 

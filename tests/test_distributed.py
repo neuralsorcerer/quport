@@ -2148,6 +2148,89 @@ def test_reassembly_orders_unrolled_measurements_on_both_sides_of_remote_read(
 
 
 @pytest.mark.parametrize(
+    ("depth", "before"),
+    [(1, ["for_loop"]), (2, ["for_loop"] * 2), (-1, ["measure"] * 6)],
+)
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_orders_nested_loop_writes_before_a_remote_read(
+    tmp_path: Path, depth: int, before: list[str], reload_programs: bool
+) -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    with mapped.for_loop(range(2)), mapped.for_loop(range(3)):
+        mapped.measure(0, 0)
+        mapped.measure(1, 1)
+    with mapped.if_test((mapped.cregs[0], 1)):
+        mapped.cx(0, other)
+    mapped.measure(0, 0)
+    mapped.measure(1, 1)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    local[0] = UnrollForLoops(max_target_depth=depth)(local[0])
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        files = write_distributed_program(DistributedProgram(local, ops), tmp_path)
+        local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in local}
+        mapped = qasm3.loads(qasm3_text(mapped))
+
+    merged = reassemble_distributed_program(mapped, local, ops, arch)
+    trace = _instruction_trace(merged)
+    for bit in range(2):
+        assert [name for name, _, bits in trace if bit in bits] == [
+            *before,
+            "if_else",
+            "measure",
+        ]
+
+
+def test_reassembly_rejects_an_extra_retained_inner_measurement_loop() -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(2)), mapped.for_loop(range(3)):
+        mapped.measure(0, 0)
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.cx(0, other)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    unrolled = local[0] = UnrollForLoops(max_target_depth=2)(local[0])
+    first, second, marker = unrolled.data
+    assert [item.operation.name for item in (first, second, marker)] == [
+        "for_loop",
+        "for_loop",
+        "barrier",
+    ]
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    reassemble_distributed_program(mapped, local, ops, arch)
+
+    unrolled.data.insert(2, first)
+    with pytest.raises(ValueError, match="unexpected measurement"):
+        reassemble_distributed_program(mapped, local, ops, arch)
+
+
+@pytest.mark.parametrize(
     "change", ["remove", "replace", "move", "remove_loop", "remove_identical_loop"]
 )
 def test_reassembly_rejects_changed_unrolled_measurement_occurrences(
@@ -4248,6 +4331,84 @@ def test_qasm_preserves_binary64_symbolic_gate_coefficients(
         )
         with pytest.raises(ValueError, match="gives parameters"):
             reassemble_distributed_program(changed, local, manifest, arch)
+
+
+@pytest.mark.parametrize(
+    ("form", "binding"), [("sum", 0.0), ("difference", 0.0), ("product", 1.0)]
+)
+def test_persisted_remote_gate_accepts_alternate_sdk_operand_order(
+    tmp_path: Path, form: str, binding: float
+) -> None:
+    import ast
+    import json
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    theta = Parameter("rx")
+    coefficient = nextafter(0.125, inf)
+    arch = _wide_gate_arch(2, 1)
+    native = QuantumCircuit(arch.n_phys)
+    argument = {
+        "sum": theta + coefficient,
+        "difference": theta - coefficient,
+        "product": theta * coefficient,
+    }[form]
+    native.rzz(argument, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(native, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    (parameter,) = record["params"]
+    expression = ast.parse(parameter["repr"], mode="eval").body
+    assert isinstance(expression, ast.BinOp)
+    if form == "difference":
+        alternate = (
+            f"-{coefficient!r} + rx"
+            if isinstance(expression.op, ast.Sub)
+            else f"rx - {coefficient!r}"
+        )
+    else:
+        operator = "+" if form == "sum" else "*"
+        alternate = (
+            f"{ast.unparse(expression.right)} {operator} {ast.unparse(expression.left)}"
+        )
+    assert alternate != parameter["repr"]
+    manifest = replace(
+        program.remote_ops[0],
+        params=({**parameter, "repr": alternate},),
+        qasm_input_aliases=record["qasm_input_aliases"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(native), encoding="utf-8")
+    expected = [-coefficient if form == "difference" else coefficient]
+    for mapped in (native, _load_qasm_circuit(path)):
+        restored = reassemble_distributed_program(mapped, local, [manifest], arch)
+        (restored_input,) = restored.parameters
+        bound = restored.assign_parameters({restored_input: binding})
+        assert bound.data[0].operation.params == expected
+
+    changed = [
+        alternate.replace(repr(coefficient), "0.125"),
+        alternate.replace("rx", "other_input"),
+    ]
+    if form == "difference":
+        changed.append(f"{coefficient!r} - rx")
+    for spelling in changed:
+        wrong = replace(manifest, params=({**parameter, "repr": spelling},))
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(native, local, [wrong], arch)
 
 
 @pytest.mark.parametrize("scale", ["bare", "double", "half"])

@@ -507,6 +507,16 @@ def stage_output_with_rollback(
         yield staged
 
 
+def _ignore_missing_cleanup_entry(
+    _operation: Callable[..., object], _path: str, error: BaseException
+) -> None:
+    """Allow an already removed backup without suppressing other I/O errors."""
+    if not isinstance(error, FileNotFoundError) or getattr(
+        error, "winerror", None
+    ) not in (None, 2, 3):
+        raise error
+
+
 @contextmanager
 def _restore_on_error(
     path: Path,
@@ -625,7 +635,7 @@ def _restore_on_error(
             raise
     finally:
         if backup is not None and remove_backup:
-            shutil.rmtree(backup.parent)
+            shutil.rmtree(backup.parent, onexc=_ignore_missing_cleanup_entry)
 
 
 @contextmanager
