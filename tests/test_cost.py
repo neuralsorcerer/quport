@@ -362,3 +362,38 @@ def test_integer_latency_detects_overflow_only_after_all_terms_are_added() -> No
 
     with pytest.raises(ValueError, match="local cost must be finite"):
         model.estimate_latency(1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_latency_hops_and_operation_counts_reject_numpy_durations(unit: str) -> None:
+    import numpy as np
+
+    duration = np.timedelta64(2, unit)
+    model = LatencyModel()
+    with pytest.raises(ValueError, match="hops must be a non-negative integer"):
+        model.expected_epr_time(duration)  # type: ignore[arg-type]
+    kwargs: dict[str, Any] = dict(_VALID_LATENCY_KWARGS, n_1q=duration)
+    with pytest.raises(ValueError, match="n_1q must be a non-negative integer"):
+        model.estimate_latency(**kwargs)
+    with pytest.raises(ValueError, match="size must be a non-negative integer"):
+        estimate_cost(_metrics(size=duration), model)
+
+
+@pytest.mark.parametrize("kind", ["duration", "timestamp"])
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_latency_coefficients_reject_numpy_time_values(kind: str, unit: str) -> None:
+    import numpy as np
+
+    time_value = (
+        np.timedelta64(2, unit) if kind == "duration" else np.datetime64(2, unit)
+    )
+    model = LatencyModel(oneq=time_value)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="oneq must be numeric"):
+        model.estimate_latency(1, 0, 0, 0)
+
+
+def test_latency_coefficients_accept_unitless_numeric_strings_and_arrays() -> None:
+    import numpy as np
+
+    model = LatencyModel(oneq="1.5", twoq=np.array(2.25))  # type: ignore[arg-type]
+    assert model.estimate_latency(2, 2, 0, 0) == 7.5

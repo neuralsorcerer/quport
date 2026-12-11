@@ -2494,6 +2494,10 @@ def _fractionally_powered_pauli_components(
             definition = _fractionally_powered_common_projector(
                 width, scalar, terms, powers, amplification, controls
             )
+            if definition is None:
+                definition = _fractionally_powered_projector_spectrum(
+                    width, scalar, terms, powers, amplification, controls
+                )
     if definition is None:
         return None
     return _conjugate_pauli_rotations(definition, width, rotations)
@@ -2735,6 +2739,63 @@ def _fractionally_powered_common_projector(
     circuit.compose(definition, operands, inplace=True)
     circuit.compose(basis.inverse(), inplace=True)
     return circuit
+
+
+def _fractionally_powered_projector_spectrum(
+    width: int,
+    scalar: Fraction,
+    terms: Mapping[_PauliWord, Fraction],
+    powers: Sequence[Fraction],
+    amplification: Fraction,
+    controls: list[ControlModifier],
+) -> QuantumCircuit | None:
+    """Power a bounded sum of compatible projectors on arbitrarily wide support."""
+    if len(terms) > _MAX_JOINT_SPECTRUM_QUBITS or any(
+        not set(label).issubset(_PAULI_PROJECTORS) for label, _ in terms
+    ):
+        return None
+
+    phases = [-scalar]
+    products: list[dict[int, str] | None] = [{}]
+    for (label, wires), angle in terms.items():
+        phases += [phase - angle for phase in phases]
+        factors = dict(zip(wires, label, strict=True))
+        included: list[dict[int, str] | None] = []
+        for product in products:
+            # Compatible local axes imply that two different factors on the
+            # same wire have disjoint support.
+            if product is None or any(
+                product[wire] != factors[wire]
+                for wire in product.keys() & factors.keys()
+            ):
+                included.append(None)
+            else:
+                included.append(product | factors)
+        products += included
+
+    reduced = _principal_rotation_phases(phases, powers, amplification)
+    # Convert the joint phases into inclusion-exclusion coefficients of the
+    # projector products. This represents the phase on every basis state
+    # without computing eigenvalues for each individual qubit.
+    for shift in range(len(terms)):
+        bit = 1 << shift
+        for mask in range(bit, len(reduced)):
+            if mask & bit:
+                reduced[mask] -= reduced[mask ^ bit]
+
+    intersections: dict[_PauliWord, Fraction] = {}
+    for product, phase in zip(products[1:], reduced[1:], strict=True):
+        if product is None or not phase:
+            continue
+        wires = tuple(sorted(product))
+        word = ("".join(product[wire] for wire in wires), wires)
+        intersections[word] = intersections.get(word, Fraction()) - phase
+    return _projector_exponential_with_controls(
+        width,
+        -reduced[0],
+        {word: angle for word, angle in intersections.items() if angle},
+        controls,
+    )
 
 
 def _fractionally_powered_pauli_evolution(

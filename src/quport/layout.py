@@ -6,18 +6,19 @@
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
 from numbers import Integral
-from typing import SupportsFloat, SupportsIndex, cast
 
 from qiskit import QuantumCircuit
 
-from quport._validation import _validate_interaction_weight, is_boolean
+from quport._validation import (
+    _validate_interaction_weight,
+    validate_nonnegative_finite_float,
+)
 from quport.architecture import MultiQPUArchitecture
 from quport.interaction import extract_twoq_weights
 
@@ -36,21 +37,6 @@ def _validate_positive_int(value: object, *, label: str) -> int:
     out = _validate_nonnegative_int(value, label=label)
     if out <= 0:
         raise ValueError(f"{label} must be positive")
-    return out
-
-
-def _validate_nonnegative_float(value: object, *, label: str) -> float:
-    """Return a finite non-negative float, rejecting booleans."""
-    if is_boolean(value):
-        raise ValueError(f"{label} must be numeric, not boolean")
-    try:
-        out = float(cast(SupportsFloat | SupportsIndex | str, value))
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"{label} must be numeric") from None
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite")
-    if out < 0.0:
-        raise ValueError(f"{label} must be non-negative")
     return out
 
 
@@ -203,7 +189,7 @@ def choose_comm_logicals_diverse(
     n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
     penalty = Fraction(
-        _validate_nonnegative_float(diversity_penalty, label="diversity_penalty")
+        validate_nonnegative_finite_float(diversity_penalty, label="diversity_penalty")
     )
 
     if slots == 0:

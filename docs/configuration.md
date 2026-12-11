@@ -99,6 +99,8 @@ the write succeeds. Symbolic links, hard links, and devices are opened directly.
 latency proxy and validates all counts and coefficients before computing. The
 optional `depth` argument adds a soft depth penalty and is not a replacement for a
 schedule estimator.
+Supply counts as integers and latency coefficients as numbers in a consistent
+unit. Convert NumPy durations to that unit before passing them to the model.
 
 `expected_epr_time(hops)` returns `hops * epr_gen / epr_success_prob`, the expected
 time to distribute one EPR pair across `hops` links: entanglement generation is

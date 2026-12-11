@@ -20,7 +20,7 @@ from typing import Any, Callable, TypeVar, cast
 
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
-from qiskit.circuit import CircuitError
+from qiskit.circuit import CircuitError, Parameter
 from qiskit.exceptions import MissingOptionalLibraryError
 from qiskit.qasm3.exceptions import QASM3ExporterError, QASM3ImporterError
 from qiskit.transpiler.exceptions import TranspilerError
@@ -542,10 +542,12 @@ def _mapped_layouts(mapped: QuantumCircuit) -> tuple[list[int], list[int]]:
     )
 
 
-def _qasm3_or_exit(circuit: QuantumCircuit) -> str:
+def _qasm3_or_exit(
+    circuit: QuantumCircuit, *, input_names: Mapping[Parameter, str] | None = None
+) -> str:
     """Render ``circuit`` as OpenQASM 3, or say why it cannot be and exit."""
     try:
-        text = qasm3_text(circuit)
+        text = qasm3_text(circuit, _input_names=input_names)
         text.encode("utf-8")
         return text
     except (ValueError, QASM3ExporterError) as exc:
@@ -1287,7 +1289,7 @@ def split(
     prog = split_into_qpus(res.mapped_circuit, arch)
 
     files = {
-        f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit)
+        f"qpu_{qpu}.qasm": _qasm3_or_exit(circuit, input_names=prog.qasm_input_names)
         for qpu, circuit in prog.local_circuits.items()
     }
     files["remote_ops.json"] = _render_remote_ops_json(
@@ -1814,7 +1816,9 @@ def compile_dist(
         raise typer.Exit(code=1)
 
     files = {
-        f"qpu_{qpu}_routed.qasm": _qasm3_or_exit(circuit)
+        f"qpu_{qpu}_routed.qasm": _qasm3_or_exit(
+            circuit, input_names=res.program.qasm_input_names
+        )
         for qpu, circuit in res.local_routed.items()
     }
     # The manifest uses the physical positions in the routed programs. Local

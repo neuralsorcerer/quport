@@ -2935,6 +2935,51 @@ def test_audit_includes_earlier_source_holds_on_a_late_host() -> None:
     assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize("protocol", ["cat", "teleport"])
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("port_capacity", [1, 2])
+def test_audit_bounds_port_holds_with_different_root_deadlines(
+    protocol: str, unit: float, port_capacity: int
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, comm_qubits_per_qpu=port_capacity, async_classical=False)
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=20 * unit,
+        swap=10 * unit,
+        epr_gen=10 * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for qpu, host in enumerate(arch.block_of_qpu(0).compute, start=1):
+        root = arch.block_of_qpu(qpu).compute[0]
+        if protocol == "cat":
+            mapped.cx(root, host)
+        else:
+            mapped.swap(host, root)
+        if qpu < 3:
+            mapped.x(root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (160 if port_capacity == 1 else 130) * unit
+    assert summary.peak_ports_in_use[0] == port_capacity
+    assert summary.port_busy_time[0] == 90 * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if port_capacity == 1:
+        # Both 30-unit holds with a 100-unit tail need to finish within
+        # 40 units. The third hold has no work left after release.
+        claim = 140 * unit
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but QPU 0 needs at least {160 * unit} for "
+            f"port holds followed by {100 * unit} or more of work",
+        )
+
+
 def test_local_root_work_can_run_during_a_live_host_hold() -> None:
     from quport.schedule import audit_entanglement_schedule
 

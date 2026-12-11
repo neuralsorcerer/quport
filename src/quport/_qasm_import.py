@@ -55,6 +55,7 @@ from qiskit_qasm3_import.state import LocalScope, State
 from quport._classical import _UnusedUintDeclaration
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
+    _DeferredPhaseDivision,
     _DeferredScalarPhaseGate,
     _PhaseBinding,
     _principal_raw_phase,
@@ -176,10 +177,10 @@ def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | 
     return operand, divisor
 
 
-def _sqrt_phase_quotient(
+def _literal_phase_quotient(
     node: ast.Expression,
 ) -> tuple[ast.Expression, int | float] | None:
-    """Read a literal attenuation evaluated as binary64 before the root."""
+    """Read a literal attenuation evaluated as binary64 after binding."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name != "/":
         return None
     literal = _signed_phase_literal(node.rhs)
@@ -205,7 +206,7 @@ def _deferred_sqrt_input(
             and argument.op.name == "/"
             and isinstance(argument.rhs, (ast.IntegerLiteral, ast.FloatLiteral))
         ):
-            return _sqrt_phase_quotient(argument)
+            return _literal_phase_quotient(argument)
     return None
 
 
@@ -639,7 +640,9 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_AliasStatement(self, node: ast.AliasStatement) -> None:
         # The right-hand side still sees the outer binding. The name only
         # shadows it in the remaining statements of this local scope.
-        if isinstance(node.value, (ast.IndexExpression, ast.Concatenation)):
+        if isinstance(
+            node.value, (ast.Identifier, ast.IndexExpression, ast.Concatenation)
+        ):
             self.register_view_operands.add(id(node.value))
         self.visit(node.value)
         name = node.target.name
@@ -1607,8 +1610,23 @@ class _CompatibilityConverter(ConvertVisitor):
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         binding = self._phase_bindings.get(id(node))
-        root = _deferred_sqrt_input(node.argument) if binding == "deferred" else None
-        argument, sqrt_divisor = root if root is not None else (node.argument, None)
+        quotient = None
+        if binding == "deferred":
+            quotient = _deferred_sqrt_input(node.argument)
+        elif binding == "deferred-quotient":
+            quotient = _literal_phase_quotient(node.argument)
+            if quotient is None:
+                raise QASM3ImporterError(
+                    "a deferred quotient requires a finite literal divisor "
+                    "with magnitude at least one"
+                )
+        argument = node.argument
+        division = None
+        if quotient is not None:
+            argument, divisor = quotient
+            division = _DeferredPhaseDivision(
+                divisor, square_root=binding == "deferred"
+            )
         has_turn = _has_turn_constant(node.argument)
         ignored_turn_nodes: set[int] | None = (
             set() if self._exact_numeric and has_turn else None
@@ -1621,7 +1639,7 @@ class _CompatibilityConverter(ConvertVisitor):
         if self._exact_numeric and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
-        if binding == "deferred":
+        if binding in {"deferred", "deferred-quotient"}:
             powers = self._scalar_phase_powers(node, context)
             if (
                 not isinstance(angle, ParameterExpression)
@@ -1637,7 +1655,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
             factors = tuple(int(exponent) for _, exponent in powers)
             context.circuit.append(
-                _DeferredScalarPhaseGate(angle, factors, sqrt_divisor=sqrt_divisor), []
+                _DeferredScalarPhaseGate(angle, factors, division=division), []
             )
             self.phase_repaired = True
             return context
@@ -2031,7 +2049,7 @@ class _CompatibilityConverter(ConvertVisitor):
 
     def _portable_deferred_phase_base(
         self, node: ast.Expression, context: State, angle: ParameterExpression
-    ) -> tuple[ParameterExpression, int | float | None] | None:
+    ) -> tuple[ParameterExpression, _DeferredPhaseDivision | None] | None:
         """Preserve an attenuated input or unary function before outer scaling."""
         name = None
         if isinstance(node, ast.FunctionCall):
@@ -2053,8 +2071,10 @@ class _CompatibilityConverter(ConvertVisitor):
         attenuation: tuple[ast.Expression, int | float] | None = _phase_binary_divisor(
             node
         )
-        if attenuation is None and name == "sqrt":
-            attenuation = _sqrt_phase_quotient(node)
+        ordered_division = name == "sqrt"
+        if attenuation is None and (ordered_division or name is None):
+            attenuation = _literal_phase_quotient(node)
+            ordered_division = True
         if attenuation is None:
             return None
         input_node, divisor = attenuation
@@ -2073,8 +2093,8 @@ class _CompatibilityConverter(ConvertVisitor):
         if divisor < 0 and not negate and name != "cos":
             base = -base
         divisor = abs(divisor)
-        if name == "sqrt":
-            return base, divisor
+        if ordered_division:
+            return base, _DeferredPhaseDivision(divisor, square_root=name == "sqrt")
         # Binary64 multiplication by the reciprocal has the same rounding as
         # division by this power of two. Keep the integer division in the SDK's
         # symbolic expression so it cannot discard a real factor on binding.
@@ -2165,7 +2185,7 @@ class _CompatibilityConverter(ConvertVisitor):
             ordinary = []
             for term in addends:
                 factored: tuple[ParameterExpression, tuple[int, ...]] | None = None
-                sqrt_divisor = None
+                division = None
                 if isinstance(term, Parameter):
                     factored = term, ()
                 elif isinstance(term, ParameterExpression) and term.parameters:
@@ -2182,7 +2202,7 @@ class _CompatibilityConverter(ConvertVisitor):
                                 node.argument, context, term
                             )
                             if portable is not None:
-                                base, sqrt_divisor = portable
+                                base, division = portable
                                 factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
@@ -2199,9 +2219,7 @@ class _CompatibilityConverter(ConvertVisitor):
                         for scale in accumulate(combined, operator.mul)
                     ):
                         deferred.append(
-                            _DeferredScalarPhaseGate(
-                                base, combined, sqrt_divisor=sqrt_divisor
-                            )
+                            _DeferredScalarPhaseGate(base, combined, division=division)
                         )
                         continue
                 ordinary.append(term)
@@ -2399,6 +2417,32 @@ class _CompatibilityConverter(ConvertVisitor):
         else:
             value, value_type = super()._resolve_generic(node, context, strict)
         return value, value_type
+
+    def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
+        reference = node.value
+        value = None
+        if isinstance(reference, ast.Identifier):
+            value, _ = self._resolve_generic(reference, context, strict=True)
+        elif (
+            isinstance(reference, ast.IndexExpression)
+            and (index := _single_index_operand(reference)) is not None
+        ):
+            resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
+            collection, value_type = resolver.resolve(reference.collection)
+            if isinstance(value_type, import_types.BitArray):
+                position, _ = self._resolve_integer_constant(index, context)
+                if not -len(collection) <= position < len(collection):
+                    raise_from_node(index, "an alias index is outside its bit array")
+                value = collection[position]
+        if isinstance(value, Clbit):
+            # A scalar alias refers to the same wire in this lexical scope.
+            context.symbol_table.insert(
+                Symbol(node.target.name, value, import_types.Bit(), context.scope, node)
+            )
+            self.register_view_repaired = True
+            return context
+        converted: State = super().visit_AliasStatement(node, context)
+        return converted
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         if (

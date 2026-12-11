@@ -850,6 +850,28 @@ def test_route_link_loads_rejects_non_numeric_traffic_entries() -> None:
         route_link_loads(traffic, sp)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.array(np.timedelta64(2, "ns")),
+        np.array(np.datetime64(2, "ns"), dtype=object),
+        np.array([np.timedelta64(2, "ns")], dtype=object),
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_route_link_loads_rejects_numpy_time_arrays(
+    value: np.ndarray, nested: bool
+) -> None:
+    if nested:
+        outer = np.empty((), dtype=object)
+        outer[()] = value
+        value = outer
+    traffic = [[0.0, value], [value, 0.0]]
+    sp = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match="traffic matrix must contain numeric values"):
+        route_link_loads(traffic, sp)
+
+
 def test_route_link_loads_rejects_bool_traffic_entries() -> None:
     traffic = [[0.0, True], [True, 0.0]]
     sp = all_pairs_shortest_paths([[1], [0]])

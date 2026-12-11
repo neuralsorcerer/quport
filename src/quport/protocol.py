@@ -519,7 +519,8 @@ def verify_telegate_equivalence(
     state combines the mapped circuit's data state with every ancilla in
     ``|0>``. Comparing against this joint state checks the data and catches
     ancillas that could contaminate the next block when reused. The result is
-    specific to the sampled input and the fidelity tolerance ``atol``.
+    specific to the sampled input and the fidelity tolerance ``atol``. Both
+    simulated states must have unit norm within Qiskit's statevector tolerance.
 
     Aggregating across a root operation that violates
     :mod:`quport.entanglement`'s diagonality rule can move the cat ancilla out
@@ -622,8 +623,9 @@ def verify_distributed_program(
     routed circuit to its logical layout lets the verifier discard the same
     measured qubits from both circuits. This accepts readout-equivalent gate
     and routing changes while catching changes to the distribution or to the
-    remaining data. The mapped circuit must measure each qubit and write each
-    classical bit at most once.
+    remaining data. Both simulated states must have unit norm within Qiskit's
+    statevector tolerance. The mapped circuit must measure each qubit and write
+    each classical bit at most once.
 
     Parameters
     ----------
@@ -1571,15 +1573,21 @@ def _measurement_fidelity(
 
 
 def _normalized_fidelity(overlap: float, actual: Any, expected: Any) -> float:
-    """Square an overlap after removing simulator drift from the state norms."""
+    """Square an overlap for valid state vectors, compensating for rounding."""
     import numpy as np
+    from qiskit.quantum_info import Statevector
 
-    norm_product = float(
-        np.vdot(actual, actual).real * np.vdot(expected, expected).real
-    )
-    if not math.isfinite(norm_product) or norm_product <= 0:
+    actual_norm_squared = float(np.vdot(actual, actual).real)
+    expected_norm_squared = float(np.vdot(expected, expected).real)
+    # Statevector.is_valid compares the amplitude norm with 1 using np.allclose.
+    # Use the inner products needed for fidelity to avoid scanning both arrays again.
+    norm_tolerance = Statevector.atol + Statevector.rtol
+    if any(
+        not (squared > 0 and abs(math.sqrt(squared) - 1.0) <= norm_tolerance)
+        for squared in (actual_norm_squared, expected_norm_squared)
+    ):
         return 0.0
-    return overlap**2 / norm_product
+    return overlap**2 / (actual_norm_squared * expected_norm_squared)
 
 
 def _widen(circuit: QuantumCircuit, total: int) -> QuantumCircuit:

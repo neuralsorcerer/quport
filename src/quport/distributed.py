@@ -18,7 +18,7 @@ import shutil
 import stat
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from fractions import Fraction
 from functools import cache, partial
@@ -72,6 +72,7 @@ from quport._artifacts import (
 from quport._classical import _UnusedUintDeclaration, iter_expression_wires
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
+    _DeferredPhaseDivision,
     _DeferredScalarPhaseGate,
     _PhaseBinding,
     finite_phase_angle,
@@ -510,6 +511,10 @@ class DistributedProgram:
 
     local_circuits: dict[int, QuantumCircuit]
     remote_ops: list[RemoteOp]
+    # Use the mapped program's input names when exporting a QPU in isolation.
+    qasm_input_names: dict[Parameter, str] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def remote_ops_payload(self) -> list[dict[str, Any]]:
         """Return the ordered remote-operation manifest as JSON-safe dictionaries."""
@@ -755,7 +760,9 @@ def _qasm3_resource_stems(circuit: QuantumCircuit) -> set[str]:
     return stems
 
 
-def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
+def _qasm_export_view(
+    circuit: QuantumCircuit, *, input_names: Iterable[str] = ()
+) -> QuantumCircuit:
     """Make lexical loop binders unambiguous in a temporary export circuit."""
     pending = [circuit]
     blocks_to_reserve: list[QuantumCircuit] = []
@@ -784,6 +791,7 @@ def _qasm_export_view(circuit: QuantumCircuit) -> QuantumCircuit:
         for parameter in _qasm_free_parameters(circuit)
         for stem in _qasm3_name_stems(parameter.name)
     }
+    inputs.update(input_names)
     reserved.update(inputs)
     next_index = 0
 
@@ -887,7 +895,9 @@ def _qasm_safe_inputs(
     }
 
 
-def qasm3_text(circuit: QuantumCircuit) -> str:
+def qasm3_text(
+    circuit: QuantumCircuit, *, _input_names: Mapping[Parameter, str] | None = None
+) -> str:
     """Return ``circuit`` as OpenQASM 3, the way every QuPort writer emits it.
 
     Add missing integer loop types and correct descending range endpoints on
@@ -915,9 +925,23 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
     try:
-        safe_inputs, _ = _qasm_safe_inputs(circuit)
+        safe_inputs, originals = _qasm_safe_inputs(circuit)
+        aliases: dict[Parameter, str] = {}
+        if _input_names is not None:
+            for parameter in _qasm_free_parameters(safe_inputs):
+                original = originals.get(parameter, parameter)
+                if original not in _input_names:
+                    raise ValueError(
+                        f"the mapped program has no OpenQASM input name for {original.name!r}"
+                    )
+                aliases[parameter] = _input_names[original]
+            if len(set(aliases.values())) != len(aliases):
+                raise ValueError("coordinated OpenQASM input names must be unique")
         source = _qasm3_dumps_with_phase(
-            _scope_qasm3_wires(_qasm_export_view(safe_inputs))
+            _scope_qasm3_wires(
+                _qasm_export_view(safe_inputs, input_names=aliases.values())
+            ),
+            input_names=aliases,
         )
     except QASM3ExporterError as exc:
         if "classical registers" not in str(exc) or "alias" not in str(exc):
@@ -927,6 +951,11 @@ def qasm3_text(circuit: QuantumCircuit) -> str:
             "express only as aliases, and Qiskit writes those in a form "
             "OpenQASM 3 parsers cannot read back; give each bit to one register"
         ) from exc
+
+    if aliases and set(_QASM_PARAMETER_DECLARATION.findall(source)) != set(
+        aliases.values()
+    ):
+        raise ValueError("OpenQASM changed the coordinated input names")
 
     # Repair only the headers emitted by Qiskit, preserving their scopes and
     # variable names. OpenQASM requires a type and a nonempty discrete set.
@@ -1576,8 +1605,13 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
-def _qasm_phase_with_root(argument: str, divisor: int | float | None) -> str:
-    return f"sqrt(({argument}) / {divisor})" if divisor is not None else argument
+def _qasm_phase_with_division(
+    argument: str, division: _DeferredPhaseDivision | None
+) -> str:
+    if division is None:
+        return argument
+    quotient = f"({argument}) / {division.divisor}"
+    return f"sqrt({quotient})" if division.square_root else quotient
 
 
 def _argument_parameters(gate: Gate) -> set[Parameter]:
@@ -1746,7 +1780,9 @@ def _qasm_duration_parts(
     return duration, unit
 
 
-def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
+def _qasm3_dumps_with_phase(
+    circuit: QuantumCircuit, *, input_names: Mapping[Parameter, str]
+) -> str:
     """Export circuit phases and instantiated custom gates with Qiskit's builder."""
     from contextlib import contextmanager
     from io import StringIO
@@ -1770,6 +1806,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         for parameter in circuit.parameters
         for stem in _qasm3_name_stems(parameter.name)
     }
+    parameter_stems.update(input_names.values())
     while any(stem.startswith(gate_parameter_prefix) for stem in parameter_stems):
         gate_parameter_prefix = "_" + gate_parameter_prefix
     gate_contexts = count()
@@ -2134,7 +2171,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
             self,
             phase: float | ParameterExpression,
             *,
-            sqrt_divisor: int | float | None = None,
+            division: _DeferredPhaseDivision | None = None,
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
@@ -2142,7 +2179,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 self._rebind_scoped_parameters(phase),
                 wire=True,
             )
-            source = _qasm_phase_with_root(source, sqrt_divisor)
+            source = _qasm_phase_with_division(source, division)
             # Qiskit prints asin/acos/atan, while OpenQASM spells them with arc.
             expression: ast.Expression = ast.StringifyAndPray(
                 re.sub(r"(?<!\w)a(?=(?:sin|cos|tan)\()", "arc", source)
@@ -2291,9 +2328,9 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                     (
                         (
                             self._phase_expression(
-                                term.params[0], sqrt_divisor=term.sqrt_divisor
+                                term.params[0], division=term.division
                             ),
-                            "deferred",
+                            term.phase_binding,
                             term.factors,
                         )
                         if isinstance(term, _DeferredScalarPhaseGate)
@@ -2359,6 +2396,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
         experimental=exporter.experimental,
     )
     builder.symbols = PhaseSymbols()
+    builder.symbols.parameter_aliases.update(input_names)
     with StringIO() as stream:
         PhasePrinter(
             stream, indent=exporter.indent, experimental=exporter.experimental
@@ -2438,7 +2476,7 @@ def write_distributed_program(
     # new programs beside a stale manifest that no longer matches them.
     rendered: dict[str, str] = {}
     for qpu_id, circuit in sorted(entries.items()):
-        text = qasm3_text(circuit)
+        text = qasm3_text(circuit, _input_names=program.qasm_input_names)
         if circuit.layout is None:
             # Qiskit declares loose qubits first, then registers. A circuit
             # whose bit order differs would assign the manifest's physical
@@ -3319,7 +3357,10 @@ def reassemble_distributed_program(
             if original_program is None:
                 original_program = split_into_qpus(mapped, arch)
             circuit = _rebind_qasm_parameters(
-                circuit, original_program.local_circuits[qpu], source_input_names
+                circuit,
+                original_program.local_circuits[qpu],
+                source_input_names,
+                original_program.qasm_input_names or {},
             )
         # Use the rebound phase so symbolic inputs match the merged gates.
         if _has_qasm3_phase(circuit):
@@ -4363,13 +4404,16 @@ def _deferred_phase_record(
             return node
 
     expression = ast.parse(
-        _qasm_phase_with_root(_qasm_phase_text(angle, wire=True), gate.sqrt_divisor),
+        _qasm_phase_with_division(_qasm_phase_text(angle, wire=True), gate.division),
         mode="eval",
     )
-    return {
+    record = {
         "scale": hex(gate.scale),
         "angle": ast.unparse(NormalizeAngle().visit(expression)),
     }
+    if gate.phase_binding == "deferred-quotient":
+        record["evaluation"] = "binary64-division"
+    return record
 
 
 def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
@@ -6282,6 +6326,7 @@ def _rebind_qasm_parameters(
     circuit: QuantumCircuit,
     source: QuantumCircuit,
     source_names: Mapping[Parameter, str],
+    coordinated_names: Mapping[Parameter, str],
 ) -> QuantumCircuit:
     """Reconnect imported symbolic inputs to the corresponding source objects."""
     imported_parameters = _qasm_free_parameters(circuit)
@@ -6289,6 +6334,29 @@ def _rebind_qasm_parameters(
         return circuit
     free, source_indices = _qasm_parameter_scopes(source)
     source_parameters = set(free)
+    candidates: list[dict[Parameter, Parameter]] = []
+    partial: dict[Parameter, Parameter] | None = None
+    if source_parameters <= coordinated_names.keys():
+        coordinated = {
+            coordinated_names[parameter]: parameter for parameter in source_parameters
+        }
+        imported_names = {parameter.name for parameter in imported_parameters}
+        if imported_names <= coordinated.keys():
+            bindings = {
+                parameter: coordinated[parameter.name]
+                for parameter in imported_parameters
+                if parameter not in source_parameters
+            }
+            bound = {
+                bindings.get(parameter, parameter) for parameter in imported_parameters
+            }
+            if len(bound) == len(imported_parameters):
+                if imported_names == coordinated.keys():
+                    candidates.append(bindings)
+                else:
+                    # Routing can remove names before either style of export.
+                    # A subset can disprove a unique choice, but cannot prove one.
+                    partial = bindings
     # Local programs were exported from the original names in their own
     # namespaces. A separately exported mapped file can have different suffixes.
     renamed = {
@@ -6296,7 +6364,6 @@ def _rebind_qasm_parameters(
         for parameter, name in source_names.items()
         if parameter in source_parameters and name != parameter.name
     }
-    candidates = []
     failure: ValueError | None = None
     for model in (renamed, {}) if renamed else ({},):
         try:
@@ -6315,7 +6382,9 @@ def _rebind_qasm_parameters(
         assert failure is not None
         raise failure
     bindings = candidates[0]
-    if any(candidate != bindings for candidate in candidates[1:]):
+    if (partial is not None and partial != bindings) or any(
+        candidate != bindings for candidate in candidates[1:]
+    ):
         raise ValueError(
             "cannot uniquely identify local OpenQASM inputs across export scopes"
         )
@@ -7694,7 +7763,11 @@ def split_into_qpus(
                 for qpu in qpu_order:
                     emit_marker(qpu, qpu_qubits[qpu], label)
 
-    return DistributedProgram(local_circuits=local, remote_ops=remote_ops)
+    return DistributedProgram(
+        local_circuits=local,
+        remote_ops=remote_ops,
+        qasm_input_names=phase_names() if mapped.parameters else None,
+    )
 
 
 #: Label of the barriers that hold events in order while a circuit is routed.

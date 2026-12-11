@@ -36,8 +36,8 @@ def _is_integral_index(value: object) -> TypeGuard[Integral]:
 
 
 def validate_nonnegative_integral(value: object, *, label: str) -> int:
-    """Return a non-negative integer, rejecting booleans and non-integral values."""
-    if type(value) is bool or not isinstance(value, Integral):
+    """Return a non-negative integer index with no units."""
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be a non-negative integer")
     out = int(value)
     if out < 0:
@@ -45,12 +45,39 @@ def validate_nonnegative_integral(value: object, *, label: str) -> int:
     return out
 
 
+def _coerce_unitless_float(value: object) -> float:
+    """Convert numeric values without interpreting NumPy times as raw counts."""
+    if type(value) is float:
+        return value
+    operand = value
+    if isinstance(operand, np.ndarray) and operand.dtype.kind == "O":
+        # Check the contents of singleton object arrays while retaining
+        # NumPy's shape checks for the original argument.
+        visited: set[int] = set()
+        while (
+            isinstance(operand, np.ndarray)
+            and operand.dtype.kind == "O"
+            and operand.size == 1
+        ):
+            if id(operand) in visited:
+                raise TypeError(
+                    "a recursive NumPy array cannot be converted to a number"
+                )
+            visited.add(id(operand))
+            operand = operand.item()
+    if isinstance(operand, np.datetime64 | np.timedelta64) or (
+        isinstance(operand, np.ndarray) and operand.dtype.kind in "mM"
+    ):
+        raise TypeError("NumPy time values require an explicit unit conversion")
+    return float(cast(SupportsFloat | SupportsIndex | str, value))
+
+
 def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
     """Return a finite non-negative float, rejecting booleans."""
     if is_boolean(value):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
-        out = float(cast(SupportsFloat | SupportsIndex | str, value))
+        out = _coerce_unitless_float(value)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(out):
@@ -64,11 +91,11 @@ def _coerce_binary_weight(value: SupportsFloat | SupportsIndex | str) -> int | f
     """Use a float unless it would round a supplied integer."""
     if type(value) is float:
         return value
-    if isinstance(value, Integral):
+    if _is_integral_index(value):
         integer = int(value)
         rounded = float(integer)
         return integer if integer != rounded else rounded
-    return float(value)
+    return _coerce_unitless_float(value)
 
 
 def _validate_interaction_weight(value: object) -> int | float:

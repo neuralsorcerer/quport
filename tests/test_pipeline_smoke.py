@@ -2719,6 +2719,97 @@ def test_fractional_power_factors_a_wide_common_projector(
     np.testing.assert_allclose(simulated, expected, rtol=0, atol=5e-13)
 
 
+@pytest.mark.parametrize("exclusive", [False, True], ids=["overlap", "exclusive"])
+def test_fractional_power_uses_projector_predicates_without_common_factors(
+    monkeypatch: pytest.MonkeyPatch, exclusive: bool
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparseObservable, Statevector
+    from qiskit.synthesis import MatrixExponential
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import _lower_for_statevector
+
+    width = 11
+    labels = "0r+1l0r+1l0"
+    if exclusive:
+        complement = labels.translate(str.maketrans("01rl+-", "10lr-+"))
+        projectors = [(labels, list(range(width))), (complement, list(range(width)))]
+    else:
+        projectors = [
+            (labels[::2], list(range(0, width, 2))),
+            (labels[1::2], list(range(1, width, 2))),
+        ]
+    terms = [
+        (label, wires, weight)
+        for (label, wires), weight in zip(projectors, (2.0, 2.25), strict=True)
+    ]
+    # The individual energies lie below the principal cut, while the
+    # overlap crosses it after the first integer power.
+    terms.append(("", [], 0.375))
+    gate = PauliEvolutionGate(
+        SparseObservable.from_sparse_list(terms, width),
+        time=0.25,
+        synthesis=MatrixExponential(),
+    )
+    source = QuantumCircuit(width + 1)
+    source.append(
+        AnnotatedOperation(
+            gate,
+            [
+                PowerModifier(4),
+                PowerModifier(0.5),
+                ControlModifier(1, 0),
+                PowerModifier(-3),
+            ],
+        ),
+        source.qubits,
+    )
+
+    preparation = source.copy_empty_like()
+    for wire in range(source.num_qubits):
+        preparation.ry(0.19 * (wire + 1), wire)
+        preparation.rz(0.23 * (wire + 1), wire)
+    eigenbasis = QuantumCircuit(width)
+    for wire, label in enumerate(labels):
+        if label in "rl+-":
+            eigenbasis.h(wire)
+        if label in "rl":
+            eigenbasis.s(wire)
+    # Evaluate both projectors directly on each basis state. The even
+    # slice is selected by the open outer control.
+    nodes = np.arange(1 << width)
+    energy = np.zeros_like(nodes, dtype=float)
+    for label, wires, weight in terms:
+        mask = sum(1 << wire for wire in wires)
+        state = sum(
+            1 << wire
+            for symbol, wire in zip(label, wires, strict=True)
+            if symbol in "1l-"
+        )
+        energy += weight * (nodes & mask == state)
+    expected = Statevector(preparation).data.copy()
+    active = Statevector(expected[::2]).evolve(eigenbasis.inverse()).data
+    active *= np.exp(-1.5j * np.angle(np.exp(-1j * energy)))
+    expected[::2] = Statevector(active).evolve(eigenbasis).data
+
+    def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a two-projector spectrum formed a full-width matrix")
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
+    monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
+    for circuit in (
+        _translate_to_basis(source, ("u", "cx"), seed=0),
+        _lower_for_statevector(source),
+    ):
+        actual = Statevector(preparation.compose(circuit)).data
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=5e-13)
+
+
 @pytest.mark.parametrize("nested", [True, False], ids=["stacked", "combined"])
 @pytest.mark.parametrize(
     ("label", "weight", "scalar", "time", "powers", "state", "phases"),

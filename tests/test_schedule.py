@@ -1697,6 +1697,38 @@ def test_topology_schedule_summary_to_dict_rejects_invalid_fields(
 
 
 @pytest.mark.parametrize(
+    ("field", "description"),
+    [("makespan", "finite non-negative number"), ("layers", "non-negative integer")],
+)
+def test_topology_schedule_rejects_durations_in_report_fields(
+    field: str, description: str
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    circuit = QuantumCircuit(1)
+    circuit.x(0)
+    latency = LatencyModel(oneq=1)
+    plan = estimate_topology_schedule_plan(circuit, arch, latency)
+    assert getattr(plan.summary, field) == 1
+    assert audit_topology_schedule_plan(plan, arch, latency, circuit) == ()
+
+    summary = replace(plan.summary, **{field: np.timedelta64(1, "ns")})
+    claimed = replace(plan, summary=summary)
+    with pytest.raises(ValueError, match=rf"summary\.{field} must be"):
+        claimed.to_dict()
+    problems = audit_topology_schedule_plan(claimed, arch, latency, circuit)
+    assert any(
+        problem.startswith(f"summary.{field} ") and problem.endswith(description)
+        for problem in problems
+    )
+
+
+@pytest.mark.parametrize(
     "round_trace,match",
     [
         (

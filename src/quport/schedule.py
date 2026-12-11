@@ -15,9 +15,9 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import groupby
-from numbers import Integral, Real
+from numbers import Real
 from sys import float_info
-from typing import Any, SupportsFloat, SupportsIndex, TypeAlias, cast
+from typing import Any, TypeAlias, cast
 
 from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.circuit import (
@@ -40,7 +40,12 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 
 from quport._classical import iter_expression_wires
-from quport._validation import is_boolean
+from quport._validation import (
+    _coerce_unitless_float,
+    _is_integral_index,
+    is_boolean,
+    validate_nonnegative_finite_float,
+)
 from quport.aggregation import (
     AggregationPlan,
     RemoteBlock,
@@ -119,24 +124,10 @@ def _validated_bool(value: object, *, label: str) -> bool:
 def _validated_nonnegative_int(value: object, *, label: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{label} must be an integer, not boolean")
-    if not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     out = int(value)
     if out < 0:
-        raise ValueError(f"{label} must be non-negative")
-    return out
-
-
-def _validated_nonnegative_finite(value: object, *, label: str) -> float:
-    if is_boolean(value):
-        raise ValueError(f"{label} must be numeric, not boolean")
-    try:
-        out = float(cast(SupportsFloat | SupportsIndex | str, value))
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"{label} must be numeric") from None
-    if not math.isfinite(out):
-        raise ValueError(f"{label} must be finite")
-    if out < 0.0:
         raise ValueError(f"{label} must be non-negative")
     return out
 
@@ -191,17 +182,17 @@ def _validated_latency_values(
     validate_gate = (
         _validate_latency_coefficient
         if exact_gate_costs
-        else _validated_nonnegative_finite
+        else validate_nonnegative_finite_float
     )
     return _ValidatedLatencyValues(
         oneq=validate_gate(model.oneq, label="oneq"),
         twoq=validate_gate(model.twoq, label="twoq"),
         swap=validate_gate(model.swap, label="swap"),
-        epr_gen=_validated_nonnegative_finite(model.epr_gen, label="epr_gen"),
-        classical_rtt=_validated_nonnegative_finite(
+        epr_gen=validate_nonnegative_finite_float(model.epr_gen, label="epr_gen"),
+        classical_rtt=validate_nonnegative_finite_float(
             model.classical_rtt, label="classical_rtt"
         ),
-        remote_gate_overhead=_validated_nonnegative_finite(
+        remote_gate_overhead=validate_nonnegative_finite_float(
             model.remote_gate_overhead, label="remote_gate_overhead"
         ),
     )
@@ -226,13 +217,16 @@ def _qubit_qpu_indices(
     n_qpus = arch.cfg.n_qpus
     for phys in range(len(qubits)):
         qpu = arch.qpu_of_phys(phys)
-        if isinstance(qpu, bool) or not isinstance(qpu, Integral):
+        if not _is_integral_index(qpu):
             raise ValueError(
                 f"qpu_of_phys({phys}) must return an integer QPU index, got {qpu!r}"
             )
-        if qpu < 0 or qpu >= n_qpus:
-            raise ValueError(f"qpu_of_phys({phys}) returned out-of-range QPU {qpu}")
-        phys_to_qpu.append(int(qpu))
+        qpu_index = int(qpu)
+        if qpu_index < 0 or qpu_index >= n_qpus:
+            raise ValueError(
+                f"qpu_of_phys({phys}) returned out-of-range QPU {qpu_index}"
+            )
+        phys_to_qpu.append(qpu_index)
     return qindex, phys_to_qpu
 
 
@@ -884,7 +878,7 @@ def _json_ready_nonnegative_int(value: object, *, label: str) -> int:
 
 def _json_ready_nonnegative_float(value: object, *, label: str) -> float:
     """Validate a finite non-negative timing field before JSON export."""
-    return _validated_nonnegative_finite(value, label=label)
+    return validate_nonnegative_finite_float(value, label=label)
 
 
 def _json_ready_pair(value: object, *, label: str) -> list[int]:
@@ -1107,7 +1101,7 @@ def _network_limits(cfg: MultiQPUConfig) -> _NetworkLimits:
             getattr(cfg, "switch_parallel_links", 1_000_000),
             label="switch_parallel_links",
         )
-        switch_reconfig_delay = _validated_nonnegative_finite(
+        switch_reconfig_delay = validate_nonnegative_finite_float(
             getattr(cfg, "switch_reconfig_delay", 0.0), label="switch_reconfig_delay"
         )
     return _NetworkLimits(
@@ -1134,7 +1128,7 @@ def _classical_overlap(cfg: MultiQPUConfig) -> float:
         getattr(cfg, "async_classical", False), label="async_classical"
     )
     if async_classical:
-        overlap = _validated_nonnegative_finite(
+        overlap = validate_nonnegative_finite_float(
             getattr(cfg, "async_overlap", 0.0), label="async_overlap"
         )
         return min(1.0, overlap)
@@ -1534,17 +1528,17 @@ def _audit_numeric_problems(
     """Check that values are safe to compare and use in schedule arithmetic."""
     problems: list[str] = []
     for label, count in counts:
-        if is_boolean(count) or not isinstance(count, Integral) or count < 0:
+        if not _is_integral_index(count) or count < 0:
             problems.append(f"{label} is {count!r}, not a non-negative integer")
     for label, duration in durations:
         try:
             valid = (
                 not is_boolean(duration)
                 and isinstance(duration, Real)
+                and math.isfinite(_coerce_unitless_float(duration))
                 and cast(float, duration) >= 0
-                and math.isfinite(duration)
             )
-        except OverflowError:
+        except (TypeError, ValueError, OverflowError):
             valid = False
         if not valid:
             problems.append(
@@ -2252,7 +2246,7 @@ class _EntanglementClock:
     def distribution(self, hops: int) -> int:
         if self._custom_distribution is None:
             return hops * self.distribute_per_hop
-        modeled = _validated_nonnegative_finite(
+        modeled = validate_nonnegative_finite_float(
             self._custom_distribution(hops), label="expected EPR time"
         )
         return self.ticks(modeled)
@@ -3748,7 +3742,11 @@ def _plan_derived_problems(
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
         # The setup hold ends before the gates and disentangler or return.
-        source_followup = served + times.return_floor, served_steps + return_steps
+        # The root's subsequent local work must also follow release.
+        source_followup = (
+            served + times.return_floor + local_tail[0],
+            served_steps + return_steps + local_tail[1],
+        )
         record_port_hold(
             block.root_qpu,
             times.setup_floor,
@@ -3766,6 +3764,7 @@ def _plan_derived_problems(
                 phase,
                 return_ready_at,
                 span=(block.end_index, block.end_index),
+                followup=local_tail,
             )
         host_floor = times.setup_floor + served + times.return_floor
         # A live copy can carry its hold across a barrier. Count complete holds
@@ -3814,6 +3813,7 @@ def _plan_derived_problems(
             host_phase,
             ready_at,
             span=(block.start_index, block.end_index),
+            followup=local_tail,
         )
         source_acquisitions[block.root_qpu] += int(entangler > 0) + int(
             teleport and return_time > 0
@@ -4438,7 +4438,7 @@ def _normalized_port_budget(
                 arch.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
             )
         ] * n_qpus
-    if not isinstance(ports_per_qpu, bool) and isinstance(ports_per_qpu, Integral):
+    if _is_integral_index(ports_per_qpu):
         return [
             _validated_nonnegative_int(ports_per_qpu, label="ports_per_qpu")
         ] * n_qpus

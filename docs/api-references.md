@@ -253,6 +253,9 @@ predicates and switch targets, including slices written in descending order.
 A discrete bit selection uses the written order in predicates and switch
 targets, including when it reads the same source bit more than once.
 A constant index into a reordered slice reads just its selected source bit.
+An alias declared with `let` can name a single classical bit selected by a
+constant index, including from a reordered view. Measurements and controls
+through the alias use that bit in its original register.
 A runtime index over a supported unsigned view uses the view's declared order.
 Boolean casts test signed views for a nonzero value. A same-width unsigned cast
 of a signed view preserves its bit pattern and bit order.
@@ -407,6 +410,8 @@ Terms can share their common projector factors, allowing the compiler and
 verifier to solve the remaining Pauli spectrum on the common support.
 Compatible companion Pauli terms can contribute to the inside and outside
 spectra in the same reduced basis before their phase difference is rounded.
+For up to six compatible projector products, the compiler and verifier can
+also compute the phases on their intersections directly across wider supports.
 Integral powers of native Hadamard and Fourier gates use their exact
 periods before adding controls.
 Integral powers of binary linear gates with phase-free CX and SWAP
@@ -620,6 +625,8 @@ Field meanings:
   phases for each body, with separate terms after a possible loop exit.
   `deferred_phases` records exact hexadecimal scales, scoped inputs, and
   intervals separated by possible exits.
+  An entry with `evaluation` set to `binary64-division` divides the bound input
+  by its literal divisor in binary64 before applying the exact integer scale.
   With `phase_encoding` set to `2`, it also records exact numeric entry
   phases, including the unwrapped sum for entries with large scalar angles.
   New entries use `raw_entry` for the exact unwrapped sum or `null` when
@@ -1107,8 +1114,13 @@ For per-QPU programs read back from OpenQASM, reassembly
 uses the manifest's marker positions when the barriers have no labels. It
 matches unregistered classical bits in declaration order. Register widths and
 declaration order identify registered bits when the exporter renames their
-registers. When exported names identify symbolic inputs unambiguously, reassembly
-restores their original Qiskit parameters, including parameter-vector elements.
+registers. The library bundle writer and the `split` and `compile-dist` commands
+reuse the mapped circuit's OpenQASM input names in each per-QPU file. An input
+has the same name even when it appears on just one QPU and the manifest is
+empty. Reassembly restores the original Qiskit parameters, including
+parameter-vector elements, when the exported names identify them unambiguously.
+If local optimization removes an input and its name collides with another
+input's exported alias, use the saved mapped OpenQASM as the reference.
 OpenQASM omits the routing permutation. After reloading the per-QPU programs,
 pass `routing_permutation=layout["routing_permutation"]`, where `layout` is
 the decoded `layout.json`. Entry `i` gives the final physical position of
@@ -1158,9 +1170,10 @@ several blocks, its protocol is emitted only if every block can reach its host.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.
-The minimum of `1e-12` allows for floating-point rounding. The verifiers use
-stable angle reduction for supported large matrix-exponential gates and
-diagonal `HamiltonianGate` operations, including ones inside a custom gate
+The minimum of `1e-12` allows for floating-point rounding. The simulated
+outputs must also have unit norm within Qiskit's statevector tolerance.
+The verifiers use stable angle reduction for supported large matrix-exponential
+gates and diagonal `HamiltonianGate` operations, including ones inside a custom gate
 definition with annotated modifiers, before simulating the resulting rotations.
 If a custom gate supplies a matrix, the verifier uses it. If the matrix method
 defers to a definition, the verifier applies angle reduction inside that definition.

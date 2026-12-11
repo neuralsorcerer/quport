@@ -3725,6 +3725,52 @@ def test_both_verifiers_report_control_flow_hidden_in_a_definition(
         )
 
 
+@pytest.mark.parametrize("measured", [False, True])
+@pytest.mark.parametrize("scale", [0.5, 2.0, 1.0 + 2e-8])
+@pytest.mark.parametrize("wide", [False, True])
+def test_verifiers_require_normalized_outputs(
+    monkeypatch: pytest.MonkeyPatch, measured: bool, scale: float, wide: bool
+) -> None:
+    import numpy as np
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import Statevector
+
+    from quport import protocol
+
+    width = 2 if wide else 1
+    matrix = scale * np.eye(2**width)
+    if wide:
+        monkeypatch.setattr(protocol, "_MAX_DENSE_SIMULATION_QUBITS", 1)
+
+        class OpaqueGate(Gate):
+            def to_matrix(self):
+                return matrix
+
+        gate = OpaqueGate("opaque_scaled_identity", width, [])
+    else:
+        gate = UnitaryGate(matrix, check_input=False)
+
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    reference = QuantumCircuit(width, int(measured))
+    actual = reference.copy()
+    actual.append(gate, range(width))
+    if measured:
+        reference.measure(0, 0)
+        actual.measure(0, 0)
+
+    normalized = Statevector([scale, 0]).is_valid()
+    assert protocol.verify_telegate_equivalence(actual, arch) is normalized
+    assert (
+        protocol.verify_distributed_program(reference, {0: actual}, (), arch)
+        is normalized
+    )
+    assert (
+        protocol.verify_distributed_program(actual, {0: reference}, (), arch, atol=0.99)
+        is normalized
+    )
+
+
 def _fan_out_bundle():
     """A routed bundle with three remote cx gates, and its inputs."""
     cfg = MultiQPUConfig(

@@ -38,6 +38,12 @@ class BadFloat:
         raise ValueError("boom")
 
 
+@pytest.mark.parametrize("value", [np.timedelta64(2, "ns"), np.datetime64(2, "ns")])
+def test_cut_weight_rejects_numpy_time_values(value: object) -> None:
+    with pytest.raises(ValueError, match="weights must be numeric"):
+        cut_weight({(0, 1): value}, [0, 1])  # type: ignore[dict-item]
+
+
 def test_extract_twoq_weights_counts_undirected_edges_and_ignores_non_2q_ops() -> None:
     qc = QuantumCircuit(3)
     qc.h(0)
@@ -198,6 +204,8 @@ def test_degree_and_cut_weight_handle_empty_inputs() -> None:
         (object(), "numeric"),
         (BadFloat(), "numeric"),
         (OverflowFloat(), "numeric"),
+        (np.timedelta64(1, "ns"), "numeric"),
+        (np.datetime64(1, "ns"), "numeric"),
     ],
 )
 def test_validate_temporal_decay_rejects_invalid_values(

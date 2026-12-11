@@ -12,12 +12,13 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from itertools import chain
 from sys import float_info
-from typing import SupportsFloat, SupportsIndex, TypeAlias, cast
+from typing import SupportsFloat, SupportsIndex, TypeAlias
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
 from quport._validation import (
+    _coerce_unitless_float,
     _is_integral_index,
     _sum_finite_weights,
     _validate_interaction_weight,
@@ -190,7 +191,7 @@ def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
     if is_boolean(decay):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
-        decay_value = float(cast(SupportsFloat | SupportsIndex | str, decay))
+        decay_value = _coerce_unitless_float(decay)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(decay_value):

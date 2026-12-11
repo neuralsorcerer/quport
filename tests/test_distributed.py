@@ -3404,6 +3404,140 @@ def test_persisted_remote_gate_replays_renamed_symbolic_inputs(
         reassemble_distributed_program(_load_qasm_circuit(path), local, [saved], arch)
 
 
+@pytest.mark.parametrize("share_first", [False, True])
+def test_persisted_local_only_bundle_uses_mapped_qasm_input_names(
+    tmp_path: Path, share_first: bool
+) -> None:
+    import json
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, second = Parameter("rx"), Parameter("rx_0")
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.add_register(ClassicalRegister(1, "rx_0_1"))
+    definition = QuantumCircuit(1, name="rx_0")
+    definition.h(0)
+    mapped.rx(first + second if share_first else first, 0)
+    mapped.append(definition.to_gate(), [0])
+    mapped.ry(second, other)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    manifest = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert manifest == []
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    from_qasm = reassemble_distributed_program(reloaded, local, manifest, arch)
+    from_live = reassemble_distributed_program(mapped, local, manifest, arch)
+    source_input_names = program.qasm_input_names
+    assert source_input_names is not None
+    assert {p.name for p in local[1].parameters} == {source_input_names[second]}
+    assert source_input_names[first] != source_input_names[second]
+    values = {first: 0.125, second: 0.75}
+    loaded_values = {source_input_names[p]: value for p, value in values.items()}
+    bound = from_qasm.assign_parameters(loaded_values)
+    assert [item.operation.params for item in bound.data if item.operation.params] == [
+        [0.875 if share_first else 0.125],
+        [0.75],
+    ]
+    assert Operator(from_live.assign_parameters(values)).equiv(Operator(bound))
+
+    changed = local[1].assign_parameters(
+        {next(iter(local[1].parameters)): Parameter(source_input_names[first])}
+    )
+    with pytest.raises(ValueError, match="cannot uniquely identify"):
+        reassemble_distributed_program(
+            reloaded, {0: local[0], 1: changed}, manifest, arch
+        )
+
+
+def test_bundle_rejects_a_local_input_outside_the_mapped_namespace(
+    tmp_path: Path,
+) -> None:
+    from qiskit.circuit import Parameter
+
+    from quport.distributed import write_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(Parameter("rx"), 0)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    before = {path: path.read_bytes() for path in files.values()}
+
+    program.local_circuits[0].ry(Parameter("unexpected_input"), 0)
+    with pytest.raises(
+        ValueError, match="no OpenQASM input name for 'unexpected_input'"
+    ):
+        write_distributed_program(program, tmp_path)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_reassembly_refuses_an_ambiguous_coordinated_input_subset(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import RYGate
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import InverseCancellation
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, kept, removed = (Parameter(name) for name in ("rx", "rx_0", "rx_0_1"))
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(first, 0)
+    mapped.rx(kept, other)
+    mapped.ry(removed, other)
+    mapped.ry(-removed, other)
+    program = split_into_qpus(mapped, arch)
+    program.local_circuits[1] = PassManager(
+        [InverseCancellation([(RYGate(removed), RYGate(-removed))])]
+    ).run(program.local_circuits[1])
+    assert list(program.local_circuits[1].parameters) == [kept]
+    files = write_distributed_program(program, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (local_input,) = local[1].parameters
+    assert local_input.name == removed.name
+
+    with pytest.raises(
+        ValueError, match="cannot uniquely identify local OpenQASM inputs"
+    ):
+        reassemble_distributed_program(mapped, local, [], arch)
+
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [], arch)
+    names = program.qasm_input_names
+    assert names is not None
+    bound = merged.assign_parameters({names[first]: 0.125, names[kept]: 0.75})
+    assert [item.operation.params for item in bound.data] == [[0.125], [0.75]]
+
+
 def test_persisted_bundle_rebinds_independently_exported_local_inputs(
     tmp_path: Path,
 ) -> None:
@@ -3428,7 +3562,8 @@ def test_persisted_bundle_rebinds_independently_exported_local_inputs(
     mapped.rx(second, other)
     mapped.rzz(first / 2 + second, 0, other)
     program = split_into_qpus(mapped, arch)
-    files = write_distributed_program(program, tmp_path / "bundle")
+    legacy = DistributedProgram(program.local_circuits, program.remote_ops)
+    files = write_distributed_program(legacy, tmp_path / "bundle")
     (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
     aliases = record["qasm_input_aliases"]
     saved = replace(

@@ -6,6 +6,7 @@
 
 """Exact arithmetic for numeric quantum phases."""
 
+from dataclasses import dataclass
 from fractions import Fraction
 from math import isfinite, pi, prod, sqrt, tau, ulp
 from sys import float_info
@@ -18,12 +19,15 @@ from qiskit.circuit.library import GlobalPhaseGate
 _MAX_FINITE = Fraction(float_info.max)
 _TAU = Fraction(tau)
 
-_PhaseBinding: TypeAlias = Literal["header", "gate", "wrapped-gate", "deferred"]
+_PhaseBinding: TypeAlias = Literal[
+    "header", "gate", "wrapped-gate", "deferred", "deferred-quotient"
+]
 _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "header": "// quport: phase binding header",
     "gate": "// quport: phase binding gate",
     "wrapped-gate": "// quport: phase binding wrapped gate",
     "deferred": "// quport: phase binding deferred",
+    "deferred-quotient": "// quport: phase binding deferred quotient",
 }
 
 
@@ -76,6 +80,12 @@ def _principal_raw_phase(
     return (angle + half) % turn - half
 
 
+@dataclass(frozen=True)
+class _DeferredPhaseDivision:
+    divisor: int | float
+    square_root: bool = False
+
+
 class _DeferredScalarPhaseGate(Gate):
     """Apply an exact integer scale after Qiskit binds a scalar angle."""
 
@@ -84,28 +94,34 @@ class _DeferredScalarPhaseGate(Gate):
         angle: float | ParameterExpression,
         factors: tuple[int, ...],
         *,
-        sqrt_divisor: int | float | None = None,
+        division: _DeferredPhaseDivision | None = None,
     ) -> None:
         super().__init__("quport_deferred_scalar_phase", 0, [angle])
         self.factors = factors
-        self.sqrt_divisor = sqrt_divisor
+        self.division = division
         self._scale = prod(factors)
 
     @property
     def scale(self) -> int:
         return self._scale
 
+    @property
+    def phase_binding(self) -> _PhaseBinding:
+        if self.division is not None and not self.division.square_root:
+            return "deferred-quotient"
+        return "deferred"
+
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _DeferredScalarPhaseGate)
             and self.factors == other.factors
-            and self.sqrt_divisor == other.sqrt_divisor
+            and self.division == other.division
             and super().__eq__(other)
         )
 
     def inverse(self, annotated: bool = False) -> "_DeferredScalarPhaseGate":
         return _DeferredScalarPhaseGate(
-            self.params[0], (*self.factors, -1), sqrt_divisor=self.sqrt_divisor
+            self.params[0], (*self.factors, -1), division=self.division
         )
 
     def _define(self) -> None:
@@ -114,10 +130,12 @@ class _DeferredScalarPhaseGate(Gate):
         angle = finite_phase_angle(self.params[0])
         if angle is None:
             raise ValueError("a deferred scalar phase requires a finite angle")
-        if self.sqrt_divisor is not None:
-            # Round the division before taking the root. Legacy symbolic
-            # simplification can instead distribute the root over a quotient.
-            angle = sqrt(angle / self.sqrt_divisor)
+        if self.division is not None:
+            # Keep binary64 division separate from symbolic simplification and
+            # the exact outer phase multiplier.
+            angle /= self.division.divisor
+            if self.division.square_root:
+                angle = sqrt(angle)
         product = Fraction(angle) * self._scale
         if abs(product) > _TAU:
             # The compiler can turn the scalar gates in this definition into
