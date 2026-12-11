@@ -624,6 +624,8 @@ together, have to *be* the circuit they were split from.
 `reassemble_distributed_program` merges them back under the dataflow rule above
 and undoes each QPU's routing permutation, and `verify_distributed_program`
 compares the result against the mapped circuit on a pseudo-random product input.
+For a bundle loaded from OpenQASM, pass the `routing_permutation` from
+`layout.json` to either function.
 Merging runs each remote operation as the mapped circuit has it, so the manifest
 is checked against it too: an entry naming another gate, other parameters, other
 classical bits, or a barrier other than its own marker is refused, since those are

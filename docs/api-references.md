@@ -261,6 +261,8 @@ endpoints written as sized integer casts, such as `c[uint[2](2)]`.
 A runtime index over a supported unsigned view uses the view's declared order.
 Boolean casts test signed views for a nonzero value. A same-width unsigned cast
 of a signed view preserves its bit pattern and bit order.
+A signed one-bit cast such as `int[1](c[2])` reads a set bit as `-1` in
+comparisons and switch cases.
 Indexing into a sized signed value reads its bit pattern. A fixed index into
 a reordered view preserves the corresponding source-bit access.
 Nested casts and assignment values retain the width of each read. Assignment
@@ -397,8 +399,8 @@ projector subspace has two eigenphases on that subspace and the scalar
 eigenphase elsewhere. The compiler and verifier can apply ordered powers
 to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
-Controlled powers that fall back to a dense matrix preserve the unitary on
-arbitrary input states when translated to the requested basis.
+Basis translation preserves the unitary on arbitrary input states, including
+nonzero data wires next to a multi-controlled gate.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
 For terms with a common local Pauli basis, the compiler can power their
@@ -631,6 +633,8 @@ Field meanings:
   intervals separated by possible exits.
   An entry with `evaluation` set to `binary64-division` divides the bound input
   by its literal divisor in binary64 before applying the exact integer scale.
+  A supported unary function around the quotient runs after the division and
+  before the scale.
   Supported input quotients and square roots of quotients preserve integer
   power stacks even when an intermediate scale exceeds binary64 range.
   With `phase_encoding` set to `2`, it also records exact numeric entry
@@ -859,6 +863,8 @@ satisfy whatever the timing:
   transfers, and shortest remaining protocol and gate work.
   A contested link needs time for the earliest source preparation before its
   first transfer and the remaining protocol and gate work after its last.
+  After a release, local work on another wire also counts toward that deadline
+  when a barrier synchronizes it with the root.
   Groups of later-ready transfers need enough time after their own source
   preparation as well.
   Later-ready holds at the same QPU also need enough time on its communication
@@ -1057,7 +1063,7 @@ reassemble_distributed_program(mapped, local_routed, remote_ops, arch, *,
                                restore_layout=True,
                                routing_permutation=None) -> QuantumCircuit
 verify_distributed_program(mapped, local_routed, remote_ops, arch, *,
-                           seed=0, atol=1e-9) -> bool
+                           seed=0, atol=1e-9, routing_permutation=None) -> bool
 ```
 
 `reassemble_distributed_program` is the inverse of `split_into_qpus`: it merges
@@ -1131,13 +1137,13 @@ circuit can match surviving aliases after local optimization removes inputs.
 For a file loaded without that information, supply the saved mapped OpenQASM
 as the reference if the live input names are ambiguous.
 OpenQASM omits the routing permutation. After reloading the per-QPU programs,
-pass `routing_permutation=layout["routing_permutation"]`, where `layout` is
-the decoded `layout.json`. Entry `i` gives the final physical position of
-physical qubit `i`, including unused ancillas. Reassembly validates that the
-permutation stays within each QPU and agrees with any available live circuit
-layout. Older sidecars record only input qubit positions and can leave the
-ancilla permutation ambiguous. Pass `restore_layout=False` to retain routed
-positions.
+pass `routing_permutation=layout["routing_permutation"]` to reassembly or
+verification, where `layout` is the decoded `layout.json`. Entry `i` gives the
+final physical position of physical qubit `i`, including unused ancillas.
+Reassembly validates that the permutation stays within each QPU and agrees with
+any available live circuit layout. Older sidecars record only input qubit
+positions and can leave the ancilla permutation ambiguous. Pass
+`restore_layout=False` to retain routed positions during reassembly.
 
 ### Protocol emission and verification
 

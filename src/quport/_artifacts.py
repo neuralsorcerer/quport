@@ -188,11 +188,18 @@ def _regular_referent(path: Path, entry: os.stat_result) -> os.stat_result | Non
     return entry if stat.S_ISREG(entry.st_mode) else None
 
 
-def _stat_output_entry(path: Path) -> os.stat_result | None:
+def _stat_output_entry(
+    path: Path, *, follow_link: bool = False
+) -> os.stat_result | None:
     try:
-        return path.lstat()
+        return path.stat() if follow_link else path.lstat()
     except FileNotFoundError:
         return None
+
+
+def _physical_output_entry(path: Path) -> Path:
+    """Resolve the output's directory while keeping its own entry."""
+    return Path(os.path.realpath(path.parent, strict=True)) / path.name
 
 
 def _missing_link_target(link: Path) -> Path | None:
@@ -317,9 +324,13 @@ def _update_existing_file(
             recovery.enter_context(_restore_on_error(path, receipt, lambda: False))
         # Keep the verified output location available if its name is redirected
         # while the original file is still open for writing.
-        destination = (
-            Path(os.path.realpath(path, strict=True)) if receipt is not None else path
-        )
+        destination = path
+        if receipt is not None:
+            destination = Path(os.path.realpath(path, strict=not follow_link))
+            if follow_link:
+                named = _stat_output_entry(destination)
+                if named is None or not os.path.samestat(existing, named):
+                    destination = _physical_output_entry(path)
         try:
             with (
                 source.open("rb") as ready,
@@ -481,7 +492,7 @@ def _restore_on_error(
     """Keep the prior bytes and only restore over this writer's publication."""
     # An alias of the parent can change after publication. Verify the same
     # physical entry, including any symlink at the output name, during recovery.
-    entry_path = Path(os.path.realpath(path.parent, strict=True)) / path.name
+    entry_path = _physical_output_entry(path)
     try:
         destination = entry_path.resolve()
     except RuntimeError as exc:
@@ -490,6 +501,17 @@ def _restore_on_error(
         raise OSError(f"cannot resolve output file {path}: {exc}") from exc
     entry = _stat_output_entry(entry_path)
     previous = _stat_output_entry(destination)
+    follow_link = False
+    if entry is not None and stat.S_ISLNK(entry.st_mode):
+        linked = _regular_referent(entry_path, entry)
+        if linked is not None and (
+            previous is None or not os.path.samestat(previous, linked)
+        ):
+            # A descriptor link can open the file even if the target name no
+            # longer reaches it. Use the original link and check its referent.
+            destination = entry_path
+            previous = linked
+            follow_link = True
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         yield
         return
@@ -497,12 +519,15 @@ def _restore_on_error(
     backup = None
     remove_backup = True
     if previous is not None:
-        try:
-            staging = Path(
-                tempfile.mkdtemp(prefix=".quport-rollback-", dir=destination.parent)
-            )
-        except PermissionError:
-            # A sticky or read-only parent can still allow an in-place write.
+        staging = None
+        if not follow_link:
+            try:
+                staging = Path(
+                    tempfile.mkdtemp(prefix=".quport-rollback-", dir=destination.parent)
+                )
+            except PermissionError:
+                pass  # A read-only parent can still allow an in-place write.
+        if staging is None:
             staging = Path(tempfile.mkdtemp(prefix="quport-rollback-"))
         backup = staging / path.name
 
@@ -521,7 +546,7 @@ def _restore_on_error(
                 with backup.open("wb") as saved:
                     shutil.copyfileobj(before, saved)
             shutil.copystat(destination, backup)
-            current = _stat_output_entry(destination)
+            current = _stat_output_entry(destination, follow_link=follow_link)
             if (
                 current is None
                 or not _same_output_entry(previous, current)
@@ -537,10 +562,10 @@ def _restore_on_error(
                 try:
                     if written is None:
                         raise OSError("the partial output could not be verified")
-                    current = _stat_output_entry(destination)
+                    current = _stat_output_entry(destination, follow_link=follow_link)
                     if (
                         location not in (path, destination)
-                        or entry_path.resolve() != destination
+                        or (not follow_link and entry_path.resolve() != destination)
                         or current is None
                         or not _same_output_entry(written, current)
                         or written.st_ctime_ns != current.st_ctime_ns
@@ -557,7 +582,9 @@ def _restore_on_error(
                         destination.unlink()
                     elif backup is not None:
                         if os.path.samestat(previous, written):
-                            _update_existing_file(backup, destination, current)
+                            _update_existing_file(
+                                backup, destination, current, follow_link=follow_link
+                            )
                         else:
                             backup.replace(destination)
                 except (OSError, RuntimeError) as rollback_error:

@@ -1095,6 +1095,66 @@ def test_audit_bounds_shared_link_transfers_with_root_deadlines(
 
 
 @pytest.mark.parametrize(
+    ("protocol", "produced", "minimum"),
+    [("cat", 200, 200), ("teleport", 280, 280), ("mixed", 230, 220)],
+)
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("connected", [False, True])
+def test_transfer_deadlines_follow_work_through_scoped_barriers(
+    protocol: str, produced: int, minimum: int, unit: float, connected: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=8, inter_topology="ring", async_classical=False, link_capacity=1
+    )
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=10 * unit,
+        swap=0.0,
+        epr_gen=10 * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    roots = [arch.block_of_qpu(qpu).compute[0] for qpu in range(3)]
+    for qpu, root in enumerate(roots):
+        host = arch.block_of_qpu(qpu + 3).compute[0]
+        if protocol == "teleport" or (protocol == "mixed" and qpu == 1):
+            mapped.swap(host, root)
+        else:
+            mapped.cx(root, host)
+    middle, finish, other = arch.block_of_qpu(6).compute
+    mapped.barrier(*roots, middle)
+    mapped.x(middle)
+    mapped.barrier(middle if connected else other, finish)
+    mapped.x(finish)
+
+    # No remote host is in either barrier. The two local gates serialize
+    # only if the middle wire carries the dependency into the second one.
+    extra = 100 if connected else 0
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == (produced + extra) * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    assert (
+        audit_entanglement_schedule(
+            replace(summary, makespan=(minimum + extra) * unit), mapped, arch, model
+        )
+        == ()
+    )
+
+    claim = (minimum + extra - 10) * unit
+    forged = replace(summary, makespan=claim)
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert (
+        f"makespan is {claim}, but link (2, 3) needs at least "
+        f"{(minimum + extra) * unit} including the work after its last transfer"
+    ) in problems
+
+
+@pytest.mark.parametrize(
     ("ports", "short_followup"), [(1, False), (2, False), (3, False), (1, True)]
 )
 def test_audit_requires_time_after_outward_source_holds(
@@ -2967,7 +3027,8 @@ def test_audit_bounds_host_busy_time_between_root_dependencies(
         bounds.append(f"its first hold cannot start before {preparation}")
     if after:
         bounds.append(
-            f"its last hold must leave at least {preparation} for subsequent root work"
+            f"its last hold must leave at least {preparation} for subsequent work "
+            "depending on its root"
         )
     assert problems == (
         f"QPU 1 accrues {claimed_busy} port-busy time, but "

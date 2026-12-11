@@ -2305,6 +2305,50 @@ def test_basis_translation_of_a_controlled_dense_power_preserves_data_wires() ->
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-12)
 
 
+def test_basis_translation_preserves_inputs_to_controlled_annotations() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    rng = np.random.default_rng(73203)
+    matrix = rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8))
+    unitary, _ = np.linalg.qr(matrix)
+    source = QuantumCircuit(5)
+    source.append(
+        AnnotatedOperation(
+            UnitaryGate(unitary), [ControlModifier(1, 0), ControlModifier(1, 0)]
+        ),
+        source.qubits,
+    )
+    expected = np.eye(32, dtype=complex)
+    expected[::4, ::4] = unitary
+
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-12)
+
+
+def test_basis_translation_preserves_the_state_of_an_idle_wire() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import _translate_to_basis
+
+    source = QuantumCircuit(6)
+    source.mcx([0, 1, 2, 3], 4)
+    inputs = np.arange(64)
+    destinations = inputs ^ np.where(inputs & 15 == 15, 1 << 4, 0)
+    expected = np.zeros((64, 64))
+    expected[destinations, inputs] = 1
+
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-12)
+
+
 @pytest.mark.parametrize(
     ("width", "weight", "powers", "outside", "positive", "negative"),
     [

@@ -424,6 +424,7 @@ def _translate_to_basis(
     """Translate the circuit into a safe basis before routing.
 
     This avoids direction-fixing errors for gates that cannot be auto-flipped by the transpiler.
+    Preserve the circuit's behavior on arbitrary input states.
     """
     circuit = _normalize_basis_input(qc)
     target = _loop_control_target(circuit, basis_gates)
@@ -435,6 +436,7 @@ def _translate_to_basis(
             target=target,
             optimization_level=0,
             seed_transpiler=_transpiler_seed(seed),
+            qubits_initially_zero=False,
         ),
     )
 
@@ -746,13 +748,9 @@ def _append_expanded(
             operation = AnnotatedOperation(powered, controls) if controls else powered
         if isinstance(operation, AnnotatedOperation):
             definition = _scalar_control_definition(operation)
-        ordered_controls = ordered is not None and isinstance(
-            operation, AnnotatedOperation
-        )
-        if definition is None and (in_control_flow or ordered_controls):
-            # Resolve controls on the computed power without assuming its
-            # data wires start at zero. Older Qiskit also needs controlled
-            # unitary synthesis lowered explicitly inside control-flow blocks.
+        if definition is None and in_control_flow:
+            # Older Qiskit leaves the diagonal gates created by controlled
+            # unitary synthesis inside blocks. Lower these before entering one.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
             synthesis = (
@@ -766,9 +764,7 @@ def _append_expanded(
                 for item in synthesized.data
             ):
                 raise TranspilerError("Unable to synthesize annotation")
-            definition = _normalize_basis_input(
-                synthesized, in_control_flow=in_control_flow
-            )
+            definition = _normalize_basis_input(synthesized, in_control_flow=True)
     elif _needs_operation_expansion(
         operation,
         in_control_flow=in_control_flow,

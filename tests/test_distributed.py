@@ -3637,6 +3637,104 @@ def test_coordinated_qasm_replays_an_input_with_an_empty_original_name(
 
 
 @pytest.mark.parametrize(
+    ("name", "legacy", "modern"),
+    [("café", "café", "_caf_"), ("café-shift", "_café_shift", "_caf__shift")],
+)
+def test_coordinated_qasm_replays_unicode_input_spelling_across_exporters(
+    tmp_path: Path, name: str, legacy: str, modern: str
+) -> None:
+    import json
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        _QASM_COORDINATED_INPUTS,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    angle = Parameter(name)
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(angle, 0)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path)
+    path = files["qpu_0"]
+    local = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(mapped, {0: local}, [], arch)
+    assert merged.assign_parameters({angle: 0.375}).data[0].operation.params == [0.375]
+
+    assert program.qasm_input_names is not None
+    current = program.qasm_input_names[angle]
+    assert current in (legacy, modern)
+    other = modern if current == legacy else legacy
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    provenance = json.dumps([[name, other]]).encode("ascii").hex()
+    path.write_text(
+        lines[0]
+        + f"{_QASM_COORDINATED_INPUTS} {provenance}\n"
+        + "".join(lines[2:]).replace(current, other),
+        encoding="utf-8",
+    )
+    alternate = _load_qasm_circuit(path)
+    assert reassemble_distributed_program(mapped, {0: alternate}, [], arch) == merged
+
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(mapped).replace(current, other), encoding="utf-8")
+    reloaded = _load_qasm_circuit(mapped_path)
+    replayed = reassemble_distributed_program(reloaded, {0: alternate}, [], arch)
+    assert replayed.assign_parameters({other: 0.375}).data[0].operation.params == [
+        0.375
+    ]
+
+
+def test_coordinated_qasm_refuses_a_shared_alternate_unicode_spelling(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        _QASM_COORDINATED_INPUTS,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, second = Parameter("café-shift"), Parameter("café shift")
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(first, 0)
+    mapped.rx(second, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    assert program.qasm_input_names is not None
+    current = program.qasm_input_names[first]
+    alternate = (
+        "_caf__shift"
+        if "_café_shift" in program.qasm_input_names.values()
+        else "_café_shift"
+    )
+    files = write_distributed_program(program, tmp_path)
+    path = files["qpu_0"]
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    data = json.dumps([[first.name, alternate]]).encode("ascii").hex()
+    path.write_text(
+        lines[0]
+        + f"{_QASM_COORDINATED_INPUTS} {data}\n"
+        + "".join(lines[2:]).replace(current, alternate),
+        encoding="utf-8",
+    )
+    local = _load_qasm_circuit(path)
+    with pytest.raises(ValueError, match="provenance does not match the mapped source"):
+        reassemble_distributed_program(mapped, {0: local}, [], arch)
+
+
+@pytest.mark.parametrize(
     "name",
     ["case", "default", "false", "im", "nop", "readonly", "switch", "true", "void"],
 )

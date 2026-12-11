@@ -54,6 +54,7 @@ from qiskit_qasm3_import.state import LocalScope, State
 
 from quport._classical import _UnusedUintDeclaration
 from quport._phase import (
+    _ORDERED_PHASE_FUNCTIONS,
     _QASM_PHASE_BINDING_COMMENTS,
     _DeferredPhaseDivision,
     _DeferredScalarPhaseGate,
@@ -107,18 +108,10 @@ _PHASE_VALUE_TYPES = (
 )
 _TURN_CONSTANT_NAMES = {"pi", "π", "tau", "τ"}
 _PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
+    **_ORDERED_PHASE_FUNCTIONS,
     "abs": abs,
-    "arccos": math.acos,
-    "arcsin": math.asin,
-    "arctan": math.atan,
     "conjugate": float,
-    "cos": math.cos,
-    "exp": math.exp,
-    "log": math.log,
     "sign": lambda value: math.copysign(1.0, value) if value else 0.0,
-    "sin": math.sin,
-    "sqrt": math.sqrt,
-    "tan": math.tan,
 }
 _PHASE_FUNCTION_ALIASES = {
     "Abs": "abs",
@@ -126,17 +119,6 @@ _PHASE_FUNCTION_ALIASES = {
     "asin": "arcsin",
     "atan": "arctan",
     "conj": "conjugate",
-}
-_PORTABLE_DEFERRED_PHASE_FUNCTIONS = {
-    "arccos",
-    "arcsin",
-    "arctan",
-    "cos",
-    "exp",
-    "log",
-    "sin",
-    "sqrt",
-    "tan",
 }
 _ODD_DEFERRED_PHASE_FUNCTIONS = {"arcsin", "arctan", "sin", "tan"}
 
@@ -208,6 +190,27 @@ def _deferred_sqrt_input(
         ):
             return _literal_phase_quotient(argument)
     return None
+
+
+def _deferred_phase_quotient(
+    node: ast.Expression,
+) -> tuple[ast.Expression, _DeferredPhaseDivision] | None:
+    function = None
+    if isinstance(node, ast.FunctionCall):
+        function = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
+        # Square roots have their own spelling under the older directive.
+        if (
+            function == "sqrt"
+            or function not in _ORDERED_PHASE_FUNCTIONS
+            or len(node.arguments) != 1
+        ):
+            return None
+        node = node.arguments[0]
+    quotient = _literal_phase_quotient(node)
+    if quotient is None:
+        return None
+    operand, divisor = quotient
+    return operand, _DeferredPhaseDivision(divisor, function)
 
 
 class _ScalarAngleResolver(ValueResolver):
@@ -1652,23 +1655,20 @@ class _CompatibilityConverter(ConvertVisitor):
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
         binding = self._phase_bindings.get(id(node))
-        quotient = None
-        if binding == "deferred":
-            quotient = _deferred_sqrt_input(node.argument)
-        elif binding == "deferred-quotient":
-            quotient = _literal_phase_quotient(node.argument)
-            if quotient is None:
-                raise QASM3ImporterError(
-                    "a deferred quotient requires a finite literal divisor "
-                    "with magnitude at least one"
-                )
         argument = node.argument
         division = None
-        if quotient is not None:
-            argument, divisor = quotient
-            division = _DeferredPhaseDivision(
-                divisor, square_root=binding == "deferred"
-            )
+        if binding == "deferred":
+            if (root := _deferred_sqrt_input(argument)) is not None:
+                argument, divisor = root
+                division = _DeferredPhaseDivision(divisor, "sqrt")
+        elif binding == "deferred-quotient":
+            quotient = _deferred_phase_quotient(argument)
+            if quotient is None:
+                raise QASM3ImporterError(
+                    "a deferred quotient requires a supported expression "
+                    "with a finite literal divisor of magnitude at least one"
+                )
+            argument, division = quotient
         has_turn = _has_turn_constant(node.argument)
         ignored_turn_nodes: set[int] | None = (
             set() if self._exact_numeric and has_turn else None
@@ -2101,10 +2101,7 @@ class _CompatibilityConverter(ConvertVisitor):
         name = None
         if isinstance(node, ast.FunctionCall):
             name = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
-            if (
-                name not in _PORTABLE_DEFERRED_PHASE_FUNCTIONS
-                or len(node.arguments) != 1
-            ):
+            if name not in _ORDERED_PHASE_FUNCTIONS or len(node.arguments) != 1:
                 return None
             node = node.arguments[0]
             if isinstance(node, ast.Identifier):
@@ -2118,8 +2115,8 @@ class _CompatibilityConverter(ConvertVisitor):
         attenuation: tuple[ast.Expression, int | float] | None = _phase_binary_divisor(
             node
         )
-        ordered_division = name == "sqrt" or (name is None and overflowing_scale)
-        if attenuation is None and (ordered_division or name is None):
+        ordered_division = name == "sqrt" or overflowing_scale
+        if attenuation is None:
             attenuation = _literal_phase_quotient(node)
             ordered_division = True
         if attenuation is None:
@@ -2133,15 +2130,17 @@ class _CompatibilityConverter(ConvertVisitor):
         value, kind = _ScalarAngleResolver(context, None).visit(input_node)
         if not isinstance(value, Parameter) or not isinstance(kind, import_types.Float):
             return None
+        base: ParameterExpression = value
+        if ordered_division:
+            if divisor < 0:
+                base = -base
+            return base, _DeferredPhaseDivision(abs(divisor), name)
         # Normalize odd and even functions before the SDK can rewrite the
         # signed argument differently across versions.
-        base: ParameterExpression = value
         negate = divisor < 0 and name in _ODD_DEFERRED_PHASE_FUNCTIONS
         if divisor < 0 and not negate and name != "cos":
             base = -base
         divisor = abs(divisor)
-        if ordered_division:
-            return base, _DeferredPhaseDivision(divisor, square_root=name == "sqrt")
         # Binary64 multiplication by the reciprocal has the same rounding as
         # division by this power of two. Keep the integer division in the SDK's
         # symbolic expression so it cannot discard a real factor on binding.
@@ -2715,7 +2714,12 @@ class _CompatibilityConverter(ConvertVisitor):
                 raise_from_node(node, "a constant must fit its integer cast width")
             result_type = import_types.Int if signed else import_types.Uint
             return value, result_type(const=True, size=width)
-        value, value_type = self._resolve_generic(node, context, strict=True)
+        try:
+            value, value_type = self._resolve_generic(node, context, strict=True)
+        except IndexError as exc:
+            # The native resolver can see an empty slice where a typed read
+            # would recover its inclusive bounds.
+            raise ConversionError("required a constant integer", node) from exc
         if (
             not isinstance(value_type, (import_types.Int, import_types.Uint))
             or not value_type.const
@@ -2736,6 +2740,12 @@ class _CompatibilityConverter(ConvertVisitor):
             operand = (
                 self._resolve_operand(node.argument, context) if view is None else view
             )
+            if width == 1 and (
+                isinstance(operand, Clbit)
+                or (isinstance(operand, expr.Index) and operand.type.kind is types.Bool)
+            ):
+                # A single bit is the entire two's-complement representation.
+                return expr.cast(operand, types.Uint(1)), width
             if isinstance(operand, (ClassicalRegister, expr.Expr)):
                 operand_type = expr.lift(operand).type
                 if isinstance(operand_type, types.Uint) and operand_type.width == width:

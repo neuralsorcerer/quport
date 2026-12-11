@@ -2745,6 +2745,39 @@ class _GateWork:
     phase_bounds: list[tuple[int, int]]
 
 
+def _local_work_after_release(
+    blocks: Sequence[RemoteBlock],
+    release_loads: Sequence[tuple[int, tuple[int, int]]],
+    synchronization_loads: Sequence[tuple[int, dict[int, tuple[int, int]]]],
+    final_loads: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Follow local work after release along roots and synchronized wires."""
+    tails = [(0, 0)] * len(blocks)
+    downstream = [(0, 0)] * len(final_loads)
+    next_loads = list(final_loads)
+
+    def followup(qubit: int, prefix: tuple[int, int]) -> tuple[int, int]:
+        stop, stop_steps = next_loads[qubit]
+        later, later_steps = downstream[qubit]
+        return stop - prefix[0] + later, stop_steps - prefix[1] + later_steps
+
+    synchronizations = reversed(synchronization_loads)
+    pending = next(synchronizations, None)
+    for ordinal, root_load in reversed(release_loads):
+        block = blocks[ordinal]
+        while pending is not None and pending[0] > block.end_index:
+            _, loads = pending
+            # Each operand must finish before any can proceed. Take the
+            # longest continuation, since branches can run in parallel.
+            later = max(followup(qubit, prefix) for qubit, prefix in loads.items())
+            for qubit, prefix in loads.items():
+                next_loads[qubit] = prefix
+                downstream[qubit] = later
+            pending = next(synchronizations, None)
+        tails[ordinal] = followup(block.root_phys, root_load)
+    return tails
+
+
 def _gate_work(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
@@ -2761,7 +2794,7 @@ def _gate_work(
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
     each block to bound its host port hold. Track readiness before setup and
-    before a teleport returns, and the root's local work after release.
+    before a teleport returns, and local work that follows release.
     Barriers covering all used quantum wires divide the dependency chain into
     phases with their own durations and rounding steps.
     """
@@ -2781,7 +2814,8 @@ def _gate_work(
     block_scoped_holds = [(0, 0)] * len(blocks)
     block_starts = [(0, 0)] * len(blocks)
     block_returns = [(0, 0)] * len(blocks)
-    block_release_loads = [(0, 0)] * len(blocks)
+    block_release_loads: list[tuple[int, tuple[int, int]]] = []
+    synchronization_loads: list[tuple[int, dict[int, tuple[int, int]]]] = []
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
@@ -2819,6 +2853,13 @@ def _gate_work(
             sync = max((ready[qubit] for qubit in operands), default=0)
             for qubit in operands:
                 ready[qubit] = sync
+            snapshot = (
+                {qubit: (load[qubit], load_steps[qubit]) for qubit in targets}
+                if block_release_loads or barrier_copies
+                else {}
+            )
+            if snapshot and block_release_loads:
+                synchronization_loads.append((index, snapshot))
             if isinstance(operation, Barrier):
                 whole_circuit = len(targets) == mapped.num_qubits
                 if not whole_circuit:
@@ -2844,9 +2885,6 @@ def _gate_work(
                 else:
                     scoped_barriers.append((index, qubits))
                     if barrier_copies:
-                        snapshot = {
-                            qubit: (load[qubit], load_steps[qubit]) for qubit in targets
-                        }
                         for copy in barrier_copies:
                             previous = scoped_loads.get(copy)
                             scoped_loads[copy] = snapshot
@@ -2922,7 +2960,7 @@ def _gate_work(
             counts[qpu] += int(duration > 0)
         for root, copy, return_time in copy_ends.get(index, ()):
             ordinal = copy - mapped.num_qubits
-            block_release_loads[ordinal] = load[root], load_steps[root]
+            block_release_loads.append((ordinal, (load[root], load_steps[root])))
             if blocks[ordinal].protocol == "teleport":
                 block_returns[ordinal] = ready[copy], steps
             steps += _RETURN_ROUNDING_STEPS * int(return_time > 0)
@@ -2931,10 +2969,9 @@ def _gate_work(
             scoped_loads.pop(copy, None)
     dependency_floor = max(ready, default=0)
     phase_bounds.append((dependency_floor - prior_sync, steps - prior_steps))
-    block_local_tails = [
-        (load[block.root_phys] - ticks, load_steps[block.root_phys] - steps)
-        for block, (ticks, steps) in zip(blocks, block_release_loads)
-    ]
+    block_local_tails = _local_work_after_release(
+        blocks, block_release_loads, synchronization_loads, list(zip(load, load_steps))
+    )
     return _GateWork(
         load,
         work,
@@ -3671,7 +3708,7 @@ def _plan_derived_problems(
             served += served_ticks
             served_steps += int(served_ticks > 0)
         # Both trips must finish before the block releases the root for its
-        # remaining local work. A teleport's last trip has only a final message
+        # dependent local work. A teleport's last trip has only a final message
         # left, which is also a conservative bound for its outward trip.
         tail, tail_steps = local_tail
         followup = classical_floor + tail
@@ -3746,7 +3783,7 @@ def _plan_derived_problems(
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
         # Every hold ends by release, which advances the root's clock.
-        # Only local work after release is guaranteed to follow the hold.
+        # Local work depending on that release follows the hold.
         if entangler:
             record_port_timing(block.root_qpu, ready_at, local_tail)
         if teleport and return_time:
@@ -3756,7 +3793,7 @@ def _plan_derived_problems(
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
         # The setup hold ends before the gates and disentangler or return.
-        # The root's subsequent local work must also follow release.
+        # Dependent local work must also follow release.
         source_followup = (
             served + times.return_floor + local_tail[0],
             served_steps + return_steps + local_tail[1],
@@ -3907,7 +3944,7 @@ def _plan_derived_problems(
         followup, steps = link_followups[edge]
         completion = clock.audit_time(floor + followup)
         if followup and _below_makespan_floor(makespan, completion, rounds + steps):
-            problems.append(
+            link_window_problems.append(
                 f"makespan is {makespan}, but link {edge} needs at least {completion} "
                 "including the work after its last transfer"
             )
@@ -3954,6 +3991,7 @@ def _plan_derived_problems(
         for qpu, capacity in enumerate(port_capacities)
     ]
     phase_problem = None
+    phase_peak_conflicts: set[int] = set()
     if phase_link_windows or phase_port_windows:
         resource_bounds = {}
         pinned_hosts: Counter[int] = Counter()
@@ -3973,6 +4011,7 @@ def _plan_derived_problems(
                 ):
                     # Earlier float clocks could round away a short hold far
                     # into the schedule. Require an interval that survives.
+                    phase_peak_conflicts.add(qpu)
                     problems.append(
                         f"QPU {qpu} reports a port peak of {peak}, but a global "
                         f"barrier phase needs at least {pinned + 1} to overlap"
@@ -4169,6 +4208,7 @@ def _plan_derived_problems(
             port_timing = port_timings.get(qpu)
             if (
                 phase_problem is None
+                and qpu not in phase_peak_conflicts
                 and host_acquisitions[qpu]
                 and port_timing is not None
                 and (port_timing.start or port_timing.followup)
@@ -4201,7 +4241,7 @@ def _plan_derived_problems(
                         later_work = clock.audit_time(port_timing.followup)
                         bounds.append(
                             f"its last hold must leave at least {later_work} "
-                            "for subsequent root work"
+                            "for subsequent work depending on its root"
                         )
                     problems.append(
                         f"QPU {qpu} accrues {busy} port-busy time, but "

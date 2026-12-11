@@ -938,6 +938,62 @@ def test_input_qasm_defers_a_nondyadic_phase_quotient(
             assert actual == pytest.approx(expected, rel=0, abs=5e-16)
 
 
+@pytest.mark.parametrize(
+    ("function", "divisor", "scale"),
+    [
+        ("sin", 2.5, 1),
+        ("arctan", -2.5, 1),
+        ("cos", 2.5, 1),
+        ("sin", 3, 2),
+        ("sin", 2, 2),
+    ],
+)
+def test_input_qasm_evaluates_quotients_before_the_phase_function(
+    tmp_path: Path, function: str, divisor: int | float, scale: int
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+    from math import atan, cos, sin
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "function_of_phase_quotient.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        f"pow({scale}) @ pow(1e308) @ gphase({function}(theta / {divisor}));",
+        encoding="utf-8",
+    )
+    source = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    compute = {"sin": sin, "arctan": atan, "cos": cos}[function]
+    for circuit in (source, _load_qasm_circuit(path)):
+        for theta in (-5e-309, 5e-324, 5e-309, 0.1):
+            phase = Fraction(compute(theta / divisor)) * scale * int(1e308)
+            head = float(phase)
+            tail = float(phase - Fraction(head))
+            expected = exp(1j * head) * exp(1j * tail)
+            actual = Operator(circuit.assign_parameters({"theta": theta})).data[0, 0]
+            assert actual == pytest.approx(expected, abs=5e-16, rel=0)
+
+
+def test_input_qasm_reserves_the_legacy_deferred_marker_for_square_roots(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "square_root_quotient_marker.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        "// quport: phase binding deferred quotient\n"
+        "pow(1e162) @ gphase(sqrt(theta / -2.5));",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="a deferred quotient requires"):
+        _load_qasm_circuit(path)
+
+
 @pytest.mark.parametrize("zero", [False, True])
 @pytest.mark.parametrize(
     ("expression", "divisor", "square_root"),
@@ -984,11 +1040,13 @@ def test_input_qasm_defers_quotients_with_overflowing_power_prefixes(
 
 
 @pytest.mark.parametrize("scale", [1, 2])
+@pytest.mark.parametrize("apply_sine", [False, True])
 def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
-    tmp_path: Path, scale: int
+    tmp_path: Path, scale: int, apply_sine: bool
 ) -> None:
     from cmath import exp
     from dataclasses import replace
+    from math import sin
 
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.quantum_info import Operator
@@ -1002,10 +1060,11 @@ def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
     )
 
     path = tmp_path / "remote_phase_quotient.qasm"
+    phase = "sin(theta / 2.5)" if apply_sine else "theta / 2.5"
     path.write_text(
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
         "bit flag; qubit[6] q; "
-        f"if (flag) {{ pow({scale}) @ pow(1e308) @ gphase(theta / 2.5); cx q[0], q[3]; }}",
+        f"if (flag) {{ pow({scale}) @ pow(1e308) @ gphase({phase}); cx q[0], q[3]; }}",
         encoding="utf-8",
     )
     source = _load_qasm_circuit(path)
@@ -1029,14 +1088,18 @@ def test_input_qasm_validates_deferred_quotient_during_manifest_replay(
     )
     theta = 5e-309
     block = loaded.assign_parameters({"theta": theta}).data[0].operation.blocks[0]
+    angle = sin(theta / 2.5) if apply_sine else theta / 2.5
     assert Operator(block).data[0, 0] == pytest.approx(
-        exp(1j * (theta / 2.5 * 1e308 * scale)), rel=0, abs=5e-16
+        exp(1j * (angle * 1e308 * scale)), rel=0, abs=5e-16
     )
 
-    for edited in (
+    edits = [
         exported.replace(" / 2.5)", " / 3)"),
         exported.replace("phase binding deferred quotient", "phase binding deferred"),
-    ):
+    ]
+    if apply_sine:
+        edits.append(exported.replace("gphase(sin(", "gphase(cos("))
+    for edited in edits:
         assert edited != exported
         path.write_text(edited, encoding="utf-8")
         with pytest.raises(
@@ -3490,6 +3553,8 @@ def test_persisted_qasm_controls_keep_signed_comparisons(
         "int[4](c) < 8",
         "int[4](c) < uint[4](d)",
         "int[4](c) < int[3](d[2:-1:0])",
+        "int[2](c[2]) < 0",
+        "int[1](bool(c[2])) < 0",
     ],
 )
 def test_qasm_loader_rejects_unproven_signed_comparisons(
@@ -3667,6 +3732,21 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
         ),
         ("if", "bool(int[4](0))", "if (bool(0))", []),
         ("if", "bool(int[4](-1))", "if (bool(15))", []),
+        ("if", "bool(int[1](c[2]))", "if (bool(uint[1](c[2])))", [2]),
+        ("signed-switch", "int[1](c[2])", "switch_dummy = uint[1](c[2]);", [2]),
+        (
+            "if",
+            "int[1](uint[4](c)[3]) == -1",
+            "if (uint[1](uint[4](c)[3]) == 1)",
+            [0, 1, 2, 3],
+        ),
+        ("if", "int[1](c[3:-1:0][1])[-1]", "if (uint[1](c[2])[0])", [2]),
+        (
+            "if",
+            "c[int[1](c[0])]",
+            "if (c[uint[2](uint[1](c[0])) + uint[2](uint[1](c[0])[0]) * uint[2](2)])",
+            [0, 1, 2, 3],
+        ),
         ("if", "~uint[4](int[4](0)) == 15", "if (~uint[4](0) == 15)", []),
         ("if", "int[4](c)[-1]", "if (c[3])", [3]),
         ("if", "int[4](c)[uint[2](1)]", "if (c[1])", [1]),
@@ -3715,9 +3795,10 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
     )
 
     gate = "cx q[0], q[3];"
+    case_label = {"switch": 1, "signed-switch": -1}.get(form)
     statement = (
-        f"switch ({predicate}) {{ case 1 {{ {gate} }} }}"
-        if form == "switch"
+        f"switch ({predicate}) {{ case {case_label} {{ {gate} }} }}"
+        if case_label is not None
         else f"{form} ({predicate}) {{ {gate} }}"
     )
     path = tmp_path / "nested-bit-view.qasm"
@@ -3736,6 +3817,8 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
     files = write_distributed_program(program, tmp_path / "bundle")
     (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
     assert record["control"].get("classical_accesses", []) == accesses
+    if form == "signed-switch":
+        assert record["control"]["cases"] == [[1]]
     manifest = replace(
         program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
     )
@@ -4780,6 +4863,7 @@ def test_qasm_loader_preserves_direct_measurement_ranges(
     ("measurement", "predicate", "pairs"),
     [
         ("c[int[2](-1)] = measure q[1];", "c[3]", [(1, 3)]),
+        ("c[2] = measure q[1];", "int[1](c[2]) < 0", [(1, 2)]),
         ("measure q[1] -> c[uint[2](2)];", "c[2]", [(1, 2)]),
         ("c[3:-1:0][uint[2](1)] = measure q[1];", "c[2]", [(1, 2)]),
         (
@@ -7747,6 +7831,7 @@ def test_routed_bundle_restores_physical_layout_from_files(tmp_path: Path) -> No
     from quport.compiler import compile_distributed
     from quport.config import load_config
     from quport.distributed import RemoteOp, qasm3_text, reassemble_distributed_program
+    from quport.protocol import verify_distributed_program
 
     circuit = QuantumCircuit(6)
     circuit.h(0)
@@ -7823,6 +7908,20 @@ def test_routed_bundle_restores_physical_layout_from_files(tmp_path: Path) -> No
 
     assert not Operator(uncorrected).equiv(Operator(mapped))
     assert Operator(restored).equiv(Operator(mapped))
+    assert not verify_distributed_program(reloaded_mapped, reloaded, remote_ops, arch)
+    assert verify_distributed_program(
+        reloaded_mapped, reloaded, remote_ops, arch, routing_permutation=permutation
+    )
+    with pytest.raises(
+        ValueError, match="routing_permutation must name every physical qubit"
+    ):
+        verify_distributed_program(
+            reloaded_mapped,
+            reloaded,
+            remote_ops,
+            arch,
+            routing_permutation=permutation[:-1],
+        )
 
 
 def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:

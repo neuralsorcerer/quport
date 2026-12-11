@@ -6,9 +6,11 @@
 
 """Exact arithmetic for numeric quantum phases."""
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
-from math import isfinite, pi, prod, sqrt, tau, ulp
+from math import isfinite, pi, prod, tau, ulp
 from sys import float_info
 from typing import Literal, TypeAlias
 
@@ -28,6 +30,17 @@ _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "wrapped-gate": "// quport: phase binding wrapped gate",
     "deferred": "// quport: phase binding deferred",
     "deferred-quotient": "// quport: phase binding deferred quotient",
+}
+_ORDERED_PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
+    "arccos": math.acos,
+    "arcsin": math.asin,
+    "arctan": math.atan,
+    "cos": math.cos,
+    "exp": math.exp,
+    "log": math.log,
+    "sin": math.sin,
+    "sqrt": math.sqrt,
+    "tan": math.tan,
 }
 
 
@@ -83,7 +96,7 @@ def _principal_raw_phase(
 @dataclass(frozen=True)
 class _DeferredPhaseDivision:
     divisor: int | float
-    square_root: bool = False
+    function: str | None = None
 
 
 class _DeferredScalarPhaseGate(Gate):
@@ -107,7 +120,7 @@ class _DeferredScalarPhaseGate(Gate):
 
     @property
     def phase_binding(self) -> _PhaseBinding:
-        if self.division is not None and not self.division.square_root:
+        if self.division is not None and self.division.function != "sqrt":
             return "deferred-quotient"
         return "deferred"
 
@@ -134,8 +147,8 @@ class _DeferredScalarPhaseGate(Gate):
             # Keep binary64 division separate from symbolic simplification and
             # the exact outer phase multiplier.
             angle /= self.division.divisor
-            if self.division.square_root:
-                angle = sqrt(angle)
+            if self.division.function is not None:
+                angle = _ORDERED_PHASE_FUNCTIONS[self.division.function](angle)
         product = Fraction(angle) * self._scale
         if abs(product) > _TAU:
             # The compiler can turn the scalar gates in this definition into

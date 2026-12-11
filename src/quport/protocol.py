@@ -604,6 +604,7 @@ def verify_distributed_program(
     *,
     seed: int = 0,
     atol: float = 1e-9,
+    routing_permutation: Sequence[int] | None = None,
 ) -> bool:
     """Check that a distributed compile's artifacts still compute their circuit.
 
@@ -635,6 +636,9 @@ def verify_distributed_program(
     remote_ops:
         The manifest matching ``local_routed``: ``routed_remote_ops`` for routed
         programs, ``program.remote_ops`` for unrouted ones.
+    routing_permutation:
+        The full physical permutation from ``layout.json`` when the programs
+        were loaded from OpenQASM. Live routed circuits carry their own layouts.
 
     Raises
     ------
@@ -657,7 +661,12 @@ def verify_distributed_program(
     expected_writes = _single_measurement_writes(mapped)
     try:
         merged = reassemble_distributed_program(
-            mapped, local_routed, remote_ops, arch, restore_layout=True
+            mapped,
+            local_routed,
+            remote_ops,
+            arch,
+            restore_layout=True,
+            routing_permutation=routing_permutation,
         )
     except _MissingLocalMeasurement:
         return False

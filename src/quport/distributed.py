@@ -657,22 +657,23 @@ def _legacy_qasm3_stem(name: str) -> str:
     return name if re.fullmatch(r"\w+", name) else "_" + re.sub(r"[^\w]", "_", name)
 
 
+def _qasm3_bare_identifier(name: str) -> bool:
+    return (
+        bool(name)
+        and (name[0] == "_" or name[0].isalpha())
+        and all(
+            char == "_" or char.isalpha() or "0" <= char <= "9" for char in name[1:]
+        )
+    )
+
+
 def _qasm3_needs_safe_identifier(name: str) -> bool:
     # Old exporters let word characters through, including Unicode numbers.
     # Newer versions also let the punctuation in the Greek block through.
     # OpenQASM identifiers use letters, underscores and ASCII digits.
     if name in _QASM3_CONSTANT_NAMES or name in _QASM3_UNESCAPED_KEYWORDS:
         return True
-    return any(
-        stem[0].isdigit()
-        or any(
-            char != "_"
-            and not char.isalpha()
-            and not (char.isascii() and char.isdigit())
-            for char in stem
-        )
-        for stem in _qasm3_name_stems(name)
-    )
+    return any(not _qasm3_bare_identifier(stem) for stem in _qasm3_name_stems(name))
 
 
 def _qasm3_name_stems(name: str) -> set[str]:
@@ -706,7 +707,7 @@ def _qasm3_export_spelling(exported: str, stems: set[str]) -> bool:
     if exported in _QASM3_UNESCAPED_KEYWORDS:
         return False
     stem, _, suffix = exported.rpartition("_")
-    return _QASM3_IDENTIFIER.fullmatch(exported) is not None and (
+    return _qasm3_bare_identifier(exported) and (
         exported in stems
         or (
             stem in stems
@@ -1640,7 +1641,11 @@ def _qasm_phase_with_division(
     if division is None:
         return argument
     quotient = f"({argument}) / {division.divisor}"
-    return f"sqrt({quotient})" if division.square_root else quotient
+    return (
+        f"{division.function}({quotient})"
+        if division.function is not None
+        else quotient
+    )
 
 
 def _argument_parameters(gate: Gate) -> set[Parameter]:
@@ -6418,24 +6423,46 @@ def _verified_qasm_input_bindings(
     mismatch = "coordinated OpenQASM input provenance does not match the mapped source"
     if not source_parameters <= coordinated_names.keys():
         raise ValueError(mismatch)
-    coordinated = {
-        coordinated_names[parameter]: parameter for parameter in source_parameters
-    }
-    if not claim.keys() <= coordinated.keys():
-        raise ValueError(mismatch)
+    coordinated = {name: parameter for parameter, name in coordinated_names.items()}
+    alternate = claim.keys() - coordinated.keys()
+    if alternate:
+        # Older Qiskit emitters keep Unicode letters which newer ones escape.
+        # An exact alternative stem can prove the original input only when it
+        # has one spelling owner across the whole mapped program.
+        possible: dict[str, set[Parameter]] = {}
+        differing_stems: set[str] = set()
+        for parameter in coordinated_names:
+            stems = _qasm3_input_stems(source_names.get(parameter, parameter.name))
+            live_stems = _qasm3_input_stems(parameter.name)
+            if len(stems) > 1 or len(live_stems) > 1:
+                differing_stems.update((stems | live_stems) & alternate)
+            for name in (stems | live_stems) & alternate:
+                possible.setdefault(name, set()).add(parameter)
+        for name in alternate:
+            matches = possible.get(name, set())
+            if name not in differing_stems or len(matches) != 1:
+                raise ValueError(mismatch)
+            coordinated[name] = next(iter(matches))
     bindings: dict[Parameter, Parameter] = {}
+    targets: set[Parameter] = set()
     normalized = False
     for parameter in imported:
         target = coordinated[parameter.name]
-        if parameter in source_parameters and parameter != target:
+        if (
+            target in targets
+            or target not in source_parameters
+            or (parameter in source_parameters and parameter != target)
+        ):
             raise ValueError(mismatch)
+        targets.add(target)
         original = claim[parameter.name]
         if original not in (source_names.get(target, target.name), target.name):
             if target in source_names or target.name != parameter.name:
                 raise ValueError(mismatch)
             # The mapped file already uses its exported names, and no remote
-            # record recovers this original name. Do not grant the claim weight.
-            normalized = True
+            # record recovers this original name. An alternative exact name
+            # already agrees with that file; otherwise keep the legacy check.
+            normalized |= parameter.name not in alternate
         if parameter != target:
             bindings[parameter] = target
     return None if normalized else bindings

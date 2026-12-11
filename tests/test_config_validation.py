@@ -425,6 +425,89 @@ def test_dump_config_accepts_the_windows_null_device_path() -> None:
     dump_config(MultiQPUConfig(), Path(r"\\.\NUL"))
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_dump_config_can_publish_to_an_unnamed_file_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    import json
+    import os
+    import shutil
+    from tempfile import TemporaryFile
+
+    from quport.config import dump_config
+
+    with TemporaryFile(dir=tmp_path) as stream:
+        alias = Path("/dev/fd") / str(stream.fileno())
+        if not alias.is_symlink() or not alias.is_file():
+            pytest.skip("this system does not expose unnamed files via fd symlinks")
+        stream.write(b"previous output")
+        stream.flush()
+        before = os.fstat(stream.fileno())
+        copy = shutil.copyfileobj
+        failed = False
+
+        def interrupt_write(source, output, length=0):
+            nonlocal failed
+            if not failed and os.path.samestat(before, os.fstat(output.fileno())):
+                failed = True
+                output.write(source.read(5))
+                raise OSError("descriptor write interrupted")
+            copy(source, output, length)
+
+        if interrupted:
+            monkeypatch.setattr(shutil, "copyfileobj", interrupt_write)
+            with pytest.raises(OSError, match="descriptor write interrupted"):
+                dump_config(MultiQPUConfig(n_qpus=2), alias)
+        else:
+            dump_config(MultiQPUConfig(n_qpus=2), alias)
+
+        stream.seek(0)
+        if interrupted:
+            assert failed
+            assert stream.read() == b"previous output"
+        else:
+            assert json.load(stream)["n_qpus"] == 2
+        assert os.path.samestat(before, alias.stat())
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["closed", "reused"])
+def test_text_output_checks_a_descriptor_alias_before_publishing(
+    tmp_path: Path, reuse: bool
+) -> None:
+    import os
+    from tempfile import TemporaryFile
+
+    from quport._artifacts import open_text_output
+
+    with TemporaryFile(dir=tmp_path) as original, TemporaryFile(dir=tmp_path) as other:
+        for stream, content in ((original, b"original"), (other, b"unrelated")):
+            stream.write(content)
+            stream.flush()
+        descriptor = os.dup(original.fileno())
+        is_open = True
+        try:
+            alias = Path("/dev/fd") / str(descriptor)
+            if not alias.is_symlink() or not alias.is_file():
+                pytest.skip("this system does not expose unnamed files via fd symlinks")
+            with pytest.raises(OSError, match="output file changed"):
+                with open_text_output(alias) as output:
+                    output.write("staged output")
+                    if reuse:
+                        os.dup2(other.fileno(), descriptor)
+                    else:
+                        os.close(descriptor)
+                        is_open = False
+        finally:
+            if is_open:
+                os.close(descriptor)
+
+        original.seek(0)
+        other.seek(0)
+        assert original.read() == b"original"
+        assert other.read() == b"unrelated"
+
+
 @pytest.mark.parametrize(
     "call",
     [
