@@ -2024,13 +2024,17 @@ def _without_namesakes(operation: Any) -> Any:
 def _annotation_power_parts(
     operation: AnnotatedOperation,
 ) -> tuple[Any, list[InverseModifier | PowerModifier], list[ControlModifier]] | None:
-    """Read native modifiers in the order they act on the base."""
+    """Read SDK modifiers, stopping at an operation that defines its own matrix."""
     layers: list[Sequence[Any]] = []
     base: Any = operation
-    while type(base) is AnnotatedOperation:
+    # The first wrapper is an instruction. Any deeper wrapper is a bare operand.
+    while _uses_sdk_annotation_matrix(base, bare=bool(layers)):
         layers.append(base.modifiers)
         base = base.base_op
-    if isinstance(base, AnnotatedOperation):
+    if not layers or (
+        isinstance(base, AnnotatedOperation)
+        and not _reads_custom_matrix(base, bare=True)
+    ):
         return None
 
     powers: list[InverseModifier | PowerModifier] = []
@@ -3131,11 +3135,12 @@ def _range_reduce_rotation_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
-def _uses_sdk_annotation_matrix(operation: object) -> bool:
+def _uses_sdk_annotation_matrix(operation: object, *, bare: bool = False) -> bool:
     """Whether Qiskit's annotation computes its matrix by modifying the base."""
     return (
         isinstance(operation, AnnotatedOperation)
         and type(operation).to_matrix is AnnotatedOperation.to_matrix
+        and (not bare or not hasattr(operation, "__array__"))
     )
 
 
@@ -3143,10 +3148,9 @@ def _reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
     """Identify Python operations whose matrix can supersede their definition."""
     if isinstance(operation, AnnotatedOperation):
         method = getattr(type(operation), "to_matrix", None)
-        return (
-            not operation.num_clbits
-            and callable(method)
-            and method is not AnnotatedOperation.to_matrix
+        return not operation.num_clbits and (
+            (bare and hasattr(operation, "__array__"))
+            or (callable(method) and method is not AnnotatedOperation.to_matrix)
         )
     if not isinstance(operation, Instruction) or operation.is_parameterized():
         return False

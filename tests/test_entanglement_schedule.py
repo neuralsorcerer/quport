@@ -3698,6 +3698,51 @@ def test_slower_or_less_reliable_entanglement_never_shortens_a_schedule():
         previous = makespan
 
 
+@pytest.mark.parametrize("controls", [2, 3])
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize(("transfer", "gate_time"), [(0, 0), (0, 10), (1, 0), (10, 10)])
+def test_audit_requires_overlapping_host_ports_for_a_wide_gate(
+    controls: int, unit: float, transfer: int, gate_time: int
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit.library import C3XGate, CCXGate
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=controls + 2, comm_qubits_per_qpu=controls, async_classical=False
+    )
+    wires = [block.compute[0] for block in arch.all_blocks()]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(CCXGate() if controls == 2 else C3XGate(), wires[: controls + 1])
+    mapped.x(wires[-1])
+    model = LatencyModel(
+        oneq=300 * unit,
+        twoq=gate_time * unit,
+        epr_gen=transfer * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 300 * unit
+    assert summary.port_busy_time[0] == controls * (2 * transfer + gate_time) * unit
+    assert summary.peak_ports_in_use[0] == (controls if transfer or gate_time else 0)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if transfer or gate_time:
+        # The unrelated X gives the report room for all busy time on fewer
+        # ports, but every teleported operand is already at the host together.
+        shortage = controls - 1
+        forged = replace(
+            summary, peak_ports_in_use=(shortage, *summary.peak_ports_in_use[1:])
+        )
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 reports a port peak of {shortage}, but remote gate 0 "
+            f"needs at least {controls} host ports at once",
+        )
+
+
 def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     """Blocks are the plan's unit of work; ``unschedulable_gates`` counts gates.
 

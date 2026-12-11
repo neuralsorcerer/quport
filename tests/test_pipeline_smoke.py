@@ -1889,6 +1889,116 @@ def test_basis_translation_preserves_principal_power_branches(form: str) -> None
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize("outer", ["native", "inherited"])
+@pytest.mark.parametrize("base_form", ["gate", "nested", "authored"])
+def test_public_pipelines_keep_inherited_principal_power_order(
+    outer: str, base_form: str
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import PhaseGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class Inherited(AnnotatedOperation):
+        pass
+
+    class Authored(AnnotatedOperation):
+        def to_matrix(self) -> np.ndarray:
+            return PhaseGate(3 * np.pi / 4).to_matrix()
+
+    square = PowerModifier(2)
+    root = PowerModifier(0.5)
+    control = ControlModifier(1, 0)
+    base = PhaseGate(3 * np.pi / 4)
+    if base_form == "nested":
+        base = Inherited(base, square)
+        modifiers = [control, root]
+    else:
+        if base_form == "authored":
+            base = Authored(XGate(), square)
+        modifiers = [square, control, root]
+    wrapper = AnnotatedOperation if outer == "native" else Inherited
+    circuit = QuantumCircuit(2)
+    circuit.append(wrapper(base, modifiers), [0, 1])
+
+    # The active eigenvalue is squared to -i before its principal root.
+    expected = np.eye(4, dtype=complex)
+    expected[2, 2] = np.exp(-1j * np.pi / 4)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        np.testing.assert_allclose(
+            Operator.from_circuit(result).data, expected, rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("form", ["instruction", "controlled", "ordered"])
+def test_public_pipelines_use_an_annotation_array_only_as_a_base(form: str) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        PowerModifier,
+    )
+    from qiskit.circuit.library import PhaseGate, XGate, ZGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class ArrayAnnotation(AnnotatedOperation):
+        def __init__(self, matrix: np.ndarray) -> None:
+            super().__init__(XGate(), InverseModifier())
+            self.matrix = matrix
+
+        def __array__(
+            self, dtype: np.dtype | None = None, copy: bool | None = None
+        ) -> np.ndarray:
+            array = np.asarray(self.matrix, dtype=dtype)
+            return array.copy() if copy else array
+
+    if form == "ordered":
+        base = ArrayAnnotation(PhaseGate(3 * np.pi / 4).to_matrix())
+        operation = AnnotatedOperation(
+            base, [PowerModifier(2), ControlModifier(1), PowerModifier(0.5)]
+        )
+        expected = np.diag([1, 1, 1, np.exp(-1j * np.pi / 4)])
+    elif form == "controlled":
+        base = ArrayAnnotation(ZGate().to_matrix())
+        operation = AnnotatedOperation(base, ControlModifier(1))
+        expected = np.diag([1, 1, 1, -1])
+    else:
+        operation = ArrayAnnotation(ZGate().to_matrix())
+        expected = XGate().to_matrix()
+
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    cfg = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=circuit.num_qubits, comm_qubits_per_qpu=0
+    )
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        np.testing.assert_allclose(
+            Operator.from_circuit(result).data, expected, rtol=0, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize(
     "form",
     [
@@ -5997,7 +6107,9 @@ def test_a_unitary_gate_named_measure_is_compiled_as_the_gate_it_is(
         assert Statevector(mapped).probabilities([qubit])[1] == pytest.approx(0.0)
 
 
-@pytest.mark.parametrize("wrapper", ["native", "inherited", "nested", "scoped"])
+@pytest.mark.parametrize(
+    "wrapper", ["native", "inherited", "nested", "scoped", "matrix-scoped"]
+)
 def test_public_pipelines_keep_custom_annotation_matrices(wrapper: str) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -6008,7 +6120,7 @@ def test_public_pipelines_keep_custom_annotation_matrices(wrapper: str) -> None:
         IfElseOp,
         InverseModifier,
     )
-    from qiskit.circuit.library import XGate, ZGate
+    from qiskit.circuit.library import UnitaryGate, XGate, ZGate
     from qiskit.quantum_info import Operator
 
     from quport.compiler import compile_distributed
@@ -6022,15 +6134,19 @@ def test_public_pipelines_keep_custom_annotation_matrices(wrapper: str) -> None:
         pass
 
     width = 3 if wrapper == "nested" else 2
-    source = QuantumCircuit(width, int(wrapper == "scoped"))
+    scoped = wrapper in ("scoped", "matrix-scoped")
+    source = QuantumCircuit(width, int(scoped))
     expected = QuantumCircuit(width)
-    if wrapper != "scoped":
+    if not scoped:
         source.append(MatrixAnnotation(XGate(), InverseModifier()), [0])
         expected.z(0)
     annotation = AnnotatedOperation if wrapper == "native" else InheritedAnnotation
-    controlled = annotation(
-        MatrixAnnotation(XGate(), InverseModifier()), ControlModifier(1)
+    base = (
+        UnitaryGate(ZGate().to_matrix())
+        if wrapper == "matrix-scoped"
+        else MatrixAnnotation(XGate(), InverseModifier())
     )
+    controlled = annotation(base, ControlModifier(1))
     if wrapper == "nested":
         controlled = AnnotatedOperation(controlled, ControlModifier(1))
     source.append(controlled, range(width))
@@ -6038,7 +6154,7 @@ def test_public_pipelines_keep_custom_annotation_matrices(wrapper: str) -> None:
         expected.ccz(0, 1, 2)
     else:
         expected.cz(0, 1)
-    if wrapper == "scoped":
+    if scoped:
         # Qiskit's context-manager builder copies annotations, which discards
         # Python subclasses. Supply blocks explicitly to keep the authored gate.
         body = QuantumCircuit(width, 1)
@@ -6054,10 +6170,10 @@ def test_public_pipelines_keep_custom_annotation_matrices(wrapper: str) -> None:
         transpile_baseline(source, cfg, seed=0).mapped_circuit,
         map_and_transpile(source, cfg, seed=0).mapped_circuit,
     ]
-    if wrapper == "scoped":
+    if scoped:
         programs.append(distributed.local_routed[0])
     for result in programs:
-        if wrapper == "scoped":
+        if scoped:
             body = result.data[0].operation.blocks[0]
             branch = body.data[0].operation.blocks[0]
             actual = Operator(branch)

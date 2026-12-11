@@ -2076,6 +2076,175 @@ def test_reassembly_ignores_classical_writes_in_empty_unrolled_loops(
         assert statements == ["x", "measure", *(["measure"] * iterations), "if_else"]
 
 
+@pytest.mark.parametrize(
+    "representation", ["structured", "mixed_before", "mixed_after", "unrolled"]
+)
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_orders_unrolled_measurements_on_both_sides_of_remote_read(
+    tmp_path: Path, representation: str, reload_programs: bool
+) -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    iterations_before = 4 if representation == "mixed_after" else 2
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    mapped.measure(other, 0)
+    with mapped.for_loop(range(iterations_before)):
+        mapped.measure(0, 0)
+        mapped.measure(1, 0)
+        mapped.measure(1, 1)
+    with mapped.if_test((mapped.cregs[0], 1)):
+        mapped.cx(0, other)
+    with mapped.for_loop(range(7)):
+        mapped.measure(0, 0)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    if representation != "structured":
+        depth = {"mixed_before": 6, "mixed_after": 7, "unrolled": -1}[representation]
+        local[0] = UnrollForLoops(max_target_depth=depth)(local[0])
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        files = write_distributed_program(DistributedProgram(local, ops), tmp_path)
+        local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in local}
+        mapped = qasm3.loads(qasm3_text(mapped))
+
+    merged = reassemble_distributed_program(mapped, local, ops, arch)
+    trace = _instruction_trace(merged)
+    first = [("measure", [other], [0])]
+    before_unrolled = representation in {"mixed_before", "unrolled"}
+    after_unrolled = representation in {"mixed_after", "unrolled"}
+    before = (
+        [("measure", [0], [0]), ("measure", [1], [0])] * iterations_before
+        if before_unrolled
+        else [("for_loop", [0, 1], [0, 1])]
+    )
+    after = [("measure", [0], [0])] * 7 if after_unrolled else [("for_loop", [0], [0])]
+    assert [step for step in trace if 0 in step[2]] == [
+        *first,
+        *before,
+        ("if_else", [0, other], [0, 1]),
+        *after,
+        ("measure", [0], [0]),
+    ]
+    if before_unrolled:
+        assert [step for step in trace if 1 in step[2]] == [
+            ("measure", [1], [1]),
+            ("measure", [1], [1]),
+            ("if_else", [0, other], [0, 1]),
+        ]
+
+
+@pytest.mark.parametrize(
+    "change", ["remove", "replace", "move", "remove_loop", "remove_identical_loop"]
+)
+def test_reassembly_rejects_changed_unrolled_measurement_occurrences(
+    change: str,
+) -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(2)):
+        mapped.measure(0, 0)
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.cx(0, other)
+    with mapped.for_loop(range(2 if change == "remove_identical_loop" else 3)):
+        mapped.measure(0, 0)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    if change == "remove_identical_loop":
+        before, *after = local[0].data
+        prefix = local[0].copy_empty_like()
+        prefix.append(before)
+        unrolled = UnrollForLoops()(prefix)
+        for instruction in after:
+            unrolled.append(instruction)
+    else:
+        depth = -1 if change == "move" else 2
+        unrolled = UnrollForLoops(max_target_depth=depth)(local[0])
+    first, second, *rest = unrolled.data
+    assert [item.operation.name for item in unrolled.data[:3]] == [
+        "measure",
+        "measure",
+        "barrier",
+    ]
+    assert rest[1].operation.name == ("measure" if change == "move" else "for_loop")
+
+    changed = unrolled.copy_empty_like()
+    if change not in {"remove_loop", "remove_identical_loop"}:
+        changed.append(first)
+    if change == "replace":
+        with changed.if_test((changed.clbits[0], True)):
+            changed.x(0)
+    for instruction in rest:
+        changed.append(instruction)
+    if change == "move":
+        changed.append(second)
+    local[0] = changed
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+
+    diagnostic = (
+        "contradictory orders"
+        if change == "move"
+        else "unrolled local for loop.*measurement"
+    )
+    with pytest.raises(ValueError, match=diagnostic):
+        reassemble_distributed_program(mapped, local, ops, arch)
+
+
+@pytest.mark.parametrize("change", ["add", "remove_direct"])
+def test_reassembly_checks_unrolled_measurement_count_in_one_owner_run(
+    change: str,
+) -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.for_loop(range(2)):
+        mapped.measure(0, 0)
+    mapped.x(0)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    unrolled = local[0] = UnrollForLoops()(local[0])
+    merged = reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+    assert merged.count_ops()["measure"] == 3
+
+    if change == "add":
+        unrolled.x(0)
+        unrolled.measure(0, 0)
+        diagnostic = "unexpected measurement"
+    else:
+        del unrolled.data[-1]
+        diagnostic = "missing a mapped measurement"
+    with pytest.raises(ValueError, match=diagnostic):
+        reassemble_distributed_program(mapped, local, program.remote_ops, arch)
+
+
 @pytest.mark.parametrize("representation", ["split", "routed", "openqasm"])
 def test_reassembly_keeps_implicit_condition_after_its_measurement(
     representation: str,
@@ -4016,6 +4185,69 @@ def test_persisted_remote_gate_replays_effective_arguments(
     assert Operator(live.assign_parameters({parameter: 0.375})).equiv(
         Operator(expected)
     )
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("division", [False, True])
+def test_qasm_preserves_binary64_symbolic_gate_coefficients(
+    tmp_path: Path, remote: bool, division: bool
+) -> None:
+    import json
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    theta = Parameter("2gain")
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+
+    def source(coefficient: float) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys)
+        angle = theta / coefficient if division else coefficient * theta
+        if remote:
+            circuit.rzz(angle, 0, other)
+        else:
+            circuit.rx(angle, 0)
+        return circuit
+
+    coefficient = nextafter(0.125, inf)
+    native = source(coefficient)
+    program = split_into_qpus(native, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    records = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    manifest = [
+        replace(op, params=tuple(record["params"]))
+        for op, record in zip(program.remote_ops, records, strict=True)
+    ]
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(native), encoding="utf-8")
+    mapped = _load_qasm_circuit(path)
+    saved = reassemble_distributed_program(mapped, local, manifest, arch)
+    live = reassemble_distributed_program(native, local, manifest, arch)
+    expected = native.assign_parameters({theta: 1.0}).data[0].operation.params
+    assert live.assign_parameters({theta: 1.0}).data[0].operation.params == expected
+    (emitted,) = saved.parameters
+    assert saved.assign_parameters({emitted: 1.0}).data[0].operation.params == expected
+
+    if remote:
+        changed = source(0.125)
+        assert (
+            changed.assign_parameters({theta: 1.0}).data[0].operation.params != expected
+        )
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(changed, local, manifest, arch)
 
 
 @pytest.mark.parametrize("scale", ["bare", "double", "half"])

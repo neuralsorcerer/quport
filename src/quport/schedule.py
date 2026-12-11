@@ -3108,7 +3108,8 @@ def audit_entanglement_schedule(
       and link transfer also requires one resource for its entire interval.
       Whole port holds must fit within the reported peak. Source holds for
       the same physical qubit cannot overlap. Host holds for the same root
-      can overlap only while their instruction spans intersect. Holds for
+      can overlap only while their instruction spans intersect. A gate that
+      uses several live copies requires their host holds to coexist. Holds for
       later-ready roots need enough time on their QPU's ports. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
@@ -3604,6 +3605,12 @@ def _plan_derived_problems(
     """
     load = gate_work.qubit_load
     n_qpus = len(gate_work.local_work)
+    makespan = summary.makespan
+    time_ulp = math.ulp(makespan)
+    clock_ulp = clock.ticks(time_ulp)
+    setup_rounding_slack = (
+        _SETUP_ROUNDING_STEPS * clock_ulp if time_ulp > math.ulp(0.0) else 0
+    )
     rounding_steps = sum(gate_work.local_counts)
     oneq, twoq, swap = (
         clock.ticks(lat.oneq),
@@ -3644,6 +3651,7 @@ def _plan_derived_problems(
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
     host_acquisitions = [0] * n_qpus
+    host_gate_holds: dict[int, tuple[int, int]] = {}
     source_roots: list[set[int]] = [set() for _ in range(n_qpus)]
     host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
@@ -3727,8 +3735,16 @@ def _plan_derived_problems(
         trips = 2 if teleport else 1
         served = delays * oneq
         served_steps = delays if oneq else 0
+        # A positive setup places the hold before its gate even if the gate
+        # takes no time. Earlier clocks could lose a short protocol interval.
+        setup_has_width = times.setup_floor > setup_rounding_slack
         for gate in block.gate_indices:
-            served_ticks = penalty if gate in failed else gate_duration(gate)
+            if gate in failed:
+                served_ticks = penalty
+            else:
+                served_ticks = gate_duration(gate)
+                during, before = host_gate_holds.get(gate, (0, 0))
+                host_gate_holds[gate] = during + 1, before + int(setup_has_width)
             served += served_ticks
             served_steps += int(served_ticks > 0)
         # Both trips must finish before the block releases the root for its
@@ -3952,7 +3968,6 @@ def _plan_derived_problems(
             f"per-link busy times sum to {total_link}"
         )
 
-    makespan = summary.makespan
     link_window_problems: list[str] = []
     for edge, windows in sorted(link_windows.items()):
         if link_terms[edge] <= link_cap:
@@ -4015,11 +4030,10 @@ def _plan_derived_problems(
         for qpu, capacity in enumerate(port_capacities)
     ]
     phase_problem = None
-    phase_peak_conflicts: set[int] = set()
+    peak_conflicts: set[int] = set()
     if phase_link_windows or phase_port_windows:
         resource_bounds = {}
         pinned_hosts: Counter[int] = Counter()
-        clock_ulp = clock.ticks(math.ulp(makespan))
         for phase in sorted(phase_port_windows.keys() | phase_host_changes):
             pinned_hosts.update(phase_host_changes.get(phase, {}))
             best = (0, 0)
@@ -4035,7 +4049,7 @@ def _plan_derived_problems(
                 ):
                     # Earlier float clocks could round away a short hold far
                     # into the schedule. Require an interval that survives.
-                    phase_peak_conflicts.add(qpu)
+                    peak_conflicts.add(qpu)
                     problems.append(
                         f"QPU {qpu} reports a port peak of {peak}, but a global "
                         f"barrier phase needs at least {pinned + 1} to overlap"
@@ -4164,7 +4178,27 @@ def _plan_derived_problems(
         if gate_work.global_barriers or scoped_barriers
         else None
     )
+    host_gate_peaks = [(0, 0)] * n_qpus
+    for gate, (during, before) in host_gate_holds.items():
+        if during < 2:
+            continue
+        duration = gate_duration(gate)
+        floor = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
+        # All of the copies coexist during the hosted gate. With a gate
+        # that can round away, only count holds with a positive setup span.
+        required = during if 2 * floor > clock_ulp else before
+        host = host_of[gate]
+        if required > host_gate_peaks[host][0]:
+            host_gate_peaks[host] = required, gate
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
+        required, gate = host_gate_peaks[qpu]
+        if required > peak:
+            peak_conflicts.add(qpu)
+            problems.append(
+                f"QPU {qpu} reports a port peak of {peak}, but remote gate {gate} "
+                f"needs at least {required} host ports at once"
+            )
+            continue
         acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
         if peak > acquisitions:
             label = "acquisition" if acquisitions == 1 else "acquisitions"
@@ -4232,7 +4266,7 @@ def _plan_derived_problems(
             port_timing = port_timings.get(qpu)
             if (
                 phase_problem is None
-                and qpu not in phase_peak_conflicts
+                and qpu not in peak_conflicts
                 and host_acquisitions[qpu]
                 and port_timing is not None
                 and (port_timing.start or port_timing.followup)

@@ -125,6 +125,7 @@ from quport.entanglement import (
     is_directive,
     is_standard_gate,
 )
+from quport.pipeline import _uses_sdk_annotation_matrix
 
 __all__ = [
     "TelegateProgram",
@@ -792,10 +793,8 @@ def _unsupported_simulation_work(
     nested: Iterable[Any] = ()
     bare_base = False
     if isinstance(operation, AnnotatedOperation):
-        from quport.pipeline import _uses_sdk_annotation_matrix
-
         nested = (operation.base_op,)
-        bare_base = _uses_sdk_annotation_matrix(operation)
+        bare_base = _uses_sdk_annotation_matrix(operation, bare=bare)
     else:
         definition = getattr(operation, "definition", None)
         if isinstance(definition, QuantumCircuit):
@@ -918,12 +917,14 @@ def _matches_default_matrix_definition(evolution: PauliEvolutionGate) -> bool:
 
 
 def _lower_evolution(
-    operation: Any, ancestors: frozenset[int] = frozenset()
+    operation: Any, ancestors: frozenset[int] = frozenset(), *, bare: bool = False
 ) -> Gate | AnnotatedOperation | None:
     """Reuse compilation's stable definition before invoking Statevector."""
     if id(operation) in ancestors:
         return None
-    if type(operation) is AnnotatedOperation:
+    if isinstance(operation, AnnotatedOperation) and _uses_sdk_annotation_matrix(
+        operation, bare=bare
+    ):
         from quport.pipeline import (
             _fractional_rotation,
             _fractionally_powered_pauli_evolution,
@@ -963,7 +964,9 @@ def _lower_evolution(
                 powered_rotation = _range_reduce_rotation_annotation(operation)
                 if powered_rotation is not None:
                     return powered_rotation
-        base = _lower_evolution(operation.base_op, ancestors | {id(operation)})
+        base = _lower_evolution(
+            operation.base_op, ancestors | {id(operation)}, bare=True
+        )
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
     elif type(operation) is HamiltonianGate:
@@ -1087,14 +1090,14 @@ def _with_lowered_simulation_definition(operation: Any) -> Any:
 
 
 def _lower_annotated_definition(
-    operation: AnnotatedOperation,
+    operation: AnnotatedOperation, *, bare: bool = False
 ) -> AnnotatedOperation | None:
     """Lower a definition before an annotation converts it to an operator."""
-    if type(operation) is not AnnotatedOperation:
+    if not _uses_sdk_annotation_matrix(operation, bare=bare):
         return None
     base = operation.base_op
     if isinstance(base, AnnotatedOperation):
-        replacement = _lower_annotated_definition(base)
+        replacement = _lower_annotated_definition(base, bare=True)
     else:
         # A bare operation's array takes precedence over both its matrix
         # method and its definition when Qiskit evaluates an annotation.
@@ -1124,7 +1127,7 @@ def _base_for_annotation_synthesis(
     """Preserve the matrix that Qiskit uses before adding controls or inverting."""
     if id(base) in ancestors:
         return None
-    evolution = _lower_evolution(base, ancestors)
+    evolution = _lower_evolution(base, ancestors, bare=not in_definition)
     if evolution is not None:
         return evolution
     compact = _compact_builtin_gate(base)
@@ -1132,7 +1135,9 @@ def _base_for_annotation_synthesis(
         return compact if compact.num_qubits == base.num_qubits else None
 
     parents = ancestors | {id(base)}
-    if type(base) is AnnotatedOperation:
+    if isinstance(base, AnnotatedOperation) and _uses_sdk_annotation_matrix(
+        base, bare=not in_definition
+    ):
         operation = base.base_op
         child = _base_for_annotation_synthesis(operation, parents)
         if child is None:
@@ -1224,13 +1229,20 @@ def _synthesize_verification_controls(circuit: QuantumCircuit) -> QuantumCircuit
 
 def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     """Lower eligible wide annotations without building a full controlled matrix."""
-    base = operation
-    modifiers: list[Any] = []
-    while isinstance(base, AnnotatedOperation):
-        if type(base) is not AnnotatedOperation:
-            return None
+    if not _uses_sdk_annotation_matrix(operation):
+        return None
+    base = operation.base_op
+    modifiers = list(operation.modifiers)
+    while isinstance(base, AnnotatedOperation) and _uses_sdk_annotation_matrix(
+        base, bare=True
+    ):
         modifiers[0:0] = base.modifiers
         base = base.base_op
+    if (
+        isinstance(base, AnnotatedOperation)
+        and base.num_qubits > _MAX_DENSE_SIMULATION_QUBITS
+    ):
+        return None
 
     controls: list[ControlModifier] = []
     powers: list[InverseModifier | PowerModifier] = []
@@ -1295,6 +1307,7 @@ def _synthesize_wide_annotation(operation: AnnotatedOperation) -> Gate | None:
     if (
         controls
         or exponent < 0
+        or isinstance(base, AnnotatedOperation)
         or _standard_gate_array_overridden(base)
         or (hasattr(base, "__array__") and _has_custom_matrix(base, bare=True))
     ):

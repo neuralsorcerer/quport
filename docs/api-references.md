@@ -296,6 +296,8 @@ Views of sized unsigned expressions take that order from the declared width
 of the expression, including after arithmetic on the value.
 Bitstring literals keep their declared width when used in complements, shifts,
 and indexed reads in compound conditions.
+Literal bitwise AND, OR, and XOR indices with matching operand widths record
+the selected bit as the dependency.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -912,8 +914,9 @@ satisfy whatever the timing:
   receiver port for a teleport return. For a QPU that only supplies source
   ports, the audit checks its total busy time against setup and return times.
   Host holds, source setups, and returns must also fit as uninterrupted
-  reservations within the reported peak. Source reservations on one physical
-  qubit cannot overlap. Host reservations for a root must also account for
+  reservations within the reported peak. Host holds for copies serving the
+  same gate must coexist when they occupy a common interval. Source reservations
+  on one physical qubit cannot overlap. Host reservations for a root must account for
   the order in which that root releases its copies. Barriers also bound the
   overlap of reservations when their scope covers the relevant roots.
 
@@ -1103,9 +1106,10 @@ definitions. It identifies these operations by their Qiskit classes. The
 verifiers check the effective matrix for width and unitarity on custom gates,
 custom annotations, and Qiskit `UnitaryGate` matrices of up to ten qubits.
 The verifiers simulate wide annotations with controls, inverses, and small
-integer powers using synthesized circuits when possible. A custom array on a
-bare annotated gate takes precedence, while an instruction inside its
-definition uses Qiskit's stored native matrix when applicable. Some matrices
+integer powers using synthesized circuits when possible, including annotations
+that inherit Qiskit's matrix method. When an annotation reads a bare operation
+as its base, an authored array takes precedence. Instructions inside a
+definition use Qiskit's stored native matrix when applicable. Some matrices
 and powers require a dense Qiskit operator within the same qubit limit.
 
 A distributed program is a **partial** order. Within a QPU the constraint is per
@@ -1117,6 +1121,8 @@ across the programs, and the order of their accesses across QPUs is taken from
 `mapped`. An instruction that reads or writes a classical bit waits for every
 earlier access to that bit, including accesses through control-flow conditions
 and switch targets. Statically empty loop bodies contribute no runtime accesses.
+When a local static `for` loop is unrolled and its only classical effects are
+measurements, each emitted measurement counts as a separate write to its bit.
 Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.

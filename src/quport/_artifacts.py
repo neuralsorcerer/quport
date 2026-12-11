@@ -298,6 +298,19 @@ def _sticky_directory_blocks_replacement(path: Path, existing: os.stat_result) -
 
 
 @contextmanager
+def _open_binary_stream(
+    path: Path, flags: int, mode: Literal["rb", "wb"]
+) -> Iterator[BinaryIO]:
+    """Keep ownership of the descriptor while its buffered stream is open."""
+    descriptor = os.open(path, flags)
+    try:
+        with os.fdopen(descriptor, mode, closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def _open_existing_output(
     path: Path, existing: os.stat_result, *, follow_link: bool = False
 ) -> Iterator[BinaryIO]:
@@ -305,7 +318,7 @@ def _open_existing_output(
     flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     if not follow_link:
         flags |= getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags), "wb") as output:
+    with _open_binary_stream(path, flags, "wb") as output:
         # Windows path and descriptor stats can report different clocks.
         if not _same_output_entry(
             existing, os.fstat(output.fileno()), check_change_time=os.name != "nt"
@@ -441,7 +454,7 @@ def _observed_write(
 @contextmanager
 def _open_observed_input(path: Path, observed: os.stat_result) -> Iterator[BinaryIO]:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as source:
+    with _open_binary_stream(path, flags, "rb") as source:
         if not _same_output_entry(observed, os.fstat(source.fileno())):
             raise OSError(f"output file changed while preparing it: {path}")
         yield source

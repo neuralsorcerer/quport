@@ -2508,6 +2508,55 @@ def test_wide_annotated_controls_verify_without_a_dense_operator(
     )
 
 
+@pytest.mark.parametrize("outer_inverse", [False, True])
+@pytest.mark.parametrize("array_base", [False, True])
+def test_wide_inherited_annotation_does_not_materialize_its_matrix(
+    monkeypatch: pytest.MonkeyPatch, outer_inverse: bool, array_base: bool
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import XGate, ZGate
+
+    from quport.protocol import verify_distributed_program
+
+    class InheritedAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+    class AnnotationWithArray(InheritedAnnotation):
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray(ZGate().to_matrix(), dtype=dtype)
+
+    width = 11
+    controls = list(range(width - 1))
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    mapped = QuantumCircuit(width)
+    base = AnnotationWithArray(XGate(), []) if array_base else XGate()
+    operation = InheritedAnnotation(base, ControlModifier(width - 1, 0))
+    if outer_inverse:
+        operation = AnnotatedOperation(operation, InverseModifier())
+    mapped.append(operation, range(width))
+
+    reference = QuantumCircuit(width)
+    reference.x(controls)
+    if array_base:
+        reference.h(width - 1)
+    reference.mcx(controls, width - 1)
+    if array_base:
+        reference.h(width - 1)
+    reference.x(controls)
+    wrong = reference.copy()
+    wrong.x(width - 1)
+
+    def no_dense_matrix(_operation: AnnotatedOperation) -> None:
+        pytest.fail("wide inherited annotation tried to form a full matrix")
+
+    monkeypatch.setattr(AnnotatedOperation, "to_matrix", no_dense_matrix)
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(mapped, {0: reference}, (), arch, atol=1e-12)
+    assert not verify_distributed_program(mapped, {0: wrong}, (), arch, atol=1e-12)
+
+
 @pytest.mark.parametrize("powers", [(2.0,), (2, -3), (0,)])
 def test_wide_integer_annotation_powers_match_an_independent_readout(
     powers: tuple[int | float, ...], monkeypatch: pytest.MonkeyPatch

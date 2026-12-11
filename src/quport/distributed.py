@@ -70,7 +70,11 @@ from quport._artifacts import (
     open_text_output,
     verify_output_directory,
 )
-from quport._classical import _UnusedUintDeclaration, iter_expression_wires
+from quport._classical import (
+    _INDEX_BITWISE_OPERATORS,
+    _UnusedUintDeclaration,
+    iter_expression_wires,
+)
 from quport._phase import (
     _QASM_PHASE_BINDING_COMMENTS,
     _DeferredPhaseDivision,
@@ -353,7 +357,9 @@ class RemoteOp:
         )
         if digest is not None:
             arguments = tuple(map(_closed_gate_parameter, arguments))
-        params = _json_safe_sequence(arguments, set(), _WRITTEN)
+        params = _json_safe_sequence(
+            tuple(map(_gate_argument_manifest_value, arguments)), set(), _WRITTEN
+        )
         clbits = [
             _validate_manifest_int(clbit, label="remote operation clbit index")
             for clbit in _validate_manifest_sequence(
@@ -1636,6 +1642,17 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
+def _qasm_gate_argument_text(value: ParameterExpression) -> str:
+    """Preserve float atoms without changing the SDK's gate expression syntax."""
+    return _qasm_phase_text(value) if hasattr(value, "_symbol_expr") else str(value)
+
+
+def _gate_argument_manifest_value(value: object) -> object:
+    if isinstance(value, ParameterExpression) and not isinstance(value, Parameter):
+        return {"type": type(value).__name__, "repr": _qasm_gate_argument_text(value)}
+    return value
+
+
 def _qasm_phase_with_division(
     argument: str, division: _DeferredPhaseDivision | None
 ) -> str:
@@ -2381,7 +2398,12 @@ def _qasm3_dumps_with_phase(
             if isinstance(statement, ast.QuantumGateCall):
                 for parameter in statement.parameters:
                     if isinstance(parameter, ast.StringifyAndPray):
-                        parameter.obj = _closed_gate_parameter(parameter.obj)
+                        value = _closed_gate_parameter(parameter.obj)
+                        if isinstance(value, ParameterExpression) and not isinstance(
+                            value, Parameter
+                        ):
+                            value = _qasm_gate_argument_text(value)
+                        parameter.obj = value
             return statement
 
     class PhasePrinter(BasicPrinter):
@@ -3488,6 +3510,8 @@ def reassemble_distributed_program(
     ordinal_at = {index: ordinal for ordinal, index in enumerate(source_indices)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     source_measurements: Counter[tuple[int, int]] = Counter()
+    expanded_measurements: set[tuple[int, int]] = set()
+    other_source_accesses: set[tuple[int, int]] = set()
     for position, instruction in enumerate(mapped.data):
         accesses = [clbit_at[bit] for bit in _executed_classical_accesses(instruction)]
         if not accesses:
@@ -3500,14 +3524,24 @@ def reassemble_distributed_program(
                 else _QPU_WITHOUT_QUBITS
             )
             owner = ("local", qpu)
-            if isinstance(instruction.operation, Measure):
+            operation = instruction.operation
+            if isinstance(operation, Measure):
                 source_measurements[qpu, accesses[0]] += 1
-            accesses = _routed_classical_accesses(
-                instruction.operation,
-                accesses,
-                data.get(qpu, []),
-                unmatched.get(qpu, {}),
+            routed = data.get(qpu, [])
+            pending_local = unmatched.get(qpu, {})
+            expanded = _expanded_for_loop_measurements(
+                instruction, accesses, clbit_at, routed, pending_local
             )
+            if expanded is None:
+                accesses = _routed_classical_accesses(
+                    operation, accesses, routed, pending_local
+                )
+                if not isinstance(operation, Measure):
+                    other_source_accesses.update((qpu, bit) for bit in accesses)
+            else:
+                accesses = expanded
+                source_measurements.update((qpu, bit) for bit in expanded)
+                expanded_measurements.update((qpu, bit) for bit in expanded)
         else:
             owner = ("remote", ordinal)
         for bit in accesses:
@@ -3693,6 +3727,14 @@ def reassemble_distributed_program(
             f"program for QPU {qpu} is missing a mapped measurement "
             f"into classical bit {bit}"
         )
+    # A proven unrolled loop, together with any direct source measurements,
+    # fixes the write count even when this QPU owns the bit in a single run.
+    for qpu, bit in sorted(expanded_measurements - other_source_accesses):
+        if local_measurements[qpu, bit] > source_measurements[qpu, bit]:
+            raise ValueError(
+                f"program for QPU {qpu} has an unexpected measurement "
+                f"into classical bit {bit}"
+            )
 
     _merge_local_phases(out, phases, scalar_phases)
     return out
@@ -3914,7 +3956,7 @@ def _effective_gate_parameter(value: object) -> object:
         return value
     if not value.parameters:
         return _closed_gate_parameter(value)
-    text = str(value)
+    text = _qasm_gate_argument_text(value)
     try:
         numeric = float(value)
     except (ArithmeticError, TypeError, ValueError):
@@ -3946,7 +3988,7 @@ def _scoped_gate_argument(
         for index, parameter in enumerate(value.parameters)
     }
     try:
-        spelling = str(value.subs(bindings))
+        spelling = _qasm_gate_argument_text(value.subs(bindings))
     except (ArithmeticError, CircuitError, RecursionError, TypeError, ValueError):
         return None
     return spelling, {alias.name: source for source, alias in bindings.items()}
@@ -4057,7 +4099,7 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
 
 
 def _constant_index_value(record: object) -> int | None:
-    """Authenticate the value of a literal bit index and its casts."""
+    """Authenticate a literal bit index through exact casts and bitwise operations."""
     if not isinstance(record, Mapping):
         return None
     fields = {"kind", "type"}
@@ -4084,6 +4126,24 @@ def _constant_index_value(record: object) -> int | None:
         value = _constant_index_value(record["operand"])
         if width is None:
             return int(value != 0) if value is not None else None
+    elif (
+        record.keys() == fields | {"operator", "left", "right"}
+        and record["kind"] == "binary"
+    ):
+        operator_name = record["operator"]
+        if not isinstance(operator_name, str):
+            return None
+        combine = _INDEX_BITWISE_OPERATORS.get(operator_name)
+        operands = (record["left"], record["right"])
+        if combine is None or not all(
+            isinstance(operand, Mapping)
+            and operand.get("type") == record["type"]
+            and operand.get("width") == width
+            for operand in operands
+        ):
+            return None
+        left, right = map(_constant_index_value, operands)
+        return combine(left, right) if left is not None and right is not None else None
     else:
         return None
     if type(value) is int and value >= 0 and value.bit_length() <= width:
@@ -5991,7 +6051,7 @@ def _control_affine_angle(
         if portable:
             # Standard gate calls use Qiskit's ordinary expression printer.
             # Its division and power syntax can have different import rules.
-            emitted = ast.parse(str(scoped), mode="eval").body
+            emitted = ast.parse(_qasm_gate_argument_text(scoped), mode="eval").body
             if any(isinstance(node, ast.Div | ast.Pow) for node in ast.walk(emitted)):
                 return None
             written = _qasm_phase_coefficients(emitted, allow_reciprocals=False)
@@ -6925,6 +6985,8 @@ def _check_manifest_describes(
     if aliases:
         params = tuple(map(_aliased_gate_parameter, params))
         named_params = tuple(map(_aliased_gate_parameter, named_params))
+    params = tuple(map(_gate_argument_manifest_value, params))
+    named_params = tuple(map(_gate_argument_manifest_value, named_params))
     if not _params_match(named_params, params) and not (
         digest is not None
         and _params_match(
@@ -7529,6 +7591,84 @@ def _operation_signature(operation: Any) -> _OperationSignature:
         operation.num_qubits,
         operation.num_clbits,
     )
+
+
+def _loop_measurement_counts(
+    loop: ForLoopOp,
+    clbits: Sequence[Clbit],
+    positions: Mapping[Clbit, int],
+) -> Counter[int] | None:
+    """Count explicit measurements in one iteration of a flat loop body."""
+    (body,) = loop.blocks
+    outside = dict(zip(body.clbits, clbits, strict=True))
+    measurements: Counter[int] = Counter()
+    for item in body.data:
+        if isinstance(item.operation, Measure):
+            measurements[positions[outside[item.clbits[0]]]] += 1
+        elif isinstance(
+            item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)
+        ) or _executed_classical_accesses(item):
+            return None
+    return measurements
+
+
+def _expanded_for_loop_measurements(
+    instruction: CircuitInstruction,
+    clbits: Sequence[int],
+    positions: Mapping[Clbit, int],
+    routed: Sequence[CircuitInstruction],
+    unmatched: Mapping[int, deque[int]],
+) -> list[int] | None:
+    """Account for an unrolled local loop with explicit measurement accesses."""
+    operation = instruction.operation
+    if not isinstance(operation, ForLoopOp) or not (
+        measurements := _loop_measurement_counts(
+            operation, instruction.clbits, positions
+        )
+    ):
+        return None
+
+    indexset = operation.params[0]
+    queues = [unmatched.get(bit) for bit in clbits]
+    first = queues[0]
+    if first and all(queue and queue[0] == first[0] for queue in queues):
+        candidate = routed[first[0]]
+        surviving = candidate.operation
+        if (
+            isinstance(surviving, ForLoopOp)
+            and _loop_values(surviving.params[0]) == _loop_values(indexset)
+            and _loop_measurement_counts(surviving, candidate.clbits, positions)
+            == measurements
+        ):
+            return None
+
+    try:
+        iterations = len(indexset)
+    except OverflowError:
+        raise _MissingLocalMeasurement(
+            "an unrolled local for loop exceeds the routed measurement count"
+        ) from None
+
+    # Match each classical wire's emitted occurrences in program order. The
+    # merge uses those same queues to enforce any intervening remote read.
+    accesses = []
+    for bit, per_iteration in measurements.items():
+        count = per_iteration * iterations
+        queue = unmatched.get(bit)
+        if (
+            queue is None
+            or len(queue) < count
+            or any(
+                not isinstance(routed[queue.popleft()].operation, Measure)
+                for _ in range(count)
+            )
+        ):
+            raise _MissingLocalMeasurement(
+                f"an unrolled local for loop is missing a mapped measurement "
+                f"into classical bit {bit}"
+            )
+        accesses.extend([bit] * count)
+    return accesses
 
 
 def _routed_classical_accesses(

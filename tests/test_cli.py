@@ -2979,6 +2979,10 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("uint[2](true)", 1),
         ("uint[2](false)", 0),
         ("uint[2](bool(2))", 1),
+        ("uint[2](2) ^ uint[2](3)", 1),
+        ("uint[2](1) | uint[2](0)", 1),
+        ("uint[2](3) & uint[2](1)", 1),
+        ("uint[2](true & true)", 1),
     ],
 )
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
@@ -3034,8 +3038,8 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
 
     legacy = deepcopy(record["control"])
     legacy["classical_accesses"] = [0, 1, 2, 3]
-    operand = legacy["condition"]["index"]["operand"]
-    if operand["kind"] == "value" and operand["type"] == "Bool":
+    operand = legacy["condition"]["index"].get("operand")
+    if operand is not None and operand["kind"] == "value" and operand["type"] == "Bool":
         operand["value"] = int(operand["value"])
     accepted = reassemble_distributed_program(
         mapped, reloaded, [replace(manifest, control=legacy)], arch
@@ -3045,12 +3049,22 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
     for invalid_type in (True, False):
         edited = deepcopy(legacy)
         literal = edited["condition"]["index"]
-        while literal["kind"] == "cast":
-            literal = literal["operand"]
+        while literal["kind"] != "value":
+            literal = (
+                literal["left"] if literal["kind"] == "binary" else literal["operand"]
+            )
         if invalid_type:
             literal["value"] = 2 if literal["type"] == "Bool" else True
         else:
             literal["value"] = int(not literal["value"])
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, reloaded, [replace(manifest, control=edited)], arch
+            )
+
+    if legacy["condition"]["index"]["kind"] == "binary":
+        edited = deepcopy(legacy)
+        edited["condition"]["index"]["left"]["width"] += 1
         with pytest.raises(ValueError, match="different classical control"):
             reassemble_distributed_program(
                 mapped, reloaded, [replace(manifest, control=edited)], arch

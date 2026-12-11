@@ -457,6 +457,56 @@ def test_dump_config_updates_an_explicit_link_target(
     assert load_config(config).n_qpus == 3
 
 
+@pytest.mark.parametrize("mode", ["rb", "wb"], ids=["backup-read", "write-access"])
+def test_dump_config_closes_its_descriptor_if_stream_setup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import errno
+    import os
+
+    from quport.config import dump_config, load_config
+
+    target = tmp_path / "config.json"
+    dump_config(MultiQPUConfig(n_qpus=2), target)
+    original = target.read_bytes()
+    if mode == "rb":
+        output = tmp_path / "alias.json"
+        try:
+            output.hardlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"this filesystem does not support hard links: {exc}")
+    else:
+        output = target
+    observed = target.stat()
+    fdopen = os.fdopen
+    captured = []
+
+    def fail_stream_setup(descriptor, requested_mode="r", *args, **kwargs):
+        if requested_mode == mode and os.path.samestat(observed, os.fstat(descriptor)):
+            captured.append(descriptor)
+            raise OSError("stream setup failed")
+        return fdopen(descriptor, requested_mode, *args, **kwargs)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(os, "fdopen", fail_stream_setup)
+        with pytest.raises(OSError, match="stream setup failed"):
+            dump_config(MultiQPUConfig(n_qpus=3), output)
+
+    (descriptor,) = captured
+    try:
+        still_open = os.fstat(descriptor)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        if os.path.samestat(observed, still_open):
+            os.close(descriptor)
+        pytest.fail("stream setup left its file descriptor open")
+
+    assert target.read_bytes() == original
+    dump_config(MultiQPUConfig(n_qpus=3), output)
+    assert load_config(target).n_qpus == 3
+
+
 def test_dump_config_keeps_backup_when_linked_recovery_is_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

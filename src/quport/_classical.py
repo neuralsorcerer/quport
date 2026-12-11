@@ -4,11 +4,18 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Iterator
+import operator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from qiskit.circuit import ClassicalRegister, Clbit, Parameter
 from qiskit.circuit.classical import expr, types
+
+_INDEX_BITWISE_OPERATORS: dict[str, Callable[[int, int], int]] = {
+    "BIT_AND": operator.and_,
+    "BIT_OR": operator.or_,
+    "BIT_XOR": operator.xor,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,7 +28,7 @@ class _UnusedUintDeclaration:
 
 
 def _constant_index_value(node: expr.Expr) -> int | None:
-    """Recover literal indices through Boolean and lossless unsigned casts."""
+    """Recover literal indices through exact casts and bitwise operations."""
     if isinstance(node, expr.Cast):
         value = _constant_index_value(node.operand)
         if value is not None and node.type.kind is types.Bool:
@@ -34,6 +41,13 @@ def _constant_index_value(node: expr.Expr) -> int | None:
             and value in (0, 1)
         ):
             return int(bool(value))
+    elif isinstance(node, expr.Binary):
+        combine = _INDEX_BITWISE_OPERATORS.get(node.op.name)
+        if combine is None or not node.left.type == node.type == node.right.type:
+            return None
+        left = _constant_index_value(node.left)
+        right = _constant_index_value(node.right)
+        return combine(left, right) if left is not None and right is not None else None
     else:
         return None
     if (
