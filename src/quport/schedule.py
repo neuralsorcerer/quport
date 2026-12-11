@@ -2465,17 +2465,18 @@ def estimate_entanglement_schedule(
             link_busy[edge] = link_busy.get(edge, 0) + duration
         return start
 
-    def establish(ordinal: int) -> None:
+    def establish(ordinal: int, gate_duration: int, *, sole_block: bool) -> None:
         block = blocks[ordinal]
         state = runtime[ordinal]
         source = block.root_qpu
         host = block.remote_qpu
         hops = sp.dist[source][host]
+        root_ready = qubit_ready[block.root_phys]
+        open_blocks.setdefault(block.root_phys, set()).add(ordinal)
 
         if not port_pools[host].available() or not port_pools[source].available():
             state.feasible = False
-            state.ready = qubit_ready[block.root_phys]
-            open_blocks.setdefault(block.root_phys, set()).add(ordinal)
+            state.ready = root_ready
             # The gates this block would have served are counted, and charged
             # the penalty, where they are reached: once per gate, as for a gate
             # the aggregator could not serve at all, so an operation gathered by
@@ -2486,15 +2487,25 @@ def estimate_entanglement_schedule(
         state.distribution = clock.distribution(hops)
         state.edges = tuple(path_edges(sp, source, host))
 
-        host_port = port_pools[host].acquire()
         # Distribute the pair, then run the entangler (a local CX, a Z-basis
         # measurement, and one classical message) plus the protocol overhead.
         distribute = state.distribution
         setup_time = distribute + clock.classical + overhead
+        if (
+            not (setup_time or gate_duration)
+            and sole_block
+            and block.start_index == block.end_index
+        ):
+            # The entire protocol can happen when the gate's inputs are
+            # ready. Preserve the route without occupying a host interval.
+            state.ready = reserve_links(state.edges, root_ready, 0)
+            return
+
+        host_port = port_pools[host].acquire()
         # Plan validation still requires a source port. When setup takes no
         # time, the source has no occupancy interval to schedule.
         source_port = port_pools[source].acquire() if setup_time else None
-        earliest = max(qubit_ready[block.root_phys], host_port, source_port or 0)
+        earliest = max(root_ready, host_port, source_port or 0)
         start = reserve_links(state.edges, earliest, distribute)
         ready = start + setup_time
 
@@ -2502,7 +2513,6 @@ def estimate_entanglement_schedule(
         state.port_start = start
         state.host_available_at = host_port
         state.holds_port = True
-        open_blocks.setdefault(block.root_phys, set()).add(ordinal)
         if source_port is not None:
             free_port(source, start, ready, available_at=source_port)
         qubit_ready[block.root_phys] = ready
@@ -2576,11 +2586,11 @@ def estimate_entanglement_schedule(
                     runtime[ordinal].ready = sync
             continue
 
-        for ordinal in starts.get(index, ()):
-            establish(ordinal)
-
         ordinals = members.get(index)
         if ordinals is not None:
+            duration = swap if is_standard_gate(operation, "swap") else twoq
+            for ordinal in starts.get(index, ()):
+                establish(ordinal, duration, sole_block=len(ordinals) == 1)
             remote_gates += 1
             host = blocks[ordinals[0]].remote_qpu
             if any(not runtime[ordinal].feasible for ordinal in ordinals):
@@ -2603,7 +2613,6 @@ def estimate_entanglement_schedule(
                     release(ordinal)
                 continue
             roots = {blocks[ordinal].root_phys for ordinal in ordinals}
-            duration = swap if is_standard_gate(operation, "swap") else twoq
             start = max(
                 [runtime[ordinal].ready for ordinal in ordinals]
                 + [qubit_ready[qubit] for qubit in qubits if qubit not in roots]

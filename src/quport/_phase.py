@@ -7,7 +7,7 @@
 """Exact arithmetic for numeric quantum phases."""
 
 from fractions import Fraction
-from math import isfinite, pi, prod, tau, ulp
+from math import isfinite, pi, prod, sqrt, tau, ulp
 from sys import float_info
 from typing import Literal, TypeAlias
 
@@ -80,10 +80,15 @@ class _DeferredScalarPhaseGate(Gate):
     """Apply an exact integer scale after Qiskit binds a scalar angle."""
 
     def __init__(
-        self, angle: float | ParameterExpression, factors: tuple[int, ...]
+        self,
+        angle: float | ParameterExpression,
+        factors: tuple[int, ...],
+        *,
+        sqrt_divisor: int | None = None,
     ) -> None:
         super().__init__("quport_deferred_scalar_phase", 0, [angle])
         self.factors = factors
+        self.sqrt_divisor = sqrt_divisor
         self._scale = prod(factors)
 
     @property
@@ -94,11 +99,14 @@ class _DeferredScalarPhaseGate(Gate):
         return (
             isinstance(other, _DeferredScalarPhaseGate)
             and self.factors == other.factors
+            and self.sqrt_divisor == other.sqrt_divisor
             and super().__eq__(other)
         )
 
     def inverse(self, annotated: bool = False) -> "_DeferredScalarPhaseGate":
-        return _DeferredScalarPhaseGate(self.params[0], (*self.factors, -1))
+        return _DeferredScalarPhaseGate(
+            self.params[0], (*self.factors, -1), sqrt_divisor=self.sqrt_divisor
+        )
 
     def _define(self) -> None:
         if self.is_parameterized():
@@ -106,6 +114,10 @@ class _DeferredScalarPhaseGate(Gate):
         angle = finite_phase_angle(self.params[0])
         if angle is None:
             raise ValueError("a deferred scalar phase requires a finite angle")
+        if self.sqrt_divisor is not None:
+            # Round the division before taking the root. Legacy symbolic
+            # simplification can instead distribute the root over a quotient.
+            angle = sqrt(angle / self.sqrt_divisor)
         product = Fraction(angle) * self._scale
         if abs(product) > _TAU:
             # The compiler can turn the scalar gates in this definition into

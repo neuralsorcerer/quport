@@ -139,6 +139,46 @@ _PORTABLE_DEFERRED_PHASE_FUNCTIONS = {
 }
 
 
+def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | None:
+    """Recognize exact attenuation by a literal power of two."""
+    if not isinstance(node, ast.BinaryExpression) or node.op.name not in {"/", "*"}:
+        return None
+    operand, constant = node.lhs, node.rhs
+    if node.op.name == "*" and isinstance(
+        operand, (ast.IntegerLiteral, ast.FloatLiteral)
+    ):
+        operand, constant = constant, operand
+    if not isinstance(constant, (ast.IntegerLiteral, ast.FloatLiteral)):
+        return None
+    factor = constant.value
+    if factor <= 0 or (isinstance(factor, float) and not isfinite(factor)):
+        return None
+    denominator = Fraction(factor)
+    if node.op.name == "*":
+        denominator = 1 / denominator
+    divisor = denominator.numerator
+    if denominator.denominator != 1 or divisor >= 1 << 63 or divisor & (divisor - 1):
+        return None
+    return operand, divisor
+
+
+def _deferred_sqrt_input(node: ast.Expression) -> tuple[ast.Expression, int] | None:
+    """Identify the explicit sqrt spelling used for ordered evaluation."""
+    if (
+        isinstance(node, ast.FunctionCall)
+        and node.name.name == "sqrt"
+        and len(node.arguments) == 1
+    ):
+        argument = node.arguments[0]
+        if (
+            isinstance(argument, ast.BinaryExpression)
+            and argument.op.name == "/"
+            and isinstance(argument.rhs, ast.IntegerLiteral)
+        ):
+            return _phase_binary_divisor(argument)
+    return None
+
+
 class _ScalarAngleResolver(ValueResolver):
     """Identify subexpressions that contribute no named turn."""
 
@@ -1537,19 +1577,21 @@ class _CompatibilityConverter(ConvertVisitor):
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
+        binding = self._phase_bindings.get(id(node))
+        root = _deferred_sqrt_input(node.argument) if binding == "deferred" else None
+        argument, sqrt_divisor = root if root is not None else (node.argument, None)
         has_turn = _has_turn_constant(node.argument)
         ignored_turn_nodes: set[int] | None = (
             set() if self._exact_numeric and has_turn else None
         )
         angle = self._resolve_scalar_phase_angle(
-            node.argument, context, ignored_turn_nodes=ignored_turn_nodes
+            argument, context, ignored_turn_nodes=ignored_turn_nodes
         )
         if ignored_turn_nodes:
             has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
         if self._exact_numeric and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
-        binding = self._phase_bindings.get(id(node))
         if binding == "deferred":
             powers = self._scalar_phase_powers(node, context)
             if (
@@ -1565,7 +1607,9 @@ class _CompatibilityConverter(ConvertVisitor):
                     "a deferred phase binding requires an unbound angle and integer powers"
                 )
             factors = tuple(int(exponent) for _, exponent in powers)
-            context.circuit.append(_DeferredScalarPhaseGate(angle, factors), [])
+            context.circuit.append(
+                _DeferredScalarPhaseGate(angle, factors, sqrt_divisor=sqrt_divisor), []
+            )
             self.phase_repaired = True
             return context
         if binding is not None:
@@ -1958,7 +2002,7 @@ class _CompatibilityConverter(ConvertVisitor):
 
     def _portable_deferred_phase_call(
         self, node: ast.Expression, context: State, angle: ParameterExpression
-    ) -> ParameterExpression | None:
+    ) -> tuple[ParameterExpression, int | None] | None:
         """Preserve a portable unary function's input before applying its scale."""
         if not isinstance(node, ast.FunctionCall) or len(node.arguments) != 1:
             return None
@@ -1968,48 +2012,27 @@ class _CompatibilityConverter(ConvertVisitor):
         argument = node.arguments[0]
         if isinstance(argument, ast.Identifier):
             return (
-                angle
+                (angle, None)
                 if isinstance(
                     self._resolve_scalar_phase_angle(argument, context), Parameter
                 )
                 else None
             )
-        if (
-            not isinstance(argument, ast.BinaryExpression)
-            or argument.op.name not in {"/", "*"}
-            or name == "sqrt"
-        ):
-            # Legacy Qiskit can distribute a square root across a quotient.
+        attenuation = _phase_binary_divisor(argument)
+        if attenuation is None or not isinstance(attenuation[0], ast.Identifier):
             return None
-        input_node, constant = argument.lhs, argument.rhs
-        if argument.op.name == "*" and isinstance(constant, ast.Identifier):
-            input_node, constant = constant, input_node
-        if not isinstance(input_node, ast.Identifier) or not isinstance(
-            constant, (ast.IntegerLiteral, ast.FloatLiteral)
-        ):
-            return None
+        input_node, divisor = attenuation
         # An integer denominator must still select real division on reload.
         value, kind = _ScalarAngleResolver(context, None).visit(input_node)
         if not isinstance(value, Parameter) or not isinstance(kind, import_types.Float):
             return None
-        factor = constant.value
-        if factor <= 0 or (isinstance(factor, float) and not isfinite(factor)):
-            return None
-        denominator = Fraction(factor)
-        if argument.op.name == "*":
-            denominator = 1 / denominator
-        divisor = denominator.numerator
-        if (
-            denominator.denominator != 1
-            or divisor >= 1 << 63
-            or divisor & (divisor - 1)
-        ):
-            return None
+        if name == "sqrt":
+            return value, divisor
         # Binary64 multiplication by the reciprocal has the same rounding as
         # division by this power of two. Keep the integer division in the SDK's
         # symbolic expression so it cannot discard a real factor on binding.
         result: ParameterExpression = getattr(value / divisor, name)()
-        return result
+        return result, None
 
     def _scalar_phase_powers(
         self, node: ast.QuantumPhase, context: State
@@ -2093,6 +2116,7 @@ class _CompatibilityConverter(ConvertVisitor):
             ordinary = []
             for term in addends:
                 factored: tuple[ParameterExpression, tuple[int, ...]] | None = None
+                sqrt_divisor = None
                 if isinstance(term, Parameter):
                     factored = term, ()
                 elif isinstance(term, ParameterExpression) and term.parameters:
@@ -2105,10 +2129,11 @@ class _CompatibilityConverter(ConvertVisitor):
                             and not overflows
                             and context.scope is not Scope.GATE
                         ):
-                            base = self._portable_deferred_phase_call(
+                            call = self._portable_deferred_phase_call(
                                 node.argument, context, term
                             )
-                            if base is not None:
+                            if call is not None:
+                                base, sqrt_divisor = call
                                 factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
@@ -2124,7 +2149,11 @@ class _CompatibilityConverter(ConvertVisitor):
                         abs(scale) > limit
                         for scale in accumulate(combined, operator.mul)
                     ):
-                        deferred.append(_DeferredScalarPhaseGate(base, combined))
+                        deferred.append(
+                            _DeferredScalarPhaseGate(
+                                base, combined, sqrt_divisor=sqrt_divisor
+                            )
+                        )
                         continue
                 ordinary.append(term)
             terms = tuple(ordinary)
@@ -2460,7 +2489,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 return condition
         try:
             return super()._resolve_condition(node, context)
-        except ConversionError:
+        except (ConversionError, IndexError):
             if id(node) not in self._compound_conditions:
                 raise
             condition = self._resolve_predicate(node, context)
@@ -2469,6 +2498,22 @@ class _CompatibilityConverter(ConvertVisitor):
             elif condition.type.kind is not types.Bool:
                 raise_from_node(node, "a compound condition must be Boolean")
             self.compound_condition_repaired = True
+            if isinstance(condition, expr.Binary) and condition.op in (
+                expr.Binary.Op.EQUAL,
+                expr.Binary.Op.NOT_EQUAL,
+            ):
+                bit, literal = condition.left, condition.right
+                if isinstance(bit, expr.Value):
+                    bit, literal = literal, bit
+                if (
+                    isinstance(bit, expr.Var)
+                    and isinstance(bit.var, Clbit)
+                    and isinstance(literal, expr.Value)
+                    and literal.type.kind is types.Bool
+                ):
+                    # Use the SDK's single-bit condition form after resolving its view.
+                    equal = condition.op == expr.Binary.Op.EQUAL
+                    return bit.var, bool(literal.value) == equal
             return condition
 
     def visit_ClassicalDeclaration(
@@ -2634,43 +2679,55 @@ class _CompatibilityConverter(ConvertVisitor):
             node, "a logical operand must be a Boolean or unsigned classical value"
         )
 
+    def _resolve_view_bits(
+        self, node: ast.IndexExpression, context: State
+    ) -> Sequence[Clbit | expr.Expr]:
+        resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
+        try:
+            register_bits, bit_type = resolver.resolve(node)
+        except ConversionError:
+            collection = node.collection
+            if isinstance(collection, ast.IndexExpression) and _is_bit_view(collection):
+                bits = self._resolve_view_bits(collection, context)
+                return tuple(
+                    bits[index] for index in resolver.bit_indices(node, len(bits))
+                )
+            target = self._resolve_operand(collection, context)
+            if not isinstance(target, expr.Expr) or not isinstance(
+                target.type, types.Uint
+            ):
+                raise
+            return tuple(
+                expr.index(target, position)
+                for position in resolver.bit_indices(node, target.type.width)
+            )
+        if (
+            not isinstance(bit_type, import_types.BitArray)
+            or not isinstance(register_bits, (tuple, list, ClassicalRegister))
+            or not all(isinstance(bit, Clbit) for bit in register_bits)
+        ):
+            raise_from_node(node, "an integer or Boolean cast needs a bit view")
+        return tuple(register_bits)
+
     def _resolve_bit_view(
         self, node: ast.Expression, context: State, width: int | None
     ) -> expr.Expr | None:
         if not isinstance(node, ast.IndexExpression) or not _is_bit_view(node):
             return None
-        resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
-        bits: Iterable[Clbit | expr.Expr]
-        try:
-            register_bits, bit_type = resolver.resolve(node)
-        except ConversionError:
-            target = self._resolve_operand(node.collection, context)
-            if not isinstance(target, expr.Expr) or not isinstance(
-                target.type, types.Uint
-            ):
-                raise
-            positions = resolver.bit_indices(node, target.type.width)
-            size = len(positions)
-            bits = (expr.index(target, position) for position in positions)
-        else:
-            if (
-                not isinstance(bit_type, import_types.BitArray)
-                or not isinstance(register_bits, (tuple, list, ClassicalRegister))
-                or not all(isinstance(bit, Clbit) for bit in register_bits)
-            ):
-                raise_from_node(node, "an integer or Boolean cast needs a bit view")
-            size = len(register_bits)
-            bits = register_bits
-        if size == 0:
+        bits = self._resolve_view_bits(node, context)
+        if not bits:
             raise_from_node(
                 node, "an integer or Boolean cast needs a nonempty bit view"
             )
-        if width is not None and width != size:
+        if width is not None and width != len(bits):
             raise_from_node(node, "an integer cast must preserve the bit view's width")
+        return self._pack_view_bits(bits)
 
+    @staticmethod
+    def _pack_view_bits(bits: Sequence[Clbit | expr.Expr]) -> expr.Expr:
         # Bit zero of the view is its first selected bit. Pack its bits in
         # that order without introducing an overlapping register.
-        uint = types.Uint(size)
+        uint = types.Uint(len(bits))
         terms: deque[expr.Expr] = deque()
         for position, bit in enumerate(bits):
             term = expr.cast(bit, uint)
@@ -2728,7 +2785,25 @@ class _CompatibilityConverter(ConvertVisitor):
             return expr.cast(node.value, types.Uint(node.width))
         if isinstance(node, ast.IndexExpression):
             if (index := _single_index_operand(node)) is not None:
-                target = self._resolve_operand(node.collection, context)
+                collection = node.collection
+                if isinstance(collection, ast.IndexExpression) and _is_bit_view(
+                    collection
+                ):
+                    bits = self._resolve_view_bits(collection, context)
+                    if not bits:
+                        raise_from_node(index, "cannot index an empty bit view")
+                    try:
+                        constant_offset, _ = self._resolve_integer_constant(
+                            index, context
+                        )
+                    except ConversionError:
+                        offset = self._resolve_bit_index(index, context, len(bits))
+                        return expr.index(self._pack_view_bits(bits), offset)
+                    if not -len(bits) <= constant_offset < len(bits):
+                        raise_from_node(index, "an index is outside its bit view")
+                    # A fixed index reads one source bit even in a reordered view.
+                    return bits[constant_offset]
+                target = self._resolve_operand(collection, context)
                 if isinstance(target, (ClassicalRegister, expr.Expr)):
                     target_type = expr.lift(target).type
                     if isinstance(target_type, types.Uint):

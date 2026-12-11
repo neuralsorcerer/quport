@@ -831,6 +831,48 @@ def test_custom_scalar_power_precedes_control_synthesis_and_verification(
         np.testing.assert_allclose(Operator(actual).data, expected, atol=1e-13, rtol=0)
 
 
+@pytest.mark.parametrize("source", ["scalar-matrix", "wrapper", "canceling-wrapper"])
+@pytest.mark.parametrize("controlled", [False, True])
+def test_scalar_wrappers_keep_the_exact_angle_before_powering(
+    source: str, controlled: bool
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.pipeline import _translate_to_basis
+    from quport.protocol import _lower_for_statevector
+
+    angle = 5e-309
+    factor = 1e308
+    if source == "scalar-matrix":
+        base = UnitaryGate(np.array([[complex(1, angle)]]))
+    else:
+        body = QuantumCircuit()
+        terms = (angle,) if source == "wrapper" else (1e308, angle, -1e308)
+        for term in terms:
+            body.append(GlobalPhaseGate(term), [])
+        wrapper = QuantumCircuit(global_phase=0.125)
+        wrapper.append(body.to_gate(), [])
+        wrapper.append(GlobalPhaseGate(-0.125), [])
+        base = wrapper.to_gate()
+    operation = AnnotatedOperation(base, PowerModifier(factor))
+    if controlled:
+        operation = AnnotatedOperation(operation, ControlModifier(2, 1))
+    circuit = QuantumCircuit(operation.num_qubits)
+    circuit.append(operation, circuit.qubits)
+    expected = np.eye(1 << operation.num_qubits, dtype=complex)
+    state = int(controlled)
+    expected[state, state] = exp(1j * float(Fraction(angle) * Fraction(factor)))
+    for actual in (
+        _translate_to_basis(circuit, ("u", "cx"), 0),
+        _lower_for_statevector(circuit),
+    ):
+        np.testing.assert_allclose(Operator(actual).data, expected, atol=1e-13, rtol=0)
+
+
 @pytest.mark.parametrize("annotated", [False, True])
 @pytest.mark.parametrize("stored_flip", [False, True])
 @pytest.mark.parametrize("renamed", [False, True])

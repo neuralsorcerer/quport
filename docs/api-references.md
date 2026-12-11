@@ -245,6 +245,8 @@ Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
 Equality and inequality preserve inclusive classical bit slices in compound
 predicates and switch targets, including slices written in descending order.
+A constant index into a reordered slice reads just its selected source bit.
+A runtime index over a supported unsigned view uses the view's declared order.
 Nested casts and assignment values retain the width of each read. Assignment
 targets retain their writable register or bit form.
 It loads direct switches on Boolean and unsigned expressions and reloads
@@ -339,8 +341,8 @@ until binding when the scale's magnitude exceeds `2**53`, even when the scale
 is finite in binary64.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
-For the trigonometric, exponential, and logarithmic functions, the loader can
-also preserve a literal power-of-two divisor of one real input before binding.
+These functions can also take one real input attenuated by a literal power of
+two. For a square root, binding rounds the attenuation before taking the root.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. Controlling a custom gate with a deferred scale requires its phase
@@ -361,6 +363,8 @@ fractional powers of a bound gate before synthesizing controls.
 For a bound zero-qubit phase or scalar matrix, the compiler and verifier apply
 inverse and power modifiers to the scalar angle first. Basis translation then
 places the result on the designated control state.
+For a bound zero-qubit definition made of scalar phases, they sum the angles
+before applying modifiers, preserving small terms between canceling phases.
 For integer powers of bound one-angle rotations, supported Hamiltonians, and
 supported Pauli matrix exponentials, it scales the exact angle products before
 reducing and rounding them.
@@ -383,6 +387,8 @@ parity axes across a wider set of active wires. When several
 commuting components each contain mutually anticommuting terms, the
 compiler first rotates each component to a single Pauli axis. Compatible
 projector terms can share that joint spectrum with the rotated Pauli terms.
+Each eligible projector term expands over at most six projector factors before
+the joint basis is reduced to independent parity axes.
 Integral powers of native Hadamard and Fourier gates use their exact
 periods before adding controls.
 Integral powers of binary linear gates with phase-free CX and SWAP
@@ -540,7 +546,8 @@ Field meanings:
   represented.
 - `definition_sha256` verifies a portable, fully bound custom gate definition.
   A verified definition also allows the gate name to use its OpenQASM export
-  spelling after reload.
+  spelling after reload. Finite closed arguments retain their numeric values
+  in the JSON record and the OpenQASM call.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -748,7 +755,8 @@ layer-based estimators it imposes no global barrier between layers and charges o
 transaction per block rather than per gate, so its makespan is not comparable with
 theirs.
 A zero-duration transfer or port reservation preserves the resource's previous
-next free time.
+next free time. A gate served by one fully instantaneous single-gate block
+uses its dependency-ready time and adds no occupancy interval to the host port.
 
 `plan` defaults to `aggregate_remote_operations(mapped, arch, ports_per_qpu=...)`.
 A supplied plan has to fit the schedule's port budget, as one built with that same
@@ -982,7 +990,9 @@ reaches the incumbent cost.
   windows of similar communication content, returning fewer than asked for when
   the circuit has too few relevant gates.
 - `TemporalPartition(windows, assignments)` holds one assignment per window, with
-  `migrations()` and `to_dict()`.
+  `migrations()` and `to_dict()`. Window bounds and QPU labels supplied as
+  integral scalars are stored as Python integers for exact migration arithmetic
+  and JSON output.
 - `TemporalCost(packet_ebits, unpackable_ebits, migration_ebits, moves)` and its
   `total`. Cat copies are counted over *root epochs*, so a copy survives a window
   boundary when its root does not move.

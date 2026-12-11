@@ -2534,22 +2534,29 @@ def test_ordered_powers_use_the_joint_pauli_eigenphases(
         )
 
 
+@pytest.mark.parametrize("projectors", [False, True], ids=["paulis", "projectors"])
 def test_wide_commuting_pauli_powers_use_independent_parities(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, projectors: bool
 ) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
     from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
     from qiskit.circuit.library import DiagonalGate, PauliEvolutionGate
-    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
 
     from quport.architecture import MultiQPUArchitecture
     from quport.pipeline import _translate_to_basis
     from quport.protocol import verify_distributed_program
 
-    generator = SparsePauliOp.from_list(
-        [("Z" * 12, 4.0), ("I" * 6 + "Z" * 6, 8.0), ("I" * 12, 0.375)]
+    generator = (
+        SparseObservable.from_list(
+            [("Z" * 11 + "0", 4.0), ("Z" * 5 + "0" + "I" * 6, 8.0), ("I" * 12, 0.375)]
+        )
+        if projectors
+        else SparsePauliOp.from_list(
+            [("Z" * 12, 4.0), ("I" * 6 + "Z" * 6, 8.0), ("I" * 12, 0.375)]
+        )
     )
     evolution = PauliEvolutionGate(generator, time=0.25, synthesis=MatrixExponential())
     source = QuantumCircuit(14)
@@ -2567,25 +2574,27 @@ def test_wide_commuting_pauli_powers_use_independent_parities(
         source.qubits,
     )
 
-    # Compute the two half-register parities explicitly, then apply the
-    # independently powered joint spectrum on those bits and the controls.
+    # Retain both potential projector bits while computing the two
+    # remaining parities explicitly for the independent joint spectrum.
     parity = source.copy_empty_like()
-    for wire in range(3, 8):
-        parity.cx(wire, 2)
-    for wire in range(9, 14):
-        parity.cx(wire, 8)
-    diagonal = np.ones(16, dtype=complex)
-    for basis in range(1, 16, 4):
-        lo = 1 - 2 * ((basis >> 2) & 1)
-        hi = 1 - 2 * ((basis >> 3) & 1)
-        eigenvalue = 0.375 + 8 * lo + 4 * lo * hi
+    for wire in range(4, 8):
+        parity.cx(wire, 3)
+    for wire in range(10, 14):
+        parity.cx(wire, 9)
+    diagonal = np.ones(64, dtype=complex)
+    for basis in range(1, 64, 4):
+        q0, q6, lo, hi = (1 - 2 * ((basis >> bit) & 1) for bit in range(2, 6))
+        if projectors:
+            eigenvalue = 0.375 + 4 * lo * q6 * hi * (q0 == 1) + 8 * hi * (q6 == 1)
+        else:
+            eigenvalue = 0.375 + 8 * q0 * lo + 4 * q0 * lo * q6 * hi
         diagonal[basis] = np.exp(-1.5j * np.angle(np.exp(-1j * eigenvalue)))
     reference = parity.copy()
-    reference.append(DiagonalGate(diagonal), [0, 1, 2, 8])
+    reference.append(DiagonalGate(diagonal), [0, 1, 2, 8, 3, 9])
     reference.compose(parity.inverse(), inplace=True)
 
     def unexpected_matrix(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("a four-eigenvalue spectrum formed a full-width matrix")
+        raise AssertionError("a bounded joint spectrum formed a full-width matrix")
 
     monkeypatch.setattr(PauliEvolutionGate, "to_matrix", unexpected_matrix)
     monkeypatch.setattr(MatrixExponential, "synthesize", unexpected_matrix)

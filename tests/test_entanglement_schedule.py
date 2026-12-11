@@ -241,6 +241,98 @@ def test_zero_duration_distribution_overlaps_busy_resources(
     assert audit_entanglement_schedule(summary, qc, arch, model) == ()
 
 
+@pytest.mark.parametrize("protocol", ["cat", "teleport"])
+@pytest.mark.parametrize("positive_first", [False, True])
+@pytest.mark.parametrize("target_waits", [False, True])
+def test_instant_remote_gate_uses_no_host_interval(
+    protocol: str, positive_first: bool, target_waits: bool
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return self.epr_gen if hops == 1 else 0.0
+
+    arch = _arch(n_qpus=4, inter_topology="ring", link_capacity=1)
+    epr_gen = 30.0 if target_waits else 100.0
+    model = CustomLatency(
+        oneq=20.0,
+        twoq=0.0,
+        swap=0.0,
+        epr_gen=epr_gen,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    first_source = arch.block_of_qpu(0).compute[0]
+    first_target, second_target, _ = arch.block_of_qpu(1).compute
+    second_source = arch.block_of_qpu(3).compute[0]
+    if target_waits:
+        mapped.x(second_target)
+
+    positive = (mapped.cx, (first_source, first_target))
+    instant = (
+        (mapped.cx, (second_source, second_target))
+        if protocol == "cat"
+        else (mapped.swap, (second_target, second_source))
+    )
+    operations = (positive, instant) if positive_first else (instant, positive)
+    for append, operands in operations:
+        append(*operands)
+    mapped.x(second_source if target_waits else second_target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    # A late target delays the operation on its source qubit by 20 ticks.
+    assert summary.makespan == (40.0 if target_waits else 100.0)
+    assert summary.port_busy_time == (epr_gen, epr_gen, 0.0, 0.0)
+    assert summary.peak_ports_in_use == (1, 1, 0, 0)
+    assert summary.link_busy_time == (((0, 1), epr_gen), ((0, 3), 0.0))
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+
+def test_widening_upstream_ports_preserves_an_instant_host_protocol() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class CustomLatency(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return {1: 10.0, 2: 100.0, 3: 0.0}[hops]
+
+    arch = _arch(
+        n_qpus=6, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, inter_topology="ring"
+    )
+    model = CustomLatency(
+        oneq=20.0, twoq=0.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    occupied_target, instant_target = arch.block_of_qpu(0).compute
+    occupied_source, prep_source = arch.block_of_qpu(2).compute
+    other_target, instant_source = arch.block_of_qpu(3).compute
+    other_source = arch.block_of_qpu(4).compute[0]
+    mapped.x(instant_target)
+    mapped.cx(occupied_source, occupied_target)
+    mapped.cx(other_source, other_target)
+    mapped.cx(prep_source, instant_source)
+    mapped.cx(instant_source, instant_target)
+    mapped.x(instant_target)
+
+    narrow = [1, 2, 2, 1, 2, 2]
+    wide = [1, 2, 2, 2, 2, 2]
+    plan = aggregate_remote_operations(mapped, arch, ports_per_qpu=narrow)
+    # The source is ready at 20 with one upstream port and at 10 with two.
+    # The gate still runs at 20, when its target is ready.
+    for ports in (narrow, wide):
+        summary = estimate_entanglement_schedule(
+            mapped, arch, model, plan=plan, ports_per_qpu=ports
+        )
+        assert summary.makespan == 100.0
+        assert (
+            audit_entanglement_schedule(
+                summary, mapped, arch, model, plan=plan, ports_per_qpu=ports
+            )
+            == ()
+        )
+
+
 def test_entanglement_keeps_finite_setup_with_partly_hidden_messages() -> None:
     from sys import float_info
 

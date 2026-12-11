@@ -900,6 +900,102 @@ def test_input_qasm_defers_a_phase_function_of_a_scaled_input(
             assert actual.imag == pytest.approx(expected.imag, abs=0, rel=1e-15)
 
 
+@pytest.mark.parametrize("argument", ["theta / 2", "theta / 2.0", "0.5 * theta"])
+def test_input_qasm_defers_square_root_after_rounding_its_argument(
+    tmp_path: Path, argument: str
+) -> None:
+    from cmath import exp
+    from fractions import Fraction
+    from math import sqrt
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "scaled_square_root.qasm"
+    path.write_text(
+        "OPENQASM 3.0; input float[64] theta; qubit q;\n"
+        f"pow(1e162) @ gphase(sqrt({argument}));",
+        encoding="utf-8",
+    )
+    before = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(before), encoding="utf-8")
+    for candidate in (before, _load_qasm_circuit(path)):
+        for theta in (-5e-324, 5e-324, 1e-323, 1.5e-323, 0.125):
+            angle = Fraction(sqrt(theta / 2)) * int(1e162)
+            head = float(angle)
+            tail = float(angle - Fraction(head))
+            expected = exp(1j * head) * exp(1j * tail)
+            bound = candidate.assign_parameters({"theta": theta})
+            assert Operator(bound).data[0, 0] == pytest.approx(
+                expected, abs=5e-16, rel=0
+            )
+
+
+def test_input_qasm_validates_deferred_square_root_during_manifest_replay(
+    tmp_path: Path,
+) -> None:
+    from cmath import exp
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+    )
+
+    path = tmp_path / "remote_scaled_square_root.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
+        "bit flag; qubit[6] q; "
+        "if (flag) { pow(1e162) @ gphase(sqrt(theta / 2.0)); cx q[0], q[3]; }",
+        encoding="utf-8",
+    )
+    source = _load_qasm_circuit(path).assign_parameters(
+        {"theta": Parameter("hi") + Parameter("lo")}
+    )
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    program = split_into_qpus(source, arch)
+    (operation,) = program.remote_ops
+    saved = json.loads(json.dumps(operation.to_dict()))
+    manifest = replace(
+        operation, params=tuple(saved["params"]), control=saved["control"]
+    )
+
+    exported = qasm3_text(source)
+    path.write_text(exported, encoding="utf-8")
+    loaded = reassemble_distributed_program(
+        _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+    )
+    bound = loaded.assign_parameters({"hi": 0.125, "lo": 0.375})
+    block = bound.data[0].operation.blocks[0]
+    assert Operator(block).data[0, 0] == pytest.approx(
+        exp(1j * (0.5 * 1e162)), abs=5e-16, rel=0
+    )
+
+    for edited in (
+        exported.replace("pow(1e+162)", "pow(2e+162)"),
+        exported.replace(" / 2)", " / 4)"),
+    ):
+        assert edited != exported
+        path.write_text(edited, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="different classical control or scalar phase"
+        ):
+            reassemble_distributed_program(
+                _load_qasm_circuit(path), program.local_circuits, [manifest], arch
+            )
+
+
 @pytest.mark.parametrize("after_break", [False, True])
 @pytest.mark.parametrize(
     ("statement", "theta", "scaled"),
@@ -3357,9 +3453,21 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
             "uint[1](bool(2 == (uint[2](c[0]) | uint[2](c[1]) << 1)))",
             [0, 1],
         ),
+        ("if", "c[3:-1:0][3]", "if (c[0])", [0]),
+        ("if", "c[3:-1:0][3] == true", "if (c[0])", [0]),
+        ("if", "true != c[3:-1:0][3]", "if (!c[0])", [0]),
+        ("while", "c[-2:-1][-1] && c[0]", "while (c[3] && c[0])", [0, 3]),
+        ("switch", "c[3:-1:0][int[2](-1)]", "switch_dummy = c[0];", [0]),
+        ("if", "uint[4](c)[3:-1:0][2:3][0]", "if (uint[4](c)[1])", [0, 1, 2, 3]),
+        (
+            "if",
+            "c[3:-2:0][uint[1](c[0])]",
+            "if ((uint[2](c[3]) | uint[2](c[1]) << 1)[uint[1](c[0])])",
+            [0, 1, 3],
+        ),
     ],
 )
-def test_persisted_qasm_controls_keep_nested_range_comparisons(
+def test_persisted_qasm_controls_keep_nested_bit_views(
     tmp_path: Path, form: str, predicate: str, lowered: str, accesses: list[int]
 ) -> None:
     from dataclasses import replace
@@ -3381,7 +3489,7 @@ def test_persisted_qasm_controls_keep_nested_range_comparisons(
         if form == "switch"
         else f"{form} ({predicate}) {{ {gate} }}"
     )
-    path = tmp_path / "nested-range-comparison.qasm"
+    path = tmp_path / "nested-bit-view.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; ' + statement,
         encoding="utf-8",
@@ -3409,16 +3517,28 @@ def test_persisted_qasm_controls_keep_nested_range_comparisons(
     assert qasm3_text(reloaded) == qasm3_text(merged) == source
 
 
-@pytest.mark.parametrize("comparison", ["c[1:4] == 0", "c[2:1] == 0", "c[2:2] == 2"])
-def test_qasm_loader_rejects_invalid_nested_range_comparisons(
-    tmp_path: Path, comparison: str
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "c[1:4] == 0",
+        "c[2:1] == 0",
+        "c[2:2] == 2",
+        "c[3:-1:0][4]",
+        "c[3:-1:0][-5]",
+        "c[3:-1:0][uint[3](4)]",
+        "c[2:1][0]",
+        "c[9:-1:0][0]",
+    ],
+)
+def test_qasm_loader_rejects_invalid_nested_bit_views(
+    tmp_path: Path, predicate: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
 
-    path = tmp_path / "invalid-range-comparison.qasm"
+    path = tmp_path / "invalid-bit-view.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] c; '
-        f"if (c[0] && ({comparison})) {{ x q; }}",
+        f"if (c[0] && ({predicate})) {{ x q; }}",
         encoding="utf-8",
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
@@ -4189,7 +4309,7 @@ def test_qasm_loader_keeps_loop_angles_outside_a_shadowing_alias(
         assert sibling.operation.params == [loop_index]
 
 
-@pytest.mark.parametrize("form", ["if", "switch"])
+@pytest.mark.parametrize("form", ["if", "switch", "indexed"])
 @pytest.mark.parametrize(
     ("selection", "indices"),
     [
@@ -4203,14 +4323,15 @@ def test_qasm_loader_keeps_inclusive_classical_alias_endpoints(
     tmp_path: Path, form: str, selection: str, indices: tuple[int, ...]
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr
 
     from quport.distributed import qasm3_text
 
-    statement = (
-        "if (view == 1) { x q; }"
-        if form == "if"
-        else "switch (view) { case 1 { x q; } }"
-    )
+    statement = {
+        "if": "if (view == 1) { x q; }",
+        "switch": "switch (view) { case 1 { x q; } }",
+        "indexed": "if (view[-2:-1][-1]) { x q; }",
+    }[form]
     path = tmp_path / "relative-alias.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; bit[4] c; qubit q; '
@@ -4223,8 +4344,10 @@ def test_qasm_loader_keeps_inclusive_classical_alias_endpoints(
     operation = circuit.data[0].operation
     if form == "if":
         assert operation.condition == (view, 1)
-    else:
+    elif form == "switch":
         assert operation.target == view
+    else:
+        assert operation.condition == expr.lift(base[indices[-1]])
     with pytest.raises(ValueError, match="classical registers share bits"):
         qasm3_text(circuit)
 

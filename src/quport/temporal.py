@@ -71,6 +71,13 @@ __all__ = [
 ]
 
 
+def _temporal_integer(value: object, *, label: str) -> int:
+    """Normalize an integer before comparing coordinates or pricing moves."""
+    if type(value) is bool or not isinstance(value, Integral):
+        raise ValueError(f"{label} must be an integer")
+    return int(value)
+
+
 @dataclass(frozen=True)
 class TemporalWindow:
     """A half-open range of instruction indices, ``[start, stop)``."""
@@ -79,14 +86,14 @@ class TemporalWindow:
     stop: int
 
     def __post_init__(self) -> None:
-        if type(self.start) is bool or not isinstance(self.start, int):
-            raise ValueError("window start must be an integer")
-        if type(self.stop) is bool or not isinstance(self.stop, int):
-            raise ValueError("window stop must be an integer")
-        if self.start < 0:
+        start = _temporal_integer(self.start, label="window start")
+        stop = _temporal_integer(self.stop, label="window stop")
+        if start < 0:
             raise ValueError("window start must be non-negative")
-        if self.stop <= self.start:
+        if stop <= start:
             raise ValueError("window stop must be greater than start")
+        object.__setattr__(self, "start", start)
+        object.__setattr__(self, "stop", stop)
 
 
 @dataclass(frozen=True)
@@ -103,6 +110,31 @@ class TemporalPartition:
 
     windows: tuple[TemporalWindow, ...]
     assignments: tuple[tuple[int, ...], ...]
+
+    def __post_init__(self) -> None:
+        # All views of a valid plan use built-in QPU labels. Leave malformed
+        # entries for the existing cost validation to diagnose.
+        if not isinstance(self.assignments, tuple) or not all(
+            isinstance(assignment, tuple) for assignment in self.assignments
+        ):
+            return
+        if any(
+            type(qpu) is not int
+            for assignment in self.assignments
+            for qpu in assignment
+        ):
+            assignments = tuple(
+                tuple(
+                    (
+                        int(qpu)
+                        if type(qpu) is not bool and isinstance(qpu, Integral)
+                        else qpu
+                    )
+                    for qpu in assignment
+                )
+                for assignment in self.assignments
+            )
+            object.__setattr__(self, "assignments", assignments)
 
     @property
     def n_qubits(self) -> int:
@@ -243,19 +275,17 @@ class TemporalResult:
 
 
 def _validate_positive_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, int):
-        raise ValueError(f"{label} must be an integer")
-    if value <= 0:
+    out = _temporal_integer(value, label=label)
+    if out <= 0:
         raise ValueError(f"{label} must be positive")
-    return value
+    return out
 
 
 def _validate_nonnegative_int(value: object, *, label: str) -> int:
-    if type(value) is bool or not isinstance(value, int):
-        raise ValueError(f"{label} must be an integer")
-    if value < 0:
+    out = _temporal_integer(value, label=label)
+    if out < 0:
         raise ValueError(f"{label} must be non-negative")
-    return value
+    return out
 
 
 def _relevant_indices(decomposition: PacketDecomposition) -> list[int]:

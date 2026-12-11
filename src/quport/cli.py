@@ -371,6 +371,12 @@ def _load_qasm_circuit(
                 and str(exc) == "index out of range"
                 and re.search(r"\blet\b", source) is not None
             )
+            # Indexing an incorrectly empty inline slice can fail the same way.
+            range_index_error = (
+                may_have_wire_ranges
+                and isinstance(exc, IndexError)
+                and str(exc) == "list index out of range"
+            )
             # An incorrectly shortened range can break a broadcast measurement.
             range_size_error = (
                 may_have_wire_ranges
@@ -388,6 +394,7 @@ def _load_qasm_circuit(
                 isinstance(exc, QASM3ImporterError)
                 or typed_index_error
                 or alias_index_error
+                or range_index_error
                 or range_size_error
                 or phase_binding_conflict
             ):

@@ -342,11 +342,13 @@ class RemoteOp:
         if qpu0 == qpu1:
             raise ValueError("remote operation QPUs must be distinct")
 
-        params = _json_safe_sequence(
-            _validate_manifest_sequence(self.params, label="remote operation params"),
-            set(),
-            _WRITTEN,
+        digest = _manifest_definition_digest(self.definition_sha256)
+        arguments = _validate_manifest_sequence(
+            self.params, label="remote operation params"
         )
+        if digest is not None:
+            arguments = tuple(map(_closed_gate_parameter, arguments))
+        params = _json_safe_sequence(arguments, set(), _WRITTEN)
         clbits = [
             _validate_manifest_int(clbit, label="remote operation clbit index")
             for clbit in _validate_manifest_sequence(
@@ -418,7 +420,7 @@ class RemoteOp:
         index_without_phases = _manifest_index_without_phases(self, index)
         if index_without_phases is not None:
             payload["index_without_phases"] = index_without_phases
-        if (digest := _manifest_definition_digest(self.definition_sha256)) is not None:
+        if digest is not None:
             payload["definition_sha256"] = digest
         return payload
 
@@ -430,6 +432,18 @@ def _manifest_definition_digest(value: object) -> str | None:
         raise ValueError(
             "remote operation definition_sha256 must be a SHA-256 hex digest"
         )
+    return value
+
+
+def _closed_gate_parameter(value: object) -> object:
+    """Recover a bound real angle without rounding through its display text."""
+    if isinstance(value, ParameterExpression) and not value.parameters:
+        try:
+            angle = float(value)
+        except (ArithmeticError, TypeError, ValueError):
+            return value
+        if math.isfinite(angle):
+            return angle
     return value
 
 
@@ -1545,6 +1559,10 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
+def _qasm_phase_with_root(argument: str, divisor: int | None) -> str:
+    return f"sqrt(({argument}) / {divisor})" if divisor is not None else argument
+
+
 def _argument_parameters(gate: Gate) -> set[Parameter]:
     return {
         parameter
@@ -2096,7 +2114,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 yield scope
 
         def _phase_expression(
-            self, phase: float | ParameterExpression
+            self, phase: float | ParameterExpression, *, sqrt_divisor: int | None = None
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
@@ -2104,6 +2122,7 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 self._rebind_scoped_parameters(phase),
                 wire=True,
             )
+            source = _qasm_phase_with_root(source, sqrt_divisor)
             # Qiskit prints asin/acos/atan, while OpenQASM spells them with arc.
             expression: ast.Expression = ast.StringifyAndPray(
                 re.sub(r"(?<!\w)a(?=(?:sin|cos|tan)\()", "arc", source)
@@ -2251,7 +2270,9 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 return QuantumGlobalPhase(
                     (
                         (
-                            self._phase_expression(term.params[0]),
+                            self._phase_expression(
+                                term.params[0], sqrt_divisor=term.sqrt_divisor
+                            ),
                             "deferred",
                             term.factors,
                         )
@@ -2265,6 +2286,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 if updated is not operation:
                     instruction = instruction.replace(operation=updated)
             statement: ast.Statement = super().build_gate_call(instruction)
+            if isinstance(statement, ast.QuantumGateCall):
+                for parameter in statement.parameters:
+                    if isinstance(parameter, ast.StringifyAndPray):
+                        parameter.obj = _closed_gate_parameter(parameter.obj)
             return statement
 
     class PhasePrinter(BasicPrinter):
@@ -4307,7 +4332,10 @@ def _deferred_phase_record(
                 node.right, node.left = node.left, node.right
             return node
 
-    expression = ast.parse(_qasm_phase_text(angle, wire=True), mode="eval")
+    expression = ast.parse(
+        _qasm_phase_with_root(_qasm_phase_text(angle, wire=True), gate.sqrt_divisor),
+        mode="eval",
+    )
     return {
         "scale": hex(gate.scale),
         "angle": ast.unparse(NormalizeAngle().visit(expression)),
@@ -6222,6 +6250,23 @@ def _manifest_parameter_text(params: Sequence[object]) -> str:
     return "[" + ", ".join(shown) + "]"
 
 
+def _written_gate_parameter(value: object) -> object:
+    """Read an older manifest's closed parameter when its decimal is exact."""
+    if (
+        isinstance(value, Mapping)
+        and value.keys() == {"type", "repr"}
+        and value["type"] == "ParameterExpression"
+        and isinstance(text := value["repr"], str)
+        and re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text
+        )
+    ):
+        angle = float(text)
+        if math.isfinite(angle):
+            return angle
+    return _closed_gate_parameter(value)
+
+
 def _check_manifest_describes(
     entry: int,
     op: RemoteOp,
@@ -6268,7 +6313,13 @@ def _check_manifest_describes(
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
-    if not _params_match(named_params, params):
+    if not _params_match(named_params, params) and not (
+        digest is not None
+        and _params_match(
+            tuple(map(_written_gate_parameter, named_params)),
+            tuple(map(_closed_gate_parameter, params)),
+        )
+    ):
         raise ValueError(
             f"remote_ops[{entry}] gives parameters {_manifest_parameter_text(named_params)}, "
             f"but instruction {index} takes {_manifest_parameter_text(params)}"

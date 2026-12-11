@@ -15,6 +15,7 @@ model, and any number this module produces would be meaningless.
 from __future__ import annotations
 
 import itertools
+import json
 import random
 from typing import Any, cast
 
@@ -23,6 +24,7 @@ from qiskit import QuantumCircuit
 
 from quport.hypergraph import build_distributable_packets, ebit_cost
 from quport.temporal import (
+    TemporalCost,
     TemporalPartition,
     TemporalWindow,
     optimize_temporal_partition,
@@ -485,6 +487,65 @@ def test_migrations_and_to_dict_describe_the_same_plan():
     assert payload["migrations"] == [
         {"qubit": 0, "boundary": 0, "from_qpu": 0, "to_qpu": 1}
     ]
+
+
+def test_integral_window_and_qpu_labels_describe_the_same_migration() -> None:
+    import numpy as np
+
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    source = 2**63
+    target = source - 1
+    windows = (
+        TemporalWindow(np.int8(0), np.int8(1)),  # type: ignore[arg-type]
+        TemporalWindow(np.int8(1), np.int8(2)),  # type: ignore[arg-type]
+    )
+    partition = TemporalPartition(
+        windows=windows,
+        assignments=((np.uint64(source), 0), (np.int64(target), 1)),  # type: ignore[arg-type]
+    )
+
+    assert partition.migrations() == ((0, 0, source, target), (1, 0, 0, 1))
+    payload = json.loads(json.dumps(partition.to_dict()))
+    assert payload["windows"] == [{"start": 0, "stop": 1}, {"start": 1, "stop": 2}]
+    assert payload["assignments"] == [[source, 0], [target, 1]]
+    assert payload["migrations"] == [
+        {"qubit": 0, "boundary": 0, "from_qpu": source, "to_qpu": target},
+        {"qubit": 1, "boundary": 0, "from_qpu": 0, "to_qpu": 1},
+    ]
+    price = 2**64 - 1
+    assert temporal_ebit_cost(
+        packets,
+        partition,
+        np.uint64(source + 1),  # type: ignore[arg-type]
+        migration_cost=np.uint64(price),  # type: ignore[arg-type]
+    ) == TemporalCost(
+        packet_ebits=2, unpackable_ebits=0, migration_ebits=2 * price, moves=2
+    )
+
+
+def test_temporal_optimizer_normalizes_integral_geometry_and_controls() -> None:
+    import numpy as np
+
+    packets = build_distributable_packets(_shifting_neighbourhood())
+    windows = split_windows(packets, np.int8(3))  # type: ignore[arg-type]
+    held = [0, 0, 0, 1, 1, 1]
+    expected = optimize_temporal_partition(
+        packets, held, 2, 3, windows, migration_cost=1, max_passes=2, seed=0
+    )
+    actual = optimize_temporal_partition(
+        packets,
+        held,
+        np.int8(2),  # type: ignore[arg-type]
+        np.int8(3),  # type: ignore[arg-type]
+        windows,
+        migration_cost=np.uint8(1),  # type: ignore[arg-type]
+        max_passes=np.int8(2),  # type: ignore[arg-type]
+        seed=0,
+    )
+    assert actual == expected
 
 
 # ---------------------------------------------------------------------------

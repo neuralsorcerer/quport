@@ -3293,6 +3293,70 @@ def test_persisted_remote_gate_keeps_its_definition_through_a_qasm_rename(
         )
 
 
+@pytest.mark.parametrize("precision", ["decimal", "full"])
+def test_persisted_remote_gate_reloads_an_exact_closed_argument(
+    tmp_path: Path, precision: str
+) -> None:
+    import json
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Gate, Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        RemoteOp,
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    theta = Parameter("theta")
+    angle = (
+        (theta + 1).bind({theta: 0.125})
+        if precision == "decimal"
+        else theta.cos().bind({theta: 0.7})
+    )
+    definition = QuantumCircuit(2)
+    definition.rx(angle, 0)
+    definition.cx(0, 1)
+    gate = Gate("2wrapper", 2, [angle])
+    gate.definition = definition
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.append(gate, [0, arch.block_of_qpu(1).compute[0]])
+
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    record["operands"] = [(item["qpu"], item["phys"]) for item in record["operands"]]
+    record["markers"] = [(item["qpu"], item["marker"]) for item in record["markers"]]
+    saved = RemoteOp(**record)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    operation = reloaded.data[0].operation
+    assert operation.params == [float(angle)]
+    assert operation.definition.data[0].operation.params == [float(angle)]
+    expected = reassemble_distributed_program(reloaded, local, [saved], arch)
+    assert record["params"] == [float(angle)]
+
+    def legacy_parameter(value: float) -> RemoteOp:
+        return replace(
+            saved, params=({"type": "ParameterExpression", "repr": repr(value)},)
+        )
+
+    legacy = legacy_parameter(float(angle))
+    assert reassemble_distributed_program(reloaded, local, [legacy], arch) == expected
+    changed = legacy_parameter(nextafter(float(angle), inf))
+    with pytest.raises(ValueError, match="gives parameters"):
+        reassemble_distributed_program(reloaded, local, [changed], arch)
+
+
 @pytest.mark.parametrize("changed", ["definition", "unsupported"])
 def test_persisted_remote_gate_checks_its_portable_definition(
     tmp_path: Path, changed: str

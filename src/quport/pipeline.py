@@ -2382,9 +2382,12 @@ def _powered_commuting_pauli_basis(
 def _expand_joint_projector_terms(
     width: int, scalar: Fraction, terms: Mapping[_PauliWord, Fraction]
 ) -> tuple[Fraction, dict[_PauliWord, Fraction]] | None:
-    """Expand compatible projectors on the bounded joint support."""
-    support = {wire for _, wires in terms for wire in wires}
-    if len(support) > _MAX_JOINT_SPECTRUM_QUBITS:
+    """Bound the expansion by projector factors, even on long Pauli words."""
+    if any(
+        sum(symbol in _PAULI_PROJECTORS for symbol in label)
+        > _MAX_JOINT_SPECTRUM_QUBITS
+        for label, _ in terms
+    ):
         return None
     expanded: dict[_PauliWord, Fraction] = {}
     for (label, wires), coefficient in terms.items():
@@ -2402,15 +2405,15 @@ def _expand_joint_projector_terms(
 def _fractionally_powered_pauli_components(
     width: int,
     scalar: Fraction,
-    product: _PauliProduct,
+    product: _PauliProduct | None,
     powers: Sequence[Fraction],
     amplification: Fraction,
     controls: list[ControlModifier],
     *,
     projectors: Mapping[_PauliWord, Fraction] | None = None,
 ) -> QuantumCircuit | None:
-    """Apply a joint principal power to mutually commuting components."""
-    paulis, vector, components = product
+    """Apply a joint principal power to compatible projectors and components."""
+    paulis, vector, components = ((), (), []) if product is None else product
     pivots: list[Pauli] = []
     radii: list[Fraction] = []
     rotations: list[tuple[Pauli, float]] = []
@@ -2587,7 +2590,7 @@ def _fractionally_powered_pauli_evolution(
                 plan.pauli, powers, amplification, controls, companion=companion
             )
             return None if definition is None else (definition, [])
-        if plan.pauli is not None:
+        if plan.pauli is not None or len(plan.terms) != 1:
             definition = _fractionally_powered_pauli_components(
                 evolution.num_qubits,
                 plan.scalar,
@@ -2596,16 +2599,6 @@ def _fractionally_powered_pauli_evolution(
                 amplification,
                 controls,
                 projectors=plan.terms,
-            )
-            return None if definition is None else (definition, [])
-        if len(plan.terms) != 1:
-            definition = _powered_shared_pauli_basis(
-                evolution.num_qubits,
-                plan.scalar,
-                plan.terms,
-                powers,
-                amplification,
-                controls,
             )
             return None if definition is None else (definition, [])
         ((word, angle),) = plan.terms.items()
@@ -3056,11 +3049,61 @@ def _scalar_annotation_parts(
     if parts is None:
         return None
     base, _, _ = parts
-    if base.num_qubits == 0 and (
-        type(base) is GlobalPhaseGate or _reads_custom_matrix(base, bare=True)
+    if base.num_qubits == base.num_clbits == 0 and (
+        type(base)
+        in (
+            GlobalPhaseGate,
+            UnitaryGate,
+            _DeferredScalarPhaseGate,
+            *_UNCONDITIONAL_DEFINITIONS,
+        )
+        or _reads_custom_matrix(base, bare=True)
     ):
         return parts
     return None
+
+
+def _known_scalar_angle(
+    operation: Any, active: frozenset[int] = frozenset(), *, bare: bool
+) -> Fraction | None:
+    """Read the exact sum of angles in a bound, phase-only instruction."""
+    if operation.num_qubits or operation.num_clbits:
+        return None
+    if type(operation) is UnitaryGate:
+        matrix = Operator(operation)
+        if not matrix.is_unitary():
+            return None
+        phase = matrix.data[0, 0]
+        return Fraction(atan2(phase.imag, phase.real))
+    stored = _custom_gate_unitary(operation, bare=bare)
+    if stored is not None:
+        operation = stored
+    if type(operation) is GlobalPhaseGate:
+        angle = finite_phase_angle(operation.params[0])
+        return None if angle is None else Fraction(angle)
+    if type(operation) not in (_DeferredScalarPhaseGate, *_UNCONDITIONAL_DEFINITIONS):
+        return None
+    if operation.is_parameterized():
+        return None
+    definition = _user_definition(operation)
+    if (
+        definition is None
+        or id(definition) in active
+        or definition.num_qubits
+        or definition.num_clbits
+    ):
+        return None
+    header = finite_phase_angle(definition.global_phase)
+    if header is None:
+        return None
+    total = Fraction(header)
+    path = active | {id(definition)}
+    for instruction in definition.data:
+        child = _known_scalar_angle(instruction.operation, path, bare=False)
+        if child is None:
+            return None
+        total += child
+    return total
 
 
 def _scale_scalar_annotation(
@@ -3071,11 +3114,7 @@ def _scale_scalar_annotation(
     if parts is None:
         return None
     base, modifiers, controls = parts
-    if type(base) is not GlobalPhaseGate:
-        base = _custom_gate_unitary(base, bare=True)
-        if base is None:
-            return None
-    angle = finite_phase_angle(base.params[0])
+    angle = _known_scalar_angle(base, bare=True)
     if angle is None:
         return None
     try:
@@ -3085,15 +3124,12 @@ def _scale_scalar_annotation(
         ]
     except (TypeError, ValueError, OverflowError):
         return None
-    if powers:
-        amplification = prod(
-            (max(Fraction(1), abs(power)) for power in powers), start=Fraction(1)
-        )
-        (phase,) = _principal_rotation_phases((Fraction(angle),), powers, amplification)
-        base = GlobalPhaseGate(float(phase), label=base.label)
-    else:
-        base = _normalize_annotation_phases(base)
-    return AnnotatedOperation(base, controls) if controls else base
+    amplification = prod(
+        (max(Fraction(1), abs(power)) for power in powers), start=Fraction(1)
+    )
+    (phase,) = _principal_rotation_phases((angle,), powers, amplification)
+    powered = GlobalPhaseGate(float(phase), label=base.label)
+    return AnnotatedOperation(powered, controls) if controls else powered
 
 
 def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit | None:
