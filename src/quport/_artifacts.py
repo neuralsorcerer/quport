@@ -539,6 +539,19 @@ def _new_backup_file(directory: Path | None, prefix: str, filename: str) -> Path
         raise
 
 
+def _restore_replaced_file(
+    backup: Path, destination: Path, current: os.stat_result
+) -> None:
+    try:
+        backup.replace(destination)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+            raise
+        # Retain the original backup until the staged restore succeeds.
+        with _stage_regular_output(destination, current, None) as staged:
+            shutil.copy2(backup, staged)
+
+
 @contextmanager
 def _restore_on_error(
     path: Path,
@@ -648,7 +661,7 @@ def _restore_on_error(
                                 backup, destination, current, follow_link=follow_link
                             )
                         else:
-                            backup.replace(destination)
+                            _restore_replaced_file(backup, destination, current)
                 except (OSError, RuntimeError) as rollback_error:
                     backup_hint = (
                         f" Prior bytes are in {backup}." if backup is not None else ""

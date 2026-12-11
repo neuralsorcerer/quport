@@ -2998,6 +2998,13 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("uint[2](0) - uint[2](1)", 3),
         ("uint[2](3) * uint[2](3)", 1),
         ("uint[2](3) / uint[2](2)", 1),
+        ("uint[2](uint[2](3) > uint[2](2))", 1),
+        ("uint[2](uint[2](1) == uint[2](1))", 1),
+        ("uint[2](uint[2](1) == uint[3](1))", 1),
+        ("uint[2](uint[2](3) < uint[2](2))", 0),
+        ("uint[2](false != true)", 1),
+        ("uint[2](true && true)", 1),
+        ("uint[2](true || false)", 1),
     ],
 )
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
@@ -3099,6 +3106,13 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
             reassemble_distributed_program(
                 mapped, reloaded, [replace(manifest, control=edited)], arch
             )
+    if operand is not None and operand.get("operator") in ("EQUAL", "GREATER", "LESS"):
+        edited = deepcopy(legacy)
+        edited["condition"]["index"]["operand"]["left"]["width"] += 1
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, reloaded, [replace(manifest, control=edited)], arch
+            )
 
 
 @pytest.mark.parametrize(
@@ -3114,6 +3128,8 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
         "negated-index",
         "shifted-index",
         "arithmetic-index",
+        "comparison-index",
+        "logical-index",
     ],
 )
 def test_persisted_qasm_bundle_preserves_runtime_classical_index(
@@ -3164,6 +3180,12 @@ def test_persisted_qasm_bundle_preserves_runtime_classical_index(
             offset = expr.shift_left(expr.cast(1, types.Uint(1)), offset)
         elif form == "arithmetic-index":
             offset = expr.add(offset, expr.cast(1, types.Uint(1)))
+        elif form == "comparison-index":
+            offset = expr.cast(
+                expr.equal(offset, expr.cast(1, types.Uint(1))), types.Uint(1)
+            )
+        elif form == "logical-index":
+            offset = expr.cast(expr.logic_or(True, position[0]), types.Uint(1))
         indexed = expr.index(target, offset)
         if form == "comparison":
             return expr.equal(indexed, True)

@@ -2108,8 +2108,11 @@ def test_public_pipelines_keep_symbolic_controlled_phases_inside_blocks(
             )
 
 
-@pytest.mark.parametrize("form", ["open-x", "phase", "rxx"])
-def test_scoped_annotation_synthesis_keeps_the_configured_basis(form: str) -> None:
+@pytest.mark.parametrize("form", ["open-x", "phase", "rxx", "native-cp"])
+@pytest.mark.parametrize("representation", ["annotated", "direct"])
+def test_scoped_controlled_gates_keep_the_configured_basis(
+    form: str, representation: str
+) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
     from qiskit.circuit import AnnotatedOperation, ControlModifier, IfElseOp, Parameter
@@ -2125,11 +2128,21 @@ def test_scoped_annotation_synthesis_keeps_the_configured_basis(form: str) -> No
         controls = ControlModifier(1, 0)
         basis = ("x", "cx")
     else:
-        gate = PhaseGate if form == "phase" else RXXGate
+        gate = RXXGate if form == "rxx" else PhaseGate
         base, reference = gate(parameter), gate(-0.31)
-        controls = ControlModifier(2, 0)
-        basis = ("rz", "sx", "x", "cx")
-    operation = AnnotatedOperation(base, controls)
+        if form == "native-cp":
+            controls = ControlModifier(1)
+            basis = ("cp",)
+        else:
+            controls = ControlModifier(2, 0)
+            basis = ("rz", "sx", "x", "cx")
+    operation = (
+        AnnotatedOperation(base, controls)
+        if representation == "annotated"
+        else base.control(
+            controls.num_ctrl_qubits, ctrl_state=controls.ctrl_state, annotated=False
+        )
+    )
     width = operation.num_qubits
     circuit = QuantumCircuit(width, 1)
     body = circuit.copy_empty_like()
@@ -2172,6 +2185,8 @@ def test_scoped_annotation_synthesis_keeps_the_configured_basis(form: str) -> No
         Operator.from_circuit(routed).data, Operator(physical).data, rtol=0, atol=1e-12
     )
     assert set(routed.count_ops()) <= set(basis) | {"global_phase"}
+    if form == "native-cp":
+        assert routed.count_ops() == {"cp": 1}
 
 
 @pytest.mark.parametrize(

@@ -654,6 +654,70 @@ def test_dump_config_reports_publication_and_backup_cleanup_errors(
         assert set(tmp_path.iterdir()) == {alias, target}
 
 
+@pytest.mark.parametrize("copy_denied", [False, True], ids=["restored", "retained"])
+def test_paired_output_recovers_a_backup_from_another_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copy_denied: bool
+) -> None:
+    import errno
+    import shutil
+    import tempfile
+    from contextlib import ExitStack
+
+    from quport._artifacts import stage_output_with_rollback
+
+    tmp_path = tmp_path.resolve()
+    target = tmp_path / "config.json"
+    original = b"previous output"
+    target.write_bytes(original)
+    backup_area = tmp_path / "system-temp"
+    backup_area.mkdir()
+    failure = OSError("companion publication failed")
+    mkdtemp = tempfile.mkdtemp
+    replace = Path.replace
+    copy = shutil.copy2
+    external_backups = []
+
+    def allocate_backup(*args, **kwargs):
+        if kwargs.get("prefix") == ".quport-rollback-":
+            raise PermissionError("adjacent backup temporarily unavailable")
+        if kwargs.get("prefix") == "quport-rollback-":
+            kwargs["dir"] = backup_area
+        return mkdtemp(*args, **kwargs)
+
+    def rename_on_one_filesystem(source, destination):
+        if source.parent.parent == backup_area and destination == target:
+            external_backups.append(source)
+            raise OSError(errno.EXDEV, "cannot rename across filesystems")
+        return replace(source, destination)
+
+    def copy_backup(source, destination, **kwargs):
+        if copy_denied and source.parent.parent == backup_area:
+            raise PermissionError("backup copy denied")
+        return copy(source, destination, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", allocate_backup)
+    monkeypatch.setattr(Path, "replace", rename_on_one_filesystem)
+    monkeypatch.setattr(shutil, "copy2", copy_backup)
+    with pytest.raises(OSError) as caught:
+        with ExitStack() as recovery:
+            with stage_output_with_rollback(target, recovery, lambda: False) as staged:
+                staged.write_bytes(b"new output")
+            assert target.read_bytes() == b"new output"
+            raise failure
+
+    (backup,) = external_backups
+    if copy_denied:
+        assert "backup copy denied" in str(caught.value)
+        assert str(backup) in str(caught.value)
+        assert backup.read_bytes() == original
+        assert target.read_bytes() == b"new output"
+    else:
+        assert caught.value is failure
+        assert target.read_bytes() == original
+        assert not list(backup_area.iterdir())
+    assert set(tmp_path.iterdir()) == {backup_area, target}
+
+
 def test_dump_config_accepts_the_windows_null_device_path() -> None:
     import os
 

@@ -2993,7 +2993,7 @@ def _gate_work(
                 qpu = qpus.pop()
                 work[qpu] += duration
                 counts[qpu] += int(duration > 0)
-                if duration and qpu in spanning_hosts:
+                if qpu in spanning_hosts and (duration or len(qubits) > 1):
                     host_operands[index] = tuple(qubits)
                     local_host_times[index] = qpu, duration
         for root, copy, return_time in copy_ends.get(index, ()):
@@ -3126,7 +3126,8 @@ def audit_entanglement_schedule(
       the same physical qubit cannot overlap. Host holds for the same root
       can overlap only while their instruction spans intersect. A timed
       operation on a host wire can pin overlapping holds, including the
-      copies used by a remote gate. Later-ready roots need
+      copies used by a remote gate. Holds along a serial chain of local
+      operations require distinct busy time. Later-ready roots need
       enough time on their QPU's ports. When a
       barrier synchronises every root using a QPU's ports, only host holds
       that span it can stay active across it. Routes sharing a link are
@@ -4239,21 +4240,38 @@ def _plan_derived_problems(
         else None
     )
     host_gate_peaks = [(0, 0)] * n_qpus
-    local_host_busy = [(0, 0, 0)] * n_qpus
+    local_host_busy = [(0, 0, 0, 0)] * n_qpus
+    local_busy_by_wire: dict[int, tuple[int, int, int]] = {}
     held_on_host_wires = _host_gate_hold_counts(blocks, gate_work.host_operands)
     for gate in chain(host_gate_holds, gate_work.local_host_times):
         during, before = host_gate_holds.get(gate, (0, 0))
         during = max(during, held_on_host_wires.get(gate, 0))
         local_time = gate_work.local_host_times.get(gate)
-        if not during or (during < 2 and local_time is None):
+        if during < 2 and local_time is None:
             continue
         if local_time is not None:
             host, duration = local_time
         else:
             host, duration = host_of[gate], gate_duration(gate)
         floor = _legacy_phase_floor(clock, duration, clock.audit_time(duration))
-        if local_time is not None and during * floor > local_host_busy[host][0]:
-            local_host_busy[host] = during * floor, during, gate
+        if local_time is not None:
+            wires = gate_work.host_operands[gate]
+            previous, covered_holds, anchors = max(
+                local_busy_by_wire.get(wire, (0, 0, 0)) for wire in wires
+            )
+            volume = during * floor
+            # An operation follows each operand's earlier work. Continue
+            # only the strongest serial chain so parallel holds are not
+            # double-counted. A zero-time operation can still join wires.
+            current = (
+                previous + volume,
+                covered_holds + (during if volume else 0),
+                anchors + int(volume > 0),
+            )
+            for wire in wires:
+                local_busy_by_wire[wire] = current
+            if volume and current[0] > local_host_busy[host][0]:
+                local_host_busy[host] = (*current, gate)
         # Operand copies and any holds spanning this operation on a common
         # wire coexist. A remote gate that can round away only proves the
         # overlap from setup intervals with demonstrably positive width.
@@ -4399,23 +4417,27 @@ def _plan_derived_problems(
                         f"least {clock.audit_time(pinned)} including holds through {barriers}"
                     )
                     continue
-            volume, held_ports, gate = local_host_busy[qpu]
+            volume, covered_holds, anchors, gate = local_host_busy[qpu]
             if volume:
-                # Compare the strongest single local anchor independently:
-                # two local operations can cover the same time and holds.
-                # Allow for legacy rounding of the instruction boundary,
-                # subtraction of hold endpoints, and the sum of busy times.
+                # Compare this chain independently of other bounds. Allow
+                # for legacy rounding at each operation, subtraction of
+                # hold endpoints, and the sum of busy times.
                 busy_ulp = math.ulp(max(makespan, busy))
                 acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
                 slack = (
-                    clock.ticks(busy_ulp) * (2 * held_ports + acquisitions)
+                    clock.ticks(busy_ulp) * (2 * covered_holds + acquisitions)
                     if busy_ulp > math.ulp(0.0)
                     else 0
                 )
                 if busy < clock.audit_time(max(0, volume - slack)):
+                    where = (
+                        f"local instruction {gate}"
+                        if anchors == 1
+                        else f"serial local instructions ending at {gate}"
+                    )
                     problems.append(
                         f"QPU {qpu} accrues {busy} port-busy time, but its holds "
-                        f"through local instruction {gate} need at least "
+                        f"through {where} need at least "
                         f"{clock.audit_time(volume)}"
                     )
     hold, hold_steps = longest_hold

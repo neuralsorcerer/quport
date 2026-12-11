@@ -3952,6 +3952,67 @@ def test_audit_does_not_add_parallel_local_anchors_of_the_same_hold(
     )
 
 
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize(
+    ("dependency", "busy_time"),
+    [
+        ("parallel", 200),
+        ("same_wire", 400),
+        ("zero_bridge", 400),
+        ("timed_bridge", 420),
+    ],
+)
+def test_host_holds_cover_serial_local_operations_only_once_per_interval(
+    unit: float, dependency: str, busy_time: int
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, comm_qubits_per_qpu=2, async_classical=False)
+    first, second, _ = arch.block_of_qpu(0).compute
+    roots = [arch.block_of_qpu(qpu).compute[0] for qpu in (1, 2)]
+    padding = arch.block_of_qpu(3).compute[0]
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=0.0,
+        swap=10 * unit if dependency == "timed_bridge" else 0.0,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for root in roots:
+        mapped.cx(root, first)
+        mapped.cx(root, second)
+    mapped.delay(1, first)
+    if dependency in ("zero_bridge", "timed_bridge"):
+        mapped.swap(first, second)
+    local_index = len(mapped.data)
+    mapped.x(first if dependency == "same_wire" else second)
+    for root in roots:
+        mapped.cx(root, first)
+        mapped.cx(root, second)
+    for _ in range(6):
+        mapped.x(padding)
+
+    # The local instructions can overlap on independent wires. A SWAP
+    # carries the dependency to the other wire, even with zero gate time.
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 600 * unit
+    assert summary.peak_ports_in_use[0] == 2
+    assert summary.port_busy_time[0] == busy_time * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if dependency != "parallel":
+        forged = replace(
+            summary, port_busy_time=(300 * unit, *summary.port_busy_time[1:])
+        )
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 accrues {300 * unit} port-busy time, but its holds through "
+            f"serial local instructions ending at {local_index} need at least {busy_time * unit}",
+        )
+
+
 def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     """Blocks are the plan's unit of work; ``unschedulable_gates`` counts gates.
 

@@ -71,14 +71,15 @@ from quport._artifacts import (
     verify_output_directory,
 )
 from quport._classical import (
-    _INDEX_SAME_WIDTH_OPERATORS,
     _SHIFT_OPERATORS,
     _binary_index_value,
     _negated_index_value,
     _UnusedUintDeclaration,
+    _valid_index_binary_types,
     iter_expression_wires,
 )
 from quport._phase import (
+    _PHASE_FUNCTION_ALIASES,
     _QASM_PHASE_BINDING_COMMENTS,
     _DeferredPhaseDivision,
     _DeferredScalarPhaseGate,
@@ -1050,6 +1051,7 @@ _PhaseCoefficientRecord: TypeAlias = list[
     tuple[_PhaseMonomial, _PhaseDenominator, int, int]
 ]
 _QASM_PHASE_INTEGER_TOKEN = re.compile(r"(?<![\w.])[0-9]+(?![\w.])")
+_QASM_SIGNED_INTEGER_LIMIT = "9223372036854775808"
 _MAX_PHASE_REPLAY_STEPS = 128
 _MAX_PHASE_REPLAY_NODES = 8 * _MAX_PHASE_REPLAY_STEPS
 _PHASE_REPLAY_BINARY = {
@@ -1079,7 +1081,7 @@ _PHASE_REPLAY_UNARY = {
 
 def _qasm_phase_real_literal(match: re.Match[str]) -> str:
     digits = match[0]
-    if len(digits) > 19 or (len(digits) == 19 and digits >= "9223372036854775808"):
+    if len(digits) > 19 or (len(digits) == 19 and digits >= _QASM_SIGNED_INTEGER_LIMIT):
         # The accelerated expression printer can spell binary64 values as
         # integers wider than Qiskit's symbolic integer operand type.
         return f"{digits}.0"
@@ -1647,7 +1649,19 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
-def _qasm_gate_argument_text(value: ParameterExpression) -> str:
+def _qasm_gate_wire_literal(match: re.Match[str]) -> str:
+    digits = match[0]
+    if (
+        digits == _QASM_SIGNED_INTEGER_LIMIT
+        and match.string[match.start() - 1 : match.start()] == "-"
+    ):
+        # Qiskit spells the binary64 value at this boundary with trailing
+        # decimal zeros. This exact spelling is a representable signed int.
+        return digits
+    return _qasm_phase_real_literal(match)
+
+
+def _qasm_gate_argument_text(value: ParameterExpression, *, wire: bool = False) -> str:
     """Preserve exact coefficients and grouping in emitted gate arguments."""
     if hasattr(value, "_symbol_expr"):
         # The legacy display can distribute a quotient across its sum, even
@@ -1657,6 +1671,8 @@ def _qasm_gate_argument_text(value: ParameterExpression) -> str:
     if _QASM_GATE_MATH_SYNTAX.search(source):
         source = _QASM_PHASE_INTEGER_TOKEN.sub(_qasm_phase_real_literal, source)
         return _qasm_phase_arithmetic_text(value, source)
+    if wire:
+        return _QASM_PHASE_INTEGER_TOKEN.sub(_qasm_gate_wire_literal, source)
     return source
 
 
@@ -2414,7 +2430,7 @@ def _qasm3_dumps_with_phase(
                         if isinstance(value, ParameterExpression) and not isinstance(
                             value, Parameter
                         ):
-                            value = _qasm_gate_argument_text(value)
+                            value = _qasm_gate_argument_text(value, wire=True)
                         parameter.obj = value
             return statement
 
@@ -3552,7 +3568,7 @@ def reassemble_distributed_program(
                 source_measurements[qpu, accesses[0]] += 1
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
-            replayed = _routed_structured_measurements(
+            replayed = _routed_structured_accesses(
                 instruction, clbit_at, routed, pending_local
             )
             if replayed is None:
@@ -3752,8 +3768,8 @@ def reassemble_distributed_program(
             f"program for QPU {qpu} is missing a mapped measurement "
             f"into classical bit {bit}"
         )
-    # Deterministic measurement loops and boxes fix the accesses even when
-    # the QPU owns the bit in a single run.
+    # Proven loop and box effects fix the accesses even when the QPU owns the
+    # bit in a single run.
     for qpu, bit in sorted(verified_loop_accesses - other_source_accesses):
         if unmatched[qpu][bit] or (
             local_measurements[qpu, bit] > source_measurements[qpu, bit]
@@ -4125,22 +4141,31 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
     }
 
 
-def _constant_index_value(record: object, index_bits: int) -> int | None:
-    """Authenticate a literal bit index through typed classical operations."""
+def _record_index_width(record: object) -> int | None:
     if not isinstance(record, Mapping):
         return None
-    fields = {"kind", "type"}
-    width = None
+    if record.get("type") == "Bool" and "width" not in record:
+        return 0
     if record.get("type") == "Uint":
         width = record.get("width")
-        if type(width) is not int or width <= 0:
-            return None
-        fields.add("width")
-    elif record.get("type") != "Bool":
+        if type(width) is int and width > 0:
+            return width
+    return None
+
+
+def _constant_index_value(record: object, index_bits: int) -> int | None:
+    """Authenticate a literal bit index through typed classical operations."""
+    if (
+        not isinstance(record, Mapping)
+        or (width := _record_index_width(record)) is None
+    ):
         return None
+    fields = {"kind", "type"}
+    if width:
+        fields.add("width")
     if record.keys() == fields | {"value"} and record["kind"] == "value":
         value = record["value"]
-        if width is None:
+        if not width:
             # Qiskit releases use either bool or 0/1 for a Boolean literal.
             if type(value) in (bool, int) and value in (0, 1):
                 return int(bool(value))
@@ -4151,22 +4176,17 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
         and type(record["implicit"]) is bool
     ):
         value = _constant_index_value(record["operand"], index_bits)
-        if width is None:
+        if not width:
             return int(value != 0) if value is not None else None
     elif (
         record.keys() == fields | {"operator", "operand"} and record["kind"] == "unary"
     ):
         operator_name, operand = record["operator"], record["operand"]
-        if (
-            not isinstance(operator_name, str)
-            or not isinstance(operand, Mapping)
-            or operand.get("type") != record["type"]
-            or operand.get("width") != width
-        ):
+        if not isinstance(operator_name, str) or _record_index_width(operand) != width:
             return None
         value = _constant_index_value(operand, index_bits)
         if value is not None:
-            return _negated_index_value(operator_name, value, width, index_bits)
+            return _negated_index_value(operator_name, value, width or None, index_bits)
         return None
     elif (
         record.keys() == fields | {"operator", "left", "right"}
@@ -4174,21 +4194,11 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
     ):
         operator_name = record["operator"]
         left_operand, right_operand = record["left"], record["right"]
-        if (
-            not isinstance(operator_name, str)
-            or not isinstance(left_operand, Mapping)
-            or not isinstance(right_operand, Mapping)
-            or left_operand.get("type") != record["type"]
-            or left_operand.get("width") != width
-        ):
-            return None
-        if operator_name in _SHIFT_OPERATORS:
-            if width is None or right_operand.get("type") != "Uint":
-                return None
-        elif (
-            operator_name not in _INDEX_SAME_WIDTH_OPERATORS
-            or right_operand.get("type") != record["type"]
-            or right_operand.get("width") != width
+        if not isinstance(operator_name, str) or not _valid_index_binary_types(
+            operator_name,
+            width,
+            _record_index_width(left_operand),
+            _record_index_width(right_operand),
         ):
             return None
         left = _constant_index_value(left_operand, index_bits)
@@ -6973,7 +6983,8 @@ def _gate_expression_key(node: ast.expr, inputs: set[str]) -> tuple[object, ...]
     ):
         operand = _gate_expression_key(node.args[0], inputs)
         if operand is not None:
-            return ("function", node.func.id, operand)
+            function = _PHASE_FUNCTION_ALIASES.get(node.func.id, node.func.id)
+            return ("function", function, operand)
     if isinstance(node, ast.BinOp) and isinstance(
         node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
     ):
@@ -7011,7 +7022,9 @@ def _same_gate_expression(named: object, actual: object) -> bool:
         return False
     keys = []
     for spelling in (named["repr"], _qasm_gate_argument_text(actual)):
-        if len(spelling) > 4096:
+        # Python's AST normalizes Unicode identifiers, but OpenQASM keeps
+        # distinct spellings. The fallback must prove the same inputs.
+        if len(spelling) > 4096 or not spelling.isascii():
             return False
         try:
             tree = ast.parse(spelling, mode="eval").body
@@ -7727,23 +7740,27 @@ def _operation_signature(operation: Any) -> _OperationSignature:
     )
 
 
+def _for_loop_iterations(operation: ForLoopOp) -> int:
+    indexset = operation.params[0]
+    if not indexset:
+        return 0
+    # A range can be longer than Python's sequence length limit.
+    if isinstance(indexset, range):
+        return (indexset[-1] - indexset.start) // indexset.step + 1
+    return len(indexset)
+
+
 def _structured_measurement_counts(
     operation: object,
     clbits: Sequence[Clbit],
     positions: Mapping[Clbit, int],
 ) -> Counter[int] | None:
     """Count executed writes through static loops, boxes and definitions."""
-    iterations = 1
-    if isinstance(operation, ForLoopOp):
-        indexset = operation.params[0]
-        if not indexset:
-            return Counter()
-        # A range can be longer than Python's sequence length limit.
-        iterations = (
-            (indexset[-1] - indexset.start) // indexset.step + 1
-            if isinstance(indexset, range)
-            else len(indexset)
-        )
+    iterations = (
+        _for_loop_iterations(operation) if isinstance(operation, ForLoopOp) else 1
+    )
+    if not iterations:
+        return Counter()
     if isinstance(operation, (ForLoopOp, BoxOp)):
         (body,) = operation.blocks
         check_operands = False
@@ -7781,7 +7798,134 @@ def _structured_measurement_counts(
     return Counter({bit: count * iterations for bit, count in measurements.items()})
 
 
-def _routed_structured_measurements(
+_OrderedClassicalEvent: TypeAlias = tuple[str, object]
+
+
+def _ordered_local_accesses(
+    instruction: CircuitInstruction, positions: Mapping[Clbit, int]
+) -> dict[int, _OrderedClassicalEvent] | None:
+    """Prove one primitive write or a retained selector read with quantum branches."""
+    operation = instruction.operation
+    if isinstance(operation, Measure):
+        return {positions[instruction.clbits[0]]: ("measure", None)}
+    if not isinstance(operation, IfElseOp):
+        if instruction.clbits or isinstance(
+            operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
+        ):
+            return None
+        return {}
+    if any(
+        child.clbits
+        or isinstance(
+            child.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
+        )
+        for block in operation.blocks
+        for child in block.data
+    ):
+        return None
+
+    condition = operation.condition
+    if not isinstance(condition, expr.Expr):
+        condition = expr.lift_legacy_condition(condition)
+    try:
+        # Only clbits carry replayable selector state. A typed or captured
+        # variable has no binding in this record and falls back to opaque flow.
+        record = _classical_expression_record(condition, positions, ())
+    except ValueError:
+        return None
+    register_layouts = {
+        tuple(positions[bit] for bit in variable.var)
+        for variable in expr.iter_vars(condition)
+        if isinstance(variable.var, ClassicalRegister)
+    }
+    selector = _canonical_selector_record(record, register_layouts, set())
+    return {
+        positions[bit]: ("if_else", selector)
+        for bit in _executed_classical_accesses(instruction)
+    }
+
+
+def _ordered_loop_period(
+    instruction: CircuitInstruction, positions: Mapping[Clbit, int]
+) -> tuple[int, dict[int, list[_OrderedClassicalEvent]]] | None:
+    """Describe the ordered classical events of one static loop iteration."""
+    operation = instruction.operation
+    if not isinstance(operation, ForLoopOp):
+        return None
+    iterations = _for_loop_iterations(operation)
+    if not iterations:
+        return None
+    (body,) = operation.blocks
+    outside = {
+        local: positions[outer]
+        for local, outer in zip(body.clbits, instruction.clbits, strict=True)
+    }
+    period: dict[int, list[_OrderedClassicalEvent]] = {}
+    kinds: set[str] = set()
+    for child in body.data:
+        effects = _ordered_local_accesses(child, outside)
+        if effects is None:
+            return None
+        for bit, event in effects.items():
+            period.setdefault(bit, []).append(event)
+            kinds.add(event[0])
+    return (iterations, period) if kinds == {"measure", "if_else"} else None
+
+
+def _routed_ordered_loop_accesses(
+    instruction: CircuitInstruction,
+    positions: Mapping[Clbit, int],
+    routed: Sequence[CircuitInstruction],
+    unmatched: Mapping[int, deque[int]],
+) -> tuple[list[int], Counter[int]] | None:
+    """Match a retained loop or its ordered reads and writes, bit by bit."""
+    expected = _ordered_loop_period(instruction, positions)
+    if expected is None:
+        return None
+    iterations, period = expected
+    queues = [unmatched.get(bit) for bit in period]
+    first = queues[0]
+    if first and isinstance(routed[first[0]].operation, ForLoopOp):
+        if not all(queue and queue[0] == first[0] for queue in queues) or (
+            _ordered_loop_period(routed[first[0]], positions) != expected
+        ):
+            raise ValueError(
+                "a retained local for loop has a different classical access order"
+            )
+        for queue in queues:
+            assert queue
+            queue.popleft()
+        return list(period), Counter()
+
+    accesses: list[int] = []
+    primitive: Counter[int] = Counter()
+    actual: dict[int, dict[int, _OrderedClassicalEvent] | None] = {}
+    for bit, events in period.items():
+        queue = unmatched.get(bit)
+        length = len(events) * iterations
+        if queue is None or len(queue) < length:
+            raise ValueError(
+                "an unrolled local for loop is missing an ordered access to "
+                f"classical bit {bit}"
+            )
+        for offset in range(length):
+            index = queue[0]
+            if index not in actual:
+                actual[index] = _ordered_local_accesses(routed[index], positions)
+            effects = actual[index]
+            if effects is None or effects.get(bit) != events[offset % len(events)]:
+                raise ValueError(
+                    "an unrolled local for loop has a different classical access "
+                    f"order on bit {bit}"
+                )
+            queue.popleft()
+            accesses.append(bit)
+            if isinstance(routed[index].operation, Measure):
+                primitive[bit] += 1
+    return accesses, primitive
+
+
+def _routed_structured_accesses(
     instruction: CircuitInstruction,
     positions: Mapping[Clbit, int],
     routed: Sequence[CircuitInstruction],
@@ -7789,11 +7933,16 @@ def _routed_structured_measurements(
 ) -> tuple[list[int], Counter[int]] | None:
     """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
-    if not isinstance(operation, (ForLoopOp, BoxOp)) or not (
-        measurements := _structured_measurement_counts(
-            operation, instruction.clbits, positions
-        )
-    ):
+    if not isinstance(operation, (ForLoopOp, BoxOp)):
+        return None
+    measurements = _structured_measurement_counts(
+        operation, instruction.clbits, positions
+    )
+    if not measurements:
+        if isinstance(operation, ForLoopOp):
+            return _routed_ordered_loop_accesses(
+                instruction, positions, routed, unmatched
+            )
         return None
 
     if isinstance(operation, BoxOp):

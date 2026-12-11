@@ -2389,6 +2389,101 @@ def test_reassembly_rejects_an_extra_retained_measurement_loop(depth: int) -> No
         reassemble_distributed_program(mapped, local, ops, arch)
 
 
+@pytest.mark.parametrize("reload_programs", [False, True])
+@pytest.mark.parametrize("selector", ["register", "indexed"])
+@pytest.mark.parametrize(
+    "change", ["retained", "unrolled", "selector", "order", "extra"]
+)
+def test_reassembly_preserves_local_feedforward_in_static_loops(
+    tmp_path: Path, reload_programs: bool, selector: str, change: str
+) -> None:
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        _executed_classical_accesses,
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    condition = (
+        expr.equal(1, mapped.cregs[0])
+        if selector == "register"
+        else expr.index(mapped.cregs[0], 0)
+    )
+    with mapped.for_loop(range(2)):
+        mapped.measure(0, 0)
+        with mapped.if_test(condition) as otherwise:
+            mapped.x(1)
+        with otherwise:
+            mapped.z(1)
+        mapped.measure(1, 1)
+    with mapped.if_test((mapped.cregs[0], 1)):
+        mapped.cx(0, other)
+    if change != "extra":
+        mapped.measure(0, 0)
+        mapped.measure(1, 1)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    if change != "retained":
+        local[0] = UnrollForLoops()(local[0])
+    routed = local[0]
+    if change == "selector":
+        control = routed.data[1]
+        operation = control.operation
+        assert isinstance(operation, IfElseOp)
+        changed = IfElseOp((routed.cregs[0], 0), *operation.blocks)
+        routed.data[1] = control.replace(operation=changed)
+    elif change == "order":
+        control = routed.data[1]
+        assert isinstance(control.operation, IfElseOp)
+        del routed.data[1]
+        routed.data.insert(0, control)
+    elif change == "extra":
+        control = routed.data[1]
+        assert isinstance(control.operation, IfElseOp)
+        routed.append(control)
+
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+        files = write_distributed_program(DistributedProgram(local, ops), tmp_path)
+        local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in local}
+
+    if change in {"selector", "order"}:
+        with pytest.raises(ValueError, match="different classical access order"):
+            reassemble_distributed_program(mapped, local, ops, arch)
+    elif change == "extra":
+        with pytest.raises(ValueError, match="unexpected measurement or other access"):
+            reassemble_distributed_program(mapped, local, ops, arch)
+    else:
+        merged = reassemble_distributed_program(mapped, local, ops, arch)
+        second = ["if_else", "measure"] if selector == "register" else ["measure"]
+        for bit, iteration in zip(
+            merged.clbits, (["measure", "if_else"], second), strict=True
+        ):
+            before = ["for_loop"] if change == "retained" else iteration * 2
+            accesses = [
+                item
+                for item in merged.data
+                if bit in _executed_classical_accesses(item)
+            ]
+            assert [item.operation.name for item in accesses] == [
+                *before,
+                "if_else",
+                "measure",
+            ]
+            assert merged.qubits[other] in accesses[-2].qubits
+
+
 @pytest.mark.parametrize(
     "change", ["remove", "replace", "move", "remove_loop", "remove_identical_loop"]
 )
@@ -4552,6 +4647,56 @@ def test_saved_gate_argument_preserves_grouped_arithmetic(
             reassemble_distributed_program(mapped, local, [changed], arch)
 
 
+@pytest.mark.parametrize("base", [1e20, -1e20, -(2**63)])
+def test_saved_gate_arguments_preserve_wide_float_literals(
+    tmp_path: Path, base: float | int
+) -> None:
+    import json
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    theta = Parameter("theta")
+    coefficient = base if isinstance(base, int) else nextafter(base, inf)
+    arch = _wide_gate_arch(2, 1)
+    native = QuantumCircuit(arch.n_phys)
+    native.rx(coefficient * theta, 0)
+    native.rzz(theta + coefficient, 0, arch.block_of_qpu(1).compute[0])
+
+    program = split_into_qpus(native, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    manifest = [replace(program.remote_ops[0], params=tuple(record["params"]))]
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    text = qasm3_text(native)
+    if isinstance(base, int):
+        assert f"{base}.0" not in text
+    path.write_text(text, encoding="utf-8")
+    mapped = _load_qasm_circuit(path)
+
+    def angles(circuit: QuantumCircuit) -> list[float]:
+        bound = circuit.assign_parameters({"theta": -float(base)})
+        return [float(item.operation.params[0]) for item in bound.data]
+
+    expected = angles(native)
+    assert angles(mapped) == expected
+    for source in (native, mapped):
+        merged = reassemble_distributed_program(source, local, manifest, arch)
+        assert angles(merged) == expected
+
+
 @pytest.mark.parametrize("kind", ["local", "remote", "definition"])
 @pytest.mark.parametrize("form", ["function", "power", "signed-zero"])
 def test_saved_gate_math_reloads_exact_bound_angles(
@@ -4642,6 +4787,64 @@ def test_saved_gate_math_reloads_exact_bound_angles(
         path.write_text(text + "rzz(sin(a)) q[0], q[1];\n", encoding="utf-8")
         with pytest.raises(BadParameter, match="FunctionCall"):
             _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("method", "spellings"),
+    [("abs", ("Abs", "abs")), ("conjugate", ("conjugate", "conj"))],
+)
+def test_persisted_remote_functions_accept_both_sdk_names(
+    tmp_path: Path, method: str, spellings: tuple[str, str]
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    # A function alias must never change an identifier used as an input.
+    theta = Parameter(spellings[0])
+    arch = _wide_gate_arch(2, 1)
+    native = QuantumCircuit(arch.n_phys)
+    native.rzz(getattr(theta, method)(), 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(native, arch)
+    paths = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(paths["remote_ops"].read_text(encoding="utf-8"))
+    (parameter,) = record["params"]
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(native), encoding="utf-8")
+    mapped = _load_qasm_circuit(path)
+    manifest = replace(
+        program.remote_ops[0], qasm_input_aliases=record.get("qasm_input_aliases")
+    )
+    expected = 0.375 if method == "abs" else -0.375
+    for spelling in spellings:
+        saved = replace(
+            manifest, params=({**parameter, "repr": f"{spelling}({theta.name})"},)
+        )
+        for source in (native, mapped):
+            result = reassemble_distributed_program(source, local, [saved], arch)
+            (restored_theta,) = result.parameters
+            bound = result.assign_parameters({restored_theta: -0.375})
+            assert bound.data[0].operation.params == [expected]
+
+    other_spellings = [f"sin({theta.name})", f"{spellings[0]}({spellings[1]})"]
+    if method == "abs":
+        other_spellings.extend(("Ａbs(Abs)", "Abs(Ａbs)"))
+    for spelling in other_spellings:
+        changed = replace(manifest, params=({**parameter, "repr": spelling},))
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(mapped, local, [changed], arch)
 
 
 @pytest.mark.parametrize(

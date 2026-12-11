@@ -55,6 +55,7 @@ from qiskit_qasm3_import.state import LocalScope, State
 from quport._classical import _UnusedUintDeclaration
 from quport._phase import (
     _ORDERED_PHASE_FUNCTIONS,
+    _PHASE_FUNCTION_ALIASES,
     _QASM_PHASE_BINDING_COMMENTS,
     _DeferredPhaseDivision,
     _DeferredScalarPhaseGate,
@@ -113,13 +114,6 @@ _PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
     "abs": abs,
     "conjugate": float,
     "sign": lambda value: math.copysign(1.0, value) if value else 0.0,
-}
-_PHASE_FUNCTION_ALIASES = {
-    "Abs": "abs",
-    "acos": "arccos",
-    "asin": "arcsin",
-    "atan": "arctan",
-    "conj": "conjugate",
 }
 _ODD_DEFERRED_PHASE_FUNCTIONS = {"arcsin", "arctan", "sin", "tan"}
 

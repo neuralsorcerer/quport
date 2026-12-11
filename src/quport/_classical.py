@@ -22,9 +22,16 @@ _INDEX_ARITHMETIC_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "MUL": operator.mul,
     "DIV": operator.floordiv,
 }
-_INDEX_SAME_WIDTH_OPERATORS = (
-    _INDEX_BITWISE_OPERATORS.keys() | _INDEX_ARITHMETIC_OPERATORS.keys()
-)
+_INDEX_BOOLEAN_OPERATORS: dict[str, Callable[[int, int], int]] = {
+    "LOGIC_AND": operator.and_,
+    "LOGIC_OR": operator.or_,
+    "EQUAL": operator.eq,
+    "NOT_EQUAL": operator.ne,
+    "LESS": operator.lt,
+    "LESS_EQUAL": operator.le,
+    "GREATER": operator.gt,
+    "GREATER_EQUAL": operator.ge,
+}
 _SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
 
 
@@ -69,12 +76,42 @@ def _shifted_index_value(
     return value << distance
 
 
+def _index_bit_width(value_type: types.Type) -> int | None:
+    if isinstance(value_type, types.Uint):
+        return int(value_type.width)
+    return 0 if value_type.kind is types.Bool else None
+
+
+def _valid_index_binary_types(
+    operator_name: str, result: int | None, left: int | None, right: int | None
+) -> bool:
+    """Check binary operand widths, where zero denotes Bool and None is unsupported."""
+    if result is None or left is None or right is None:
+        return False
+    if operator_name in _SHIFT_OPERATORS:
+        return result == left > 0 and right > 0
+    if operator_name in ("LOGIC_AND", "LOGIC_OR"):
+        return result == left == right == 0
+    if operator_name in _INDEX_BOOLEAN_OPERATORS:
+        return (
+            result == 0
+            and left == right
+            and (left > 0 or operator_name in ("EQUAL", "NOT_EQUAL"))
+        )
+    return result == left == right and (
+        operator_name in _INDEX_BITWISE_OPERATORS
+        or (result > 0 and operator_name in _INDEX_ARITHMETIC_OPERATORS)
+    )
+
+
 def _binary_index_value(
     operator_name: str, left: int, right: int, width: int | None, index_bits: int
 ) -> int | None:
     if (bitwise := _INDEX_BITWISE_OPERATORS.get(operator_name)) is not None:
         return bitwise(left, right)
-    if width is None:
+    if (boolean := _INDEX_BOOLEAN_OPERATORS.get(operator_name)) is not None:
+        return int(boolean(left, right))
+    if not width:
         return None
     if operator_name in _SHIFT_OPERATORS:
         return _shifted_index_value(operator_name, left, right, width, index_bits)
@@ -119,23 +156,18 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
         return None
     elif isinstance(node, expr.Binary):
         operator_name = node.op.name
-        if node.left.type != node.type:
-            return None
-        if operator_name in _SHIFT_OPERATORS:
-            if not isinstance(node.type, types.Uint) or not isinstance(
-                node.right.type, types.Uint
-            ):
-                return None
-        elif (
-            operator_name not in _INDEX_SAME_WIDTH_OPERATORS
-            or node.right.type != node.type
+        width = _index_bit_width(node.type)
+        if not _valid_index_binary_types(
+            operator_name,
+            width,
+            _index_bit_width(node.left.type),
+            _index_bit_width(node.right.type),
         ):
             return None
         left = _constant_index_value(node.left, index_bits)
         right = _constant_index_value(node.right, index_bits)
         if left is None or right is None:
             return None
-        width = node.type.width if isinstance(node.type, types.Uint) else None
         return _binary_index_value(operator_name, left, right, width, index_bits)
     else:
         return None

@@ -562,6 +562,10 @@ def _needs_basis_normalization(
         )
         or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
         or (
+            in_control_flow
+            and _requires_scoped_control_unrolling(instruction.operation)
+        )
+        or (
             not isinstance(instruction.operation, PauliEvolutionGate)
             and _reads_custom_matrix(instruction.operation, bare=False)
         )
@@ -690,6 +694,32 @@ def _user_definition(operation: Any) -> QuantumCircuit | None:
     return definition if isinstance(definition, QuantumCircuit) else None
 
 
+def _requires_scoped_control_unrolling(operation: Any) -> bool:
+    """Recognize controlled gates the older recursive basis pass cannot unroll."""
+    if not isinstance(operation, ControlledGate):
+        return False
+    return operation.ctrl_state != (1 << operation.num_ctrl_qubits) - 1 or (
+        operation.num_qubits > 2 and not SessionEquivalenceLibrary.has_entry(operation)
+    )
+
+
+def _synthesize_scoped_operation(
+    operation: Any,
+    basis_gates: Sequence[str],
+    *,
+    use_universal_basis: bool = False,
+) -> QuantumCircuit:
+    """Unroll a gate before it enters a control-flow block."""
+    fragment = QuantumCircuit(operation.num_qubits, operation.num_clbits)
+    fragment.append(operation, fragment.qubits, fragment.clbits)
+    synthesis = HighLevelSynthesis(
+        basis_gates=["u", "cx"] if use_universal_basis else list(basis_gates),
+        equivalence_library=None if use_universal_basis else SessionEquivalenceLibrary,
+        qubits_initially_zero=False,
+    )
+    return PassManager(synthesis).run(fragment)
+
+
 def _append_expanded(
     out: QuantumCircuit,
     operation: Any,
@@ -752,24 +782,19 @@ def _append_expanded(
         if definition is None and in_control_flow:
             # Older Qiskit leaves unsupported instructions inside control-flow
             # blocks unless synthesis knows which definitions it must unroll.
-            annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
-            annotated.append(operation, annotated.qubits, annotated.clbits)
             parts = _annotation_power_parts(operation)
             has_matrix_or_scalar_base = parts is not None and (
                 isinstance(parts[0], UnitaryGate) or type(parts[0]) is GlobalPhaseGate
             )
-            synthesis = (
-                HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
-                if ordered is not None
-                or scaled is not None
-                or has_matrix_or_scalar_base
-                else HighLevelSynthesis(
-                    basis_gates=list(basis_gates),
-                    equivalence_library=SessionEquivalenceLibrary,
-                    qubits_initially_zero=False,
-                )
+            synthesized = _synthesize_scoped_operation(
+                operation,
+                basis_gates,
+                use_universal_basis=(
+                    ordered is not None
+                    or scaled is not None
+                    or has_matrix_or_scalar_base
+                ),
             )
-            synthesized = PassManager(synthesis).run(annotated)
             if any(
                 isinstance(item.operation, AnnotatedOperation)
                 for item in synthesized.data
@@ -792,6 +817,16 @@ def _append_expanded(
                 phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None
             ),
         )
+    elif (
+        in_control_flow
+        and operation.name not in basis_gates
+        and _requires_scoped_control_unrolling(operation)
+    ):
+        definition = _synthesize_scoped_operation(operation, basis_gates)
+        if len(definition.data) != 1 or definition.data[0].operation != operation:
+            definition = _normalize_basis_input(
+                definition, basis_gates=basis_gates, in_control_flow=True
+            )
     if definition is None:
         out.append(operation, qubits, clbits)
         return

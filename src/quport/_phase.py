@@ -31,6 +31,13 @@ _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "deferred": "// quport: phase binding deferred",
     "deferred-quotient": "// quport: phase binding deferred quotient",
 }
+_PHASE_FUNCTION_ALIASES = {
+    "Abs": "abs",
+    "acos": "arccos",
+    "asin": "arcsin",
+    "atan": "arctan",
+    "conj": "conjugate",
+}
 _ORDERED_PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
     "arccos": math.acos,
     "arcsin": math.asin,

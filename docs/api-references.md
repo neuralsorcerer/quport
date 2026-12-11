@@ -298,8 +298,8 @@ Bitstring literals keep their declared width when used in complements, shifts,
 and indexed reads in compound conditions.
 Literal bitwise AND, OR, and XOR indices with matching operand widths record
 the selected bit as the dependency. The same applies to unsigned complements,
-shifts, fixed-width arithmetic, and Boolean negations that resolve to a literal
-index.
+shifts, fixed-width arithmetic, literal comparisons, and Boolean logic that
+resolve to a constant index.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -333,6 +333,10 @@ including inside supported unary functions.
 Exported ordinary gate calls with supported unary functions or powers carry
 a comment so the QuPort loader can restore their argument expressions. This
 also applies to calls inside custom gate definitions and control-flow bodies.
+Bundle replay recognizes equivalent function names used by different Qiskit
+versions, such as `Abs` and `abs`.
+Export writes binary64 gate coefficients as real literals when Qiskit spells
+them as integers outside its supported integer range.
 Export also annotates symbolic `gphase` statements so the loader can restore
 how circuit phases and explicit scalar gates respond to later parameter
 binding. On legacy Qiskit, the loader
@@ -922,8 +926,8 @@ satisfy whatever the timing:
   reservations within the reported peak. Host holds for copies serving the
   same gate must coexist when they occupy a common interval. A timed local or
   remote operation also overlaps holds that span its physical host wires. A
-  hold spanning several wires still occupies one port. The holds spanning a
-  single local operation also set a lower bound on total port-busy time.
+  hold spanning several wires still occupies one port. Holds spanning a
+  serial chain of local operations set a lower bound on total port-busy time.
   Source reservations on one physical qubit cannot overlap. Host reservations
   for a root must account for the order in which it releases its copies.
   Barriers also bound overlap
@@ -1136,6 +1140,10 @@ This includes nested loops, boxes, and custom definitions whose classical
 effects are entirely known measurements. A retained loop or box is one ordered
 access on each bit it uses, with its measurement count checked against the
 mapped circuit.
+An unrolled flat loop can also interleave measurements with retained `if`/`else`
+reads when the branches contain straight-line operations with no classical
+accesses. Reassembly checks the order of reads and writes on each bit before
+merging the programs.
 Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
