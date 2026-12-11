@@ -1155,6 +1155,62 @@ def test_transfer_deadlines_follow_work_through_scoped_barriers(
 
 
 @pytest.mark.parametrize(
+    ("protocol", "with_tail", "without_tail"),
+    [("cat", 170, 100), ("teleport", 220, 180), ("mixed", 190, 130)],
+)
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("local_path", ["cx", "zero_swap", "disconnected"])
+def test_transfer_deadlines_follow_work_through_local_gates(
+    protocol: str,
+    with_tail: int,
+    without_tail: int,
+    unit: float,
+    local_path: str,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=8, inter_topology="ring", async_classical=False)
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=10 * unit,
+        swap=0.0,
+        epr_gen=10 * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    for qpu in range(3):
+        root, target, other = arch.block_of_qpu(qpu).compute
+        host = arch.block_of_qpu(qpu + 3).compute[0]
+        if protocol == "teleport" or (protocol == "mixed" and qpu == 1):
+            mapped.swap(host, root)
+        else:
+            mapped.cx(root, host)
+        if qpu < 2:
+            if local_path == "zero_swap":
+                mapped.swap(root, target)
+            else:
+                mapped.cx(root, target)
+            mapped.x(other if local_path == "disconnected" else target)
+
+    # Any two of these roots can use disjoint endpoint ports, but the ring's
+    # common link must serialize their transfers before dependent work starts.
+    minimum = with_tail + (10 if local_path == "cx" else 0)
+    expected = without_tail if local_path == "disconnected" else minimum
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if local_path != "disconnected":
+        forged = replace(summary, makespan=(minimum - 10) * unit)
+        assert any(
+            f"link (2, 3) needs at least {minimum * unit}" in problem
+            for problem in audit_entanglement_schedule(forged, mapped, arch, model)
+        )
+
+
+@pytest.mark.parametrize(
     ("ports", "short_followup"), [(1, False), (2, False), (3, False), (1, True)]
 )
 def test_audit_requires_time_after_outward_source_holds(

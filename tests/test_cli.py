@@ -2971,6 +2971,76 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
                 )
 
 
+@pytest.mark.parametrize("offset", ["uint[2](1)", "uint[2](uint[4](1))"])
+def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
+    tmp_path: Path, offset: str
+) -> None:
+    from copy import deepcopy
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        split_into_qpus,
+        write_distributed_program,
+    )
+
+    path = tmp_path / "cast-index.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; '
+        f"c[1] = measure q[1]; if (c[{offset}]) {{ cx q[0], q[3]; }} c[0] = measure q[2];",
+        encoding="utf-8",
+    )
+    source = _load_qasm_circuit(path)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    assert record["control"]["classical_accesses"] == [1]
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    local = _load_qasm_circuit(files["qpu_1"])
+    assert [item.operation.name for item in local.data] == ["barrier", "measure"]
+    # A local routing pass may move the disjoint measurement before the marker.
+    local.data = list(reversed(local.data))
+    files["qpu_1"].write_text(qasm3_text(local), encoding="utf-8")
+    reloaded = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in (0, 1)}
+    path.write_text(qasm3_text(source), encoding="utf-8")
+    mapped = _load_qasm_circuit(path)
+
+    merged = reassemble_distributed_program(mapped, reloaded, [manifest], arch)
+    assert [item.operation.name for item in merged.data] == [
+        "measure",
+        "measure",
+        "if_else",
+    ]
+    assert {merged.find_bit(item.clbits[0]).index for item in merged.data[:2]} == {0, 1}
+
+    legacy = deepcopy(record["control"])
+    legacy["classical_accesses"] = [0, 1, 2, 3]
+    accepted = reassemble_distributed_program(
+        mapped, reloaded, [replace(manifest, control=legacy)], arch
+    )
+    assert qasm3_text(accepted) == qasm3_text(merged)
+
+    for invalid in (True, 2):
+        edited = deepcopy(legacy)
+        literal = edited["condition"]["index"]
+        while literal["kind"] == "cast":
+            literal = literal["operand"]
+        literal["value"] = invalid
+        with pytest.raises(ValueError, match="different classical control"):
+            reassemble_distributed_program(
+                mapped, reloaded, [replace(manifest, control=edited)], arch
+            )
+
+
 @pytest.mark.parametrize(
     "form",
     ["if", "while", "switch", "comparison", "logical", "cast-array", "register-index"],

@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from qiskit.circuit import ClassicalRegister, Clbit, Parameter
-from qiskit.circuit.classical import expr
+from qiskit.circuit.classical import expr, types
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,6 +18,21 @@ class _UnusedUintDeclaration:
     index: Parameter
     values: range | tuple[int, ...]
     width: int
+
+
+def _constant_uint(node: expr.Expr) -> int | None:
+    """Recover an unsigned literal through casts that preserve its value."""
+    if not isinstance(node.type, types.Uint):
+        return None
+    if isinstance(node, expr.Cast):
+        value = _constant_uint(node.operand)
+    elif isinstance(node, expr.Value):
+        value = node.value
+    else:
+        return None
+    if type(value) is int and value >= 0 and value.bit_length() <= node.type.width:
+        return value
+    return None
 
 
 def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
@@ -31,12 +46,11 @@ def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
         if (
             isinstance(node.target, expr.Var)
             and isinstance(node.target.var, ClassicalRegister)
-            and isinstance(node.index, expr.Value)
-            and type(node.index.value) is int
-            and 0 <= node.index.value < len(node.target.var)
+            and (index := _constant_uint(node.index)) is not None
+            and index < len(node.target.var)
         ):
             # A constant register index reads the selected bit only.
-            yield node.target.var[node.index.value]
+            yield node.target.var[index]
         else:
             yield from iter_expression_wires(node.target)
             yield from iter_expression_wires(node.index)

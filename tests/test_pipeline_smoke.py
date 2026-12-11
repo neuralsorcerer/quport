@@ -5995,3 +5995,40 @@ def test_a_unitary_gate_named_measure_is_compiled_as_the_gate_it_is(
         )
         qubit = mapped.layout.final_index_layout()[0]
         assert Statevector(mapped).probabilities([qubit])[1] == pytest.approx(0.0)
+
+
+def test_public_pipelines_keep_custom_annotation_matrices() -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
+    from qiskit.circuit.library import XGate, ZGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class MatrixAnnotation(AnnotatedOperation):
+        def to_matrix(self) -> np.ndarray:
+            return ZGate().to_matrix()
+
+    source = QuantumCircuit(2)
+    source.append(MatrixAnnotation(XGate(), InverseModifier()), [0])
+    controlled = AnnotatedOperation(
+        MatrixAnnotation(XGate(), InverseModifier()), ControlModifier(1)
+    )
+    source.append(controlled, [0, 1])
+    expected = QuantumCircuit(2)
+    expected.z(0)
+    expected.cz(0, 1)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    distributed = compile_distributed(source, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+    ):
+        np.testing.assert_allclose(
+            Operator.from_circuit(result).data, Operator(expected).data, atol=1e-12
+        )

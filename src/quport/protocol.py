@@ -810,19 +810,11 @@ def _unsupported_simulation_work(
 
 def _simulation_matrix_gate(operation: Any, *, bare: bool = False) -> Gate | None:
     """Resolve an effective custom matrix before inspecting its fallback circuit."""
-    if operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS or not (
-        _has_custom_matrix(operation, bare=bare)
-        or (bare and _standard_gate_array_overridden(operation))
-    ):
+    if operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS:
         return None
     from quport.pipeline import _custom_gate_unitary
 
-    unitary = _custom_gate_unitary(operation, bare=bare)
-    if unitary is not None and unitary.num_qubits != operation.num_qubits:
-        raise ValueError(
-            f"cannot verify {operation.name}: its matrix does not match the instruction width"
-        )
-    return unitary
+    return _custom_gate_unitary(operation, bare=bare)
 
 
 def _require_bound_parameters(circuit: QuantumCircuit) -> None:

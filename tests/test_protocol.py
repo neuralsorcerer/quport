@@ -3812,6 +3812,50 @@ def test_verifiers_reject_nonunitary_native_matrices_that_cancel(nested: bool) -
         verify_distributed_program(identity, {0: actual}, (), arch)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("valid", [False, True])
+def test_verifiers_check_effective_custom_annotation_matrices(
+    nested: bool, valid: bool
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, InverseModifier, PowerModifier, Reset
+    from qiskit.circuit.library import XGate
+    from qiskit.quantum_info import Operator
+
+    from quport.protocol import verify_distributed_program
+
+    class MatrixAnnotation(AnnotatedOperation):
+        def __init__(self, scale: float) -> None:
+            super().__init__(Reset() if valid else XGate(), InverseModifier())
+            self.scale = scale
+
+        def copy(self):
+            return type(self)(self.scale)
+
+        def to_matrix(self):
+            return Operator(self.scale * np.diag([1, -1]))
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    reference = QuantumCircuit(1)
+    actual = QuantumCircuit(1)
+    for scale in (1.0,) if valid else (0.5, 2.0):
+        operation = MatrixAnnotation(scale)
+        actual.append(
+            AnnotatedOperation(operation, PowerModifier(1)) if nested else operation,
+            [0],
+        )
+
+    if valid:
+        reference.z(0)
+        assert verify_telegate_equivalence(actual, arch)
+        assert verify_distributed_program(reference, {0: actual}, (), arch)
+    else:
+        with pytest.raises(ValueError, match="not unitary"):
+            verify_telegate_equivalence(actual, arch)
+        with pytest.raises(ValueError, match="not unitary"):
+            verify_distributed_program(reference, {0: actual}, (), arch)
+
+
 def _fan_out_bundle():
     """A routed bundle with three remote cx gates, and its inputs."""
     cfg = MultiQPUConfig(

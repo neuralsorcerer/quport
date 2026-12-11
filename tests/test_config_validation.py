@@ -414,6 +414,54 @@ def test_dump_config_updates_an_explicit_link_target(
     assert load_config(config).n_qpus == 3
 
 
+def test_dump_config_keeps_backup_when_linked_recovery_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+
+    from quport.config import dump_config, load_config
+
+    target = tmp_path / "config.json"
+    alias = tmp_path / "current.json"
+    dump_config(MultiQPUConfig(n_qpus=2), target)
+    try:
+        alias.hardlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"this filesystem does not support hard links: {exc}")
+    original = target.read_bytes()
+    destination = target.stat()
+    copy = shutil.copyfileobj
+    writes = 0
+
+    def interrupt_both_writes(source, output, length=0):
+        nonlocal writes
+        if not os.path.samestat(destination, os.fstat(output.fileno())):
+            copy(source, output, length)
+            return
+        writes += 1
+        output.write(source.read(5))
+        if writes == 1:
+            raise OSError("config write failed")
+        raise KeyboardInterrupt("config recovery interrupted")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(shutil, "copyfileobj", interrupt_both_writes)
+        with pytest.raises(KeyboardInterrupt, match="config recovery interrupted"):
+            dump_config(MultiQPUConfig(n_qpus=3), alias)
+
+    assert writes == 2
+    assert alias.samefile(target)
+    assert target.read_bytes() == original[:5]
+    (backup,) = tmp_path.glob(".quport-rollback-*/current.json")
+    assert backup.read_bytes() == original
+
+    dump_config(MultiQPUConfig(n_qpus=3), alias)
+    assert alias.samefile(target)
+    assert load_config(target).n_qpus == 3
+    assert backup.read_bytes() == original
+
+
 def test_dump_config_accepts_the_windows_null_device_path() -> None:
     import os
 

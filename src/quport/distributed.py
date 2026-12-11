@@ -3179,9 +3179,10 @@ def reassemble_distributed_program(
         :attr:`~quport.compiler.DistributedCompileResult.routed_remote_ops` for
         routed programs and ``program.remote_ops`` for unrouted ones.
     restore_layout:
-        Append the swaps that undo each QPU's routing permutation, so the result
-        ends in the mapped circuit's qubit labelling. Without this the output is
-        correct only up to that permutation.
+        Apply each live QPU program's initial placement and undo its final
+        permutation so the result starts and ends in the mapped circuit's
+        qubit labelling. Without this, the result retains the programs' physical
+        wire order.
     routing_permutation:
         Where every physical qubit of the mapped circuit ends after local
         routing, including ancillas. Pass the ``routing_permutation`` field of
@@ -3591,6 +3592,18 @@ def reassemble_distributed_program(
         """
         return bool(instruction.qubits) or not is_directive(instruction.operation)
 
+    final = None
+    if restore_layout:
+        initial, final = _local_routing_positions(
+            local_routed, arch, declared=routing_permutation
+        )
+        # Input states start in the mapped wire order. Apply the initial
+        # placement by restoring the inverse permutation before any gates.
+        inverse_initial = [0] * len(initial)
+        for source, destination in enumerate(initial):
+            inverse_initial[destination] = source
+        _append_layout_restoration(out, inverse_initial)
+
     remaining = {qpu: sum(1 for inst in data[qpu] if takes_part(inst)) for qpu in qpus}
     pending = set(range(len(remote_ops)))
 
@@ -3672,10 +3685,7 @@ def reassemble_distributed_program(
                 "are out of step"
             )
 
-    if restore_layout:
-        final = _local_routing_permutation(
-            local_routed, arch, declared=routing_permutation
-        )
+    if final is not None:
         _append_layout_restoration(out, final)
 
     # A single owner run permits its classical access count to change when
@@ -3866,6 +3876,8 @@ def _remote_parameters(
     declared_loop_index: object = ...,
 ) -> tuple[Any, ...]:
     params = tuple(getattr(operation, "params", ()))
+    if isinstance(operation, Gate):
+        return tuple(map(_effective_gate_parameter, params))
     if not isinstance(operation, ForLoopOp):
         return params
     values, index, body = params
@@ -3881,6 +3893,30 @@ def _remote_parameters(
             body,
         )
     return params
+
+
+def _effective_gate_parameter(value: object) -> object:
+    """Use a scalar or single symbol when OpenQASM already writes it that way."""
+    if not isinstance(value, ParameterExpression) or isinstance(value, Parameter):
+        return value
+    if not value.parameters:
+        return _closed_gate_parameter(value)
+    text = str(value)
+    try:
+        numeric = float(value)
+    except (ArithmeticError, TypeError, ValueError):
+        pass
+    else:
+        if math.isfinite(numeric) and _QASM_GATE_NUMBER.fullmatch(text):
+            # Integer literals can preserve bits which float() would round.
+            literal = int(text) if re.fullmatch(r"[+-]?[0-9]+", text) else float(text)
+            if literal == numeric:
+                return literal
+    if len(value.parameters) == 1:
+        (parameter,) = value.parameters
+        if text == parameter.name and value == parameter:
+            return parameter
+    return value
 
 
 def _classical_expression_record(
@@ -3987,6 +4023,31 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
     }
 
 
+def _constant_uint_index(record: object) -> int | None:
+    """Authenticate an unsigned index without overlooking a narrowing cast."""
+    if not isinstance(record, Mapping) or record.get("type") != "Uint":
+        return None
+    width = record.get("width")
+    if type(width) is not int or width <= 0:
+        return None
+    if (
+        record.keys() == {"kind", "type", "width", "value"}
+        and record["kind"] == "value"
+    ):
+        value = record["value"]
+    elif (
+        record.get("kind") == "cast"
+        and record.keys() == {"kind", "type", "width", "implicit", "operand"}
+        and type(record["implicit"]) is bool
+    ):
+        value = _constant_uint_index(record["operand"])
+    else:
+        return None
+    if type(value) is int and value >= 0 and value.bit_length() <= width:
+        return value
+    return None
+
+
 def _canonical_selector_record(
     node: object,
     register_layouts: set[tuple[int, ...]],
@@ -4026,22 +4087,16 @@ def _canonical_selector_record(
             and target.keys() == {"kind", "type", "width", "indices"}
             and target["kind"] == "register"
             and target["type"] == "Uint"
-            and isinstance(index, Mapping)
-            and index.keys() == {"kind", "type", "width", "value"}
-            and index["kind"] == "value"
-            and index["type"] == "Uint"
+            and (slot := _constant_uint_index(index)) is not None
         ):
-            bits, slot = target["indices"], index["value"]
+            bits = target["indices"]
             if (
                 isinstance(bits, (list, tuple))
                 and type(target["width"]) is int
                 and target["width"] >= len(bits)
                 and all(type(bit) is int and bit >= 0 for bit in bits)
                 and tuple(bits) in register_layouts
-                and type(slot) is int
-                and 0 <= slot < len(bits)
-                and type(index["width"]) is int
-                and index["width"] >= max(1, slot.bit_length())
+                and slot < len(bits)
             ):
                 indexed_register_bits.update(bits)
                 return {"kind": "bit", "type": "Bool", "index": bits[slot]}
@@ -6188,6 +6243,9 @@ def _inline_definition(
 
 
 _QASM_PARAMETER_DECLARATION = re.compile(r"^input float(?:\[\d+\])? ([^;\s]+);$", re.M)
+_QASM_GATE_NUMBER = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
 
 
 def _qasm_parameter_names(
@@ -6315,7 +6373,7 @@ def _gate_input_parameters(operation: object) -> set[Parameter]:
         return set()
     return {
         parameter
-        for value in operation.params
+        for value in _remote_parameters(operation)
         if isinstance(value, ParameterExpression)
         for parameter in value.parameters
     }
@@ -6345,7 +6403,7 @@ def _manifest_qasm_input_aliases(value: object) -> dict[str, str]:
         raise ValueError("remote operation input aliases must be a nonempty mapping")
     aliases: dict[str, str] = {}
     for source, exported in value.items():
-        if not isinstance(source, str) or not source or not isinstance(exported, str):
+        if not isinstance(source, str) or not isinstance(exported, str):
             raise ValueError("remote operation input aliases must name OpenQASM inputs")
         if not _qasm3_export_spelling(exported, _qasm3_input_stems(source)):
             raise ValueError(
@@ -6682,14 +6740,28 @@ def _written_gate_parameter(value: object) -> object:
         and value.keys() == {"type", "repr"}
         and value["type"] == "ParameterExpression"
         and isinstance(text := value["repr"], str)
-        and re.fullmatch(
-            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text
-        )
+        and _QASM_GATE_NUMBER.fullmatch(text)
     ):
         angle = float(text)
         if math.isfinite(angle):
             return angle
     return _closed_gate_parameter(value)
+
+
+def _legacy_gate_parameter(value: object, expected: object) -> object:
+    if isinstance(value, ParameterExpression):
+        return _effective_gate_parameter(value)
+    if isinstance(expected, int | float):
+        return _written_gate_parameter(value)
+    if isinstance(expected, Parameter) and (
+        isinstance(value, Mapping)
+        and value.keys() == {"type", "repr"}
+        and value["type"] == "ParameterExpression"
+        and isinstance(value["repr"], str)
+        and value["repr"] == expected.name
+    ):
+        return expected
+    return value
 
 
 def _check_manifest_describes(
@@ -6739,11 +6811,28 @@ def _check_manifest_describes(
         op.params, label=f"remote_ops[{entry}].params"
     )
     input_names: dict[Parameter, str] = {}
-    if aliases := _manifest_qasm_input_aliases(op.qasm_input_aliases):
+    aliases = _manifest_qasm_input_aliases(op.qasm_input_aliases)
+    gate_arguments = isinstance(source.operation, Gate) and len(named_params) == len(
+        params
+    )
+    if gate_arguments and all(isinstance(value, int | float) for value in params):
+        constants = tuple(map(_legacy_gate_parameter, named_params, params))
+        if any(
+            before is not after
+            for before, after in zip(named_params, constants, strict=True)
+        ) and _params_match(constants, params):
+            # Legacy expressions could keep input names after every argument
+            # had become constant. There is no remaining symbol to substitute.
+            aliases = {}
+    if aliases:
         restored, input_names = _source_gate_arguments(
             source.operation, params, aliases, phase_names
         )
-        params = tuple(map(_aliased_gate_parameter, restored))
+        params = restored
+    if gate_arguments:
+        named_params = tuple(map(_legacy_gate_parameter, named_params, params))
+    if aliases:
+        params = tuple(map(_aliased_gate_parameter, params))
         named_params = tuple(map(_aliased_gate_parameter, named_params))
     if not _params_match(named_params, params) and not (
         digest is not None
@@ -7490,8 +7579,19 @@ def _local_routing_permutation(
     declared: Sequence[int] | None = None,
 ) -> list[int]:
     """Get the full local-routing permutation in physical wire order."""
+    return _local_routing_positions(local_routed, arch, declared=declared)[1]
+
+
+def _local_routing_positions(
+    local_routed: Mapping[int, QuantumCircuit],
+    arch: MultiQPUArchitecture,
+    *,
+    declared: Sequence[int] | None = None,
+) -> tuple[list[int], list[int]]:
+    """Get the starting and ending physical positions of each source wire."""
+    initial = list(range(arch.n_phys))
     if declared is None:
-        final = list(range(arch.n_phys))
+        final = initial.copy()
     else:
         final = [
             _validate_manifest_int(value, label="routing_permutation position")
@@ -7513,23 +7613,42 @@ def _local_routing_permutation(
         if layout is None:
             continue
         try:
+            origins = layout.initial_index_layout(filter_ancillas=False)
+            if (
+                getattr(layout, "_output_qubit_list", None) is None
+                and getattr(layout, "_input_qubit_count", None) is None
+                and getattr(layout, "final_layout", None) is None
+                and origins == list(range(routed.num_qubits))
+            ):
+                # The OpenQASM importer creates a layout for loose physical
+                # qubits without recording any placement or routing changes.
+                continue
             positions = layout.final_index_layout(filter_ancillas=False)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            # A program that did not come from the transpiler can still carry a
-            # layout: a circuit read back from physical-qubit OpenQASM gets one
-            # built from loose qubits, which Qiskit's own accessor cannot
-            # resolve. Such a layout records no routing permutation -- the file
-            # never held one -- so there is nothing to undo, and it is treated
-            # exactly like the missing layout of an unrouted program.
-            continue
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"routing layout for QPU {qpu} must describe every program wire"
+            ) from exc
+        if len(origins) != routed.num_qubits or len(positions) != routed.num_qubits:
+            raise ValueError(
+                f"routing layout for QPU {qpu} must describe every program wire"
+            )
         block = arch.block_of_qpu(qpu)
         physical_qubits = block.compute + block.comm
+        starting_qubits = [
+            origins[phys] if phys < len(origins) else phys for phys in physical_qubits
+        ]
         routed_qubits = [
             positions[phys] if phys < len(positions) else phys
             for phys in physical_qubits
         ]
+        if set(starting_qubits) != set(physical_qubits):
+            raise ValueError(
+                f"initial routing layout for QPU {qpu} must permute its own block"
+            )
         if set(routed_qubits) != set(physical_qubits):
             raise ValueError(f"routing layout for QPU {qpu} must permute its own block")
+        for before, after in zip(physical_qubits, starting_qubits, strict=True):
+            initial[before] = after
         if declared is None:
             for before, after in zip(physical_qubits, routed_qubits, strict=True):
                 final[before] = after
@@ -7537,7 +7656,7 @@ def _local_routing_permutation(
             raise ValueError(
                 f"routing_permutation disagrees with the live layout for QPU {qpu}"
             )
-    return final
+    return initial, final
 
 
 def _append_layout_restoration(circuit: QuantumCircuit, final: list[int]) -> None:

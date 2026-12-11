@@ -253,6 +253,7 @@ predicates and switch targets, including slices written in descending order.
 A discrete bit selection uses the written order in predicates and switch
 targets, including when it reads the same source bit more than once.
 A constant index into a reordered slice reads just its selected source bit.
+A lossless unsigned cast of a constant index also reads only the selected bit.
 An alias declared with `let` can name a single classical bit selected by a
 constant index, including from a reordered view. Measurements and controls
 through the alias use that bit in its original register.
@@ -401,6 +402,8 @@ to all three phases before synthesis. For a controlled evolution, they
 restrict each resulting rotation to its active control state.
 Basis translation preserves the unitary on arbitrary input states, including
 nonzero data wires next to a multi-controlled gate.
+When a custom annotation supplies a bound matrix, basis translation validates
+its width and unitarity and compiles that matrix.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
 For terms with a common local Pauli basis, the compiler can power their
@@ -581,7 +584,8 @@ Field meanings:
   gate whose symbolic arguments use renamed inputs. Reassembly checks the
   names before comparing the complete parameter expressions. A validated
   remote alias can also reconnect the same input from an independently exported
-  local program.
+  local program. When a gate argument reduces exactly to a literal or one
+  parameter, the manifest keeps the value or name that OpenQASM writes.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -864,7 +868,7 @@ satisfy whatever the timing:
   A contested link needs time for the earliest source preparation before its
   first transfer and the remaining protocol and gate work after its last.
   After a release, local work on another wire also counts toward that deadline
-  when a barrier synchronizes it with the root.
+  when a barrier or local multi-qubit gate makes it depend on the root.
   Groups of later-ready transfers need enough time after their own source
   preparation as well.
   Later-ready holds at the same QPU also need enough time on its communication
@@ -1091,8 +1095,8 @@ limit. Barriers and delays may follow a terminating measurement. The verifier
 raises `ValueError` for mid-circuit measurement, reset, and classical control
 in the mapped reference, including measurements and resets inside custom
 definitions. It identifies these operations by their Qiskit classes. The
-verifiers check the effective matrix for width and unitarity on custom gates
-and Qiskit `UnitaryGate` matrices of up to ten qubits.
+verifiers check the effective matrix for width and unitarity on custom gates,
+custom annotations, and Qiskit `UnitaryGate` matrices of up to ten qubits.
 The verifiers simulate wide annotations with controls, inverses, and small
 integer powers using synthesized circuits when possible. A custom array on a
 bare annotated gate takes precedence, while an instruction inside its
@@ -1144,6 +1148,8 @@ Reassembly validates that the permutation stays within each QPU and agrees with
 any available live circuit layout. Older sidecars record only input qubit
 positions and can leave the ancilla permutation ambiguous. Pass
 `restore_layout=False` to retain routed positions during reassembly.
+With live QPU circuits, reassembly also applies their initial layouts before
+running the local programs. Each initial layout must stay within its QPU.
 
 ### Protocol emission and verification
 

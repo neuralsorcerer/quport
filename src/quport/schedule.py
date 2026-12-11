@@ -2751,7 +2751,7 @@ def _local_work_after_release(
     synchronization_loads: Sequence[tuple[int, dict[int, tuple[int, int]]]],
     final_loads: Sequence[tuple[int, int]],
 ) -> list[tuple[int, int]]:
-    """Follow local work after release along roots and synchronized wires."""
+    """Follow local work after release along gates and synchronized wires."""
     tails = [(0, 0)] * len(blocks)
     downstream = [(0, 0)] * len(final_loads)
     next_loads = list(final_loads)
@@ -2767,8 +2767,9 @@ def _local_work_after_release(
         block = blocks[ordinal]
         while pending is not None and pending[0] > block.end_index:
             _, loads = pending
-            # Each operand must finish before any can proceed. Take the
-            # longest continuation, since branches can run in parallel.
+            # A local gate or directive waits for every operand before
+            # advancing any. Take the longest continuation across its outputs,
+            # since later operations on different wires can run in parallel.
             later = max(followup(qubit, prefix) for qubit, prefix in loads.items())
             for qubit, prefix in loads.items():
                 next_loads[qubit] = prefix
@@ -2952,6 +2953,15 @@ def _gate_work(
         for wire in wires:
             classical_ready[wire] = finish
         if not is_remote and qpus:
+            if len(qubits) > 1 and block_release_loads:
+                # Save the load before the local gate so its duration is
+                # counted once along any continuation through this boundary.
+                synchronization_loads.append(
+                    (
+                        index,
+                        {qubit: (load[qubit], load_steps[qubit]) for qubit in qubits},
+                    )
+                )
             for qubit in qubits:
                 load[qubit] += duration
                 load_steps[qubit] += int(duration > 0)

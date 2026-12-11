@@ -559,6 +559,8 @@ def _restore_on_error(
         except BaseException as failure:
             if receipt and not companion_published():
                 location, written = receipt[0]
+                # Preserve the backup until rollback finishes, even if interrupted.
+                remove_backup = False
                 try:
                     if written is None:
                         raise OSError("the partial output could not be verified")
@@ -588,13 +590,14 @@ def _restore_on_error(
                         else:
                             backup.replace(destination)
                 except (OSError, RuntimeError) as rollback_error:
-                    remove_backup = False
                     backup_hint = (
                         f" Prior bytes are in {backup}." if backup is not None else ""
                     )
                     raise OSError(
                         f"{failure}. Could not restore {path} because {rollback_error}.{backup_hint}"
                     ) from rollback_error
+                else:
+                    remove_backup = True
             raise
     finally:
         if backup is not None and remove_backup:

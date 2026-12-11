@@ -3879,6 +3879,75 @@ def test_reassembly_rejects_conflicting_remote_input_aliases(tmp_path: Path) -> 
         )
 
 
+@pytest.mark.parametrize("kind", ["constant", "direct-symbol", "empty-name"])
+def test_persisted_remote_gate_replays_effective_arguments(
+    tmp_path: Path, kind: str
+) -> None:
+    import json
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    parameter = Parameter("" if kind == "empty-name" else "2gain")
+    argument = parameter - parameter + 0.125 if kind == "constant" else parameter + 0.0
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(argument, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    saved = replace(
+        program.remote_ops[0],
+        params=tuple(record["params"]),
+        qasm_input_aliases=record.get("qasm_input_aliases"),
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    assert program.qasm_input_names is not None
+    emitted = program.qasm_input_names[parameter]
+    if kind == "constant":
+        assert record["params"] == [0.125]
+        assert "qasm_input_aliases" not in record
+        assert merged.data[0].operation.params == [0.125]
+        changed = replace(saved, qasm_input_aliases={parameter.name: emitted})
+        with pytest.raises(ValueError, match="aliases do not match"):
+            reassemble_distributed_program(reloaded, local, [changed], arch)
+        changed = replace(saved, params=(nextafter(0.125, inf),))
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(reloaded, local, [changed], arch)
+    else:
+        assert record["params"] == [{"type": "Parameter", "repr": parameter.name}]
+        assert record["qasm_input_aliases"] == {parameter.name: emitted}
+    legacy = replace(
+        saved,
+        params=({"type": "ParameterExpression", "repr": str(argument)},),
+        qasm_input_aliases={parameter.name: emitted},
+    )
+    assert reassemble_distributed_program(reloaded, local, [legacy], arch) == merged
+    expected = mapped.assign_parameters({parameter: 0.375})
+    bound = merged if kind == "constant" else merged.assign_parameters({emitted: 0.375})
+    assert Operator(bound).equiv(Operator(expected))
+    live = reassemble_distributed_program(mapped, local, [saved], arch)
+    assert Operator(live.assign_parameters({parameter: 0.375})).equiv(
+        Operator(expected)
+    )
+
+
 def test_persisted_remote_gate_replays_a_standalone_vector_input(
     tmp_path: Path,
 ) -> None:
@@ -8358,6 +8427,93 @@ def test_reassembly_checks_an_explicit_permutation_against_live_layout() -> None
     )
     with pytest.raises(ValueError, match="disagrees with the live layout for QPU 0"):
         reassemble_distributed_program(*args, routing_permutation=permutation)
+
+
+@pytest.mark.parametrize("route", [False, True])
+def test_reassembly_restores_both_ends_of_a_live_nontrivial_placement(
+    route: bool,
+) -> None:
+    from qiskit import transpile
+    from qiskit.quantum_info import Operator
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=3,
+            comm_qubits_per_qpu=0,
+            intra_topology="line",
+        )
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.h(0)
+    mapped.cx(0, 3)
+    mapped.cx(1, 2)
+    mapped.ry(0.125, 2)
+    program = split_into_qpus(mapped, arch)
+    initial = [1, 2, 0, 3, 4, 5]
+    routed = transpile(
+        program.local_circuits[0],
+        coupling_map=arch.build_intra_coupling_map(0) if route else None,
+        initial_layout=initial,
+        routing_method="basic" if route else None,
+        optimization_level=0,
+        seed_transpiler=0,
+    )
+    assert routed.layout is not None
+    final = routed.layout.final_index_layout(filter_ancillas=False)
+    assert (final != initial) is route
+    local = {**program.local_circuits, 0: routed}
+    (remote,) = remap_remote_ops_to_routed(program.remote_ops, local)
+    assert remote.q0_phys != program.remote_ops[0].q0_phys
+    if not route:
+        assert remote.q0_phys == initial[0]
+
+    restored = reassemble_distributed_program(mapped, local, [remote], arch)
+    assert Operator(restored) == Operator(mapped)
+    declared = reassemble_distributed_program(
+        mapped, local, [remote], arch, routing_permutation=final
+    )
+    assert Operator(declared) == Operator(mapped)
+    physical = reassemble_distributed_program(
+        mapped, local, [remote], arch, restore_layout=False
+    )
+    assert not Operator(physical).equiv(Operator(mapped))
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_reassembly_rejects_a_bad_live_input_placement(incomplete: bool) -> None:
+    from qiskit import transpile
+    from qiskit.transpiler import Layout
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    program = split_into_qpus(mapped, arch)
+    initial = list(range(arch.n_phys)) if incomplete else [2, 1, 0, 3]
+    routed = transpile(program.local_circuits[0], initial_layout=initial)
+    assert routed.layout is not None
+    if incomplete:
+        routed.layout._output_qubit_list = routed.qubits[:-1]
+        message = "routing layout for QPU 0 must describe every program wire"
+    else:
+        # A final permutation that stays in-block can mask an initial move
+        # onto a different QPU. Check the initial placement on its own.
+        routed.layout.final_layout = Layout(
+            dict(zip(routed.qubits, initial, strict=True))
+        )
+        assert routed.layout.final_index_layout() == list(range(arch.n_phys))
+        message = "initial routing layout for QPU 0 must permute its own block"
+
+    with pytest.raises(ValueError, match=message):
+        reassemble_distributed_program(
+            mapped, {**program.local_circuits, 0: routed}, [], arch
+        )
 
 
 def _cx_named(name: str) -> Any:

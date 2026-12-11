@@ -3133,7 +3133,14 @@ def _range_reduce_rotation_annotation(
 
 
 def _reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
-    """Identify bound Python instructions whose matrix can supersede the definition."""
+    """Identify Python operations whose matrix can supersede their definition."""
+    if isinstance(operation, AnnotatedOperation):
+        method = getattr(type(operation), "to_matrix", None)
+        return (
+            not operation.num_clbits
+            and callable(method)
+            and method is not AnnotatedOperation.to_matrix
+        )
     if not isinstance(operation, Instruction) or operation.is_parameterized():
         return False
     return _has_custom_matrix(operation, bare=bare) or (
@@ -3153,11 +3160,16 @@ def _custom_gate_unitary(operation: Any, *, bare: bool) -> Gate | None:
             return None
     if matrix is None:
         return None
-    unitary = UnitaryGate(matrix, label=operation.label)
-    if operation.num_qubits:
+    label = getattr(operation, "label", None)
+    unitary = UnitaryGate(matrix, label=label)
+    if unitary.num_qubits != operation.num_qubits:
+        raise ValueError(
+            f"{operation.name!r} matrix does not match the instruction width"
+        )
+    if unitary.num_qubits:
         return unitary
     phase = unitary.to_matrix()[0, 0]
-    return GlobalPhaseGate(atan2(phase.imag, phase.real), label=operation.label)
+    return GlobalPhaseGate(atan2(phase.imag, phase.real), label=label)
 
 
 def _normalize_annotation_base(base: Any, *, annotation_base: bool = True) -> Any:
