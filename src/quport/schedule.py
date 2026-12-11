@@ -3502,21 +3502,22 @@ def _barrier_port_peak_bounds(
 def _host_gate_hold_counts(
     blocks: Sequence[RemoteBlock], host_operands: dict[int, tuple[int, ...]]
 ) -> dict[int, int]:
-    """Find live host holds that must overlap gates on a common physical wire."""
+    """Count distinct live host holds that span each gate on its physical wires."""
     if not host_operands:
         return {}
-    changes: dict[int, Counter[int]] = {}
-    for block in blocks:
+    changes: dict[int, list[tuple[int, int, bool]]] = {}
+    for ordinal, block in enumerate(blocks):
         spans: dict[int, tuple[int, int]] = {}
         for gate in block.gate_indices:
             for wire in host_operands.get(gate, ()):
                 first, _ = spans.get(wire, (gate, gate))
                 spans[wire] = first, gate
         for wire, (first, last) in spans.items():
-            changes.setdefault(first, Counter())[wire] += 1
-            changes.setdefault(last + 1, Counter())[wire] -= 1
+            changes.setdefault(first, []).append((wire, ordinal, True))
+            changes.setdefault(last + 1, []).append((wire, ordinal, False))
 
-    active: Counter[int] = Counter()
+    active: dict[int, set[int]] = {}
+    empty: set[int] = set()
     events = iter(sorted(changes.items()))
     pending = next(events, None)
     counts = {}
@@ -3524,9 +3525,20 @@ def _host_gate_hold_counts(
     # shared physical host wire must respect the order of those endpoints.
     for gate, wires in host_operands.items():
         while pending is not None and pending[0] <= gate:
-            active.update(pending[1])
+            for wire, ordinal, begin in pending[1]:
+                if begin:
+                    active.setdefault(wire, set()).add(ordinal)
+                else:
+                    active[wire].remove(ordinal)
             pending = next(events, None)
-        counts[gate] = max((active[wire] for wire in wires), default=0)
+        if len(wires) == 1:
+            counts[gate] = len(active.get(wires[0], empty))
+        else:
+            # One block can stay live through the gate on several operands,
+            # but it takes only one communication port.
+            counts[gate] = len(
+                empty.union(*(active.get(wire, empty) for wire in wires))
+            )
     return counts
 
 

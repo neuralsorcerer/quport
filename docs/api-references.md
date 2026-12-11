@@ -298,7 +298,7 @@ Bitstring literals keep their declared width when used in complements, shifts,
 and indexed reads in compound conditions.
 Literal bitwise AND, OR, and XOR indices with matching operand widths record
 the selected bit as the dependency. The same applies to unsigned complements
-and Boolean negations that resolve to a literal index.
+and shifts, and to Boolean negations that resolve to a literal index.
 Distributed compilation keeps each index local to its owning loop and its
 nested scopes. A local alias can shadow a loop index without affecting the
 index binding in sibling or enclosing scopes. Qiskit releases that cannot
@@ -917,8 +917,9 @@ satisfy whatever the timing:
   Host holds, source setups, and returns must also fit as uninterrupted
   reservations within the reported peak. Host holds for copies serving the
   same gate must coexist when they occupy a common interval. A positive-duration
-  gate also overlaps holds that span it on a shared physical host wire. Source
-  reservations on one physical qubit cannot overlap. Host reservations for a
+  gate also overlaps holds that span its physical host wires. A hold spanning
+  several wires still occupies one port. Source reservations on one physical
+  qubit cannot overlap. Host reservations for a
   root must account for the order in which it releases its copies. Barriers also
   bound the overlap of reservations when their scope covers the relevant roots.
 
@@ -1125,8 +1126,9 @@ earlier access to that bit, including accesses through control-flow conditions
 and switch targets. Statically empty loop bodies contribute no runtime accesses.
 When a local static `for` loop is unrolled and its only classical effects are
 measurements, each emitted measurement counts as a separate write to its bit.
-This includes nested loops. A retained inner loop is one ordered access on
-each bit it uses, with its write count derived from its static bounds.
+This includes nested loops and boxes with deterministic measurement effects.
+A retained loop or box is one ordered access on each bit it uses, with its
+actual measurement count checked against the mapped loop.
 Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
@@ -1182,6 +1184,8 @@ deferred measurement. `coherent=False` emits protocol measurements with `if`
 feedforward and `reset`, suitable for OpenQASM 3 export. Both forms preserve
 operations from the mapped circuit. Ancillas are recycled between blocks, so
 the emitted width follows the number of concurrently live blocks.
+A delay on a root with live cat copies synchronizes the root and its copies
+before and after the delay, unless the duration is provably zero.
 
 `TelegateProgram(circuit, n_data, ancillas, blocks, epr_pairs,
 unschedulable_gates, measured)` — the first `n_data` qubits of `circuit` are the

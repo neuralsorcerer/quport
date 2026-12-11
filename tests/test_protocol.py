@@ -870,6 +870,46 @@ def test_diagonal_root_gates_inside_a_block_are_safe(global_barrier: bool) -> No
     assert "cat[0]" in written_barrier
 
 
+@pytest.mark.parametrize("coherent", [False, True])
+@pytest.mark.parametrize(("duration", "delay_qubit"), [(17, 0), (0, 0), (17, 1)])
+def test_protocol_delay_orders_every_live_copy_of_the_delayed_root(
+    coherent: bool, duration: int, delay_qubit: int
+) -> None:
+    from qiskit.circuit import Delay
+    from qiskit.converters import circuit_to_dag
+
+    arch = _arch(n_qpus=3, compute=2, comm=2)
+    targets = [arch.block_of_qpu(qpu).compute[0] for qpu in (1, 2)]
+    mapped = QuantumCircuit(arch.n_phys)
+    for target in targets:
+        mapped.cx(0, target)
+    mapped.delay(duration, delay_qubit)
+    for target in targets:
+        mapped.cx(0, target)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert {block.gate_indices for block in plan.blocks} == {(0, 3), (1, 4)}
+    assert all(
+        block.protocol == "cat" and block.root_phys == 0 for block in plan.blocks
+    )
+    circuit = build_telegate_circuit(mapped, arch, plan, coherent=coherent).circuit
+    dag = circuit_to_dag(circuit)
+    (delay,) = dag.op_nodes(Delay)
+    assert delay.qargs == (circuit.qubits[delay_qubit],)
+    assert delay.op.duration == duration
+
+    waits_for_copies = bool(duration) and delay_qubit == 0
+    gates = tuple(dag.topological_op_nodes())
+    for target in targets:
+        earlier, later = (
+            gate
+            for gate in gates
+            if gate.name == "cx" and gate.qargs[1] == circuit.qubits[target]
+        )
+        assert (earlier in dag.ancestors(delay)) is waits_for_copies
+        assert (delay in dag.ancestors(later)) is waits_for_copies
+
+
 def test_teleport_block_round_trips_the_operand() -> None:
     arch = _arch(compute=2)
     qc = QuantumCircuit(arch.n_phys)

@@ -3801,6 +3801,56 @@ def test_audit_counts_holds_spanning_a_gate_on_the_same_host_wire(
         )
 
 
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("transfer", [0, 10])
+@pytest.mark.parametrize("distinct_copies", [False, True])
+def test_audit_counts_distinct_holds_across_wide_gates_host_wires(
+    unit: float, transfer: int, distinct_copies: bool
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    holds = 3 if distinct_copies else 2
+    arch = _arch(n_qpus=holds + 2, comm_qubits_per_qpu=holds, async_classical=False)
+    host_first, host_second, _ = arch.block_of_qpu(0).compute
+    roots = [arch.block_of_qpu(qpu).compute[0] for qpu in range(1, holds + 2)]
+    first_root = roots[0]
+    second_root = roots[1] if distinct_copies else first_root
+    newcomer, padding = roots[-2:]
+    model = LatencyModel(
+        oneq=300 * unit,
+        twoq=10 * unit,
+        epr_gen=transfer * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(first_root, host_first)
+    mapped.cx(second_root, host_second)
+    mapped.x(newcomer)
+    gate_index = len(mapped.data)
+    mapped.ccx(host_first, newcomer, host_second)
+    mapped.cx(first_root, host_first)
+    mapped.cx(second_root, host_second)
+    mapped.x(padding)
+    mapped.x(padding)
+
+    # Each wire keeps a cat copy live through the CCX. The copies may be
+    # distinct, or both wires may use a single held copy.
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 600 * unit
+    assert summary.peak_ports_in_use[0] == holds
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if distinct_copies:
+        forged = replace(summary, peak_ports_in_use=(2, *summary.peak_ports_in_use[1:]))
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"QPU 0 reports a port peak of 2, but remote gate {gate_index} "
+            "needs at least 3 host ports at once",
+        )
+
+
 def test_a_wide_gate_the_links_cannot_serve_counts_once() -> None:
     """Blocks are the plan's unit of work; ``unschedulable_gates`` counts gates.
 

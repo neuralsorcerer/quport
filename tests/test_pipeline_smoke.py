@@ -2055,6 +2055,59 @@ def test_public_pipelines_keep_a_custom_scalar_annotation(
         )
 
 
+@pytest.mark.parametrize(("width", "inherited"), [(2, False), (3, True)])
+@pytest.mark.parametrize("open_control", [False, True])
+def test_public_pipelines_keep_symbolic_controlled_phases_inside_blocks(
+    width: int, inherited: bool, open_control: bool
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, IfElseOp, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    class InheritedAnnotation(AnnotatedOperation):
+        pass
+
+    phase = Parameter("phase")
+    state = 0 if open_control else (1 << width) - 1
+    annotation = InheritedAnnotation if inherited else AnnotatedOperation
+    circuit = QuantumCircuit(width, 1)
+    body = circuit.copy_empty_like()
+    body.append(
+        annotation(GlobalPhaseGate(phase), ControlModifier(width, state)), body.qubits
+    )
+    circuit.append(
+        IfElseOp((circuit.clbits[0], 0), body), circuit.qubits, circuit.clbits
+    )
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=width,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+    )
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        assert tuple(result.parameters) == (phase,)
+        for angle in (0.123, -2.05):
+            bound = result.assign_parameters({phase: angle})
+            branch = bound.data[0].operation.blocks[0]
+            expected = np.eye(1 << width, dtype=complex)
+            expected[state, state] = np.exp(1j * angle)
+            np.testing.assert_allclose(
+                Operator(branch).data, expected, rtol=0, atol=1e-12
+            )
+
+
 @pytest.mark.parametrize(
     "form",
     [

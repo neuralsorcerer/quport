@@ -746,15 +746,19 @@ def _append_expanded(
         if isinstance(operation, AnnotatedOperation):
             definition = _scalar_control_definition(operation)
         if definition is None and in_control_flow:
-            # Older Qiskit leaves the diagonal gates created by controlled
-            # unitary synthesis inside blocks. Lower these before entering one.
+            # Older Qiskit leaves diagonal gates and symbolic multi-controlled
+            # phases untranslated inside blocks without an explicit basis.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
             parts = _annotation_power_parts(operation)
-            has_unitary_base = parts is not None and isinstance(parts[0], UnitaryGate)
+            has_matrix_or_scalar_base = parts is not None and (
+                isinstance(parts[0], UnitaryGate) or type(parts[0]) is GlobalPhaseGate
+            )
             synthesis = (
                 HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
-                if ordered is not None or scaled is not None or has_unitary_base
+                if ordered is not None
+                or scaled is not None
+                or has_matrix_or_scalar_base
                 else HighLevelSynthesis()
             )
             synthesized = PassManager(synthesis).run(annotated)

@@ -565,6 +565,7 @@ def _restore_on_error(
             staging = Path(tempfile.mkdtemp(prefix="quport-rollback-"))
         backup = _staging_file(staging, path.name)
 
+    primary_failure: BaseException | None = None
     try:
         if backup is not None and previous is not None:
             with ExitStack() as files:
@@ -633,9 +634,20 @@ def _restore_on_error(
                 else:
                     remove_backup = True
             raise
+    except BaseException as failure:
+        primary_failure = failure
+        raise
     finally:
         if backup is not None and remove_backup:
-            shutil.rmtree(backup.parent, onexc=_ignore_missing_cleanup_entry)
+            try:
+                shutil.rmtree(backup.parent, onexc=_ignore_missing_cleanup_entry)
+            except OSError as cleanup_error:
+                if primary_failure is None:
+                    raise
+                primary_failure.add_note(
+                    f"Could not remove rollback backup directory {backup.parent} "
+                    f"because {cleanup_error}."
+                )
 
 
 @contextmanager

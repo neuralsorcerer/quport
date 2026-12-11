@@ -127,6 +127,7 @@ from quport.entanglement import (
     is_standard_gate,
 )
 from quport.pipeline import _uses_sdk_annotation_matrix
+from quport.schedule import _is_zero_delay
 
 __all__ = [
     "TelegateProgram",
@@ -298,6 +299,8 @@ def build_telegate_circuit(
     return every ancilla to the ground state, in the coherent form by an ``h``
     (each ancilla provably ends in :math:`|+\\rangle`) and in the measured form
     by an explicit ``reset``.
+    A nonzero delay on a root waits for earlier gates on its live cat copies
+    and holds those copies until the delay finishes.
     When any required block lacks a network route, the gate is left unserved.
     """
     return _build_telegate_circuit(
@@ -398,6 +401,14 @@ def _build_telegate_circuit(
     copy_of: dict[int, int] = {}
     next_protocol_bit = 0
 
+    def with_live_copies(qubits: list[int]) -> list[int]:
+        roots = set(qubits)
+        return qubits + [
+            copy
+            for ordinal, copy in copy_of.items()
+            if blocks[ordinal].root_phys in roots
+        ]
+
     def open_block(ordinal: int) -> None:
         nonlocal next_protocol_bit
         block = blocks[ordinal]
@@ -463,16 +474,16 @@ def _build_telegate_circuit(
         if isinstance(operation, Barrier):
             # A barrier on a root also orders gates that use its live copy.
             # A barrier with no operands spans all data qubits.
-            qubits = qubits or list(range(n_data))
-            roots = set(qubits)
-            copies = [
-                copy
-                for ordinal, copy in copy_of.items()
-                if blocks[ordinal].root_phys in roots
-            ]
-            operands = qubits + copies
+            operands = with_live_copies(qubits or list(range(n_data)))
             circuit.append(Barrier(len(operands), label=operation.label), operands)
             continue
+        if type(operation) is Delay and copy_of and not _is_zero_delay(operation):
+            operands = with_live_copies(qubits)
+            if len(operands) > len(qubits):
+                circuit.barrier(*operands)
+                circuit.append(operation, qubits, clbits)
+                circuit.barrier(*operands)
+                continue
         if is_directive(operation) or not qubits:
             circuit.append(operation, [circuit.qubits[q] for q in qubits], clbits)
             continue

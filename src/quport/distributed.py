@@ -72,7 +72,9 @@ from quport._artifacts import (
 )
 from quport._classical import (
     _INDEX_BITWISE_OPERATORS,
+    _SHIFT_OPERATORS,
     _negated_index_value,
+    _shifted_index_value,
     _UnusedUintDeclaration,
     iter_expression_wires,
 )
@@ -1644,8 +1646,12 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
 
 
 def _qasm_gate_argument_text(value: ParameterExpression) -> str:
-    """Preserve float atoms without changing the SDK's gate expression syntax."""
-    return _qasm_phase_text(value) if hasattr(value, "_symbol_expr") else str(value)
+    """Preserve exact coefficients and legacy gate argument grouping."""
+    if hasattr(value, "_symbol_expr"):
+        # The legacy display can distribute a quotient across its sum, even
+        # when that would leave a standalone integer division in OpenQASM.
+        return _qasm_phase_arithmetic_text(value, _qasm_phase_text(value), legacy=True)
+    return str(value)
 
 
 def _gate_argument_manifest_value(value: object) -> object:
@@ -1738,7 +1744,6 @@ def _qasm_scalar_phases(gate: Gate) -> Iterator[float | ParameterExpression]:
         yield phase
 
 
-_SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
 _COMPARISON_OPERATORS = (
     "EQUAL",
     "NOT_EQUAL",
@@ -3511,7 +3516,7 @@ def reassemble_distributed_program(
     ordinal_at = {index: ordinal for ordinal, index in enumerate(source_indices)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     source_measurements: Counter[tuple[int, int]] = Counter()
-    expanded_measurements: set[tuple[int, int]] = set()
+    verified_loop_accesses: set[tuple[int, int]] = set()
     other_source_accesses: set[tuple[int, int]] = set()
     for position, instruction in enumerate(mapped.data):
         accesses = [clbit_at[bit] for bit in _executed_classical_accesses(instruction)]
@@ -3530,21 +3535,21 @@ def reassemble_distributed_program(
                 source_measurements[qpu, accesses[0]] += 1
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
-            expanded = _expanded_for_loop_measurements(
-                instruction, accesses, clbit_at, routed, pending_local
+            replayed = _routed_for_loop_measurements(
+                instruction, clbit_at, routed, pending_local
             )
-            if expanded is None:
+            if replayed is None:
                 accesses = _routed_classical_accesses(
                     operation, accesses, routed, pending_local
                 )
                 if not isinstance(operation, Measure):
                     other_source_accesses.update((qpu, bit) for bit in accesses)
             else:
-                accesses, primitive = expanded
+                accesses, primitive = replayed
                 source_measurements.update(
                     {(qpu, bit): count for bit, count in primitive.items()}
                 )
-                expanded_measurements.update((qpu, bit) for bit in accesses)
+                verified_loop_accesses.update((qpu, bit) for bit in accesses)
         else:
             owner = ("remote", ordinal)
         for bit in accesses:
@@ -3730,9 +3735,9 @@ def reassemble_distributed_program(
             f"program for QPU {qpu} is missing a mapped measurement "
             f"into classical bit {bit}"
         )
-    # A proven unrolled loop fixes the accesses even when the QPU owns the
-    # bit in a single run. This also catches an extra retained inner loop.
-    for qpu, bit in sorted(expanded_measurements - other_source_accesses):
+    # A measurement-only loop fixes the accesses even when the QPU owns the
+    # bit in a single run. Both retained and unrolled loops are checked.
+    for qpu, bit in sorted(verified_loop_accesses - other_source_accesses):
         if unmatched[qpu][bit] or (
             local_measurements[qpu, bit] > source_measurements[qpu, bit]
         ):
@@ -4151,21 +4156,35 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
         and record["kind"] == "binary"
     ):
         operator_name = record["operator"]
-        if not isinstance(operator_name, str):
-            return None
-        combine = _INDEX_BITWISE_OPERATORS.get(operator_name)
-        operands = (record["left"], record["right"])
-        if combine is None or not all(
-            isinstance(operand, Mapping)
-            and operand.get("type") == record["type"]
-            and operand.get("width") == width
-            for operand in operands
+        left_operand, right_operand = record["left"], record["right"]
+        if (
+            not isinstance(operator_name, str)
+            or not isinstance(left_operand, Mapping)
+            or not isinstance(right_operand, Mapping)
+            or left_operand.get("type") != record["type"]
+            or left_operand.get("width") != width
         ):
             return None
-        left, right = (
-            _constant_index_value(operand, index_bits) for operand in operands
-        )
-        return combine(left, right) if left is not None and right is not None else None
+        shift_width = None
+        if operator_name in _SHIFT_OPERATORS:
+            if width is None or right_operand.get("type") != "Uint":
+                return None
+            shift_width = width
+        elif (
+            operator_name not in _INDEX_BITWISE_OPERATORS
+            or right_operand.get("type") != record["type"]
+            or right_operand.get("width") != width
+        ):
+            return None
+        left = _constant_index_value(left_operand, index_bits)
+        right = _constant_index_value(right_operand, index_bits)
+        if left is None or right is None:
+            return None
+        if shift_width is not None:
+            return _shifted_index_value(
+                operator_name, left, right, shift_width, index_bits
+            )
+        return _INDEX_BITWISE_OPERATORS[operator_name](left, right)
     else:
         return None
     if type(value) is int and value >= 0 and value.bit_length() <= width:
@@ -7688,16 +7707,24 @@ def _operation_signature(operation: Any) -> _OperationSignature:
     )
 
 
-def _loop_measurement_counts(
-    loop: ForLoopOp,
+def _structured_measurement_counts(
+    operation: ForLoopOp | BoxOp,
     clbits: Sequence[Clbit],
     positions: Mapping[Clbit, int],
 ) -> Counter[int] | None:
-    """Count executed writes in a static loop with measurement-only effects."""
-    indexset = loop.params[0]
-    if not indexset:
-        return Counter()
-    (body,) = loop.blocks
+    """Count executed writes through static loops and boxes."""
+    iterations = 1
+    if isinstance(operation, ForLoopOp):
+        indexset = operation.params[0]
+        if not indexset:
+            return Counter()
+        # A range can be longer than Python's sequence length limit.
+        iterations = (
+            (indexset[-1] - indexset.start) // indexset.step + 1
+            if isinstance(indexset, range)
+            else len(indexset)
+        )
+    (body,) = operation.blocks
     outside = {
         local: positions[outer]
         for local, outer in zip(body.clbits, clbits, strict=True)
@@ -7706,8 +7733,10 @@ def _loop_measurement_counts(
     for item in body.data:
         if isinstance(item.operation, Measure):
             measurements[outside[item.clbits[0]]] += 1
-        elif isinstance(item.operation, ForLoopOp):
-            nested = _loop_measurement_counts(item.operation, item.clbits, outside)
+        elif isinstance(item.operation, (ForLoopOp, BoxOp)):
+            nested = _structured_measurement_counts(
+                item.operation, item.clbits, outside
+            )
             if nested is None:
                 return None
             measurements.update(nested)
@@ -7715,19 +7744,11 @@ def _loop_measurement_counts(
             item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)
         ) or _executed_classical_accesses(item):
             return None
-    # Range lengths can exceed Python's sequence length limit. This keeps the
-    # count exact without expanding the range or rejecting a retained loop.
-    iterations = (
-        (indexset[-1] - indexset.start) // indexset.step + 1
-        if isinstance(indexset, range)
-        else len(indexset)
-    )
     return Counter({bit: count * iterations for bit, count in measurements.items()})
 
 
-def _expanded_for_loop_measurements(
+def _routed_for_loop_measurements(
     instruction: CircuitInstruction,
-    clbits: Sequence[int],
     positions: Mapping[Clbit, int],
     routed: Sequence[CircuitInstruction],
     unmatched: Mapping[int, deque[int]],
@@ -7735,28 +7756,14 @@ def _expanded_for_loop_measurements(
     """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
     if not isinstance(operation, ForLoopOp) or not (
-        measurements := _loop_measurement_counts(
+        measurements := _structured_measurement_counts(
             operation, instruction.clbits, positions
         )
     ):
         return None
 
-    indexset = operation.params[0]
-    queues = [unmatched.get(bit) for bit in clbits]
-    first = queues[0]
-    if first and all(queue and queue[0] == first[0] for queue in queues):
-        candidate = routed[first[0]]
-        surviving = candidate.operation
-        if (
-            isinstance(surviving, ForLoopOp)
-            and _loop_values(surviving.params[0]) == _loop_values(indexset)
-            and _loop_measurement_counts(surviving, candidate.clbits, positions)
-            == measurements
-        ):
-            return None
-
-    # Consume each routed event on each bit exactly once, including a retained
-    # inner loop that writes the same bit more than once.
+    # Consume each routed event on each bit exactly once. A retained loop or
+    # box can perform several writes while remaining one ordered event.
     accesses = []
     primitive: Counter[int] = Counter()
     inner_counts: dict[int, Counter[int] | None] = {}
@@ -7768,9 +7775,9 @@ def _expanded_for_loop_measurements(
             if isinstance(item.operation, Measure):
                 count = 1
                 primitive[bit] += 1
-            elif isinstance(item.operation, ForLoopOp):
+            elif isinstance(item.operation, (ForLoopOp, BoxOp)):
                 if index not in inner_counts:
-                    inner_counts[index] = _loop_measurement_counts(
+                    inner_counts[index] = _structured_measurement_counts(
                         item.operation, item.clbits, positions
                     )
                 writes = inner_counts[index]

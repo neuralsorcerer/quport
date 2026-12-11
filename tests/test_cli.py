@@ -2987,6 +2987,11 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("~uint[3](7)", 0),
         ("uint[2](~false)", 1),
         ("uint[2](!false)", 1),
+        ("uint[2](2) >> 1", 1),
+        ("(uint[2](1) << 1) >> 1", 1),
+        ("uint[2](3) << 1", 2),
+        ("uint[2](3) << 2", 0),
+        ("uint[2](3) >> 1000000000", 0),
     ],
 )
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
@@ -3006,10 +3011,11 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
     )
 
     path = tmp_path / "cast-index.qasm"
+    unrelated = 1 if selected == 0 else 0
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; '
         f"c[{selected}] = measure q[1]; if (c[{offset}]) {{ cx q[0], q[3]; }} "
-        f"c[{1 - selected}] = measure q[2];",
+        f"c[{unrelated}] = measure q[2];",
         encoding="utf-8",
     )
     source = _load_qasm_circuit(path)
@@ -3038,7 +3044,10 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
         "measure",
         "if_else",
     ]
-    assert {merged.find_bit(item.clbits[0]).index for item in merged.data[:2]} == {0, 1}
+    assert {merged.find_bit(item.clbits[0]).index for item in merged.data[:2]} == {
+        selected,
+        unrelated,
+    }
 
     legacy = deepcopy(record["control"])
     legacy["classical_accesses"] = [0, 1, 2, 3]
@@ -3053,6 +3062,8 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
     for invalid_type in (True, False):
         edited = deepcopy(legacy)
         literal = edited["condition"]["index"]
+        if selected == 0 and literal.get("operator") in ("SHIFT_LEFT", "SHIFT_RIGHT"):
+            literal = literal["right"]
         while literal["kind"] != "value":
             literal = (
                 literal["left"] if literal["kind"] == "binary" else literal["operand"]
@@ -3088,6 +3099,7 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
         "cast-array",
         "register-index",
         "negated-index",
+        "shifted-index",
     ],
 )
 def test_persisted_qasm_bundle_preserves_runtime_classical_index(
@@ -3134,6 +3146,8 @@ def test_persisted_qasm_bundle_preserves_runtime_classical_index(
         )
         if form == "negated-index":
             offset = expr.bit_not(offset)
+        elif form == "shifted-index":
+            offset = expr.shift_left(expr.cast(1, types.Uint(1)), offset)
         indexed = expr.index(target, offset)
         if form == "comparison":
             return expr.equal(indexed, True)

@@ -556,9 +556,14 @@ def test_dump_config_keeps_backup_when_linked_recovery_is_interrupted(
 
 
 @pytest.mark.parametrize("interrupted", [False, True], ids=["published", "restored"])
-def test_dump_config_handles_a_backup_already_removed_at_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+@pytest.mark.parametrize("cleanup_denied", [False, True], ids=["absent", "denied"])
+def test_dump_config_reports_publication_and_backup_cleanup_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
+    cleanup_denied: bool,
 ) -> None:
+    import errno
     import os
     import shutil
 
@@ -573,15 +578,19 @@ def test_dump_config_handles_a_backup_already_removed_at_cleanup(
         pytest.skip(f"this filesystem does not support hard links: {exc}")
     original = target.read_bytes()
     observed = target.stat()
-    removed = []
+    cleanup_directories = []
+    cleanup_error = PermissionError(errno.EACCES, "backup cleanup denied")
+    write_error = OSError(errno.EIO, "config write interrupted")
     remove_tree = shutil.rmtree
     copy = shutil.copyfileobj
     failed = False
 
-    def remove_just_before_cleanup(path, *args, **kwargs):
+    def change_backup_cleanup(path, *args, **kwargs):
         if Path(path).name.startswith(".quport-rollback-"):
+            cleanup_directories.append(Path(path))
+            if cleanup_denied:
+                raise cleanup_error
             remove_tree(path)
-            removed.append(path)
         return remove_tree(path, *args, **kwargs)
 
     def fail_first_output_copy(source, output, length=0):
@@ -589,22 +598,34 @@ def test_dump_config_handles_a_backup_already_removed_at_cleanup(
         if not failed and os.path.samestat(observed, os.fstat(output.fileno())):
             failed = True
             output.write(source.read(5))
-            raise OSError("config write interrupted")
+            raise write_error
         return copy(source, output, length)
 
-    monkeypatch.setattr(shutil, "rmtree", remove_just_before_cleanup)
+    monkeypatch.setattr(shutil, "rmtree", change_backup_cleanup)
     if interrupted:
         monkeypatch.setattr(shutil, "copyfileobj", fail_first_output_copy)
-        with pytest.raises(OSError, match="config write interrupted"):
+    expected = write_error if interrupted else cleanup_error if cleanup_denied else None
+    if expected is None:
+        dump_config(MultiQPUConfig(n_qpus=3), alias)
+    else:
+        with pytest.raises(OSError) as caught:
             dump_config(MultiQPUConfig(n_qpus=3), alias)
+        assert caught.value is expected
+
+    if interrupted:
         assert failed and target.read_bytes() == original
     else:
-        dump_config(MultiQPUConfig(n_qpus=3), alias)
         assert load_config(target).n_qpus == 3
 
-    assert len(removed) == 1
     assert alias.samefile(target)
-    assert set(tmp_path.iterdir()) == {alias, target}
+    (backup_directory,) = cleanup_directories
+    if cleanup_denied:
+        assert (backup_directory / alias.name).read_bytes() == original
+        if interrupted:
+            (note,) = write_error.__notes__
+            assert str(backup_directory) in note and "backup cleanup denied" in note
+    else:
+        assert set(tmp_path.iterdir()) == {alias, target}
 
 
 def test_dump_config_accepts_the_windows_null_device_path() -> None:

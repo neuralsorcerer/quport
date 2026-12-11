@@ -16,6 +16,7 @@ _INDEX_BITWISE_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "BIT_OR": operator.or_,
     "BIT_XOR": operator.xor,
 }
+_SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,26 @@ def _negated_index_value(
         # dependency. Avoid allocating a mask based only on the cast width.
         return None
     return value ^ ((1 << width) - 1)
+
+
+def _shifted_index_value(
+    operator_name: str, value: int, distance: int, width: int, index_bits: int
+) -> int | None:
+    value_bits = value.bit_length()
+    if operator_name == "SHIFT_RIGHT":
+        return value >> distance if distance < value_bits else 0
+    if distance >= width or not value:
+        return 0
+    # Only the low bits of the input survive. Bound intermediate allocations
+    # by the input value and the width needed to address the target register.
+    retained = width - distance
+    if retained < value_bits:
+        value &= (1 << retained) - 1
+    if not value:
+        return 0
+    if value.bit_length() + distance > max(index_bits, value_bits):
+        return None
+    return value << distance
 
 
 def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
@@ -65,12 +86,30 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
             return _negated_index_value(node.op.name, operand, width, index_bits)
         return None
     elif isinstance(node, expr.Binary):
-        combine = _INDEX_BITWISE_OPERATORS.get(node.op.name)
-        if combine is None or not node.left.type == node.type == node.right.type:
+        operator_name = node.op.name
+        if node.left.type != node.type:
+            return None
+        shift_width = None
+        if operator_name in _SHIFT_OPERATORS:
+            if not isinstance(node.type, types.Uint) or not isinstance(
+                node.right.type, types.Uint
+            ):
+                return None
+            shift_width = node.type.width
+        elif (
+            operator_name not in _INDEX_BITWISE_OPERATORS
+            or node.right.type != node.type
+        ):
             return None
         left = _constant_index_value(node.left, index_bits)
         right = _constant_index_value(node.right, index_bits)
-        return combine(left, right) if left is not None and right is not None else None
+        if left is None or right is None:
+            return None
+        if shift_width is not None:
+            return _shifted_index_value(
+                operator_name, left, right, shift_width, index_bits
+            )
+        return _INDEX_BITWISE_OPERATORS[operator_name](left, right)
     else:
         return None
     if (
