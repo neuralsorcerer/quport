@@ -429,6 +429,78 @@ def test_verifiers_check_the_fallback_of_a_renamed_unitary(renamed: bool) -> Non
         assert verify_distributed_program(expected, {0: mapped}, (), arch)
 
 
+@pytest.mark.parametrize("annotated", [False, True])
+def test_matrix_only_gate_does_not_need_to_build_a_definition(annotated: bool) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
+    from qiskit.circuit.library import XGate
+    from qiskit.exceptions import QiskitError
+
+    from quport.protocol import verify_distributed_program
+
+    class MatrixOnlyGate(Gate):
+        def to_matrix(self):
+            return XGate().to_matrix()
+
+        def _define(self):
+            raise QiskitError("this operation only implements a matrix")
+
+    width = 2 if annotated else 1
+    arch = _arch(n_qpus=1, compute=width, comm=0)
+    mapped, expected = QuantumCircuit(width), QuantumCircuit(width)
+    gate = MatrixOnlyGate("matrix_only", 1, [])
+    if annotated:
+        mapped.append(AnnotatedOperation(gate, ControlModifier(1)), mapped.qubits)
+        expected.cx(0, 1)
+    else:
+        mapped.append(gate, [0])
+        expected.x(0)
+
+    assert verify_telegate_equivalence(mapped, arch)
+    assert verify_distributed_program(expected, {0: mapped}, (), arch)
+
+
+@pytest.mark.parametrize("source", ["ordinary", "marked-array", "stored-array"])
+def test_verifiers_reject_a_nonunitary_matrix_before_comparing_fidelity(
+    source: str,
+) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, Gate, InverseModifier
+    from qiskit.circuit.library import SGate, UnitaryGate, XGate
+
+    from quport.protocol import verify_distributed_program
+
+    class NonunitaryGate(Gate):
+        def to_matrix(self):
+            return 2 * XGate().to_matrix()
+
+    def nonunitary_array(self, dtype=None, copy=None):
+        return np.array(2 * XGate().to_matrix(), dtype=dtype)
+
+    class MarkedArray(SGate):
+        __array__ = nonunitary_array
+
+    class StoredArray(UnitaryGate):
+        __array__ = nonunitary_array
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    mapped, expected = QuantumCircuit(1), QuantumCircuit(1)
+    if source == "ordinary":
+        mapped.append(NonunitaryGate("scaled_matrix", 1, []), [0])
+    else:
+        base = (
+            MarkedArray()
+            if source == "marked-array"
+            else StoredArray(XGate().to_matrix())
+        )
+        mapped.append(AnnotatedOperation(base, InverseModifier()), [0])
+    expected.x(0)
+
+    with pytest.raises(ValueError, match="not unitary"):
+        verify_telegate_equivalence(mapped, arch)
+    with pytest.raises(ValueError, match="not unitary"):
+        verify_distributed_program(expected, {0: mapped}, (), arch)
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_small_annotation_lowers_a_definition_when_a_custom_matrix_is_unavailable(
     raises: bool,

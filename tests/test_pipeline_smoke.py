@@ -2607,12 +2607,22 @@ def test_wide_commuting_pauli_powers_use_independent_parities(
     assert verify_distributed_program(translated, {0: reference}, (), arch, atol=1e-12)
 
 
-@pytest.mark.parametrize("mixed_axes", [False, True], ids=["shared-axes", "mixed-axes"])
 @pytest.mark.parametrize(
-    "companion", [False, True], ids=["projector-only", "companion"]
+    ("mixed_axes", "companion", "second_support"),
+    [
+        pytest.param(False, False, "same", id="shared-axes"),
+        pytest.param(True, False, "same", id="mixed-axes"),
+        pytest.param(False, True, "same", id="shared-axes-companion"),
+        pytest.param(True, True, "same", id="mixed-axes-companion"),
+        pytest.param(False, True, "exclusive", id="exclusive-shared-axes"),
+        pytest.param(True, True, "overlap", id="overlapping-mixed-axes"),
+    ],
 )
 def test_fractional_power_factors_a_wide_common_projector(
-    monkeypatch: pytest.MonkeyPatch, mixed_axes: bool, companion: bool
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_axes: bool,
+    companion: bool,
+    second_support: str,
 ) -> None:
     import numpy as np
     from qiskit import QuantumCircuit
@@ -2622,12 +2632,26 @@ def test_fractional_power_factors_a_wide_common_projector(
     from qiskit.synthesis import MatrixExponential
 
     from quport.pipeline import _translate_to_basis
+    from quport.protocol import _lower_for_statevector
 
     projectors = "0r+1l0r+"
     pauli = "XXXX" if mixed_axes else "ZZZZ"
+    other_projectors = projectors
+    other_wires = list(range(8))
+    first_state = (1 << 3) | (1 << 4)
+    other_state = first_state
+    other_mask = 255
+    if second_support != "same":
+        other_state ^= 1 << 4
+    if second_support == "exclusive":
+        other_projectors = projectors[:4] + "r" + projectors[5:]
+    elif second_support == "overlap":
+        other_projectors = projectors[:4] + projectors[5:]
+        other_wires.remove(4)
+        other_mask ^= 1 << 4
     terms = [
         (projectors + pauli, list(range(12)), 4.0),
-        (projectors + "ZZ", [*range(8), 10, 11], 8.0),
+        (other_projectors + "ZZ", [*other_wires, 10, 11], 8.0),
         ("", [], 0.375),
     ]
     if companion:
@@ -2670,9 +2694,11 @@ def test_fractional_power_factors_a_wide_common_projector(
     for basis in range(1 << 12):
         energy = 0.375
         second = (-1) ** (basis >> 10).bit_count()
-        if basis & 255 == (1 << 3) | (1 << 4):
+        if basis & 255 == first_state:
             first = ((basis >> 8) & 1) if mixed_axes else (basis >> 8).bit_count()
-            energy += 4 * (-1) ** first + 8 * second
+            energy += 4 * (-1) ** first
+        if basis & other_mask == other_state:
+            energy += 8 * second
         if companion:
             energy += (5 * (-1) ** ((basis >> 3) & 1) + 2) * second
         active[basis] *= np.exp(-1.5j * np.angle(np.exp(-1j * energy)))
@@ -2686,7 +2712,11 @@ def test_fractional_power_factors_a_wide_common_projector(
     monkeypatch.setattr(AnnotatedOperation, "to_matrix", unexpected_matrix)
     translated = _translate_to_basis(source, ("u", "cx"), seed=0)
     actual = Statevector(preparation.compose(translated)).data
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-13)
+    # Long multi-controlled phase decompositions accumulate roundoff on
+    # older SDKs, so check amplitudes above that rounding floor.
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=5e-13)
+    simulated = Statevector(preparation.compose(_lower_for_statevector(source))).data
+    np.testing.assert_allclose(simulated, expected, rtol=0, atol=5e-13)
 
 
 @pytest.mark.parametrize("nested", [True, False], ids=["stacked", "combined"])

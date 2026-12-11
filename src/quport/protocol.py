@@ -732,14 +732,15 @@ def _unsupported_simulation_work(
         return "store", "store"
     if isinstance(operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp)):
         return "controlled", operation.name
+    custom_array = bare and _standard_gate_array_overridden(operation)
     # Stored unitary and Hamiltonian gates run from their matrices. Reading
     # their definitions would synthesize decompositions the simulator ignores.
     if (
         isinstance(operation, _STATE_NEUTRAL_OPERATIONS)
-        or _uses_stored_unitary(operation)
-        or (bare and isinstance(operation, UnitaryGate))
+        or (not bare and _uses_stored_unitary(operation))
+        or (bare and type(operation) is UnitaryGate)
         or type(operation) is HamiltonianGate
-        or is_standard_gate(operation)
+        or (is_standard_gate(operation) and not custom_array)
         or (
             _is_matrix_exponential(operation)
             and (
@@ -752,14 +753,14 @@ def _unsupported_simulation_work(
         # Stock evolutions have no classical work in their native form.
         # Leave synthesis until the stable angle reduction can be selected.
         return None
+    if _simulation_matrix_gate(operation, bare=bare) is not None:
+        return None
     nested: Iterable[Any] = ()
     if isinstance(operation, AnnotatedOperation):
         nested = (operation.base_op,)
     else:
         definition = getattr(operation, "definition", None)
         if isinstance(definition, QuantumCircuit):
-            if _simulation_matrix_gate(operation, bare=bare) is not None:
-                return None
             nested = (instruction.operation for instruction in definition.data)
     parents = ancestors | {id(operation)}
     for child in nested:
@@ -775,8 +776,9 @@ def _unsupported_simulation_work(
 
 def _simulation_matrix_gate(operation: Any, *, bare: bool = False) -> Gate | None:
     """Resolve an effective custom matrix before inspecting its fallback circuit."""
-    if operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS or not _has_custom_matrix(
-        operation, bare=bare
+    if operation.num_qubits > _MAX_DENSE_SIMULATION_QUBITS or not (
+        _has_custom_matrix(operation, bare=bare)
+        or (bare and _standard_gate_array_overridden(operation))
     ):
         return None
     from quport.pipeline import _custom_gate_unitary
@@ -1037,12 +1039,12 @@ def _with_lowered_simulation_definition(operation: Any) -> Any:
         or is_standard_gate(operation)
     ):
         return None
-    definition = getattr(operation, "definition", None)
-    if not isinstance(definition, QuantumCircuit):
-        return None
     stored = _simulation_matrix_gate(operation)
     if stored is not None:
         return stored
+    definition = getattr(operation, "definition", None)
+    if not isinstance(definition, QuantumCircuit):
+        return None
     rewritten = _lower_for_statevector(definition)
     if rewritten is definition:
         return None

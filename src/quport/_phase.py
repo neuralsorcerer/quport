@@ -84,7 +84,7 @@ class _DeferredScalarPhaseGate(Gate):
         angle: float | ParameterExpression,
         factors: tuple[int, ...],
         *,
-        sqrt_divisor: int | None = None,
+        sqrt_divisor: int | float | None = None,
     ) -> None:
         super().__init__("quport_deferred_scalar_phase", 0, [angle])
         self.factors = factors

@@ -2640,7 +2640,7 @@ def _fractionally_powered_common_projector(
     controls: list[ControlModifier],
 ) -> QuantumCircuit | None:
     """Factor a common projector while retaining any commuting Pauli terms."""
-    factors: dict[int, str] = {}
+    factors: dict[int, str] | None = None
     outside: dict[_PauliWord, Fraction] = {}
     for (label, wires), coefficient in terms.items():
         projection = {
@@ -2651,10 +2651,18 @@ def _fractionally_powered_common_projector(
         if not projection:
             outside[label, wires] = coefficient
             continue
-        if factors and factors != projection:
+        factors = (
+            projection
+            if factors is None
+            else {
+                wire: symbol
+                for wire, symbol in factors.items()
+                if projection.get(wire) == symbol
+            }
+        )
+        if not factors:
             return None
-        factors = projection
-    if not factors:
+    if factors is None:
         return None
 
     projector_wires = sorted(factors)
@@ -2683,10 +2691,16 @@ def _fractionally_powered_common_projector(
         relative_to=reference,
     )
     if definition is None:
+        # Only the remaining projectors need Pauli expansion. The common
+        # factors have already moved to controls and do not add spectrum axes.
+        expanded = _expand_joint_projector_terms(
+            len(data_wires), block_scalar, block_terms
+        )
+        if expanded is None:
+            return None
         definition = _powered_commuting_pauli_basis(
             len(data_wires),
-            block_scalar,
-            block_terms,
+            *expanded,
             powers,
             amplification,
             joint_controls,

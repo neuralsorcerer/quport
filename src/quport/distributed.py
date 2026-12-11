@@ -1576,7 +1576,7 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
-def _qasm_phase_with_root(argument: str, divisor: int | None) -> str:
+def _qasm_phase_with_root(argument: str, divisor: int | float | None) -> str:
     return f"sqrt(({argument}) / {divisor})" if divisor is not None else argument
 
 
@@ -2131,7 +2131,10 @@ def _qasm3_dumps_with_phase(circuit: QuantumCircuit) -> str:
                 yield scope
 
         def _phase_expression(
-            self, phase: float | ParameterExpression, *, sqrt_divisor: int | None = None
+            self,
+            phase: float | ParameterExpression,
+            *,
+            sqrt_divisor: int | float | None = None,
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
@@ -3159,6 +3162,8 @@ def reassemble_distributed_program(
     marker_qpus_by_ordinal: list[list[int]] = []
     permutations: list[list[int] | None] = []
     declared_markers: dict[tuple[int, int], int] = {}
+    source_input_names: dict[Parameter, str] = {}
+    source_inputs: dict[str, Parameter] = {}
     for entry, op in enumerate(remote_ops):
         if not isinstance(op, RemoteOp):
             raise ValueError(f"remote_ops[{entry}] must be a RemoteOp")
@@ -3221,7 +3226,7 @@ def reassemble_distributed_program(
         source_indices.append(index)
         marker_qpus_by_ordinal.append(marker_qpus)
         permutations.append(permutation)
-        _check_manifest_describes(
+        operation_inputs = _check_manifest_describes(
             entry,
             op,
             mapped,
@@ -3230,6 +3235,14 @@ def reassemble_distributed_program(
             declarations=clbit_declarations,
             phase_names=phase_names,
         )
+        for parameter, name in operation_inputs.items():
+            if (
+                source_input_names.setdefault(parameter, name) != name
+                or source_inputs.setdefault(name, parameter) != parameter
+            ):
+                raise ValueError(
+                    f"remote_ops[{entry}] gives conflicting OpenQASM input aliases"
+                )
         manifest_positions = _manifest_marker_positions(
             entry, op, list(dict.fromkeys(marker_qpus))
         )
@@ -3306,7 +3319,7 @@ def reassemble_distributed_program(
             if original_program is None:
                 original_program = split_into_qpus(mapped, arch)
             circuit = _rebind_qasm_parameters(
-                circuit, original_program.local_circuits[qpu]
+                circuit, original_program.local_circuits[qpu], source_input_names
             )
         # Use the rebound phase so symbolic inputs match the merged gates.
         if _has_qasm3_phase(circuit):
@@ -6218,7 +6231,7 @@ def _source_gate_arguments(
     arguments: tuple[Any, ...],
     aliases: Mapping[str, str],
     phase_names: Callable[[], Mapping[Parameter, str]],
-) -> tuple[Any, ...]:
+) -> tuple[tuple[Any, ...], dict[Parameter, str]]:
     used = {
         parameter.name: parameter for parameter in _gate_input_parameters(operation)
     }
@@ -6227,16 +6240,17 @@ def _source_gate_arguments(
         if all(
             exported.get(parameter) == aliases[name] for name, parameter in used.items()
         ):
-            return arguments
+            return arguments, {parameter: name for name, parameter in used.items()}
     if used.keys() != set(aliases.values()):
         raise ValueError(
             "remote operation input aliases do not match the instruction's inputs"
         )
 
+    names = {used[exported]: source for source, exported in aliases.items()}
     bindings = {
-        used[exported]: Parameter(source)
-        for source, exported in aliases.items()
-        if source != exported
+        parameter: Parameter(name)
+        for parameter, name in names.items()
+        if name != parameter.name
     }
     restored = []
     for value in arguments:
@@ -6247,7 +6261,7 @@ def _source_gate_arguments(
                 {p: bindings[p] for p in value.parameters & bindings.keys()}
             )
         restored.append(value)
-    return tuple(restored)
+    return tuple(restored), names
 
 
 def _aliased_gate_parameter(value: object) -> object:
@@ -6265,7 +6279,9 @@ def _aliased_gate_parameter(value: object) -> object:
 
 
 def _rebind_qasm_parameters(
-    circuit: QuantumCircuit, source: QuantumCircuit
+    circuit: QuantumCircuit,
+    source: QuantumCircuit,
+    source_names: Mapping[Parameter, str],
 ) -> QuantumCircuit:
     """Reconnect imported symbolic inputs to the corresponding source objects."""
     imported_parameters = _qasm_free_parameters(circuit)
@@ -6273,6 +6289,61 @@ def _rebind_qasm_parameters(
         return circuit
     free, source_indices = _qasm_parameter_scopes(source)
     source_parameters = set(free)
+    # Local programs were exported from the original names in their own
+    # namespaces. A separately exported mapped file can have different suffixes.
+    renamed = {
+        parameter: Parameter(name)
+        for parameter, name in source_names.items()
+        if parameter in source_parameters and name != parameter.name
+    }
+    candidates = []
+    failure: ValueError | None = None
+    for model in (renamed, {}) if renamed else ({},):
+        try:
+            candidates.append(
+                _qasm_parameter_bindings(
+                    imported_parameters,
+                    source,
+                    source_parameters,
+                    source_indices,
+                    model,
+                )
+            )
+        except ValueError as exc:
+            failure = failure or exc
+    if not candidates:
+        assert failure is not None
+        raise failure
+    bindings = candidates[0]
+    if any(candidate != bindings for candidate in candidates[1:]):
+        raise ValueError(
+            "cannot uniquely identify local OpenQASM inputs across export scopes"
+        )
+    return circuit.assign_parameters(bindings) if bindings else circuit
+
+
+def _qasm_parameter_bindings(
+    imported_parameters: list[Parameter],
+    source: QuantumCircuit,
+    source_parameters: set[Parameter],
+    source_indices: set[Parameter],
+    renamed: Mapping[Parameter, Parameter],
+) -> dict[Parameter, Parameter]:
+    """Resolve one source naming model without changing the imported circuit."""
+    identities = {original: mapped for mapped, original in renamed.items()}
+    export_parameters = {
+        renamed.get(parameter, parameter) for parameter in source_parameters
+    }
+    if renamed:
+        projected_names = {
+            renamed.get(parameter, parameter).name for parameter in source.parameters
+        }
+        if len(projected_names) != len(source.parameters):
+            raise ValueError(
+                "cannot uniquely identify local OpenQASM inputs from the source aliases"
+            )
+        source = source.assign_parameters(renamed)
+        _, source_indices = _qasm_parameter_scopes(source)
     safe_inputs, aliases = _qasm_safe_inputs(source)
     export_view = _qasm_export_view(safe_inputs)
     parameter_lists = [(list(export_view.parameters), aliases)]
@@ -6288,11 +6359,11 @@ def _rebind_qasm_parameters(
         parameter_lists.append((list(historical), {}))
     exported = [
         {
-            name: originals.get(parameter, parameter)
+            name: identities.get(original, original)
             for name, parameter in _qasm_parameter_names(
                 parameters, repair_inputs=False
             ).items()
-            if originals.get(parameter, parameter) in source_parameters
+            if (original := originals.get(parameter, parameter)) in export_parameters
         }
         for parameters, originals in parameter_lists
     ]
@@ -6303,19 +6374,20 @@ def _rebind_qasm_parameters(
         for name in candidates.keys() & names.keys():
             candidates[name].add(names[name])
     if not complete and any(
-        name != parameter.name
+        name != renamed.get(parameter, parameter).name
         for names in exported
         for name, parameter in names.items()
     ):
         # Dropping an unused symbol can change later collision suffixes. With
         # a partial list, allow only names that identify one possible source.
         for parameter in source_parameters:
+            original = renamed.get(parameter, parameter)
             single_names = {
-                next(iter(_qasm_parameter_names([parameter], repair_inputs=repair)))
+                next(iter(_qasm_parameter_names([original], repair_inputs=repair)))
                 for repair in (True, False)
             }
             for alone in single_names:
-                stem = parameter.name if alone == f"{parameter.name}_0" else alone
+                stem = original.name if alone == f"{original.name}_0" else alone
                 prefix = f"{stem}_"
                 for name in candidates:
                     suffix = name.removeprefix(prefix)
@@ -6344,18 +6416,21 @@ def _rebind_qasm_parameters(
     ):
         if not any(
             all(
-                names.get(name.name) == parameter
+                names.get(name.name) == renamed.get(parameter, parameter)
                 for name, parameter in bindings.items()
             )
             for names in (
-                _qasm_parameter_names(restored, repair_inputs=repair)
+                _qasm_parameter_names(
+                    [renamed.get(parameter, parameter) for parameter in restored],
+                    repair_inputs=repair,
+                )
                 for repair in (True, False)
             )
         ):
             raise ValueError(
                 "OpenQASM input names do not match their source parameters"
             )
-    return circuit.assign_parameters(bindings) if bindings else circuit
+    return bindings
 
 
 def _manifest_parameter_text(params: Sequence[object]) -> str:
@@ -6400,7 +6475,7 @@ def _check_manifest_describes(
     wires: list[tuple[int, int]] | None,
     declarations: dict[Clbit, int] | None,
     phase_names: Callable[[], Mapping[Parameter, str]],
-) -> None:
+) -> dict[Parameter, str]:
     """Check that a manifest entry names the gate, parameters and bits it runs.
 
     Reassembly applies the mapped circuit's own operation, but a consumer of
@@ -6437,8 +6512,9 @@ def _check_manifest_describes(
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
+    input_names: dict[Parameter, str] = {}
     if aliases := _manifest_qasm_input_aliases(op.qasm_input_aliases):
-        restored = _source_gate_arguments(
+        restored, input_names = _source_gate_arguments(
             source.operation, params, aliases, phase_names
         )
         params = tuple(map(_aliased_gate_parameter, restored))
@@ -6601,6 +6677,7 @@ def _check_manifest_describes(
                 f"remote_ops[{entry}] gives different classical control or scalar phase "
                 f"or body gates, box duration, or delay duration from instruction {index}"
             )
+    return input_names
 
 
 def _params_match(named: Sequence[object], actual: Sequence[object]) -> bool:

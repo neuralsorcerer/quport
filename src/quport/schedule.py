@@ -55,6 +55,7 @@ from quport.config import (
     LatencyModel,
     MultiQPUConfig,
     _sum_latency_terms,
+    _validate_latency_coefficient,
     validate_epr_success_prob,
 )
 from quport.entanglement import is_directive, is_standard_gate
@@ -69,7 +70,7 @@ UNSCHEDULABLE_PENALTY: float = float(UNREACHABLE_DISTANCE)
 _TICKS_PER_UNIT = 1 << 1074
 
 
-def _time_ticks(value: float) -> int:
+def _time_ticks(value: int | float) -> int:
     numerator, denominator = value.as_integer_ratio()
     return numerator << (_TICKS_PER_UNIT.bit_length() - denominator.bit_length())
 
@@ -142,9 +143,9 @@ def _validated_nonnegative_finite(value: object, *, label: str) -> float:
 
 @dataclass(frozen=True)
 class _ValidatedLatencyValues:
-    oneq: float
-    twoq: float
-    swap: float
+    oneq: int | float
+    twoq: int | float
+    swap: int | float
     epr_gen: float
     classical_rtt: float
     remote_gate_overhead: float
@@ -182,11 +183,20 @@ class _ValidatedLatencyValues:
         )
 
 
-def _validated_latency_values(model: LatencyModel) -> _ValidatedLatencyValues:
+def _validated_latency_values(
+    model: LatencyModel, *, exact_gate_costs: bool
+) -> _ValidatedLatencyValues:
+    # Persisted topology traces expose rounded per-layer durations that the
+    # offline audit needs to sum without access to the circuit or latency model.
+    validate_gate = (
+        _validate_latency_coefficient
+        if exact_gate_costs
+        else _validated_nonnegative_finite
+    )
     return _ValidatedLatencyValues(
-        oneq=_validated_nonnegative_finite(model.oneq, label="oneq"),
-        twoq=_validated_nonnegative_finite(model.twoq, label="twoq"),
-        swap=_validated_nonnegative_finite(model.swap, label="swap"),
+        oneq=validate_gate(model.oneq, label="oneq"),
+        twoq=validate_gate(model.twoq, label="twoq"),
+        swap=validate_gate(model.swap, label="swap"),
         epr_gen=_validated_nonnegative_finite(model.epr_gen, label="epr_gen"),
         classical_rtt=_validated_nonnegative_finite(
             model.classical_rtt, label="classical_rtt"
@@ -198,12 +208,12 @@ def _validated_latency_values(model: LatencyModel) -> _ValidatedLatencyValues:
 
 
 def _validate_schedule_inputs(
-    arch: MultiQPUArchitecture, model: LatencyModel
+    arch: MultiQPUArchitecture, model: LatencyModel, *, exact_gate_costs: bool = False
 ) -> _ValidatedLatencyValues:
     n_qpus = _validated_nonnegative_int(arch.cfg.n_qpus, label="n_qpus")
     if n_qpus == 0:
         raise ValueError("n_qpus must be positive")
-    return _validated_latency_values(model)
+    return _validated_latency_values(model, exact_gate_costs=exact_gate_costs)
 
 
 def _qubit_qpu_indices(
@@ -707,7 +717,7 @@ def estimate_parallel_makespan(
 
     This is intended for *comparative* studies across mappings/topologies.
     """
-    lat = _validate_schedule_inputs(arch, model)
+    lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
     # Validate QPU mappings before downstream splitting/scheduling logic.
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
 
@@ -827,7 +837,7 @@ def estimate_parallel_makespan_layered(
     This corresponds to a best-case overlap model where remote communication can be pipelined
     alongside local compute when it uses distinct comm resources.
     """
-    lat = _validate_schedule_inputs(arch, model)
+    lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
 
     n_qpus = arch.cfg.n_qpus
     comm_ports = _validated_nonnegative_int(
@@ -2247,7 +2257,7 @@ class _EntanglementClock:
         )
         return self.ticks(modeled)
 
-    def ticks(self, duration: float) -> int:
+    def ticks(self, duration: int | float) -> int:
         return _time_ticks(duration) * self.scale
 
     def time(self, ticks: int, *, label: str = "schedule makespan") -> float:
@@ -2368,7 +2378,7 @@ def estimate_entanglement_schedule(
     -------
     EntanglementScheduleSummary
     """
-    lat = _validate_schedule_inputs(arch, model)
+    lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
     cfg = arch.cfg
     clock = _EntanglementClock(cfg, model, lat)
     n_qpus = cfg.n_qpus
@@ -2735,6 +2745,7 @@ class _GateWork:
     block_scoped_holds: list[tuple[int, int]]
     block_starts: list[tuple[int, int]]
     block_returns: list[tuple[int, int]]
+    block_local_tails: list[tuple[int, int]]
     global_barriers: list[int]
     scoped_barriers: list[tuple[int, list[int]]]
     phase_bounds: list[tuple[int, int]]
@@ -2756,7 +2767,7 @@ def _gate_work(
     follows each live remote copy or teleported state separately from its
     root and omits waits for ports and links. Count explicit delays within
     each block to bound its host port hold. Track readiness before setup and
-    before a teleport returns to bound when their transfers can start.
+    before a teleport returns, and the root's local work after release.
     Barriers covering all used quantum wires divide the dependency chain into
     phases with their own durations and rounding steps.
     """
@@ -2776,6 +2787,7 @@ def _gate_work(
     block_scoped_holds = [(0, 0)] * len(blocks)
     block_starts = [(0, 0)] * len(blocks)
     block_returns = [(0, 0)] * len(blocks)
+    block_release_loads = [(0, 0)] * len(blocks)
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
@@ -2916,6 +2928,7 @@ def _gate_work(
             counts[qpu] += int(duration > 0)
         for root, copy, return_time in copy_ends.get(index, ()):
             ordinal = copy - mapped.num_qubits
+            block_release_loads[ordinal] = load[root], load_steps[root]
             if blocks[ordinal].protocol == "teleport":
                 block_returns[ordinal] = ready[copy], steps
             steps += _RETURN_ROUNDING_STEPS * int(return_time > 0)
@@ -2924,6 +2937,10 @@ def _gate_work(
             scoped_loads.pop(copy, None)
     dependency_floor = max(ready, default=0)
     phase_bounds.append((dependency_floor - prior_sync, steps - prior_steps))
+    block_local_tails = [
+        (load[block.root_phys] - ticks, load_steps[block.root_phys] - steps)
+        for block, (ticks, steps) in zip(blocks, block_release_loads)
+    ]
     return _GateWork(
         load,
         work,
@@ -2935,6 +2952,7 @@ def _gate_work(
         block_scoped_holds,
         block_starts,
         block_returns,
+        block_local_tails,
         global_barriers,
         scoped_barriers,
         phase_bounds,
@@ -2996,9 +3014,9 @@ def _below_makespan_floor(reported: float, floor: float, steps: int) -> bool:
 
 
 def _budget_over(
-    count: int, makespan: float, *, scale: int = 1, start_ticks: int = 0
+    count: int, makespan: float, *, scale: int = 1, excluded_ticks: int = 0
 ) -> float:
-    """Bound occupancy from start_ticks to the upper edge of the makespan bin."""
+    """Bound occupancy within the makespan bin after removing unavailable ticks."""
     makespan = float(makespan)
     ticks = _time_ticks(makespan)
     next_time = math.nextafter(makespan, math.inf)
@@ -3010,7 +3028,7 @@ def _budget_over(
     # an even significand can round down to the reported makespan.
     odd_significand = int(bool(ticks & spacing))
     upper = ticks * scale + (spacing * scale - odd_significand) // 2
-    return _audit_time(int(count) * max(0, upper - start_ticks), scale=scale)
+    return _audit_time(int(count) * max(0, upper - excluded_ticks), scale=scale)
 
 
 def audit_entanglement_schedule(
@@ -3092,7 +3110,7 @@ def audit_entanglement_schedule(
         One description per violated property, in the order found. Empty means
         the summary is consistent and feasible.
     """
-    lat = _validate_schedule_inputs(arch, model)
+    lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
     clock = _EntanglementClock(arch.cfg, model, lat)
     # A summary rebuilt from entanglement_plan.json holds each edge as a list.
     if not _is_pair_sequence(summary.link_busy_time):
@@ -3551,10 +3569,10 @@ def _plan_derived_problems(
     link_followups: dict[QpuEdge, tuple[int, int]] = {}
     phase_link_windows: dict[int, dict[QpuEdge, Counter[int]]] = {}
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]] = {}
-    route_timings: dict[tuple[QpuEdge, ...], _RouteTiming] = {}
+    route_timings: dict[tuple[QpuEdge, ...], _ResourceTiming] = {}
     phase_route_windows: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
     port_windows: list[Counter[int]] = [Counter() for _ in range(n_qpus)]
-    port_starts: dict[int, tuple[int, int]] = {}
+    port_timings: dict[int, _ResourceTiming] = {}
     late_port_holds: dict[int, list[_ReadyWindow]] = {}
     early_port_holds: dict[int, list[_ReadyWindow]] = {}
     scoped_port_holds: dict[int, list[tuple[int, int, int, int]]] = {}
@@ -3575,10 +3593,14 @@ def _plan_derived_problems(
     root_work = [0] * len(load)
     longest_hold = (0, 0)
 
-    def record_port_start(qpu: int, ready_at: tuple[int, int]) -> None:
-        start, steps = ready_at
-        earliest, most_steps = port_starts.get(qpu, ready_at)
-        port_starts[qpu] = min(earliest, start), max(most_steps, steps)
+    def record_port_timing(
+        qpu: int, ready_at: tuple[int, int], local_tail: tuple[int, int]
+    ) -> None:
+        timing = _ResourceTiming(*ready_at, *local_tail)
+        previous = port_timings.get(qpu)
+        port_timings[qpu] = (
+            timing if previous is None else previous.combined_with(timing)
+        )
 
     def record_port_hold(
         qpu: int,
@@ -3631,6 +3653,7 @@ def _plan_derived_problems(
         (scoped_hold, scoped_steps),
         ready_at,
         return_ready_at,
+        local_tail,
     ) in zip(
         blocks,
         block_times,
@@ -3638,6 +3661,7 @@ def _plan_derived_problems(
         gate_work.block_scoped_holds,
         gate_work.block_starts,
         gate_work.block_returns,
+        gate_work.block_local_tails,
     ):
         if times is None:
             continue
@@ -3702,7 +3726,7 @@ def _plan_derived_problems(
         if window and len(edges) > 1:
             route = tuple(sorted(edges))
             route_windows.setdefault(route, Counter())[window] += trips
-            timing = _RouteTiming(start, start_steps, followup, followup_steps)
+            timing = _ResourceTiming(start, start_steps, followup, followup_steps)
             if route in route_timings:
                 timing = route_timings[route].combined_with(timing)
             route_timings[route] = timing
@@ -3713,12 +3737,14 @@ def _plan_derived_problems(
         return_time = times.return_time
         hold = entangler + served + return_time
         source_hold = entangler + (return_time if teleport else 0)
+        # Every hold ends by release, which advances the root's clock.
+        # Only local work after release is guaranteed to follow the hold.
         if entangler:
-            record_port_start(block.root_qpu, ready_at)
+            record_port_timing(block.root_qpu, ready_at, local_tail)
         if teleport and return_time:
-            record_port_start(block.root_qpu, return_ready_at)
+            record_port_timing(block.root_qpu, return_ready_at, local_tail)
         # Even a host with zero intrinsic work could wait for its gate.
-        record_port_start(block.remote_qpu, ready_at)
+        record_port_timing(block.remote_qpu, ready_at, local_tail)
         setup_steps = _SETUP_ROUNDING_STEPS * int(times.setup_floor > 0)
         return_steps = _RETURN_ROUNDING_STEPS * int(times.return_floor > 0)
         # The setup hold ends before the gates and disentangler or return.
@@ -4115,27 +4141,26 @@ def _plan_derived_problems(
                 f"are occupied for {duration}"
             )
         else:
-            first_ready, ready_steps = port_starts.get(qpu, (0, 0))
+            port_timing = port_timings.get(qpu)
             if (
                 phase_problem is None
                 and host_acquisitions[qpu]
-                and first_ready
+                and port_timing is not None
+                and (port_timing.start or port_timing.followup)
                 and busy
                 and occupied_ports[qpu]
             ):
-                # Earlier clocks could round readiness, interval subtraction
-                # and the reported sum before publishing these aggregates.
+                # Earlier clocks could round timestamps and the differences
+                # and sums used to publish busy time.
                 time_ulp = math.ulp(makespan)
-                start_slack = (
-                    ready_steps * clock.ticks(time_ulp)
-                    if time_ulp > math.ulp(0.0)
-                    else 0
-                )
+                step = clock.ticks(time_ulp) if time_ulp > math.ulp(0.0) else 0
+                start = max(0, port_timing.start - port_timing.start_steps * step)
+                tail = max(0, port_timing.followup - port_timing.followup_steps * step)
                 available = _budget_over(
                     occupied_ports[qpu],
                     makespan,
                     scale=clock.scale,
-                    start_ticks=max(0, first_ready - start_slack),
+                    excluded_ticks=start + tail,
                 )
                 busy_ulp = math.ulp(max(makespan, busy))
                 acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
@@ -4143,10 +4168,19 @@ def _plan_derived_problems(
                     2 * acquisitions * busy_ulp if busy_ulp > math.ulp(0.0) else 0.0
                 )
                 if busy - available > tally_slack:
+                    bounds = []
+                    if port_timing.start:
+                        earliest = clock.audit_time(port_timing.start)
+                        bounds.append(f"its first hold cannot start before {earliest}")
+                    if port_timing.followup:
+                        later_work = clock.audit_time(port_timing.followup)
+                        bounds.append(
+                            f"its last hold must leave at least {later_work} "
+                            "for subsequent root work"
+                        )
                     problems.append(
-                        f"QPU {qpu} accrues {busy} port-busy time, but its first "
-                        f"hold cannot start before {clock.audit_time(first_ready)} "
-                        f"in a {makespan} makespan"
+                        f"QPU {qpu} accrues {busy} port-busy time, but "
+                        f"{' and '.join(bounds)} in a {makespan} makespan"
                     )
             extension, extension_steps = pinned_port_extensions[qpu]
             if extension:
@@ -4289,16 +4323,16 @@ def _late_resource_work_interval(
 
 
 @dataclass(frozen=True)
-class _RouteTiming:
-    """Minimum surrounding work and maximum rounding steps for a set of transfers."""
+class _ResourceTiming:
+    """Minimum surrounding work and maximum rounding steps for resource intervals."""
 
     start: int
     start_steps: int
     followup: int
     followup_steps: int
 
-    def combined_with(self, other: _RouteTiming) -> _RouteTiming:
-        return _RouteTiming(
+    def combined_with(self, other: _ResourceTiming) -> _ResourceTiming:
+        return _ResourceTiming(
             min(self.start, other.start),
             max(self.start_steps, other.start_steps),
             min(self.followup, other.followup),
@@ -4310,7 +4344,7 @@ def _conflicting_route_floors(
     route_windows: dict[tuple[QpuEdge, ...], Counter[int]],
     link_capacity: int,
     clock: _EntanglementClock,
-    route_timings: dict[tuple[QpuEdge, ...], _RouteTiming] | None = None,
+    route_timings: dict[tuple[QpuEdge, ...], _ResourceTiming] | None = None,
 ) -> tuple[tuple[int, int], tuple[int, int]]:
     """Bound transfer duration and completion for routes with pairwise shared links.
 

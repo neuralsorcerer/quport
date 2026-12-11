@@ -916,10 +916,15 @@ def test_input_qasm_defers_an_attenuated_phase_input(
         ("0.5 * theta", 2),
         ("theta / -2.0", -2),
         ("(-theta) / 2", -2),
+        ("theta / 3", 3),
+        ("theta / 3.0", 3.0),
+        ("theta / 2.5", 2.5),
+        ("theta / -2.5", -2.5),
+        ("theta / 1e308", 1e308),
     ],
 )
 def test_input_qasm_defers_square_root_after_rounding_its_argument(
-    tmp_path: Path, argument: str, divisor: int
+    tmp_path: Path, argument: str, divisor: int | float
 ) -> None:
     from cmath import exp
     from fractions import Fraction
@@ -951,11 +956,14 @@ def test_input_qasm_defers_square_root_after_rounding_its_argument(
             )
 
 
+@pytest.mark.parametrize("divisor", [2, 2.5])
 def test_input_qasm_validates_deferred_square_root_during_manifest_replay(
-    tmp_path: Path,
+    tmp_path: Path, divisor: int | float
 ) -> None:
     from cmath import exp
     from dataclasses import replace
+    from fractions import Fraction
+    from math import sqrt
 
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
@@ -973,7 +981,7 @@ def test_input_qasm_validates_deferred_square_root_during_manifest_replay(
     path.write_text(
         'OPENQASM 3.0; include "stdgates.inc"; input float[64] theta; '
         "bit flag; qubit[6] q; "
-        "if (flag) { pow(1e162) @ gphase(sqrt(theta / 2.0)); cx q[0], q[3]; }",
+        f"if (flag) {{ pow(1e162) @ gphase(sqrt(theta / {divisor})); cx q[0], q[3]; }}",
         encoding="utf-8",
     )
     source = _load_qasm_circuit(path).assign_parameters(
@@ -996,13 +1004,15 @@ def test_input_qasm_validates_deferred_square_root_during_manifest_replay(
     )
     bound = loaded.assign_parameters({"hi": 0.125, "lo": 0.375})
     block = bound.data[0].operation.blocks[0]
-    assert Operator(block).data[0, 0] == pytest.approx(
-        exp(1j * (0.5 * 1e162)), abs=5e-16, rel=0
-    )
+    angle = Fraction(sqrt(0.5 / divisor)) * int(1e162)
+    head = float(angle)
+    tail = float(angle - Fraction(head))
+    expected = exp(1j * head) * exp(1j * tail)
+    assert Operator(block).data[0, 0] == pytest.approx(expected, abs=5e-16, rel=0)
 
     for edited in (
         exported.replace("pow(1e+162)", "pow(2e+162)"),
-        exported.replace(" / 2)", " / 4)"),
+        exported.replace(f" / {divisor})", " / 4)"),
     ):
         assert edited != exported
         path.write_text(edited, encoding="utf-8")
@@ -3519,6 +3529,22 @@ def test_persisted_qasm_controls_keep_inline_bit_view_casts(
         ("if", "bool(int[4](0))", "if (bool(0))", []),
         ("if", "bool(int[4](-1))", "if (bool(15))", []),
         ("if", "~uint[4](int[4](0)) == 15", "if (~uint[4](0) == 15)", []),
+        ("if", "int[4](c)[-1]", "if (c[3])", [3]),
+        ("if", "int[4](c)[uint[2](1)]", "if (c[1])", [1]),
+        (
+            "while",
+            "int[4](c)[3:-1:2] == 1",
+            "while ((uint[2](c[3]) | uint[2](c[2]) << 1) == 1)",
+            [2, 3],
+        ),
+        ("switch", "int[2](c[3:-2:0])[1]", "switch_dummy = c[1];", [1]),
+        ("switch", "int[3](-1)[-1]", "switch_dummy = uint[3](7)[2];", []),
+        (
+            "if",
+            "int[2](c[3:-2:0])[uint[1](c[0])]",
+            "if ((uint[2](c[3]) | uint[2](c[1]) << 1)[uint[1](c[0])])",
+            [0, 1, 3],
+        ),
         ("if", "c[3:-1:0][3]", "if (c[0])", [0]),
         ("if", "c[3:-1:0][3] == true", "if (c[0])", [0]),
         ("if", "true != c[3:-1:0][3]", "if (!c[0])", [0]),
@@ -3598,6 +3624,9 @@ def test_persisted_qasm_controls_keep_nested_bit_views(
         "c[2:1]",
         "bool(int[3](c))",
         "uint[3](int[4](c)) == 2",
+        "int[4](c)[-5]",
+        "int[3](c)[-1]",
+        "int[3](c[3:-2:0])[0]",
     ],
 )
 def test_qasm_loader_rejects_invalid_nested_bit_views(
@@ -4401,7 +4430,7 @@ def test_qasm_loader_keeps_loop_angles_outside_a_shadowing_alias(
         assert sibling.operation.params == [loop_index]
 
 
-@pytest.mark.parametrize("form", ["if", "switch", "indexed"])
+@pytest.mark.parametrize("form", ["if", "switch", "indexed", "signed-indexed"])
 @pytest.mark.parametrize(
     ("selection", "indices"),
     [
@@ -4423,6 +4452,7 @@ def test_qasm_loader_keeps_inclusive_classical_alias_endpoints(
         "if": "if (view == 1) { x q; }",
         "switch": "switch (view) { case 1 { x q; } }",
         "indexed": "if (view[-2:-1][-1]) { x q; }",
+        "signed-indexed": f"if (int[{len(indices)}](view)[-1]) {{ x q; }}",
     }[form]
     path = tmp_path / "relative-alias.qasm"
     path.write_text(

@@ -89,6 +89,15 @@ def _round_latency(value: Fraction, *, label: str) -> float:
         raise ValueError(f"{label} must be finite") from None
 
 
+def _validate_latency_coefficient(value: object, *, label: str) -> int | float:
+    """Keep integral latency coefficients exact after validating float range."""
+    if _is_integral_index(value):
+        integer = int(value)
+        rounded = validate_nonnegative_finite_float(integer, label=label)
+        return integer if integer != rounded else rounded
+    return validate_nonnegative_finite_float(value, label=label)
+
+
 def _normalize_basis_gates(value: object) -> tuple[str, ...]:
     """Validate and normalize transpiler basis gate names.
 
@@ -254,9 +263,9 @@ class LatencyModel:
         attempt count ``1 / epr_success_prob``.
         """
         count = validate_nonnegative_integral(hops, label="hops")
-        epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
+        epr_gen = _validate_latency_coefficient(self.epr_gen, label="epr_gen")
         success = validate_epr_success_prob(self.epr_success_prob)
-        if success == 1.0 and count <= 2**53:
+        if success == 1.0 and count <= 2**53 and type(epr_gen) is float:
             return validate_finite_result(count * epr_gen, label="expected EPR time")
         # Keep the integer count and hop product exact until the final
         # expectation is rounded.
@@ -299,14 +308,14 @@ class LatencyModel:
             )
         )
 
-        oneq = validate_nonnegative_finite_float(self.oneq, label="oneq")
-        twoq = Fraction(validate_nonnegative_finite_float(self.twoq, label="twoq"))
-        swap = validate_nonnegative_finite_float(self.swap, label="swap")
-        epr_gen = validate_nonnegative_finite_float(self.epr_gen, label="epr_gen")
-        classical_rtt = validate_nonnegative_finite_float(
+        oneq = _validate_latency_coefficient(self.oneq, label="oneq")
+        twoq = Fraction(_validate_latency_coefficient(self.twoq, label="twoq"))
+        swap = _validate_latency_coefficient(self.swap, label="swap")
+        epr_gen = _validate_latency_coefficient(self.epr_gen, label="epr_gen")
+        classical_rtt = _validate_latency_coefficient(
             self.classical_rtt, label="classical_rtt"
         )
-        remote_gate_overhead = validate_nonnegative_finite_float(
+        remote_gate_overhead = _validate_latency_coefficient(
             self.remote_gate_overhead, label="remote_gate_overhead"
         )
 

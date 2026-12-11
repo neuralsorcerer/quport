@@ -140,25 +140,26 @@ _PORTABLE_DEFERRED_PHASE_FUNCTIONS = {
 _ODD_DEFERRED_PHASE_FUNCTIONS = {"arcsin", "arctan", "sin", "tan"}
 
 
+def _signed_phase_literal(expression: ast.Expression) -> int | float | None:
+    sign = 1
+    if isinstance(expression, ast.UnaryExpression) and expression.op.name == "-":
+        sign = -1
+        expression = expression.expression
+    if isinstance(expression, (ast.IntegerLiteral, ast.FloatLiteral)):
+        value: int | float = expression.value
+        return sign * value
+    return None
+
+
 def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | None:
     """Recognize exact attenuation by a signed literal power of two."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name not in {"/", "*"}:
         return None
 
-    def literal(expression: ast.Expression) -> int | float | None:
-        sign = 1
-        if isinstance(expression, ast.UnaryExpression) and expression.op.name == "-":
-            sign = -1
-            expression = expression.expression
-        if isinstance(expression, (ast.IntegerLiteral, ast.FloatLiteral)):
-            value: int | float = expression.value
-            return sign * value
-        return None
-
     operand = node.lhs
-    factor = literal(node.rhs)
+    factor = _signed_phase_literal(node.rhs)
     if factor is None and node.op.name == "*":
-        operand, factor = node.rhs, literal(node.lhs)
+        operand, factor = node.rhs, _signed_phase_literal(node.lhs)
     if not factor or (isinstance(factor, float) and not isfinite(factor)):
         return None
     denominator = Fraction(factor)
@@ -175,7 +176,23 @@ def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | 
     return operand, divisor
 
 
-def _deferred_sqrt_input(node: ast.Expression) -> tuple[ast.Expression, int] | None:
+def _sqrt_phase_quotient(
+    node: ast.Expression,
+) -> tuple[ast.Expression, int | float] | None:
+    """Read a literal attenuation evaluated as binary64 before the root."""
+    if not isinstance(node, ast.BinaryExpression) or node.op.name != "/":
+        return None
+    literal = _signed_phase_literal(node.rhs)
+    value = finite_phase_angle(literal)
+    if value is None or abs(value) < 1 or value != literal:
+        return None
+    divisor = int(value) if abs(value) < 1 << 63 and value.is_integer() else value
+    return node.lhs, divisor
+
+
+def _deferred_sqrt_input(
+    node: ast.Expression,
+) -> tuple[ast.Expression, int | float] | None:
     """Identify the explicit sqrt spelling used for ordered evaluation."""
     if (
         isinstance(node, ast.FunctionCall)
@@ -186,9 +203,9 @@ def _deferred_sqrt_input(node: ast.Expression) -> tuple[ast.Expression, int] | N
         if (
             isinstance(argument, ast.BinaryExpression)
             and argument.op.name == "/"
-            and isinstance(argument.rhs, ast.IntegerLiteral)
+            and isinstance(argument.rhs, (ast.IntegerLiteral, ast.FloatLiteral))
         ):
-            return _phase_binary_divisor(argument)
+            return _sqrt_phase_quotient(argument)
     return None
 
 
@@ -2014,7 +2031,7 @@ class _CompatibilityConverter(ConvertVisitor):
 
     def _portable_deferred_phase_base(
         self, node: ast.Expression, context: State, angle: ParameterExpression
-    ) -> tuple[ParameterExpression, int | None] | None:
+    ) -> tuple[ParameterExpression, int | float | None] | None:
         """Preserve an attenuated input or unary function before outer scaling."""
         name = None
         if isinstance(node, ast.FunctionCall):
@@ -2033,7 +2050,11 @@ class _CompatibilityConverter(ConvertVisitor):
                     )
                     else None
                 )
-        attenuation = _phase_binary_divisor(node)
+        attenuation: tuple[ast.Expression, int | float] | None = _phase_binary_divisor(
+            node
+        )
+        if attenuation is None and name == "sqrt":
+            attenuation = _sqrt_phase_quotient(node)
         if attenuation is None:
             return None
         input_node, divisor = attenuation
@@ -2711,20 +2732,39 @@ class _CompatibilityConverter(ConvertVisitor):
             node, "a logical operand must be a Boolean or unsigned classical value"
         )
 
+    def _resolve_bit_collection(
+        self, node: ast.Expression, context: State
+    ) -> ClassicalRegister | expr.Expr | tuple[Clbit | expr.Expr, ...] | None:
+        signed = _sized_signed_cast(node)
+        view = signed.argument if signed is not None else node
+        if isinstance(view, ast.IndexExpression) and _is_bit_view(view):
+            bits = self._resolve_view_bits(view, context)
+            if signed is not None:
+                width = self._resolve_constant_int(signed.type.size, context)
+                if not 0 < width == len(bits):
+                    raise_from_node(
+                        signed, "a signed cast must preserve the operand's bit width"
+                    )
+            return bits
+        if signed is not None:
+            # Bit indexing uses the representation of the signed value.
+            target, _ = self._resolve_signed_cast_bits(signed, context)
+            return target
+        value = self._resolve_operand(node, context)
+        return value if isinstance(value, (ClassicalRegister, expr.Expr)) else None
+
     def _resolve_view_bits(
         self, node: ast.IndexExpression, context: State
-    ) -> Sequence[Clbit | expr.Expr]:
+    ) -> tuple[Clbit | expr.Expr, ...]:
         resolver = _RegisterViewResolver(context, strict=True, check_bounds=True)
         try:
             register_bits, bit_type = resolver.resolve(node)
         except ConversionError:
-            collection = node.collection
-            if isinstance(collection, ast.IndexExpression) and _is_bit_view(collection):
-                bits = self._resolve_view_bits(collection, context)
+            target = self._resolve_bit_collection(node.collection, context)
+            if isinstance(target, (ClassicalRegister, tuple)):
                 return tuple(
-                    bits[index] for index in resolver.bit_indices(node, len(bits))
+                    target[index] for index in resolver.bit_indices(node, len(target))
                 )
-            target = self._resolve_operand(collection, context)
             if not isinstance(target, expr.Expr) or not isinstance(
                 target.type, types.Uint
             ):
@@ -2794,7 +2834,12 @@ class _CompatibilityConverter(ConvertVisitor):
         return value
 
     def _resolve_bit_index(
-        self, node: ast.Expression, context: State, size: int
+        self,
+        node: ast.Expression,
+        context: State,
+        size: int,
+        *,
+        fold_constant: bool = False,
     ) -> object:
         if (signed := _sized_signed_cast(node)) is not None:
             return self._resolve_signed_bit_index(signed, context, size)
@@ -2807,6 +2852,8 @@ class _CompatibilityConverter(ConvertVisitor):
             else:
                 if not 0 <= value < size:
                     raise_from_node(node, "an index is outside its bit array")
+                if fold_constant:
+                    return value
         return offset
 
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
@@ -2816,29 +2863,31 @@ class _CompatibilityConverter(ConvertVisitor):
         if isinstance(node, ast.IndexExpression):
             if (index := _single_index_operand(node)) is not None:
                 collection = node.collection
-                if isinstance(collection, ast.IndexExpression) and _is_bit_view(
-                    collection
-                ):
-                    bits = self._resolve_view_bits(collection, context)
-                    if not bits:
+                target = self._resolve_bit_collection(collection, context)
+                if isinstance(target, tuple):
+                    if not target:
                         raise_from_node(index, "cannot index an empty bit view")
                     try:
                         constant_offset, _ = self._resolve_integer_constant(
                             index, context
                         )
                     except ConversionError:
-                        offset = self._resolve_bit_index(index, context, len(bits))
-                        return expr.index(self._pack_view_bits(bits), offset)
-                    if not -len(bits) <= constant_offset < len(bits):
+                        offset = self._resolve_bit_index(index, context, len(target))
+                        return expr.index(self._pack_view_bits(target), offset)
+                    if not -len(target) <= constant_offset < len(target):
                         raise_from_node(index, "an index is outside its bit view")
                     # A fixed index reads one source bit even in a reordered view.
-                    return bits[constant_offset]
-                target = self._resolve_operand(collection, context)
+                    return target[constant_offset]
                 if isinstance(target, (ClassicalRegister, expr.Expr)):
                     target_type = expr.lift(target).type
                     if isinstance(target_type, types.Uint):
                         size = target_type.width
-                        offset = self._resolve_bit_index(index, context, size)
+                        offset = self._resolve_bit_index(
+                            index,
+                            context,
+                            size,
+                            fold_constant=_sized_signed_cast(collection) is not None,
+                        )
                         if isinstance(offset, (ClassicalRegister, expr.Expr)):
                             return expr.index(target, offset)
                         if type(offset) is int:

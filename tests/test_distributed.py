@@ -3404,6 +3404,114 @@ def test_persisted_remote_gate_replays_renamed_symbolic_inputs(
         reassemble_distributed_program(_load_qasm_circuit(path), local, [saved], arch)
 
 
+def test_persisted_bundle_rebinds_independently_exported_local_inputs(
+    tmp_path: Path,
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    first, second = Parameter("rx"), Parameter("rx_0")
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rx(second, other)
+    mapped.rzz(first / 2 + second, 0, other)
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    aliases = record["qasm_input_aliases"]
+    saved = replace(
+        program.remote_ops[0],
+        params=tuple(record["params"]),
+        qasm_input_aliases=aliases,
+    )
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    (local_input,) = local[1].parameters
+    assert local_input.name == aliases[first.name] != aliases[second.name]
+
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    assert tuple(merged.parameters) == tuple(reloaded.parameters)
+    bound = merged.assign_parameters(
+        {aliases[first.name]: 0.125, aliases[second.name]: 0.5}
+    )
+    assert [item.operation.params for item in bound.data] == [[0.5], [0.5625]]
+    assert Operator(bound).equiv(
+        Operator(mapped.assign_parameters({first: 0.125, second: 0.5}))
+    )
+
+    normalized = split_into_qpus(reloaded, arch)
+    normalized_files = write_distributed_program(normalized, tmp_path / "normalized")
+    normalized_local = {
+        qpu: _load_qasm_circuit(normalized_files[f"qpu_{qpu}"])
+        for qpu in normalized.local_circuits
+    }
+    assert (
+        reassemble_distributed_program(reloaded, normalized_local, [saved], arch)
+        == merged
+    )
+
+    invented = local[1].assign_parameters({local_input: Parameter("unexpected_input")})
+    with pytest.raises(ValueError, match="cannot uniquely identify"):
+        reassemble_distributed_program(
+            reloaded, {0: local[0], 1: invented}, [saved], arch
+        )
+
+
+def test_reassembly_rejects_conflicting_remote_input_aliases(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text, reassemble_distributed_program
+
+    first, second = Parameter("the-angle"), Parameter("the angle")
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped.rzz(first + 2 * second, 0, other)
+    mapped.rzz(first, 0, other)
+    program = split_into_qpus(mapped, arch)
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    reassemble_distributed_program(
+        reloaded, program.local_circuits, program.remote_ops, arch
+    )
+
+    original, later = program.remote_ops
+    assert later.qasm_input_aliases is not None
+    # Both raw spellings can emit the same escaped stem. This second record
+    # would be valid on its own but gives the first record's input another name.
+    changed = replace(
+        later,
+        params=(second,),
+        qasm_input_aliases={second.name: later.qasm_input_aliases[first.name]},
+    )
+    changed.to_dict()
+    with pytest.raises(ValueError, match="conflicting OpenQASM input aliases"):
+        reassemble_distributed_program(
+            reloaded, program.local_circuits, [original, changed], arch
+        )
+
+
 def test_persisted_remote_gate_replays_a_standalone_vector_input(
     tmp_path: Path,
 ) -> None:

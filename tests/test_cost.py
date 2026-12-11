@@ -315,3 +315,50 @@ def test_remote_cost_rounds_after_scaling_combined_latency() -> None:
     overflow = replace(model, epr_gen=math.nextafter(model.epr_gen, math.inf))
     with pytest.raises(ValueError, match="remote cost must be finite"):
         estimate_cost(metrics, overflow)
+
+
+@pytest.mark.parametrize("field", _LATENCY_FIELDS)
+@pytest.mark.parametrize("numpy_integer", [False, True])
+def test_latency_preserves_large_integer_coefficients(
+    field: str, numpy_integer: bool
+) -> None:
+    import numpy as np
+
+    large = 2**53
+    params = dict.fromkeys(_LATENCY_FIELDS, 0.0)
+    params[field] = np.int64(large + 1) if numpy_integer else large + 1
+    params["twoq" if field == "oneq" else "oneq"] = 1.0
+    model = LatencyModel(**params)
+    metrics = _metrics(n_1q=1, n_2q=1, swaps=1, remote_2q=1, depth=0)
+
+    assert estimate_cost(metrics, model).total == float(large + 2)
+    assert model.estimate_latency(1, 1, 1, 1) == float(large + 2)
+
+
+@pytest.mark.parametrize("numpy_integer", [False, True])
+@pytest.mark.parametrize("success", [1.0, 0.5])
+def test_epr_time_scales_large_integer_coefficients_before_rounding(
+    numpy_integer: bool, success: float
+) -> None:
+    from fractions import Fraction
+
+    import numpy as np
+
+    delay = 2**53 + 1
+    model = LatencyModel(
+        epr_gen=np.int64(delay) if numpy_integer else delay,
+        epr_success_prob=success,
+    )
+
+    assert model.expected_epr_time(3) == float(Fraction(3 * delay) / Fraction(success))
+
+
+def test_integer_latency_detects_overflow_only_after_all_terms_are_added() -> None:
+    from sys import float_info
+
+    delay = int(float_info.max) + 2**970 - 1
+    model = LatencyModel(oneq=delay, twoq=1)
+    assert model.estimate_latency(1, 0, 0, 0) == float_info.max
+
+    with pytest.raises(ValueError, match="local cost must be finite"):
+        model.estimate_latency(1, 1, 0, 0)
