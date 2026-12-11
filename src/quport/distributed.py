@@ -60,6 +60,7 @@ from qiskit.circuit.controlflow import (
     condition_resources,
     get_control_flow_name_mapping,
 )
+from qiskit.circuit.exceptions import CircuitError
 from qiskit.circuit.library import GlobalPhaseGate
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
@@ -3452,7 +3453,7 @@ def reassemble_distributed_program(
                 per_qubit.setdefault(qubit, deque()).append(index)
             clbit_indices = [
                 clbit_index(clbit)
-                for clbit in _classical_accesses(instruction, include_idle=False)
+                for clbit in _executed_classical_accesses(instruction)
             ]
             if isinstance(operation, Measure):
                 local_measurements[qpu, clbit_indices[0]] += 1
@@ -3488,10 +3489,7 @@ def reassemble_distributed_program(
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     source_measurements: Counter[tuple[int, int]] = Counter()
     for position, instruction in enumerate(mapped.data):
-        accesses = [
-            clbit_at[bit]
-            for bit in _classical_accesses(instruction, include_idle=False)
-        ]
+        accesses = [clbit_at[bit] for bit in _executed_classical_accesses(instruction)]
         if not accesses:
             continue
         ordinal = ordinal_at.get(position)
@@ -3657,8 +3655,7 @@ def reassemble_distributed_program(
             ):
                 continue
             source_clbits = [
-                clbit_at[clbit]
-                for clbit in _classical_accesses(source, include_idle=False)
+                clbit_at[clbit] for clbit in _executed_classical_accesses(source)
             ]
             if not owns_next(("remote", ordinal), source_clbits):
                 continue
@@ -3706,11 +3703,20 @@ def _expression_classical_bits(node: expr.Expr) -> Iterator[Clbit]:
 
 
 def _classical_accesses(
-    instruction: CircuitInstruction, *, include_idle: bool = True
+    instruction: CircuitInstruction,
+    *,
+    include_idle: bool = True,
+    skip_empty_loops: bool = False,
 ) -> tuple[Clbit, ...]:
     """Include control reads even when they are absent from explicit operands."""
     clbits: tuple[Clbit, ...] = instruction.clbits
     operation = instruction.operation
+    if (
+        skip_empty_loops
+        and isinstance(operation, ForLoopOp)
+        and not operation.params[0]
+    ):
+        return ()
     if isinstance(operation, IfElseOp | WhileLoopOp):
         condition = operation.condition
         reads = (
@@ -3743,11 +3749,18 @@ def _classical_accesses(
     for block in operation.blocks:
         outside = dict(zip(block.clbits, clbits, strict=True))
         for item in block.data:
-            for bit in _classical_accesses(item, include_idle=False):
+            for bit in _classical_accesses(
+                item, include_idle=False, skip_empty_loops=skip_empty_loops
+            ):
                 used[outside.get(bit, bit)] = None
     return tuple(bit for bit in clbits if bit in used) + tuple(
         bit for bit in used if bit not in clbits
     )
+
+
+def _executed_classical_accesses(instruction: CircuitInstruction) -> tuple[Clbit, ...]:
+    """Use potential runtime accesses for ordering, excluding empty loops."""
+    return _classical_accesses(instruction, include_idle=False, skip_empty_loops=True)
 
 
 def _typed_loop_index(operation: object) -> expr.Var | None:
@@ -3916,7 +3929,27 @@ def _effective_gate_parameter(value: object) -> object:
         (parameter,) = value.parameters
         if text == parameter.name and value == parameter:
             return parameter
+    elif (scoped := _scoped_gate_argument(value)) is not None:
+        spelling, inputs = scoped
+        if spelling in inputs:
+            return inputs[spelling]
     return value
+
+
+def _scoped_gate_argument(
+    value: ParameterExpression,
+) -> tuple[str, dict[str, Parameter]] | None:
+    """Render with fresh identifiers, so names cannot be mistaken for arithmetic."""
+    names = {parameter.name for parameter in value.parameters}
+    bindings = {
+        parameter: Parameter(_fresh_register_name(f"_quport_argument_{index}", names))
+        for index, parameter in enumerate(value.parameters)
+    }
+    try:
+        spelling = str(value.subs(bindings))
+    except (ArithmeticError, CircuitError, RecursionError, TypeError, ValueError):
+        return None
+    return spelling, {alias.name: source for source, alias in bindings.items()}
 
 
 def _classical_expression_record(
@@ -4023,24 +4056,34 @@ def _canonical_uint_literal_cast(record: object, width: object) -> object:
     }
 
 
-def _constant_uint_index(record: object) -> int | None:
-    """Authenticate an unsigned index without overlooking a narrowing cast."""
-    if not isinstance(record, Mapping) or record.get("type") != "Uint":
+def _constant_index_value(record: object) -> int | None:
+    """Authenticate the value of a literal bit index and its casts."""
+    if not isinstance(record, Mapping):
         return None
-    width = record.get("width")
-    if type(width) is not int or width <= 0:
+    fields = {"kind", "type"}
+    width = None
+    if record.get("type") == "Uint":
+        width = record.get("width")
+        if type(width) is not int or width <= 0:
+            return None
+        fields.add("width")
+    elif record.get("type") != "Bool":
         return None
-    if (
-        record.keys() == {"kind", "type", "width", "value"}
-        and record["kind"] == "value"
-    ):
+    if record.keys() == fields | {"value"} and record["kind"] == "value":
         value = record["value"]
+        if width is None:
+            # Qiskit releases use either bool or 0/1 for a Boolean literal.
+            if type(value) in (bool, int) and value in (0, 1):
+                return int(bool(value))
+            return None
     elif (
-        record.get("kind") == "cast"
-        and record.keys() == {"kind", "type", "width", "implicit", "operand"}
+        record.keys() == fields | {"implicit", "operand"}
+        and record["kind"] == "cast"
         and type(record["implicit"]) is bool
     ):
-        value = _constant_uint_index(record["operand"])
+        value = _constant_index_value(record["operand"])
+        if width is None:
+            return int(value != 0) if value is not None else None
     else:
         return None
     if type(value) is int and value >= 0 and value.bit_length() <= width:
@@ -4087,7 +4130,9 @@ def _canonical_selector_record(
             and target.keys() == {"kind", "type", "width", "indices"}
             and target["kind"] == "register"
             and target["type"] == "Uint"
-            and (slot := _constant_uint_index(index)) is not None
+            and isinstance(index, Mapping)
+            and index.get("type") == "Uint"
+            and (slot := _constant_index_value(index)) is not None
         ):
             bits = target["indices"]
             if (
@@ -6375,8 +6420,29 @@ def _gate_input_parameters(operation: object) -> set[Parameter]:
         parameter
         for value in _remote_parameters(operation)
         if isinstance(value, ParameterExpression)
-        for parameter in value.parameters
+        for parameter in _rendered_gate_inputs(value)
     }
+
+
+def _rendered_gate_inputs(value: ParameterExpression) -> set[Parameter]:
+    if (
+        len(value.parameters) > 1
+        and (scoped := _scoped_gate_argument(value)) is not None
+    ):
+        spelling, inputs = scoped
+        try:
+            tree = ast.parse(spelling, mode="eval")
+        except (SyntaxError, ValueError, RecursionError):
+            pass
+        else:
+            used = {
+                inputs[node.id]
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and node.id in inputs
+            }
+            if used:
+                return used
+    return set(value.parameters)
 
 
 def _remote_qasm_input_aliases(
@@ -6424,10 +6490,20 @@ def _source_gate_arguments(
     arguments: tuple[Any, ...],
     aliases: Mapping[str, str],
     phase_names: Callable[[], Mapping[Parameter, str]],
+    *,
+    allow_declared_unused: bool = False,
 ) -> tuple[tuple[Any, ...], dict[Parameter, str]]:
     used = {
         parameter.name: parameter for parameter in _gate_input_parameters(operation)
     }
+    if allow_declared_unused and len(used) < len(aliases):
+        # Older expressions could retain an alias for a canceled symbol. It
+        # must still identify a declared input, and only active names bind.
+        declared = {parameter.name: name for parameter, name in phase_names().items()}
+        if used.keys() <= aliases.keys() and aliases.items() <= declared.items():
+            aliases = {name: aliases[name] for name in used}
+        elif used.keys() <= set(aliases.values()) <= declared.keys():
+            aliases = {source: name for source, name in aliases.items() if name in used}
     if used.keys() == aliases.keys():
         exported = phase_names()
         if all(
@@ -6825,8 +6901,23 @@ def _check_manifest_describes(
             # had become constant. There is no remaining symbol to substitute.
             aliases = {}
     if aliases:
+        legacy_expression = gate_arguments and any(
+            isinstance(value, ParameterExpression)
+            and not isinstance(value, Parameter)
+            or (
+                isinstance(value, Mapping)
+                and value.keys() == {"type", "repr"}
+                and value["type"] == "ParameterExpression"
+                and isinstance(value["repr"], str)
+            )
+            for value in named_params
+        )
         restored, input_names = _source_gate_arguments(
-            source.operation, params, aliases, phase_names
+            source.operation,
+            params,
+            aliases,
+            phase_names,
+            allow_declared_unused=legacy_expression,
         )
         params = restored
     if gate_arguments:
@@ -7470,16 +7561,14 @@ def _routed_classical_accesses(
                     # entirely from these queues. Its label distinguishes it
                     # from the same wrapper still present later in the program.
                     survives = any(
-                        _classical_accesses(item, include_idle=False)
-                        for item in definition.data
+                        _executed_classical_accesses(item) for item in definition.data
                     )
             if not survives:
                 positions = dict(zip(definition.clbits, clbits, strict=True))
                 accesses: list[int] = []
                 for inner in definition.data:
                     inner_bits = [
-                        positions[bit]
-                        for bit in _classical_accesses(inner, include_idle=False)
+                        positions[bit] for bit in _executed_classical_accesses(inner)
                     ]
                     accesses.extend(
                         _routed_classical_accesses(

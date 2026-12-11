@@ -2751,7 +2751,7 @@ def _local_work_after_release(
     synchronization_loads: Sequence[tuple[int, dict[int, tuple[int, int]]]],
     final_loads: Sequence[tuple[int, int]],
 ) -> list[tuple[int, int]]:
-    """Follow local work after release along gates and synchronized wires."""
+    """Follow local work after release along quantum and classical dependencies."""
     tails = [(0, 0)] * len(blocks)
     downstream = [(0, 0)] * len(final_loads)
     next_loads = list(final_loads)
@@ -2767,8 +2767,8 @@ def _local_work_after_release(
         block = blocks[ordinal]
         while pending is not None and pending[0] > block.end_index:
             _, loads = pending
-            # A local gate or directive waits for every operand before
-            # advancing any. Take the longest continuation across its outputs,
+            # An instruction waits for every operand before advancing any.
+            # Take the longest continuation across its outputs,
             # since later operations on different wires can run in parallel.
             later = max(followup(qubit, prefix) for qubit, prefix in loads.items())
             for qubit, prefix in loads.items():
@@ -2840,6 +2840,7 @@ def _gate_work(
             copy_operands.setdefault(gate_index, {})[root] = copy
 
     classical_ready: dict[Any, int] = {}
+    classical_load_indices: dict[_ClassicalWire, int] = {}
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         if _is_zero_delay(operation):
@@ -2952,22 +2953,35 @@ def _gate_work(
             ready[qubit] = finish
         for wire in wires:
             classical_ready[wire] = finish
-        if not is_remote and qpus:
-            if len(qubits) > 1 and block_release_loads:
+        if not is_remote:
+            load_indices = qubits
+            if wires and block_release_loads:
+                load_indices = qubits.copy()
+                for wire in wires:
+                    position = classical_load_indices.get(wire)
+                    if position is None:
+                        position = len(load)
+                        classical_load_indices[wire] = position
+                        load.append(0)
+                        load_steps.append(0)
+                    load_indices.append(position)
+            if len(load_indices) > 1 and block_release_loads:
                 # Save the load before the local gate so its duration is
-                # counted once along any continuation through this boundary.
+                # counted once along any continuation. A zero-time store
+                # likewise carries dependencies between its classical wires.
                 synchronization_loads.append(
                     (
                         index,
-                        {qubit: (load[qubit], load_steps[qubit]) for qubit in qubits},
+                        {wire: (load[wire], load_steps[wire]) for wire in load_indices},
                     )
                 )
-            for qubit in qubits:
-                load[qubit] += duration
-                load_steps[qubit] += int(duration > 0)
-            qpu = qpus.pop()
-            work[qpu] += duration
-            counts[qpu] += int(duration > 0)
+            for wire_index in load_indices:
+                load[wire_index] += duration
+                load_steps[wire_index] += int(duration > 0)
+            if qpus:
+                qpu = qpus.pop()
+                work[qpu] += duration
+                counts[qpu] += int(duration > 0)
         for root, copy, return_time in copy_ends.get(index, ()):
             ordinal = copy - mapped.num_qubits
             block_release_loads.append((ordinal, (load[root], load_steps[root])))
@@ -2983,7 +2997,7 @@ def _gate_work(
         blocks, block_release_loads, synchronization_loads, list(zip(load, load_steps))
     )
     return _GateWork(
-        load,
+        load[: mapped.num_qubits],
         work,
         counts,
         remote,

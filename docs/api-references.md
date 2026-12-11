@@ -404,6 +404,8 @@ Basis translation preserves the unitary on arbitrary input states, including
 nonzero data wires next to a multi-controlled gate.
 When a custom annotation supplies a bound matrix, basis translation validates
 its width and unitarity and compiles that matrix.
+An annotation that inherits Qiskit's matrix method uses the effective matrix
+of its base gate, including inside control-flow blocks.
 The same control treatment applies to integer powers of commuting projector
 products and accompanying Pauli sums with an exact product synthesis.
 For terms with a common local Pauli basis, the compiler can power their
@@ -586,6 +588,8 @@ Field meanings:
   remote alias can also reconnect the same input from an independently exported
   local program. When a gate argument reduces exactly to a literal or one
   parameter, the manifest keeps the value or name that OpenQASM writes.
+  Symbolic arguments retain only the input aliases that appear in the emitted
+  expression.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -868,7 +872,8 @@ satisfy whatever the timing:
   A contested link needs time for the earliest source preparation before its
   first transfer and the remaining protocol and gate work after its last.
   After a release, local work on another wire also counts toward that deadline
-  when a barrier or local multi-qubit gate makes it depend on the root.
+  when a barrier, local multi-qubit gate, or classical feedforward makes it
+  depend on the root.
   Groups of later-ready transfers need enough time after their own source
   preparation as well.
   Later-ready holds at the same QPU also need enough time on its communication
@@ -1111,7 +1116,8 @@ remote operation once its marker leads on every QPU in `markers`. Classical bits
 across the programs, and the order of their accesses across QPUs is taken from
 `mapped`. An instruction that reads or writes a classical bit waits for every
 earlier access to that bit, including accesses through control-flow conditions
-and switch targets. Reading each program strictly linearly
+and switch targets. Statically empty loop bodies contribute no runtime accesses.
+Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
 

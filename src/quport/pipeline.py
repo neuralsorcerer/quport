@@ -598,12 +598,10 @@ def _needs_operation_expansion(
     if isinstance(operation, AnnotatedOperation):
         # Synthesis builds the controlled or powered base from its name too.
         base = operation.base_op
+        uses_base_matrix = _uses_sdk_annotation_matrix(operation)
         return (
             in_control_flow
-            or (
-                type(operation) is AnnotatedOperation
-                and _reads_custom_matrix(base, bare=True)
-            )
+            or (uses_base_matrix and _reads_custom_matrix(base, bare=True))
             or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
             or _fractional_rotation(operation) is not None
@@ -612,9 +610,7 @@ def _needs_operation_expansion(
             or _needs_operation_expansion(base)
             or _normalize_annotation_phases(
                 base,
-                matrix_context=(
-                    "base" if type(operation) is AnnotatedOperation else None
-                ),
+                matrix_context="base" if uses_base_matrix else None,
             )
             is not base
         )
@@ -732,7 +728,8 @@ def _append_expanded(
             operation = scaled
         elif ordered is None:
             base = _normalize_annotation_base(
-                operation.base_op, annotation_base=type(operation) is AnnotatedOperation
+                operation.base_op,
+                annotation_base=_uses_sdk_annotation_matrix(operation),
             )
             if base is not operation.base_op:
                 operation = AnnotatedOperation(base, operation.modifiers)
@@ -753,9 +750,11 @@ def _append_expanded(
             # unitary synthesis inside blocks. Lower these before entering one.
             annotated = QuantumCircuit(operation.num_qubits, operation.num_clbits)
             annotated.append(operation, annotated.qubits, annotated.clbits)
+            parts = _annotation_power_parts(operation)
+            has_unitary_base = parts is not None and isinstance(parts[0], UnitaryGate)
             synthesis = (
                 HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
-                if ordered is not None or scaled is not None
+                if ordered is not None or scaled is not None or has_unitary_base
                 else HighLevelSynthesis()
             )
             synthesized = PassManager(synthesis).run(annotated)
@@ -3132,6 +3131,14 @@ def _range_reduce_rotation_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
+def _uses_sdk_annotation_matrix(operation: object) -> bool:
+    """Whether Qiskit's annotation computes its matrix by modifying the base."""
+    return (
+        isinstance(operation, AnnotatedOperation)
+        and type(operation).to_matrix is AnnotatedOperation.to_matrix
+    )
+
+
 def _reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
     """Identify Python operations whose matrix can supersede their definition."""
     if isinstance(operation, AnnotatedOperation):
@@ -3208,7 +3215,7 @@ def _normalize_annotation_phases(
         base = _normalize_annotation_phases(
             original,
             active,
-            matrix_context="base" if type(operation) is AnnotatedOperation else None,
+            matrix_context="base" if _uses_sdk_annotation_matrix(operation) else None,
         )
         if base is not original:
             updated = AnnotatedOperation(base, operation.modifiers)

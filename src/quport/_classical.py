@@ -20,17 +20,28 @@ class _UnusedUintDeclaration:
     width: int
 
 
-def _constant_uint(node: expr.Expr) -> int | None:
-    """Recover an unsigned literal through casts that preserve its value."""
-    if not isinstance(node.type, types.Uint):
-        return None
+def _constant_index_value(node: expr.Expr) -> int | None:
+    """Recover literal indices through Boolean and lossless unsigned casts."""
     if isinstance(node, expr.Cast):
-        value = _constant_uint(node.operand)
+        value = _constant_index_value(node.operand)
+        if value is not None and node.type.kind is types.Bool:
+            return int(value != 0)
     elif isinstance(node, expr.Value):
         value = node.value
+        if (
+            node.type.kind is types.Bool
+            and type(value) in (bool, int)
+            and value in (0, 1)
+        ):
+            return int(bool(value))
     else:
         return None
-    if type(value) is int and value >= 0 and value.bit_length() <= node.type.width:
+    if (
+        isinstance(node.type, types.Uint)
+        and type(value) is int
+        and value >= 0
+        and value.bit_length() <= node.type.width
+    ):
         return value
     return None
 
@@ -46,7 +57,8 @@ def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
         if (
             isinstance(node.target, expr.Var)
             and isinstance(node.target.var, ClassicalRegister)
-            and (index := _constant_uint(node.index)) is not None
+            and isinstance(node.index.type, types.Uint)
+            and (index := _constant_index_value(node.index)) is not None
             and index < len(node.target.var)
         ):
             # A constant register index reads the selected bit only.

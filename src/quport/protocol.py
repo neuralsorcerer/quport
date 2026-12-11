@@ -338,7 +338,7 @@ def _build_telegate_circuit(
     cindex = {clbit: index for index, clbit in enumerate(mapped.clbits)}
 
     blocks = _routable_blocks(resolved.blocks, arch)
-    if plan is not None and blocks:
+    if plan is not None:
         ports = _validate_ports(
             ports_per_qpu,
             n_qpus=arch.cfg.n_qpus,
@@ -790,17 +790,19 @@ def _unsupported_simulation_work(
     if _simulation_matrix_gate(operation, bare=bare) is not None:
         return None
     nested: Iterable[Any] = ()
+    bare_base = False
     if isinstance(operation, AnnotatedOperation):
+        from quport.pipeline import _uses_sdk_annotation_matrix
+
         nested = (operation.base_op,)
+        bare_base = _uses_sdk_annotation_matrix(operation)
     else:
         definition = getattr(operation, "definition", None)
         if isinstance(definition, QuantumCircuit):
             nested = (instruction.operation for instruction in definition.data)
     parents = ancestors | {id(operation)}
     for child in nested:
-        if unsupported := _unsupported_simulation_work(
-            child, parents, bare=type(operation) is AnnotatedOperation
-        ):
+        if unsupported := _unsupported_simulation_work(child, parents, bare=bare_base):
             category, name = unsupported
             return category, f"{name} (inside {operation.name})"
     if operation.num_clbits:

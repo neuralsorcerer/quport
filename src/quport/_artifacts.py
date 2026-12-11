@@ -136,7 +136,7 @@ def _stage_regular_output(
         return
 
     with staging as work:
-        staged = Path(work) / path.name
+        staged = _staging_file(Path(work), path.name)
         yield staged
         if existing is not None:
             staged.chmod(stat.S_IMODE(existing.st_mode))
@@ -202,6 +202,17 @@ def _physical_output_entry(path: Path) -> Path:
     return Path(os.path.realpath(path.parent, strict=True)) / path.name
 
 
+def _staging_file(directory: Path, filename: str) -> Path:
+    """Keep a short private name when the staging prefix extends the path too far."""
+    candidate = directory / filename
+    try:
+        candidate.lstat()
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206:
+            return directory / "data"
+    return candidate
+
+
 def _missing_link_target(link: Path) -> Path | None:
     """Find the absent endpoint of a link whose parent already exists."""
     for _ in range(40):
@@ -237,7 +248,7 @@ def _stage_in_place(
     with _open_existing_output(path, existing, follow_link=follow_link):
         pass
     with tempfile.TemporaryDirectory(prefix="quport-file-") as work:
-        staged = Path(work) / path.name
+        staged = _staging_file(Path(work), path.name)
         yield staged
         if symlink is not None and not _same_output_entry(
             symlink, _stat_output_entry(path), check_change_time=True
@@ -529,7 +540,7 @@ def _restore_on_error(
                 pass  # A read-only parent can still allow an in-place write.
         if staging is None:
             staging = Path(tempfile.mkdtemp(prefix="quport-rollback-"))
-        backup = staging / path.name
+        backup = _staging_file(staging, path.name)
 
     try:
         if backup is not None and previous is not None:

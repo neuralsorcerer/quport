@@ -2971,9 +2971,18 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
                 )
 
 
-@pytest.mark.parametrize("offset", ["uint[2](1)", "uint[2](uint[4](1))"])
+@pytest.mark.parametrize(
+    ("offset", "selected"),
+    [
+        ("uint[2](1)", 1),
+        ("uint[2](uint[4](1))", 1),
+        ("uint[2](true)", 1),
+        ("uint[2](false)", 0),
+        ("uint[2](bool(2))", 1),
+    ],
+)
 def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
-    tmp_path: Path, offset: str
+    tmp_path: Path, offset: str, selected: int
 ) -> None:
     from copy import deepcopy
     from dataclasses import replace
@@ -2991,7 +3000,8 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
     path = tmp_path / "cast-index.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; '
-        f"c[1] = measure q[1]; if (c[{offset}]) {{ cx q[0], q[3]; }} c[0] = measure q[2];",
+        f"c[{selected}] = measure q[1]; if (c[{offset}]) {{ cx q[0], q[3]; }} "
+        f"c[{1 - selected}] = measure q[2];",
         encoding="utf-8",
     )
     source = _load_qasm_circuit(path)
@@ -3001,7 +3011,7 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
     program = split_into_qpus(source, arch)
     files = write_distributed_program(program, tmp_path / "bundle")
     (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
-    assert record["control"]["classical_accesses"] == [1]
+    assert record["control"]["classical_accesses"] == [selected]
     manifest = replace(
         program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
     )
@@ -3024,17 +3034,23 @@ def test_persisted_qasm_constant_cast_index_keeps_only_its_bit_dependency(
 
     legacy = deepcopy(record["control"])
     legacy["classical_accesses"] = [0, 1, 2, 3]
+    operand = legacy["condition"]["index"]["operand"]
+    if operand["kind"] == "value" and operand["type"] == "Bool":
+        operand["value"] = int(operand["value"])
     accepted = reassemble_distributed_program(
         mapped, reloaded, [replace(manifest, control=legacy)], arch
     )
     assert qasm3_text(accepted) == qasm3_text(merged)
 
-    for invalid in (True, 2):
+    for invalid_type in (True, False):
         edited = deepcopy(legacy)
         literal = edited["condition"]["index"]
         while literal["kind"] == "cast":
             literal = literal["operand"]
-        literal["value"] = invalid
+        if invalid_type:
+            literal["value"] = 2 if literal["type"] == "Bool" else True
+        else:
+            literal["value"] = int(not literal["value"])
         with pytest.raises(ValueError, match="different classical control"):
             reassemble_distributed_program(
                 mapped, reloaded, [replace(manifest, control=edited)], arch

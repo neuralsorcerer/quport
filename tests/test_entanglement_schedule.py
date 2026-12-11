@@ -1211,6 +1211,66 @@ def test_transfer_deadlines_follow_work_through_local_gates(
 
 
 @pytest.mark.parametrize(
+    ("protocol", "with_feedforward", "without_feedforward"),
+    [("cat", 270, 170), ("teleport", 320, 220), ("mixed", 290, 190)],
+)
+@pytest.mark.parametrize("unit", [1.0, ulp(0.0)])
+@pytest.mark.parametrize("condition", ["measurement", "store", "independent"])
+def test_transfer_deadlines_follow_classical_feedforward(
+    protocol: str,
+    with_feedforward: int,
+    without_feedforward: int,
+    unit: float,
+    condition: str,
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=8, inter_topology="ring", async_classical=False)
+    model = LatencyModel(
+        oneq=100 * unit,
+        twoq=10 * unit,
+        swap=0.0,
+        epr_gen=10 * unit,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys, 4)
+    conditioned = arch.block_of_qpu(6).compute
+    for qpu in range(3):
+        root = arch.block_of_qpu(qpu).compute[0]
+        host = arch.block_of_qpu(qpu + 3).compute[0]
+        if protocol == "teleport" or (protocol == "mixed" and qpu == 1):
+            mapped.swap(host, root)
+        else:
+            mapped.cx(root, host)
+        if qpu < 2:
+            measured, copied = mapped.clbits[qpu], mapped.clbits[qpu + 2]
+            mapped.measure(root, measured)
+            if condition == "store":
+                mapped.store(copied, expr.lift(measured))
+            test_bit = measured if condition == "measurement" else copied
+            with mapped.if_test((test_bit, 1)):
+                mapped.x(conditioned[qpu])
+
+    # Transfers share one ring link. A root's measurement and its dependent
+    # condition must both complete after release, even on different QPUs.
+    expected = without_feedforward if condition == "independent" else with_feedforward
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == expected * unit
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if condition != "independent":
+        forged = replace(summary, makespan=(with_feedforward - 10) * unit)
+        assert any(
+            f"link (2, 3) needs at least {with_feedforward * unit}" in problem
+            for problem in audit_entanglement_schedule(forged, mapped, arch, model)
+        )
+
+
+@pytest.mark.parametrize(
     ("ports", "short_followup"), [(1, False), (2, False), (3, False), (1, True)]
 )
 def test_audit_requires_time_after_outward_source_holds(

@@ -517,6 +517,23 @@ def test_aggregate_rejects_invalid_block_caps(cap: object) -> None:
         aggregate_remote_operations(QuantumCircuit(arch.n_phys), arch, max_block_gates=cap)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_aggregate_rejects_durations_in_port_and_block_counts(unit: str) -> None:
+    import numpy as np
+
+    arch = _arch()
+    circuit = QuantumCircuit(arch.n_phys)
+    duration = np.timedelta64(1, unit)
+    for budget in (duration, [1, duration]):
+        with pytest.raises(ValueError, match="ports_per_qpu.*must be an integer"):
+            aggregate_remote_operations(circuit, arch, ports_per_qpu=budget)
+    with pytest.raises(ValueError, match="max_block_gates must be an integer"):
+        aggregate_remote_operations(circuit, arch, max_block_gates=duration)
+    assert not aggregate_remote_operations(
+        circuit, arch, ports_per_qpu=np.int64(1), max_block_gates=np.int64(1)
+    ).blocks
+
+
 def test_aggregate_rejects_wrong_argument_types() -> None:
     arch = _arch()
     with pytest.raises(ValueError, match="mapped must be a QuantumCircuit"):

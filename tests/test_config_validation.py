@@ -389,6 +389,49 @@ def test_config_keeps_previous_file_if_publication_fails(
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("kind", ["new", "regular", "hardlink"])
+def test_dump_config_uses_a_short_stage_for_a_long_output_path(
+    tmp_path: Path, kind: str
+) -> None:
+    import os
+
+    from quport.config import dump_config, load_config
+
+    if not hasattr(os, "pathconf"):
+        pytest.skip("filesystem path-length limits are unavailable")
+    tmp_path = tmp_path.resolve()
+    limit = os.pathconf(tmp_path, "PC_PATH_MAX")
+    name = "config-" + "x" * 180 + ".json"
+    remaining = limit - 4 - len(os.fsencode(tmp_path)) - len(name) - 1
+    if remaining < 2:
+        pytest.skip("cannot construct a valid path near the filesystem limit")
+
+    parent = tmp_path
+    while remaining > 201:
+        parent /= "p" * 200
+        remaining -= 201
+    if remaining > 1:
+        parent /= "p" * (remaining - 1)
+    parent.mkdir(parents=True)
+    target = parent / name
+    target.write_bytes(b"ordinary native write")
+    peer = tmp_path / "peer.json"
+    if kind == "new":
+        target.unlink()
+    elif kind == "hardlink":
+        try:
+            peer.hardlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"this filesystem does not support hard links: {exc}")
+
+    dump_config(MultiQPUConfig(n_qpus=2), target)
+
+    assert load_config(target).n_qpus == 2
+    assert list(parent.iterdir()) == [target]
+    if kind == "hardlink":
+        assert target.samefile(peer)
+
+
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
 def test_dump_config_updates_an_explicit_link_target(
     tmp_path: Path, link_kind: str

@@ -2006,6 +2006,76 @@ def test_reassembly_keeps_classical_feedforward_across_qpus_in_order() -> None:
     assert _instruction_trace(merged) == _instruction_trace(mapped)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reload_programs", [False, True])
+def test_reassembly_ignores_classical_writes_in_empty_unrolled_loops(
+    tmp_path: Path, nested: bool, reload_programs: bool
+) -> None:
+    from qiskit.circuit import BoxOp, Delay
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+        write_distributed_program,
+    )
+
+    if reload_programs:
+        pytest.importorskip("qiskit_qasm3_import")
+        from qiskit import qasm3
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    for iterations in (0, 1):
+        mapped = QuantumCircuit(arch.n_phys, 1)
+        mapped.x(other)
+        mapped.measure(other, 0)
+        if nested:
+            with mapped.box(), mapped.for_loop(range(iterations)):
+                mapped.measure(0, 0)
+        else:
+            with mapped.for_loop(range(iterations)):
+                mapped.measure(0, 0)
+        with mapped.if_test((mapped.clbits[0], True)):
+            mapped.cx(0, other)
+
+        program = split_into_qpus(mapped, arch)
+        local = dict(program.local_circuits)
+        unroll = UnrollForLoops()
+        if nested:
+            circuit = local[0].copy_empty_like()
+            first, *remaining = local[0].data
+            box = first.operation
+            assert isinstance(box, BoxOp)
+            circuit.append(
+                first.replace(operation=box.replace_blocks((unroll(box.blocks[0]),)))
+            )
+            for instruction in remaining:
+                circuit.append(instruction)
+            local[0] = circuit
+        else:
+            local[0] = unroll(local[0])
+        ops = remap_remote_ops_to_routed(program.remote_ops, local)
+        if reload_programs:
+            files = write_distributed_program(
+                DistributedProgram(local, ops), tmp_path / str(iterations)
+            )
+            local = {qpu: qasm3.load(files[f"qpu_{qpu}"]) for qpu in local}
+
+        merged = reassemble_distributed_program(mapped, local, ops, arch)
+        statements = []
+        for instruction in merged.data:
+            if isinstance(instruction.operation, BoxOp):
+                statements.extend(
+                    item.operation.name
+                    for item in instruction.operation.blocks[0].data
+                    if not isinstance(item.operation, Delay)
+                )
+            else:
+                statements.append(instruction.operation.name)
+        assert statements == ["x", "measure", *(["measure"] * iterations), "if_else"]
+
+
 @pytest.mark.parametrize("representation", ["split", "routed", "openqasm"])
 def test_reassembly_keeps_implicit_condition_after_its_measurement(
     representation: str,
@@ -3946,6 +4016,78 @@ def test_persisted_remote_gate_replays_effective_arguments(
     assert Operator(live.assign_parameters({parameter: 0.375})).equiv(
         Operator(expected)
     )
+
+
+@pytest.mark.parametrize("scale", ["bare", "double", "half"])
+def test_persisted_remote_gate_replays_after_a_secondary_input_cancels(
+    tmp_path: Path, scale: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    kept, canceled = Parameter("2keep"), Parameter("3gone")
+    argument = {"bare": kept, "double": 2 * kept, "half": kept / 2}[scale] + (
+        canceled - canceled
+    )
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(argument, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    saved = replace(
+        program.remote_ops[0],
+        params=tuple(record["params"]),
+        qasm_input_aliases=record["qasm_input_aliases"],
+    )
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    merged = reassemble_distributed_program(reloaded, local, [saved], arch)
+    names = program.qasm_input_names
+    assert names is not None
+    assert record["qasm_input_aliases"] == {kept.name: names[kept]}
+    assert record["params"][0]["type"] == (
+        "Parameter" if scale == "bare" else "ParameterExpression"
+    )
+    assert [parameter.name for parameter in merged.parameters] == [names[kept]]
+
+    legacy = replace(
+        saved,
+        params=({"type": "ParameterExpression", "repr": str(argument)},),
+        qasm_input_aliases={kept.name: names[kept], canceled.name: names[canceled]},
+    )
+    assert reassemble_distributed_program(reloaded, local, [legacy], arch) == merged
+    live = reassemble_distributed_program(mapped, local, [legacy], arch)
+    values = {kept: 0.375, canceled: 0.625}
+    expected = Operator(mapped.assign_parameters(values))
+    assert Operator(live.assign_parameters(values, strict=False)).equiv(expected)
+    assert Operator(merged.assign_parameters({names[kept]: 0.375})).equiv(expected)
+
+    invented = "4invented"
+    wrong = replace(
+        legacy,
+        qasm_input_aliases={
+            kept.name: names[kept],
+            invented: f"quport_input_{invented.encode().hex()}",
+        },
+    )
+    with pytest.raises(ValueError, match="aliases do not match"):
+        reassemble_distributed_program(reloaded, local, [wrong], arch)
 
 
 def test_persisted_remote_gate_replays_a_standalone_vector_input(

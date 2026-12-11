@@ -1046,6 +1046,20 @@ def test_build_telegate_circuit_validates_arguments() -> None:
         build_telegate_circuit(qc, arch, object())  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("budget", [True, -1, (0, 0)])
+def test_protocol_validates_ports_for_an_explicit_empty_plan(budget) -> None:
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    mapped = QuantumCircuit(1)
+    mapped.h(0)
+    plan = aggregate_remote_operations(mapped, arch)
+    assert not plan.blocks
+    with pytest.raises(ValueError, match="ports_per_qpu"):
+        build_telegate_circuit(mapped, arch, plan, ports_per_qpu=budget)
+    with pytest.raises(ValueError, match="ports_per_qpu"):
+        verify_telegate_equivalence(mapped, arch, plan, ports_per_qpu=budget)
+    assert verify_telegate_equivalence(mapped, arch, plan, ports_per_qpu=(0,))
+
+
 def test_verification_seed_must_be_an_integer() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)
@@ -3850,6 +3864,47 @@ def test_verifiers_check_effective_custom_annotation_matrices(
         assert verify_telegate_equivalence(actual, arch)
         assert verify_distributed_program(reference, {0: actual}, (), arch)
     else:
+        with pytest.raises(ValueError, match="not unitary"):
+            verify_telegate_equivalence(actual, arch)
+        with pytest.raises(ValueError, match="not unitary"):
+            verify_distributed_program(reference, {0: actual}, (), arch)
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_verifiers_respect_bare_base_under_inherited_annotations(valid: bool) -> None:
+    import numpy as np
+    from qiskit.circuit import AnnotatedOperation, PowerModifier
+    from qiskit.circuit.library import UnitaryGate
+
+    from quport.protocol import verify_distributed_program
+
+    class AuthoredMatrix(UnitaryGate):
+        def __init__(self, stored: float, effective: float) -> None:
+            super().__init__(stored * np.eye(2), check_input=False)
+            self.effective = effective
+
+        def __array__(self, dtype=None, copy=None):
+            return np.array(self.effective * np.diag([1, -1]), dtype=dtype)
+
+    class InheritedAnnotation(AnnotatedOperation):
+        def copy(self):
+            return type(self)(self.base_op.copy(), self.modifiers.copy())
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    reference = QuantumCircuit(1)
+    actual = QuantumCircuit(1)
+    if valid:
+        reference.z(0)
+        operation = InheritedAnnotation(AuthoredMatrix(0.5, 1.0), PowerModifier(1))
+        actual.append(operation, [0])
+        assert verify_telegate_equivalence(actual, arch)
+        assert verify_distributed_program(reference, {0: actual}, (), arch)
+    else:
+        for scale in (0.5, 2.0):
+            operation = InheritedAnnotation(
+                AuthoredMatrix(1.0, scale), PowerModifier(1)
+            )
+            actual.append(operation, [0])
         with pytest.raises(ValueError, match="not unitary"):
             verify_telegate_equivalence(actual, arch)
         with pytest.raises(ValueError, match="not unitary"):

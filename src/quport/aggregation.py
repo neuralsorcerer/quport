@@ -57,11 +57,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from numbers import Integral
 from typing import Any, Literal
 
 from qiskit import QuantumCircuit
 
+from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import (
     _definition_diagonal_positions,
@@ -429,11 +429,11 @@ def _validate_ports(
     """Normalize the per-QPU comm-port budget to one non-negative int per QPU."""
     if ports_per_qpu is None:
         value = default
-        if type(value) is bool or not isinstance(value, Integral) or int(value) < 0:
+        if not _is_integral_index(value) or int(value) < 0:
             raise ValueError("comm_qubits_per_qpu must be a non-negative integer")
         return [int(value)] * n_qpus
 
-    if type(ports_per_qpu) is not bool and isinstance(ports_per_qpu, Integral):
+    if _is_integral_index(ports_per_qpu):
         value = int(ports_per_qpu)
         if value < 0:
             raise ValueError("ports_per_qpu must be non-negative")
@@ -448,7 +448,7 @@ def _validate_ports(
 
     out: list[int] = []
     for index, entry in enumerate(ports_per_qpu):
-        if type(entry) is bool or not isinstance(entry, Integral):
+        if not _is_integral_index(entry):
             raise ValueError(f"ports_per_qpu[{index}] must be an integer")
         value = int(entry)
         if value < 0:
@@ -460,7 +460,7 @@ def _validate_ports(
 def _validate_max_block_gates(max_block_gates: int | None) -> int | None:
     if max_block_gates is None:
         return None
-    if type(max_block_gates) is bool or not isinstance(max_block_gates, Integral):
+    if not _is_integral_index(max_block_gates):
         raise ValueError("max_block_gates must be an integer")
     value = int(max_block_gates)
     if value <= 0:
