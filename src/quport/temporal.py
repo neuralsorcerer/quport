@@ -57,7 +57,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from quport._validation import _is_integral_index
-from quport.hypergraph import PacketDecomposition, ebit_cost
+from quport.hypergraph import PacketDecomposition, _record_items, ebit_cost
 
 __all__ = [
     "TemporalCost",
@@ -112,24 +112,20 @@ class TemporalPartition:
     assignments: tuple[tuple[int, ...], ...]
 
     def __post_init__(self) -> None:
-        # All views of a valid plan use built-in QPU labels. Leave malformed
-        # entries for the existing cost validation to diagnose.
-        if not isinstance(self.assignments, tuple) or not all(
-            isinstance(assignment, tuple) for assignment in self.assignments
-        ):
-            return
-        if any(
-            type(qpu) is not int
-            for assignment in self.assignments
-            for qpu in assignment
-        ):
-            assignments = tuple(
-                tuple(
-                    (int(qpu) if _is_integral_index(qpu) else qpu) for qpu in assignment
-                )
-                for assignment in self.assignments
+        windows = _record_items(self.windows, label="windows")
+        # Snapshot nested sequences while leaving invalid labels for the
+        # cost evaluator to diagnose with the circuit's QPU range.
+        assignments = tuple(
+            tuple(
+                int(qpu) if _is_integral_index(qpu) else qpu
+                for qpu in _record_items(assignment, label=f"assignment {index}")
             )
-            object.__setattr__(self, "assignments", assignments)
+            for index, assignment in enumerate(
+                _record_items(self.assignments, label="assignments")
+            )
+        )
+        object.__setattr__(self, "windows", windows)
+        object.__setattr__(self, "assignments", assignments)
 
     @property
     def n_qubits(self) -> int:
@@ -146,7 +142,7 @@ class TemporalPartition:
         for boundary in range(len(self.assignments) - 1):
             before = self.assignments[boundary]
             after = self.assignments[boundary + 1]
-            for qubit, (source, target) in enumerate(zip(before, after)):
+            for qubit, (source, target) in enumerate(zip(before, after, strict=True)):
                 if source != target:
                     moves.append((qubit, boundary, source, target))
         return tuple(moves)
@@ -500,15 +496,20 @@ def static_temporal_partition(
     and ``True`` into QPU 1, and the cost would then describe a placement the
     caller never gave.
     """
+    if isinstance(part, str | bytes | bytearray):
+        raise ValueError("part must be a sequence of integer QPU indices")
+    labels = []
     for index, qpu in enumerate(part):
         if not _is_integral_index(qpu):
             raise ValueError(f"part[{index}] must be an integer QPU index")
-    assignment = tuple(int(qpu) for qpu in part)
-    if not windows:
+        labels.append(int(qpu))
+    assignment = tuple(labels)
+    window_list = tuple(windows)
+    if not window_list:
         raise ValueError("windows must not be empty")
     return TemporalPartition(
-        windows=tuple(windows),
-        assignments=tuple(assignment for _ in windows),
+        windows=window_list,
+        assignments=(assignment,) * len(window_list),
     )
 
 
@@ -599,6 +600,7 @@ def optimize_temporal_partition(
             raise ValueError("seed must be an integer or None")
         seed = int(seed)
     seed_partition = static_temporal_partition(part, windows)
+    windows = seed_partition.windows
     starts, last_stop = _validate_temporal_partition(
         seed_partition, n_qubits=n_qubits, n_qpus=n_qpus_value
     )

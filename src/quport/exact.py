@@ -108,7 +108,8 @@ class PartitionGap:
         exceeds the floating-point range.
     optimal:
         The proved optimum, or the lowest cost among the supplied partition and
-        the search results if the search ran out of nodes.
+        the search results if the search ran out of nodes. A cut beyond the
+        floating-point range is displayed as infinity.
     proved_optimal:
         Whether ``optimal`` is the proved optimum. When false the search ran out
         of nodes, so the true optimum may be lower and ``absolute`` is a
@@ -572,7 +573,9 @@ def _solve_partition(
 
     if objective == "cut":
         assert weights is not None
-        if exhausted:
+        if exhausted or incumbent is not None:
+            # Gap calculations retain the exact costs, so they can still
+            # compare two cuts that both display as infinity.
             try:
                 reported = best_cost / cost.units_per_weight
             except OverflowError:
@@ -604,6 +607,8 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
     could score below the optimum and be reported as a heuristic that beat the
     proved optimum, when the real fault is that it solved a different problem.
     """
+    if isinstance(part, str | bytes | bytearray):
+        raise ValueError("part must be a sequence of integer QPU indices")
     assignments: list[int] = []
     loads: dict[int, int] = {}
     for index, label in enumerate(part):

@@ -20,7 +20,7 @@ from typing import Any, Callable, TypeVar, cast
 
 import typer
 from qiskit import QuantumCircuit, qasm2, qasm3
-from qiskit.circuit import CircuitError, Parameter
+from qiskit.circuit import BoxOp, CircuitError, ControlFlowOp, Parameter
 from qiskit.exceptions import MissingOptionalLibraryError
 from qiskit.qasm3.exceptions import QASM3ExporterError, QASM3ImporterError
 from qiskit.transpiler.exceptions import TranspilerError
@@ -35,6 +35,7 @@ from quport._artifacts import (
     stage_output,
     stage_output_with_rollback,
 )
+from quport._qiskit_compat import _legacy_mcx_synthesis
 from quport.architecture import MultiQPUArchitecture, validate_architecture_config
 from quport.compiler import compile_distributed
 from quport.config import (
@@ -101,8 +102,10 @@ def _print_path(message: str) -> None:
     console.print(message, soft_wrap=True, markup=False, highlight=False)
 
 
-def _skip_qasm_header_trivia(source: str, index: int) -> int:
-    """Skip ASCII whitespace and line comments between header tokens."""
+def _skip_qasm_header_trivia(
+    source: str, index: int, *, block_comments: bool = False
+) -> int:
+    """Skip whitespace and comments allowed at this point in the header."""
     end = len(source)
     while index < end:
         if source[index] in " \t\r\n\f\v":
@@ -111,6 +114,11 @@ def _skip_qasm_header_trivia(source: str, index: int) -> int:
             index += 2
             while index < end and source[index] not in "\r\n":
                 index += 1
+        elif block_comments and source.startswith("/*", index):
+            closing = source.find("*/", index + 2)
+            if closing < 0:
+                return end
+            index = closing + 2
         else:
             break
     return index
@@ -140,11 +148,16 @@ def _qasm_version(source: str) -> int | None:
     if not source.startswith(keyword, index):
         return None
     after_keyword = index + len(keyword)
-    major = _skip_qasm_header_trivia(source, after_keyword)
-    if major == after_keyword or major == end or source[major] not in "23":
+    version_start = _skip_qasm_header_trivia(source, after_keyword)
+    if version_start == after_keyword:
+        return None
+    index = version_start
+    while index < end and "0" <= source[index] <= "9":
+        index += 1
+    major = source[version_start:index].lstrip("0")
+    if major not in ("2", "3"):
         return None
 
-    index = major + 1
     if source.startswith(".", index):
         index += 1
         minor = index
@@ -153,8 +166,10 @@ def _qasm_version(source: str) -> int | None:
         if index == minor:
             return None
 
-    index = _skip_qasm_header_trivia(source, index)
-    return int(source[major]) if source.startswith(";", index) else None
+    # OpenQASM 3's version token ends its special lexer mode. Block comments
+    # are legal between that token and its terminating semicolon.
+    index = _skip_qasm_header_trivia(source, index, block_comments=major == "3")
+    return int(major) if source.startswith(";", index) else None
 
 
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
@@ -271,6 +286,39 @@ def _qasm2_custom_instructions(
     return instructions
 
 
+def _validate_qasm_numbers(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Check numeric circuit data without expanding lazy gate definitions."""
+    pending = [circuit]
+    seen: dict[int, QuantumCircuit] = {}
+    while pending:
+        body = pending.pop()
+        if id(body) in seen:
+            continue
+        seen[id(body)] = body
+        phase = body.global_phase
+        if isinstance(phase, float) and not math.isfinite(phase):
+            raise ValueError("an OpenQASM global phase must be finite")
+        for instruction in body.data:
+            operation = instruction.operation
+            if isinstance(operation, ControlFlowOp):
+                pending.extend(operation.blocks)
+            elif isinstance(
+                definition := getattr(operation, "_definition", None), QuantumCircuit
+            ):
+                pending.append(definition)
+            values = operation.params
+            if isinstance(operation, BoxOp):
+                values = [*values, operation.duration]
+            if any(
+                isinstance(value, float) and not math.isfinite(value)
+                for value in values
+            ):
+                raise ValueError(
+                    f"numeric values for {operation.name!r} must be finite"
+                )
+    return circuit
+
+
 def _load_qasm_circuit(
     input_qasm: str, *, include_files: list[Path] | None = None
 ) -> QuantumCircuit:
@@ -316,6 +364,7 @@ def _load_qasm_circuit(
                     "gate and its uses in the OpenQASM 2 input"
                 ) from exc
             raise
+        _validate_qasm_numbers(circuit)
         if include_files is not None:
             include_files.extend(includes.values())
         return circuit
@@ -358,7 +407,8 @@ def _load_qasm_circuit(
                 return compatible
 
         try:
-            circuit = qasm3.loads(source)
+            with _legacy_mcx_synthesis():
+                circuit = qasm3.loads(source)
         except (
             QASM3ImporterError,
             CircuitError,
@@ -404,6 +454,18 @@ def _load_qasm_circuit(
                 and "gphase" in source
                 and "name conflict" in str(exc).lower()
             )
+            # New and legacy parameter backends fail differently when an
+            # integer phase coefficient is too wide for symbolic multiplication.
+            phase_integer_scale = (
+                isinstance(exc, TypeError)
+                and "gphase" in source
+                and str(exc).startswith(
+                    (
+                        "unsupported operand type(s) for *:",
+                        "ufunc 'isfinite' not supported",
+                    )
+                )
+            )
             if not (
                 isinstance(exc, QASM3ImporterError)
                 or typed_index_error
@@ -412,6 +474,7 @@ def _load_qasm_circuit(
                 or range_size_error
                 or repeated_bit_error
                 or phase_binding_conflict
+                or phase_integer_scale
             ):
                 raise
             if not has_phase_modifier:
@@ -434,7 +497,8 @@ def _load_qasm_circuit(
 
     if version == 3:
         try:
-            return _attach_coordinated_qasm_inputs(parse_qasm3(), source)
+            circuit = _validate_qasm_numbers(parse_qasm3())
+            return _attach_coordinated_qasm_inputs(circuit, source)
         except MissingOptionalLibraryError as exc:
             raise typer.BadParameter(
                 "OpenQASM 3 input requires Qiskit's optional importer. "
@@ -446,7 +510,7 @@ def _load_qasm_circuit(
             ) from exc
 
     try:
-        return parse_qasm3()
+        return _validate_qasm_numbers(parse_qasm3())
     except MissingOptionalLibraryError:
         try:
             return parse_qasm2()
@@ -1179,17 +1243,18 @@ def sweep(
             # spelling. Read it as a stream so pandas cannot infer a codec or URL.
             with Path(out).open(encoding="utf-8", newline="") as csv_file:
                 df = pd.read_csv(csv_file)
+            axes = fig.add_subplot()
             method_labels = benchmark_method_labels()
             for method, rows in df.groupby("method"):
-                plt.scatter(
+                axes.scatter(
                     rows["ports"],
                     rows["cost_mean"],
                     label=method_labels.get(float(method), str(method)),
                 )
-            plt.xlabel("comm ports per QPU")
-            plt.ylabel("mean estimated cost")
+            axes.set_xlabel("comm ports per QPU")
+            axes.set_ylabel("mean estimated cost")
             if not df.empty:
-                plt.legend()
+                axes.legend()
             _refuse_a_directory(plot)
             with stage_output(Path(plot), stage_linked_files=True) as staged:
                 _refuse_replacing("--out", out, plot)

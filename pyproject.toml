@@ -24,7 +24,7 @@ dependencies = [
   "qiskit>=2.0.0,!=2.1.*,<3; python_version < '3.14'",
   "qiskit>=2.2.0,<3; python_version >= '3.14'",
   "numpy>=1.23",
-  "typer>=0.12",
+  "typer>=0.26",
   "rich>=13.7",
 ]
 
@@ -50,6 +50,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 quport = ["py.typed"]
+
+[tool.black]
+target-version = ["py312"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -21,8 +21,10 @@ from typing import Any, Literal
 
 from quport._artifacts import open_text_output
 from quport._validation import (
+    _coerce_binary_weight,
     _is_integral_index,
     _sum_finite_floats,
+    _validate_nonnegative_number,
     validate_finite_result,
     validate_nonnegative_finite_float,
     validate_nonnegative_integral,
@@ -91,11 +93,9 @@ def _round_latency(value: Fraction, *, label: str) -> float:
 
 def _validate_latency_coefficient(value: object, *, label: str) -> int | float:
     """Keep integral latency coefficients exact after validating float range."""
-    if _is_integral_index(value):
-        integer = int(value)
-        rounded = validate_nonnegative_finite_float(integer, label=label)
-        return integer if integer != rounded else rounded
-    return validate_nonnegative_finite_float(value, label=label)
+    return _validate_nonnegative_number(
+        value, label=label, coerce=_coerce_binary_weight
+    )
 
 
 def _normalize_basis_gates(value: object) -> tuple[str, ...]:
@@ -375,25 +375,47 @@ def _reject_duplicate_fields(keys: Iterable[str], path: str) -> None:
         seen.add(key)
 
 
-def _check_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
-    """Check each source mapping before PyYAML resolves the merges."""
+def _resolve_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
+    """Validate and resolve YAML merge precedence before constructing values."""
+    if not isinstance(root, yaml.MappingNode):
+        return
+    string_tag = "tag:yaml.org,2002:str"
+    merge_tag = "tag:yaml.org,2002:merge"
     pending = [root]
     checked: set[int] = set()
+    fields_by_priority: list[tuple[Any, Any]] = []
     while pending:
         node = pending.pop()
-        if not isinstance(node, yaml.MappingNode) or id(node) in checked:
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError(
+                f"Config file {path!r} has a YAML merge source that is not a mapping"
+            )
+        if id(node) in checked:
             continue
         checked.add(id(node))
         _reject_duplicate_fields(
-            (key.value for key, _ in node.value if key.tag == "tag:yaml.org,2002:str"),
+            (
+                "<<" if key.tag == merge_tag else key.value
+                for key, _ in node.value
+                if key.tag in (string_tag, merge_tag)
+            ),
             path,
         )
         for key, source in node.value:
-            if key.tag == "tag:yaml.org,2002:merge":
+            if key.tag == merge_tag:
                 if isinstance(source, yaml.SequenceNode):
-                    pending.extend(source.value)
+                    pending.extend(reversed(source.value))
                 else:
                     pending.append(source)
+            elif key.tag == string_tag:
+                fields_by_priority.append((key, source))
+            else:
+                raise ValueError(
+                    f"Config file {path!r} contains a non-string key: {key.value!r}"
+                )
+    # A mapping's explicit fields win over its defaults. Within a sequence
+    # of defaults, earlier mappings win. PyYAML versions differ on the latter.
+    root.value = list(reversed(fields_by_priority))
 
 
 def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
@@ -414,17 +436,30 @@ def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
         _reject_duplicate_fields((key for key, _ in pairs), filename)
         return dict(pairs)
 
+    def json_float(token: str) -> float:
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError(
+                f"Config file {filename!r} contains a non-finite JSON number: {token}"
+            )
+        return number
+
     with open(path, encoding="utf-8-sig") as handle:
         if yaml is not None:
             loader = yaml.SafeLoader(handle)
             try:
                 node = loader.get_single_node()
-                _check_yaml_config_fields(yaml, node, filename)
+                _resolve_yaml_config_fields(yaml, node, filename)
                 data = None if node is None else loader.construct_document(node)
             finally:
                 loader.dispose()
         else:
-            data = json.load(handle, object_pairs_hook=json_object)
+            data = json.load(
+                handle,
+                object_pairs_hook=json_object,
+                parse_float=json_float,
+                parse_constant=json_float,
+            )
     return MultiQPUConfig(**_validate_config_data(data, filename))
 
 
@@ -463,7 +498,7 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     # deep-copying objects that support float() but cannot be copied.
     values = {field.name: getattr(cfg, field.name) for field in fields(cfg)}
     try:
-        values["switch_reconfig_delay"] = validate_nonnegative_finite_float(
+        values["switch_reconfig_delay"] = _validate_latency_coefficient(
             values["switch_reconfig_delay"], label="switch_reconfig_delay"
         )
     except ValueError:

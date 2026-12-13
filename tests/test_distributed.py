@@ -21,6 +21,57 @@ from quport.config import MultiQPUConfig
 from quport.distributed import DistributedProgram, split_into_qpus
 
 
+@pytest.mark.parametrize("statement", ["break", "continue"])
+def test_distributed_bundle_requires_a_loop_scope_for_jumps(
+    tmp_path: Path, statement: str
+) -> None:
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp
+
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    jump = {"break": BreakLoopOp, "continue": ContinueLoopOp}[statement]
+    use_loop = QuantumCircuit(arch.n_phys, 1)
+    for nested in (False, True):
+        circuit = use_loop.copy_empty_like()
+        if nested:
+            body = QuantumCircuit(1)
+            body.append(jump(1, 0), [0])
+            circuit.if_test((circuit.clbits[0], True), body, [0], [])
+        else:
+            circuit.append(jump(1, 0), [0])
+        with pytest.raises(ValueError, match="must appear inside a loop"):
+            split_into_qpus(circuit, arch)
+        with pytest.raises(ValueError, match="must appear inside a loop"):
+            qasm3_text(circuit)
+        with pytest.raises(ValueError, match="must appear inside a loop"):
+            reassemble_distributed_program(use_loop, {0: circuit}, [], arch)
+
+    with use_loop.for_loop(range(2)):
+        with use_loop.if_test((use_loop.clbits[0], True)):
+            getattr(use_loop, f"{statement}_loop")()
+        use_loop.x(0)
+    use_loop.cx(0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(use_loop, arch)
+    paths = write_distributed_program(program, tmp_path)
+    assert f"\n    {statement};" in paths["qpu_0"].read_text(encoding="utf-8")
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+
+    local = {
+        qpu: _load_qasm_circuit(paths[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    merged = reassemble_distributed_program(use_loop, local, program.remote_ops, arch)
+    loop, _ = merged.data
+    conditional, _ = loop.operation.blocks[0].data
+    assert isinstance(conditional.operation.blocks[0].data[0].operation, jump)
+
+
 def test_split_into_qpus_multiqubit_remote_op_is_deterministic() -> None:
     cfg = MultiQPUConfig(
         n_qpus=3,
@@ -805,6 +856,53 @@ def test_bundle_refuses_qubit_declarations_that_change_physical_indices(
     with pytest.raises(ValueError, match="change the physical qubit indices"):
         write_distributed_program(program, tmp_path)
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("header", float("nan")),
+        ("scalar", float("inf")),
+        ("gate", float("-inf")),
+        ("delay", float("inf")),
+        ("compound duration", float("nan")),
+        ("box", float("inf")),
+    ],
+)
+def test_bundle_rejects_nonfinite_openqasm_values_before_publication(
+    tmp_path: Path, kind: str, value: float
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.distributed import qasm3_text, write_distributed_program
+
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), tmp_path)
+    contents = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
+
+    invalid = QuantumCircuit(1)
+    if kind == "header":
+        invalid.global_phase = value
+    elif kind == "scalar":
+        invalid.append(GlobalPhaseGate(value), [])
+    elif kind == "gate":
+        invalid.rx(value, 0)
+    elif kind == "delay":
+        invalid.delay(value, 0, unit="ns")
+    elif kind == "compound duration":
+        invalid.delay(expr.mul(Duration.ns(1.0), value), 0, unit="expr")
+    else:
+        with invalid.box(duration=value, unit="ns"):
+            invalid.h(0)
+
+    with pytest.raises(ValueError, match="must be a finite real value in OpenQASM 3"):
+        qasm3_text(invalid)
+    with pytest.raises(ValueError, match="must be a finite real value in OpenQASM 3"):
+        write_distributed_program(DistributedProgram({0: invalid}, []), tmp_path)
+    assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == contents
 
 
 def test_write_distributed_program_can_skip_empty_local_circuits(
@@ -2482,6 +2580,42 @@ def test_reassembly_preserves_local_feedforward_in_static_loops(
                 "measure",
             ]
             assert merged.qubits[other] in accesses[-2].qubits
+
+
+def test_reassembly_orders_unrolled_read_only_loop_before_remote_read() -> None:
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    from quport.distributed import (
+        reassemble_distributed_program,
+        remap_remote_ops_to_routed,
+    )
+
+    arch = _wide_gate_arch(2, 2)
+    other = arch.block_of_qpu(1).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.measure(other, 0)
+    with mapped.for_loop(range(2)):
+        with mapped.if_test((mapped.clbits[0], True)) as otherwise:
+            mapped.x(0)
+        with otherwise:
+            mapped.y(0)
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.cx(0, other)
+    mapped.measure(0, 0)
+
+    program = split_into_qpus(mapped, arch)
+    local = dict(program.local_circuits)
+    local[0] = UnrollForLoops()(local[0])
+    ops = remap_remote_ops_to_routed(program.remote_ops, local)
+    merged = reassemble_distributed_program(mapped, local, ops, arch)
+
+    assert _instruction_trace(merged) == [
+        ("measure", [other], [0]),
+        ("if_else", [0], [0]),
+        ("if_else", [0], [0]),
+        ("if_else", [0, other], [0]),
+        ("measure", [0], [0]),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -4923,6 +5057,73 @@ def test_persisted_remote_gate_accepts_alternate_sdk_operand_order(
         wrong = replace(manifest, params=({**parameter, "repr": spelling},))
         with pytest.raises(ValueError, match="gives parameters"):
             reassemble_distributed_program(native, local, [wrong], arch)
+
+
+@pytest.mark.parametrize(
+    ("angle", "axis", "different_axis"),
+    [
+        ("theta", "phi", "ｐhi"),
+        ("theta", "τ", "𝜏"),
+        ("import", "async", "class"),
+        ("True", "False", "None"),
+    ],
+)
+def test_persisted_remote_gate_accepts_a_negated_product_in_a_sum(
+    tmp_path: Path, angle: str, axis: str, different_axis: str
+) -> None:
+    import json
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    theta, phi = Parameter(angle), Parameter(axis)
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.rzz(1.25 * theta - 0.5 * phi, 0, arch.block_of_qpu(1).compute[0])
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    (parameter,) = record["params"]
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    path = tmp_path / "mapped.qasm"
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    names = program.qasm_input_names
+    assert names is not None
+    values = {names[theta]: 0.5, names[phi]: 0.125}
+
+    for spelling in (
+        parameter["repr"],
+        f"(-0.5)*{axis} + 1.25*{angle}",
+        f"1.25*{angle} - 0.5*{axis}",
+    ):
+        remote = replace(
+            program.remote_ops[0], params=({**parameter, "repr": spelling},)
+        )
+        merged = reassemble_distributed_program(reloaded, local, [remote], arch)
+        bound = merged.assign_parameters(values)
+        assert bound.data[0].operation.params == [0.5625]
+
+    for spelling in (
+        f"0.5*{axis} + 1.25*{angle}",
+        f"(-0.5)*{different_axis} + 1.25*{angle}",
+        f"(-0.5)*quport_keyword_0 + 1.25*{angle}",
+    ):
+        wrong = replace(
+            program.remote_ops[0], params=({**parameter, "repr": spelling},)
+        )
+        with pytest.raises(ValueError, match="gives parameters"):
+            reassemble_distributed_program(reloaded, local, [wrong], arch)
 
 
 @pytest.mark.parametrize("scale", ["bare", "double", "half"])
@@ -9439,6 +9640,29 @@ def test_reassembly_checks_an_explicit_routing_permutation(
         )
 
 
+def test_reassembly_rejects_duration_values_in_a_routing_permutation() -> None:
+    import numpy as np
+
+    from quport.distributed import reassemble_distributed_program
+
+    arch = _wide_gate_arch(2, 1)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(0)
+    program = split_into_qpus(mapped, arch)
+    args = (mapped, program.local_circuits, program.remote_ops, arch)
+
+    assert reassemble_distributed_program(
+        *args, routing_permutation=[np.uint64(0), 1, 2, 3]
+    ) == reassemble_distributed_program(*args)
+    for unit in ("ns", "s"):
+        with pytest.raises(
+            ValueError, match="routing_permutation position must be an integer"
+        ):
+            reassemble_distributed_program(
+                *args, routing_permutation=[np.timedelta64(0, unit), 1, 2, 3]
+            )
+
+
 def test_reassembly_checks_an_explicit_permutation_against_live_layout() -> None:
     from qiskit.transpiler import Layout, TranspileLayout
 
@@ -10290,6 +10514,56 @@ def test_reassembly_rebinds_an_imported_global_phase_parameter() -> None:
     assert Operator(merged.assign_parameters({phase: 0.5})) == Operator(
         mapped.assign_parameters({phase: 0.5})
     )
+
+
+@pytest.mark.parametrize("coordinated", [False, True])
+def test_reassembly_rebinds_both_inputs_in_a_symbolic_global_phase(
+    tmp_path: Path, coordinated: bool
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    pytest.importorskip("qiskit_qasm3_import")
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = _wide_gate_arch(2, 1)
+    other = arch.block_of_qpu(1).compute[0]
+    theta, omega = Parameter("theta"), Parameter("omega")
+    mapped = QuantumCircuit(arch.n_phys, global_phase=theta / (3 + omega))
+    mapped.rx(theta + omega, 0)
+    mapped.rz(omega, other)
+    mapped.cx(0, other)
+    program = split_into_qpus(mapped, arch)
+    bundle = program if coordinated else replace(program, qasm_input_names=None)
+    files = write_distributed_program(bundle, tmp_path / "bundle")
+    local = {
+        qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in program.local_circuits
+    }
+    source_path = tmp_path / "mapped.qasm"
+    source_path.write_text(qasm3_text(mapped), encoding="utf-8")
+    values = {"theta": 0.613, "omega": 0.174}
+    expected = Operator(mapped.assign_parameters(values)).data
+
+    for reference in (mapped, _load_qasm_circuit(source_path)):
+        merged = reassemble_distributed_program(
+            reference, local, program.remote_ops, arch
+        )
+        assert set(merged.parameters) == set(reference.parameters)
+        np.testing.assert_allclose(
+            Operator(merged.assign_parameters(values)).data,
+            expected,
+            rtol=0,
+            atol=1e-14,
+        )
 
 
 def test_manifest_params_with_no_json_form_are_compared_by_type() -> None:
@@ -11764,6 +12038,44 @@ def test_qasm3_text_keeps_distinct_phases_in_same_name_gate_definitions() -> Non
     assert loaded.data[1].operation.name != "outer"
     assert loaded.data[2].operation.name == loaded.data[1].operation.name
     np.testing.assert_array_equal(Operator(loaded).data, Operator(circuit).data)
+
+
+@pytest.mark.parametrize("representation", ["bound", "symbolic", "nested"])
+def test_qasm3_text_preserves_the_axis_of_large_equatorial_rotations(
+    tmp_path: Path, representation: str
+) -> None:
+    import numpy as np
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    pytest.importorskip("qiskit_qasm3_import")
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    angle, axis = Parameter("theta"), Parameter("phi")
+    source = QuantumCircuit(1, name="r")
+    source.r(angle, axis, 0)
+    source.r(0.48, -axis, 0)
+    if representation == "nested":
+        wrapper = QuantumCircuit(1)
+        wrapper.append(source.to_gate(), [0])
+        source = wrapper
+
+    values = {"theta": 1e16, "phi": 1e16}
+    reference = source.assign_parameters(values)
+    path = tmp_path / "rotations.qasm"
+    path.write_text(
+        qasm3_text(reference if representation == "bound" else source),
+        encoding="utf-8",
+    )
+    reloaded = _load_qasm_circuit(path)
+    if representation != "bound":
+        reloaded = reloaded.assign_parameters(values)
+
+    np.testing.assert_allclose(
+        Operator(reloaded).data, Operator(reference).data, rtol=0, atol=1e-14
+    )
 
 
 @pytest.mark.parametrize("bind_before_export", [False, True])
@@ -13426,6 +13738,44 @@ def test_bundle_restores_previous_files_after_interrupt_during_rename(
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
+@pytest.mark.parametrize("moved_entry", ["destination", "staging"])
+def test_bundle_does_not_clean_up_another_writers_staging_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved_entry: str
+) -> None:
+    from quport.distributed import write_distributed_program
+
+    directory = tmp_path / "bundle"
+    moved = tmp_path / "moved"
+    staging = directory / ".quport-write"
+    previous = QuantumCircuit(1)
+    previous.x(0)
+    write_distributed_program(DistributedProgram({0: previous}, []), directory)
+    original = (directory / "qpu_0.qasm").read_bytes()
+    replace = Path.replace
+
+    def move_directory_after_install(source: Path, target: Path) -> Path:
+        result = replace(source, target)
+        if source.parent.name == "new" and target.name == "qpu_0.qasm":
+            if moved_entry == "destination":
+                directory.rename(moved)
+                directory.mkdir()
+            else:
+                staging.rename(moved)
+            staging.mkdir()
+            (staging / "pending.txt").write_text("other writer", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(Path, "replace", move_directory_after_install)
+    with pytest.raises(OSError, match="could not restore the previous bundle"):
+        write_distributed_program(
+            DistributedProgram({0: QuantumCircuit(1)}, []), directory
+        )
+
+    assert (staging / "pending.txt").read_text(encoding="utf-8") == "other writer"
+    original_staging = moved / staging.name if moved_entry == "destination" else moved
+    assert (original_staging / "previous" / "qpu_0.qasm").read_bytes() == original
+
+
 def test_bundle_refuses_an_overlapping_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -13714,7 +14064,9 @@ def test_a_live_manifest_naming_other_nested_values_is_refused(kind: str) -> Non
         reassemble_distributed_program(mapped, program.local_circuits, foreign, arch)
 
 
-@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.filterwarnings(
+    "ignore:the matrix subclass is not the recommended way:PendingDeprecationWarning"
+)
 def test_subclassed_and_object_array_parameters_survive_the_manifest_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -13799,7 +14151,9 @@ def test_a_json_manifest_is_read_by_the_form_it_was_written_in(
     reassemble_distributed_program(mapped, program.local_circuits, ops, arch)
 
 
-@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning")
+@pytest.mark.filterwarnings(
+    "ignore:the matrix subclass is not the recommended way:PendingDeprecationWarning"
+)
 @pytest.mark.parametrize("dtype", ["text", "object"])
 def test_a_text_or_object_matrix_parameter_matches_its_copy(dtype: str) -> None:
     """A raveled matrix is still a matrix, so comparing its elements one by

@@ -22,6 +22,7 @@ from typing import Any, TypeAlias, cast
 from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.circuit import (
     Barrier,
+    BoxOp,
     BreakLoopOp,
     CircuitInstruction,
     Clbit,
@@ -63,7 +64,7 @@ from quport.config import (
     _validate_latency_coefficient,
     validate_epr_success_prob,
 )
-from quport.entanglement import is_directive, is_standard_gate
+from quport.entanglement import _is_native_swap, is_directive
 from quport.network import UNREACHABLE_DISTANCE, QpuEdge, QpuShortestPaths, path_edges
 
 UNSCHEDULABLE_PENALTY: float = float(UNREACHABLE_DISTANCE)
@@ -137,16 +138,25 @@ class _ValidatedLatencyValues:
     oneq: int | float
     twoq: int | float
     swap: int | float
-    epr_gen: float
-    classical_rtt: float
-    remote_gate_overhead: float
+    epr_gen: int | float
+    classical_rtt: int | float
+    remote_gate_overhead: int | float
+
+    def with_rounded_remote_inputs(self) -> _ValidatedLatencyValues:
+        """Reproduce remote coefficients used before integer precision was kept."""
+        return replace(
+            self,
+            epr_gen=float(self.epr_gen),
+            classical_rtt=float(self.classical_rtt),
+            remote_gate_overhead=float(self.remote_gate_overhead),
+        )
 
     def remote_ticks(
         self,
         *,
         hops: int = 1,
         classical_ticks: int | None = None,
-        reconfiguration: float = 0.0,
+        reconfiguration: int | float = 0.0,
         scale: int = 1,
     ) -> int:
         if classical_ticks is None:
@@ -166,9 +176,9 @@ class _ValidatedLatencyValues:
     ) -> float:
         """Round the hop-scaled EPR term as historical traces did."""
         return _sum_latency_terms(
-            hops * self.epr_gen,
-            self.classical_rtt if classical_rtt is None else classical_rtt,
-            self.remote_gate_overhead,
+            hops * float(self.epr_gen),
+            float(self.classical_rtt) if classical_rtt is None else classical_rtt,
+            float(self.remote_gate_overhead),
             reconfiguration,
             label="schedule makespan",
         )
@@ -188,11 +198,11 @@ def _validated_latency_values(
         oneq=validate_gate(model.oneq, label="oneq"),
         twoq=validate_gate(model.twoq, label="twoq"),
         swap=validate_gate(model.swap, label="swap"),
-        epr_gen=validate_nonnegative_finite_float(model.epr_gen, label="epr_gen"),
-        classical_rtt=validate_nonnegative_finite_float(
+        epr_gen=_validate_latency_coefficient(model.epr_gen, label="epr_gen"),
+        classical_rtt=_validate_latency_coefficient(
             model.classical_rtt, label="classical_rtt"
         ),
-        remote_gate_overhead=validate_nonnegative_finite_float(
+        remote_gate_overhead=_validate_latency_coefficient(
             model.remote_gate_overhead, label="remote_gate_overhead"
         ),
     )
@@ -349,10 +359,15 @@ def _constant_duration_value(
     if isinstance(node, expr.Value):
         value = node.value
         if node.type.kind is types.Bool:
-            # Qiskit has used both bool and int to store Boolean literals.
-            if type(value) not in (bool, int) or value not in (0, 1):
+            # Qiskit can store Boolean literals as numeric scalars.
+            if not (
+                is_boolean(value)
+                or _is_integral_index(value)
+                or isinstance(value, float)
+            ) or value not in (0, 1):
                 return None
-            return Fraction(value), int(value), None
+            bit = int(value)
+            return Fraction(bit), bit, None
         if isinstance(value, Duration):
             magnitude, unit = value.value(), value.unit()
             if unit == "dt":
@@ -361,8 +376,12 @@ def _constant_duration_value(
             if divisor is None:
                 return None
             return Fraction(magnitude) / divisor, magnitude / divisor, "s"
-        if type(value) is int:
-            return Fraction(value), value, None
+        if _is_integral_index(value):
+            literal = int(value)
+            # Explicit Float literals can store integer payloads even though
+            # arithmetic on their declared type uses binary64.
+            rounded = float(literal) if node.type.kind is types.Float else literal
+            return Fraction(literal), rounded, None
         if isinstance(value, float):
             # Older Qiskit versions preserve binary64 subclasses such as
             # numpy.float64 in their expression values.
@@ -493,9 +512,9 @@ def _constant_duration_value(
 
 def _is_zero_delay(operation: object) -> bool:
     """Recognize an idle-wire reference that consumes no modeled time."""
-    if type(operation) is not Delay:
+    if not isinstance(operation, Delay):
         return False
-    duration = cast(Delay, operation).duration
+    duration = operation.duration
     if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
         duration = duration.value.value()
     elif isinstance(duration, ParameterExpression) and not duration.parameters:
@@ -509,6 +528,13 @@ def _is_zero_delay(operation: object) -> bool:
         # can leave a residue in an expression that cancels exactly.
         return result is not None and result[0] == result[1] == 0
     return isinstance(duration, Real) and duration == 0
+
+
+def _is_timing_noop(operation: object) -> bool:
+    """Skip zero delays and loop jumps whose operands only identify scope."""
+    return isinstance(operation, BreakLoopOp | ContinueLoopOp) or _is_zero_delay(
+        operation
+    )
 
 
 def _dag_layer_work(
@@ -531,8 +557,8 @@ def _dag_layer_work(
     clbits = set(mapped.clbits)
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
-        if _is_zero_delay(operation):
-            # A zero-time delay must not create an extra synchronization layer.
+        if _is_timing_noop(operation):
+            # A timing no-op must not create an extra synchronization layer.
             replacements[index] = None
         elif qubits and isinstance(operation, Barrier) and not instruction.qubits:
             # Qiskit drops zero-wire barriers from DAG layers. Give global
@@ -585,7 +611,7 @@ def _dag_layer_work(
                 continue
             if len(qpus) == 1:
                 duration = lat.oneq
-            elif is_standard_gate(node.op, "swap"):
+            elif _is_native_swap(node.op):
                 duration = lat.swap
             else:
                 duration = lat.twoq
@@ -594,7 +620,7 @@ def _dag_layer_work(
 
 
 _ClassicalWire: TypeAlias = Clbit | expr.Var
-_KNOWN_CONTROL_FLOW = (ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
+_KNOWN_CONTROL_FLOW = (BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
 
 
 def _classical_reference_wires(reference: object) -> Iterator[_ClassicalWire]:
@@ -626,7 +652,7 @@ def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, .
                 )
             )
         )
-    if type(operation) in (BreakLoopOp, ContinueLoopOp):
+    if isinstance(operation, BreakLoopOp | ContinueLoopOp):
         return ()
     if not isinstance(operation, ControlFlowOp):
         return cast(tuple[Clbit, ...], instruction.clbits)
@@ -735,7 +761,7 @@ def estimate_parallel_makespan(
     classical_ready: dict[Any, int] = {}
 
     for idx, inst in enumerate(mapped.data):
-        if _is_zero_delay(inst.operation):
+        if _is_timing_noop(inst.operation):
             continue
         wires = _classical_wires(inst)
         after = max((classical_ready.get(wire, 0) for wire in wires), default=0)
@@ -777,9 +803,7 @@ def estimate_parallel_makespan(
             elif len(qpus) == 2:
                 qpu0, qpu1 = qpus
                 if qpu0 == qpu1:
-                    duration = (
-                        swap if is_standard_gate(inst.operation, "swap") else twoq
-                    )
+                    duration = swap if _is_native_swap(inst.operation) else twoq
                     t[qpu0] = max(t[qpu0], after) + duration
                     finish = t[qpu0]
                 else:
@@ -883,8 +907,8 @@ def _json_ready_nonnegative_float(value: object, *, label: str) -> float:
 
 def _json_ready_pair(value: object, *, label: str) -> list[int]:
     """Validate an unordered non-self QPU/link pair and return a JSON list."""
-    if not isinstance(value, tuple) or len(value) != 2:
-        raise ValueError(f"{label} must be a 2-tuple")
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise ValueError(f"{label} must contain two entries")
     a = _json_ready_nonnegative_int(value[0], label=f"{label}[0]")
     b = _json_ready_nonnegative_int(value[1], label=f"{label}[1]")
     if a == b:
@@ -1075,7 +1099,7 @@ class _NetworkLimits:
     link_capacity: int
     switch_like: bool
     switch_parallel_links: int
-    switch_reconfig_delay: float
+    switch_reconfig_delay: int | float
 
 
 def _network_limits(cfg: MultiQPUConfig) -> _NetworkLimits:
@@ -1095,13 +1119,13 @@ def _network_limits(cfg: MultiQPUConfig) -> _NetworkLimits:
         cfg.inter_topology == "clos" and ports >= 2
     )
     switch_parallel_links = 1_000_000
-    switch_reconfig_delay = 0.0
+    switch_reconfig_delay: int | float = 0.0
     if switch_like:
         switch_parallel_links = _validated_nonnegative_int(
             getattr(cfg, "switch_parallel_links", 1_000_000),
             label="switch_parallel_links",
         )
-        switch_reconfig_delay = validate_nonnegative_finite_float(
+        switch_reconfig_delay = _validate_latency_coefficient(
             getattr(cfg, "switch_reconfig_delay", 0.0), label="switch_reconfig_delay"
         )
     return _NetworkLimits(
@@ -1139,7 +1163,7 @@ def _effective_classical_rtt(
     cfg: MultiQPUConfig, lat: _ValidatedLatencyValues
 ) -> float:
     """Compute classical RTT in the historical floating-point model."""
-    return lat.classical_rtt * (1.0 - _classical_overlap(cfg))
+    return float(lat.classical_rtt) * (1.0 - _classical_overlap(cfg))
 
 
 def _effective_classical_rtt_tick_ratio(
@@ -1715,7 +1739,13 @@ def audit_topology_schedule_plan(
     link_cap = limits.link_capacity
     reconfig = limits.switch_reconfig_delay
     classical_ticks, scale = _effective_classical_rtt_tick_ratio(cfg, lat)
-    classical_eff = _effective_classical_rtt(cfg, lat)
+    rounded_lat = lat.with_rounded_remote_inputs()
+    rounded_reconfig = float(reconfig)
+    rounded_inputs = rounded_lat != lat or rounded_reconfig != reconfig
+    rounded_classical_ticks, rounded_scale = _effective_classical_rtt_tick_ratio(
+        cfg, rounded_lat
+    )
+    classical_eff = _effective_classical_rtt(cfg, rounded_lat)
     legacy_classical_ticks = _time_ticks(classical_eff)
     penalty = _PENALTY_TICKS * scale
     # The estimator places a remote operation unless one of these holds; only
@@ -1746,10 +1776,11 @@ def audit_topology_schedule_plan(
     peak_ports = 0
     traced_pairs: list[Counter[QpuEdge]] = []
     round_ticks: list[list[int]] = []
+    rounded_round_ticks: list[list[int]] = []
     previous_round_ticks: list[list[int]] = []
     historical_costs_match = True
     older_costs_match = True
-    costs_by_hops: dict[int, tuple[int, int, float, float]] = {}
+    costs_by_hops: dict[int, tuple[int, int, int, float, float]] = {}
     local_durations = tuple(sorted({0.0, lat.oneq, lat.twoq, lat.swap}))
     # The standard resolver assigns a fixed-width physical block to each QPU.
     # A custom resolver may place physical wires differently.
@@ -1793,8 +1824,11 @@ def audit_topology_schedule_plan(
             problems.append(f"{where}: layer_index is {layer.layer_index}")
         durations: list[int] = []
         round_ticks.append(durations)
+        rounded_durations: list[int] = []
+        rounded_round_ticks.append(rounded_durations)
         previous_durations: list[int] = []
         previous_round_ticks.append(previous_durations)
+        counted = 0
         for r_index, rnd in enumerate(layer.remote_rounds):
             spot = f"{where} round {r_index}"
             if not isinstance(rnd, RemoteRoundTrace):
@@ -1839,6 +1873,7 @@ def audit_topology_schedule_plan(
                 problems.append(f"{spot}: round_index is {rnd.round_index}")
             previous_duration = _time_ticks(float(rnd.duration))
             exact_duration = previous_duration * scale
+            rounded_duration = previous_duration * rounded_scale
             historical_duration = older_duration = float(rnd.duration)
 
             if len(rnd.qpu_ports_used) != n_qpus:
@@ -1857,13 +1892,13 @@ def audit_topology_schedule_plan(
                 if (
                     not isinstance(edge, (tuple, list))
                     or len(edge) != 2
-                    or any(type(qpu) is not int for qpu in edge)
+                    or any(not _is_integral_index(qpu) for qpu in edge)
                 ):
                     problems.append(
                         f"{spot}: link {edge!r} must contain two integer QPU indices"
                     )
                 else:
-                    reported_link.append(((edge[0], edge[1]), count))
+                    reported_link.append(((int(edge[0]), int(edge[1])), count))
                 if count > link_cap:
                     problems.append(
                         f"{spot}: link {edge} carries {count}, capacity is {link_cap}"
@@ -1871,7 +1906,7 @@ def audit_topology_schedule_plan(
                 peak_link = max(peak_link, count)
 
             valid_qpus = all(
-                type(qpu) is int and 0 <= qpu < n_qpus
+                _is_integral_index(qpu) and 0 <= int(qpu) < n_qpus
                 for pair in rnd.qpu_pairs
                 for qpu in pair
             )
@@ -1894,6 +1929,7 @@ def audit_topology_schedule_plan(
                 # twice and count once.
                 exact_duration = penalty
                 previous_duration = _PENALTY_TICKS
+                rounded_duration = _PENALTY_TICKS * rounded_scale
                 historical_duration = older_duration = UNSCHEDULABLE_PENALTY
                 if rnd.unschedulable_ops != 1 or len(rnd.qpu_pairs) != 1:
                     # Folding operations into one penalty round charges one
@@ -1937,7 +1973,7 @@ def audit_topology_schedule_plan(
                     )
                 expected_ports = [0] * n_qpus
                 expected_link: dict[QpuEdge, int] = {}
-                exact_duration = previous_duration = 0
+                exact_duration = rounded_duration = previous_duration = 0
                 historical_duration = older_duration = 0.0
                 for a, b in rnd.qpu_pairs:
                     expected_ports[a] += 1
@@ -1952,28 +1988,41 @@ def audit_topology_schedule_plan(
                             reconfiguration=reconfig,
                             scale=scale,
                         )
-                        previous = lat.remote_ticks(
+                        rounded = rounded_lat.remote_ticks(
+                            hops=hops,
+                            classical_ticks=rounded_classical_ticks,
+                            reconfiguration=rounded_reconfig,
+                            scale=rounded_scale,
+                        )
+                        previous = rounded_lat.remote_ticks(
                             hops=hops,
                             classical_ticks=legacy_classical_ticks,
-                            reconfiguration=reconfig,
+                            reconfiguration=rounded_reconfig,
                         )
                         try:
-                            historical = lat._legacy_remote_cost(
+                            historical = rounded_lat._legacy_remote_cost(
                                 hops=hops,
                                 classical_rtt=classical_eff,
-                                reconfiguration=reconfig,
+                                reconfiguration=rounded_reconfig,
                             )
                         except ValueError:
                             historical = math.inf
                         older = (
-                            hops * lat.epr_gen
+                            hops * rounded_lat.epr_gen
                             + classical_eff
-                            + lat.remote_gate_overhead
-                            + reconfig
+                            + rounded_lat.remote_gate_overhead
+                            + rounded_reconfig
                         )
-                        costs_by_hops[hops] = exact, previous, historical, older
-                    exact, previous, historical, older = costs_by_hops[hops]
+                        costs_by_hops[hops] = (
+                            exact,
+                            rounded,
+                            previous,
+                            historical,
+                            older,
+                        )
+                    exact, rounded, previous, historical, older = costs_by_hops[hops]
                     exact_duration = max(exact_duration, exact)
+                    rounded_duration = max(rounded_duration, rounded)
                     previous_duration = max(previous_duration, previous)
                     historical_duration = max(historical_duration, historical)
                     older_duration = max(older_duration, older)
@@ -1988,6 +2037,7 @@ def audit_topology_schedule_plan(
                         f"pairs consume {sorted(expected_link.items())}"
                     )
             durations.append(exact_duration)
+            rounded_durations.append(rounded_duration)
             previous_durations.append(previous_duration)
             historical_costs_match &= rnd.duration == historical_duration
             older_costs_match &= rnd.duration == older_duration
@@ -1999,11 +2049,9 @@ def audit_topology_schedule_plan(
                         if a != b:
                             layer_operands.update((a, b))
             seen_rounds += 1
-            seen_remote += rnd.unschedulable_ops or len(rnd.qpu_pairs)
+            counted += int(rnd.unschedulable_ops) or len(rnd.qpu_pairs)
 
-        counted = sum(
-            rnd.unschedulable_ops or len(rnd.qpu_pairs) for rnd in layer.remote_rounds
-        )
+        seen_remote += counted
         if layer.remote_ops != counted:
             problems.append(
                 f"{where}: claims {layer.remote_ops} remote ops, its rounds hold "
@@ -2085,15 +2133,19 @@ def audit_topology_schedule_plan(
                 )
 
     timing_problems = _topology_timing_problems(plan, round_ticks, scale=scale)
-    # The first exact-clock traces accumulated an effective RTT that had
-    # already been rounded. Replay that clock separately from float clocks.
-    matches_previous = (
-        bool(timing_problems)
-        and legacy_classical_ticks * scale != classical_ticks
-        and not _topology_timing_problems(plan, previous_round_ticks)
-    )
     if timing_problems and not (
-        matches_previous
+        # Previous exact clocks rounded remote inputs. The first of those
+        # clocks also rounded effective RTT before accumulating it.
+        (
+            rounded_inputs
+            and not _topology_timing_problems(
+                plan, rounded_round_ticks, scale=rounded_scale
+            )
+        )
+        or (
+            legacy_classical_ticks * rounded_scale != rounded_classical_ticks
+            and not _topology_timing_problems(plan, previous_round_ticks)
+        )
         or (
             (historical_costs_match or older_costs_match)
             and _matches_historical_topology_timing(
@@ -2112,10 +2164,14 @@ def _cross_qpu_operation_indices(
     qindex, phys_to_qpu = _qubit_qpu_indices(mapped, arch)
     indices: set[int] = set()
     for index, instruction in enumerate(mapped.data):
-        if getattr(instruction.operation, "_directive", False):
+        if (
+            len(instruction.qubits) < 2
+            or is_directive(instruction.operation)
+            or _is_timing_noop(instruction.operation)
+        ):
             continue
         qpus = _instruction_qpus(instruction.qubits, qindex, phys_to_qpu)
-        if len(qpus) >= 2 and _first_remote_partner(qpus) is not None:
+        if _first_remote_partner(qpus) is not None:
             indices.add(index)
     return indices
 
@@ -2556,7 +2612,7 @@ def estimate_entanglement_schedule(
 
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
-        if _is_zero_delay(operation):
+        if _is_timing_noop(operation):
             continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         wires = _classical_wires(instruction)
@@ -2589,7 +2645,7 @@ def estimate_entanglement_schedule(
 
         ordinals = members.get(index)
         if ordinals is not None:
-            duration = swap if is_standard_gate(operation, "swap") else twoq
+            duration = swap if _is_native_swap(operation) else twoq
             for ordinal in starts.get(index, ()):
                 establish(ordinal, duration)
             remote_gates += 1
@@ -2649,14 +2705,14 @@ def estimate_entanglement_schedule(
         qpu = phys_to_qpu[qubits[0]]
         if len(qubits) == 1:
             duration = oneq
-        elif is_standard_gate(operation, "swap"):
+        elif _is_native_swap(operation):
             duration = swap
         else:
             duration = twoq
         # An explicit delay also waits for the qubit's live cat copies and
         # holds them until the delay finishes. Proven zero delays are skipped.
         delay_copies = (
-            open_blocks.get(qubits[0], ()) if type(operation) is Delay else ()
+            open_blocks.get(qubits[0], ()) if isinstance(operation, Delay) else ()
         )
         start = max(
             [qubit_ready[qubit] for qubit in qubits]
@@ -2850,7 +2906,7 @@ def _gate_work(
     classical_load_indices: dict[_ClassicalWire, int] = {}
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
-        if _is_zero_delay(operation):
+        if _is_timing_noop(operation):
             continue
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         if is_directive(operation) and (qubits or isinstance(operation, Barrier)):
@@ -2878,7 +2934,7 @@ def _gate_work(
                         phase_qubits = {
                             qubit
                             for item in mapped.data
-                            if not _is_zero_delay(item.operation)
+                            if not _is_timing_noop(item.operation)
                             and not (
                                 isinstance(item.operation, Barrier)
                                 and is_directive(item.operation)
@@ -2924,7 +2980,7 @@ def _gate_work(
             duration = 0
         elif len(qubits) == 1:
             duration = oneq
-        elif is_standard_gate(operation, "swap"):
+        elif _is_native_swap(operation):
             duration = swap
         else:
             duration = twoq
@@ -2951,7 +3007,7 @@ def _gate_work(
             host_operands[index] = tuple(
                 qubit for qubit in operands if qubit < mapped.num_qubits
             )
-        if type(operation) is Delay:
+        if isinstance(operation, Delay):
             copies = open_copies.get(qubits[0], ())
             operands = [*operands, *copies]
             for copy in copies:
@@ -3035,7 +3091,7 @@ def _remote_gate_resources(
     sp: QpuShortestPaths,
     link_capacity: int,
     clock: _EntanglementClock,
-    overhead: float,
+    overhead: int | float,
     previous_classical: float,
 ) -> tuple[dict[int, int], set[int], list[_AuditBlockTimes | None]]:
     """Find remote gate hosts, failures and the modeled times of each block."""
@@ -3251,20 +3307,45 @@ def audit_entanglement_schedule(
     blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
     if supplied and (problem := _schedule_plan_port_problem(plan, blocks, ports)):
         return (*problems, problem)
-    work_problems = _audit_entanglement_work(
-        summary, mapped, arch, lat, clock, plan, blocks, sp, link_cap, ports
-    )
-    if (
-        work_problems
-        and blocks is not plan.blocks
-        and _schedule_plan_port_problem(plan, plan.blocks, ports) is None
-    ):
-        # Older schedules charged traffic for reachable parts of an unroutable
-        # gate. Recheck those summaries against the previous execution model.
-        legacy = _audit_entanglement_work(
-            summary, mapped, arch, lat, clock, plan, plan.blocks, sp, link_cap, ports
+
+    def audit_work(
+        latencies: _ValidatedLatencyValues,
+        timing: _EntanglementClock,
+        plan_blocks: Sequence[RemoteBlock],
+    ) -> list[str]:
+        return _audit_entanglement_work(
+            summary,
+            mapped,
+            arch,
+            latencies,
+            timing,
+            plan,
+            plan_blocks,
+            sp,
+            link_cap,
+            ports,
         )
-        if not legacy:
+
+    work_problems = audit_work(lat, clock, blocks)
+    if not work_problems:
+        return tuple(problems)
+    # Earlier schedules could retain traffic for reachable parts of an
+    # unroutable gate and rounded remote coefficients to floats.
+    previous_blocks = (
+        plan.blocks
+        if blocks is not plan.blocks
+        and _schedule_plan_port_problem(plan, plan.blocks, ports) is None
+        else blocks
+    )
+    if previous_blocks is not blocks and not audit_work(lat, clock, previous_blocks):
+        return tuple(problems)
+    rounded_lat = lat.with_rounded_remote_inputs()
+    if rounded_lat != lat:
+        rounded_clock = _EntanglementClock(arch.cfg, model, rounded_lat)
+        if not audit_work(rounded_lat, rounded_clock, blocks) or (
+            previous_blocks is not blocks
+            and not audit_work(rounded_lat, rounded_clock, previous_blocks)
+        ):
             return tuple(problems)
     return tuple(problems + work_problems)
 
@@ -3407,7 +3488,7 @@ def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[
         if (
             not isinstance(edge, tuple)
             or len(edge) != 2
-            or any(type(qpu) is not int for qpu in edge)
+            or any(not _is_integral_index(qpu) for qpu in edge)
         ):
             problems.append(f"link {edge!r} must contain two integer QPU indices")
         durations.append((f"link {edge}", busy))
@@ -3683,7 +3764,7 @@ def _plan_derived_problems(
 
     def gate_duration(gate_index: int) -> int:
         operation = mapped.data[gate_index].operation
-        return swap if is_standard_gate(operation, "swap") else twoq
+        return swap if _is_native_swap(operation) else twoq
 
     links: dict[QpuEdge, int] = {}
     link_windows: dict[QpuEdge, Counter[int]] = {}

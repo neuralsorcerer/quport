@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from math import inf, nan
+from typing import Any, cast
 
 import pytest
 from qiskit import QuantumCircuit
@@ -90,6 +91,55 @@ def test_comm_selection_keeps_integral_edge_weights_distinct(
     assert chooser(3, [0, 0, 1], weights, 2, 1) == {1, 2}
 
 
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_comm_selection_rejects_durations_as_edge_indices(
+    chooser: Chooser, unit: str
+) -> None:
+    import numpy as np
+
+    weights = cast(Any, {(0, np.timedelta64(1, unit)): 1.0})
+    with pytest.raises(ValueError, match="weights keys must contain integer"):
+        chooser(2, [0, 1], weights, 2, 1)
+
+
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+def test_comm_selection_accepts_numpy_integer_geometry_and_placements(
+    chooser: Chooser,
+) -> None:
+    import numpy as np
+
+    n = cast(Any, np.uint64(3))
+    part = cast(Any, [np.int64(0), np.uint64(0), np.int32(1)])
+    n_qpus = cast(Any, np.int64(2))
+    slots = cast(Any, np.uint64(1))
+
+    assert chooser(n, part, {(0, 2): 1.0, (1, 2): 2.0}, n_qpus, slots) == {1, 2}
+
+
+def test_layout_hints_normalize_numpy_integer_placements() -> None:
+    import numpy as np
+
+    circuit = QuantumCircuit(3)
+    circuit.cx(1, 2)
+    arch = _arch(n_qpus=2, compute=2, comm=1)
+    part = cast(Any, [np.int64(0), np.uint64(0), np.int32(1)])
+
+    hints = compute_layout_hints(circuit, arch, part)
+
+    assert hints.qpu_of_logical == [0, 0, 1]
+    assert all(type(qpu) is int for qpu in hints.qpu_of_logical)
+    comm_logicals = cast(Any, {np.int32(1), np.uint64(2)})
+    assert hints.initial_layout == build_initial_layout(
+        arch, cast(Any, np.int64(3)), part, comm_logicals
+    )
+    assert hints.comm_logicals == {1, 2}
+
+
 def test_distributed_layout_uses_communication_ports_for_gathered_box_operands() -> (
     None
 ):
@@ -119,6 +169,18 @@ def test_diverse_comm_selection_keeps_traffic_after_cancelling_overlap() -> None
 
     comm = choose_comm_logicals_diverse(
         5, assignments, weights, 3, 2, diversity_penalty=1.0
+    )
+
+    assert comm == {0, 2, 3, 4}
+
+
+def test_diverse_comm_selection_keeps_large_integer_penalty_exact() -> None:
+    assignments = [0, 0, 0, 1, 2]
+    penalty = 2**53 + 1
+    weights = {(0, 3): 2**54, (1, 3): 1, (1, 4): penalty, (2, 4): 1.5}
+
+    comm = choose_comm_logicals_diverse(
+        5, assignments, weights, 3, 2, diversity_penalty=penalty
     )
 
     assert comm == {0, 2, 3, 4}
@@ -199,6 +261,39 @@ def test_layout_hints_use_an_architectures_custom_communication_positions() -> N
     assert hints.initial_layout == [0, 2]
     interconnect = arch.build_interconnect_coupling_map()
     assert tuple(hints.initial_layout) in interconnect.get_edges()
+
+
+@pytest.mark.parametrize("mode", ["topk", "diverse"])
+@pytest.mark.parametrize("first_qpu_ports", [0, 1])
+def test_layout_hints_use_each_custom_blocks_actual_port_count(
+    mode: str, first_qpu_ports: int
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            block = super().block_of_qpu(qpu_id)
+            wires = block.compute + block.comm
+            ports = first_qpu_ports if qpu_id == 0 else 3
+            split = len(wires) - ports
+            return QPUBlock(compute=wires[:split], comm=wires[split:])
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    )
+    circuit = QuantumCircuit(7)
+    for first, second, count in ((0, 3, 1), (1, 4, 2), (2, 5, 3), (2, 6, 1)):
+        for _ in range(count):
+            circuit.cx(first, second)
+    partition = [0, 0, 0, 1, 1, 1, 1]
+
+    hints = compute_layout_hints(circuit, arch, partition, comm_mode=mode)
+
+    assert hints.comm_logicals == ({2, 3, 4, 5} if first_qpu_ports else {3, 4, 5})
+    actual = {
+        logical
+        for logical, physical in enumerate(hints.initial_layout)
+        if physical in arch.block_of_qpu(partition[logical]).comm
+    }
+    assert actual == hints.comm_logicals
 
 
 def test_initial_layout_uses_spare_ports_from_a_sparse_communication_range() -> None:

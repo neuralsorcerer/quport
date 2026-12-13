@@ -14,7 +14,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, Qubit
 
 from quport.architecture import MultiQPUArchitecture
-from quport.entanglement import is_standard_gate
+from quport.entanglement import _is_native_swap
 from quport.interaction import WeightValue, cut_weight
 
 
@@ -86,7 +86,7 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
                 for block in operation.blocks:
                     walk(block, qubits)
                 continue
-            if is_standard_gate(operation, "swap"):
+            if _is_native_swap(operation):
                 swaps += 1
             k = len(qubits)
             if k == 1:

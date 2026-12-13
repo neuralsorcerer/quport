@@ -22,7 +22,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import asdict
 from fractions import Fraction
-from typing import Literal, SupportsIndex
+from typing import Any, Literal, SupportsIndex, cast
 
 import numpy as np
 import pytest
@@ -399,6 +399,21 @@ def test_gap_keeps_a_finite_excess_when_the_heuristic_cut_overflows() -> None:
     assert gap.relative == float(excess / optimum)
 
 
+def test_gap_preserves_the_difference_when_even_the_optimum_overflows() -> None:
+    largest, middle, smallest = 1.1e308, 1e308, 9e307
+    weights = {(0, 1): largest, (0, 2): middle, (1, 2): smallest}
+    optimum = Fraction(middle) + Fraction(smallest)
+    excess = Fraction(largest) - Fraction(smallest)
+
+    gap = partition_gap([0, 1, 1], 2, 2, weights=weights)
+
+    assert gap == PartitionGap(
+        heuristic=math.inf, optimal=math.inf, proved_optimal=True
+    )
+    assert gap.absolute == float(excess)
+    assert gap.relative == float(excess / optimum)
+
+
 def test_gap_can_report_an_unrepresentable_absolute_excess() -> None:
     weights = {(0, 2): 1e308, (1, 3): 1e308, (0, 1): 1.5}
     gap = partition_gap([0, 0, 1, 1], 2, 2, weights=weights)
@@ -518,6 +533,12 @@ def test_gap_rejects_an_out_of_range_qpu():
     weights = {(0, 1): 1.0}
     with pytest.raises(ValueError, match="outside the valid QPU range"):
         partition_gap([0, 2], 2, 2, objective="cut", weights=weights)
+
+
+@pytest.mark.parametrize("part", ["", b"\x00\x01", bytearray((0, 1))])
+def test_gap_rejects_string_like_placements(part: object) -> None:
+    with pytest.raises(ValueError, match="part must be a sequence of integer QPU"):
+        partition_gap(cast(Any, part), 2, 1, weights={})
 
 
 def test_no_shipped_strategy_beats_the_proved_optimum():

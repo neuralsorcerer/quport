@@ -126,10 +126,14 @@ def _stage_regular_output(
 
     with ExitStack() as staging:
         try:
-            work = staging.enter_context(
-                tempfile.TemporaryDirectory(prefix=".quport-file-", dir=parent)
+            staged, observed_staging = staging.enter_context(
+                _regular_staging_path(
+                    parent,
+                    path.name,
+                    observed_parent.st_dev,
+                    allow_ancestor=existing is None,
+                )
             )
-            staged = _staging_file(Path(work), path.name)
         except OSError as exc:
             if existing is None or not (
                 isinstance(exc, PermissionError) or _path_too_long(exc)
@@ -142,6 +146,7 @@ def _stage_regular_output(
             return
 
         yield staged
+        _verify_staging_directory(staged.parent, observed_staging)
         if existing is not None:
             staged.chmod(stat.S_IMODE(existing.st_mode))
         current = _stat_output_entry(destination)
@@ -158,6 +163,7 @@ def _stage_regular_output(
                 destination, existing
             ):
                 raise
+            _verify_staging_directory(staged.parent, observed_staging)
             _update_existing_file(
                 staged,
                 path,
@@ -226,6 +232,73 @@ def _staging_file(directory: Path, filename: str) -> Path:
     return candidate
 
 
+def _same_staging_directory(path: Path, observed: os.stat_result) -> bool:
+    try:
+        current = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(current.st_mode) and os.path.samestat(observed, current)
+
+
+def _verify_staging_directory(path: Path, observed: os.stat_result) -> None:
+    if not _same_staging_directory(path, observed):
+        raise OSError(f"output staging directory changed during publication: {path}")
+
+
+@contextmanager
+def _temporary_staging_directory(
+    prefix: str, directory: Path | None = None
+) -> Iterator[tuple[Path, os.stat_result]]:
+    # Automatic cleanup would remove whichever directory now has this name.
+    temporary = tempfile.TemporaryDirectory(prefix=prefix, dir=directory, delete=False)
+    path = Path(temporary.name)
+    observed = path.lstat()
+    failure = None
+    try:
+        yield path, observed
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            if _same_staging_directory(path, observed):
+                temporary.cleanup()
+        except OSError as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(
+                f"Could not remove staging directory {path}: {cleanup_error}"
+            )
+
+
+@contextmanager
+def _regular_staging_path(
+    parent: Path, filename: str, device: int, *, allow_ancestor: bool
+) -> Iterator[tuple[Path, os.stat_result]]:
+    """Prepare a file on the output filesystem even near its path limit."""
+    directory = parent
+    while True:
+        with ExitStack() as staging:
+            try:
+                temporary, observed = staging.enter_context(
+                    _temporary_staging_directory(".quport-file-", directory)
+                )
+                staged = _staging_file(temporary, filename)
+            except OSError as exc:
+                ancestor = directory.parent
+                if (
+                    not allow_ancestor
+                    or not _path_too_long(exc)
+                    or ancestor == directory
+                    or ancestor.stat().st_dev != device
+                ):
+                    raise
+            else:
+                yield staged, observed
+                return
+        directory = ancestor
+
+
 def _missing_link_target(link: Path) -> Path | None:
     """Find the absent endpoint of a link whose parent already exists."""
     for _ in range(40):
@@ -260,9 +333,10 @@ def _stage_in_place(
     follow_link = symlink is not None
     with _open_existing_output(path, existing, follow_link=follow_link):
         pass
-    with tempfile.TemporaryDirectory(prefix="quport-file-") as work:
-        staged = _staging_file(Path(work), path.name)
+    with _temporary_staging_directory("quport-file-") as (work, observed):
+        staged = _staging_file(work, path.name)
         yield staged
+        _verify_staging_directory(work, observed)
         if symlink is not None and not _same_output_entry(
             symlink, _stat_output_entry(path), check_change_time=True
         ):
@@ -530,12 +604,16 @@ def _ignore_missing_cleanup_entry(
         raise error
 
 
-def _new_backup_file(directory: Path | None, prefix: str, filename: str) -> Path:
+def _new_backup_file(
+    directory: Path | None, prefix: str, filename: str
+) -> tuple[Path, os.stat_result]:
     staging = Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+    observed = staging.lstat()
     try:
-        return _staging_file(staging, filename)
+        return _staging_file(staging, filename), observed
     except OSError:
-        shutil.rmtree(staging, onexc=_ignore_missing_cleanup_entry)
+        if _same_staging_directory(staging, observed):
+            shutil.rmtree(staging, onexc=_ignore_missing_cleanup_entry)
         raise
 
 
@@ -585,7 +663,7 @@ def _restore_on_error(
         yield
         return
 
-    backup = None
+    backup_entry = None
     remove_backup = True
     if previous is not None:
         if not follow_link:
@@ -593,19 +671,22 @@ def _restore_on_error(
             # falling back to a backup that might be on another filesystem.
             for prefix in (".quport-rollback-", ".quport-save-"):
                 try:
-                    backup = _new_backup_file(destination.parent, prefix, path.name)
+                    backup_entry = _new_backup_file(
+                        destination.parent, prefix, path.name
+                    )
                     break
                 except PermissionError:
                     break  # A read-only parent can still allow an in-place write.
                 except OSError as exc:
                     if not _path_too_long(exc):
                         raise
-        if backup is None:
-            backup = _new_backup_file(None, "quport-rollback-", path.name)
+        if backup_entry is None:
+            backup_entry = _new_backup_file(None, "quport-rollback-", path.name)
 
     primary_failure: BaseException | None = None
     try:
-        if backup is not None and previous is not None:
+        if backup_entry is not None and previous is not None:
+            backup, backup_directory = backup_entry
             with ExitStack() as files:
                 try:
                     before = files.enter_context(
@@ -618,6 +699,7 @@ def _restore_on_error(
                     return
                 with backup.open("wb") as saved:
                     shutil.copyfileobj(before, saved)
+            _verify_staging_directory(backup.parent, backup_directory)
             shutil.copystat(destination, backup)
             current = _stat_output_entry(destination, follow_link=follow_link)
             if (
@@ -655,7 +737,9 @@ def _restore_on_error(
                         raise OSError("the output changed before rollback")
                     if previous is None:
                         destination.unlink()
-                    elif backup is not None:
+                    elif backup_entry is not None:
+                        backup, backup_directory = backup_entry
+                        _verify_staging_directory(backup.parent, backup_directory)
                         if os.path.samestat(previous, written):
                             _update_existing_file(
                                 backup, destination, current, follow_link=follow_link
@@ -663,9 +747,11 @@ def _restore_on_error(
                         else:
                             _restore_replaced_file(backup, destination, current)
                 except (OSError, RuntimeError) as rollback_error:
-                    backup_hint = (
-                        f" Prior bytes are in {backup}." if backup is not None else ""
-                    )
+                    backup_hint = ""
+                    if backup_entry is not None:
+                        backup, backup_directory = backup_entry
+                        if _same_staging_directory(backup.parent, backup_directory):
+                            backup_hint = f" Prior bytes are in {backup}."
                     raise OSError(
                         f"{failure}. Could not restore {path} because {rollback_error}.{backup_hint}"
                     ) from rollback_error
@@ -676,9 +762,11 @@ def _restore_on_error(
         primary_failure = failure
         raise
     finally:
-        if backup is not None and remove_backup:
+        if backup_entry is not None and remove_backup:
+            backup, backup_directory = backup_entry
             try:
-                shutil.rmtree(backup.parent, onexc=_ignore_missing_cleanup_entry)
+                if _same_staging_directory(backup.parent, backup_directory):
+                    shutil.rmtree(backup.parent, onexc=_ignore_missing_cleanup_entry)
             except OSError as cleanup_error:
                 if primary_failure is None:
                     raise

@@ -171,17 +171,22 @@ def test_swaps_is_basis_dependent_and_reads_zero_under_the_default_basis() -> No
     assert result.metrics.n_2q > 0
 
 
-def test_a_swap_instruction_counts_toward_both_swaps_and_two_qubit_gates() -> None:
+@pytest.mark.parametrize("name", ["swap", "logical_swap"])
+def test_a_swap_instruction_counts_toward_both_swaps_and_two_qubit_gates(
+    name: str,
+) -> None:
     """`n_2q` counts every two-qubit instruction, SWAPs included.
 
     That makes `LatencyModel.swap` an increment over the two-qubit cost rather
     than the total cost of a SWAP, which is what `estimate_cost` assumes. The
     two definitions have to agree, so pin the counting side here.
     """
+    from qiskit.circuit.library import SwapGate
+
     arch = _two_qpu_arch()
 
     qc = QuantumCircuit(arch.n_phys)
-    qc.swap(0, 1)
+    qc.append(SwapGate().copy(name=name), [0, 1])
 
     metrics = compute_metrics(qc, arch)
 

@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
+import numpy as np
 import pytest
 
 pytest.importorskip("qiskit")
@@ -13,7 +16,9 @@ pytest.importorskip("qiskit")
 from qiskit import QuantumCircuit
 
 from quport.hypergraph import (
+    DistributablePacket,
     PacketDecomposition,
+    UnpackableGate,
     build_distributable_packets,
     ebit_cost,
     ebit_objective,
@@ -29,6 +34,41 @@ def _packet_view(
         (packet.root, packet.partners, packet.gate_indices)
         for packet in decomposition.packets
     ]
+
+
+def test_packet_rejects_a_partner_list_that_disagrees_with_its_gates() -> None:
+    with pytest.raises(ValueError, match="partners must list the gate partners"):
+        DistributablePacket(0, (1,), (0,), (2,))
+
+
+@pytest.mark.parametrize("indices", [(), (2, 1), (1, 1)])
+def test_packet_rejects_empty_or_unordered_gate_indices(
+    indices: tuple[int, ...],
+) -> None:
+    with pytest.raises(
+        ValueError, match="gate_indices must be nonempty and increasing"
+    ):
+        DistributablePacket(0, (1,), indices, (1,) * len(indices))
+
+
+def test_decomposition_rejects_an_operand_outside_its_qubit_count() -> None:
+    packet = DistributablePacket(0, (2,), (0,), (2,))
+
+    with pytest.raises(ValueError, match="packet references an out-of-range qubit"):
+        PacketDecomposition(2, (packet,), (), 1)
+
+
+def test_decomposition_rejects_a_gate_placed_in_two_transactions() -> None:
+    packet = DistributablePacket(0, (1,), (0,), (1,))
+    gate = UnpackableGate(0, (1, 0))
+
+    with pytest.raises(ValueError, match="repeats a gate index"):
+        PacketDecomposition(2, (packet,), (gate,), 1)
+
+
+def test_unpackable_gate_rejects_duplicate_operands() -> None:
+    with pytest.raises(ValueError, match="distinct qubits"):
+        UnpackableGate(0, (0, 1, 1))
 
 
 def test_shared_control_collapses_into_one_packet() -> None:
@@ -400,6 +440,21 @@ def test_ebit_cost_rejects_invalid_qpu_counts() -> None:
         ebit_cost(decomposition, [0, 0], 0)
     with pytest.raises(ValueError, match="n_qpus must be an integer"):
         ebit_cost(decomposition, [0, 0], 1.5)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_ebit_cost_and_objective_reject_durations_as_integers(unit: str) -> None:
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    decomposition = build_distributable_packets(circuit)
+    duration = cast(Any, np.timedelta64(1, unit))
+
+    with pytest.raises(ValueError, match=r"part\[1\] must be an integer QPU index"):
+        ebit_cost(decomposition, [0, duration], 2)
+    with pytest.raises(ValueError, match="n_qpus must be an integer"):
+        ebit_cost(decomposition, [0, 0], duration)
+    with pytest.raises(ValueError, match="dist must contain integer distances"):
+        ebit_objective(decomposition, [0, 1], 2, [[0, duration], [1, 0]])
 
 
 def test_build_distributable_packets_validates_inputs() -> None:

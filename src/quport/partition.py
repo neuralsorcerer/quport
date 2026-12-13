@@ -466,7 +466,7 @@ def balanced_greedy_partition(
     3) Local refinement with greedy moves to reduce cut weight.
 
     If the cut exceeds the floating-point range, try placing everything on
-    one QPU when it fits, or exchange two qubits to recover a reportable cut.
+    one QPU when it fits, or try successive swaps to recover a reportable cut.
 
     This has no external deps (unlike METIS) but is strong enough for research baselines.
     """
@@ -495,36 +495,47 @@ def balanced_greedy_partition(
             part = [qpu] * n
             loads = [n if label == qpu else 0 for label in range(n_qpus)]
         elif capacity > 1:
-            _swap_to_reduce_cut(part, weights)
+            _swap_to_recover_cut(part, weights)
         cut = cut_weight(weights, part)
     return PartitionResult(part=part, cut=cut, loads=loads)
 
 
-def _swap_to_reduce_cut(
+def _swap_to_recover_cut(
     part: list[int], weights: Mapping[tuple[int, int], float]
 ) -> None:
-    """Try one capacity-preserving exchange when the greedy cut overflows."""
-    _, edges = _distance_weight_units(
+    """Try successive capacity-preserving exchanges when the greedy cut overflows."""
+    scale, edges = _distance_weight_units(
         tuple(_iter_validated_weights(weights, len(part)))
     )
+    neighbors = _build_weighted_adjacency(len(part), edges)
 
-    def cut_units() -> int:
-        return sum(units for i, j, units in edges if part[i] != part[j])
+    def cut_change(node: int, source: int, target: int, exchanged: int) -> int:
+        # The edge between the exchanged vertices remains a cut edge.
+        return sum(
+            units * ((part[other] == source) - (part[other] == target))
+            for other, units in neighbors[node]
+            if other != exchanged
+        )
 
-    best = cut_units()
-    swap = None
-    for first, second in combinations(range(len(part)), 2):
-        a, b = part[first], part[second]
-        if a == b:
-            continue
-        part[first], part[second] = b, a
-        trial = cut_units()
-        part[first], part[second] = a, b
-        if trial < best:
-            best, swap = trial, (first, second)
-    if swap is not None:
+    current = sum(units for i, j, units in edges if part[i] != part[j])
+    for _ in range(8):
+        best = current
+        swap = None
+        for first, second in combinations(range(len(part)), 2):
+            a, b = part[first], part[second]
+            if a == b:
+                continue
+            trial = current + cut_change(first, a, b, second)
+            trial += cut_change(second, b, a, first)
+            if trial < best:
+                best, swap = trial, (first, second)
+        if swap is None:
+            break
         first, second = swap
         part[first], part[second] = part[second], part[first]
+        current = best
+        if math.isfinite(_round_nonnegative_ratio(current, scale)):
+            break
 
 
 def refine_local_moves(
@@ -1407,6 +1418,8 @@ def tpccap_partition(
     )
     seed_value = _validate_seed(seed)
     if n == 0:
+        if congestion_routing == "ecmp":
+            prepare_routing_tables(sp, n_qpus, congestion_routing)
         return _empty_partition_result(n_qpus), _zero_partition_diagnostics()
 
     part, loads, diagnostics = _tpccap_partition_from_normalized(
@@ -1562,6 +1575,7 @@ def tpccap_sa_partition(
     packets = _validate_packets(packets, n=n)
     congestion_source = _validate_congestion_source(congestion_source, packets=packets)
     if n == 0:
+        prepare_routing_tables(sp, n_qpus, "ecmp")
         return (
             _empty_partition_result(n_qpus),
             _zero_partition_diagnostics(),

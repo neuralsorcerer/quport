@@ -56,12 +56,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from numbers import Integral
 from typing import Literal
 
 from qiskit import QuantumCircuit
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
-from quport._validation import float_count
+from quport._validation import (
+    _is_integral_index,
+    float_count,
+    validate_nonnegative_integral,
+)
 from quport.entanglement import diagonal_positions, is_directive
 
 __all__ = [
@@ -81,6 +85,19 @@ SymmetricRootPolicy = Literal["greedy", "min_index", "first_operand"]
 _SYMMETRIC_ROOT_POLICIES: frozenset[str] = frozenset(
     {"greedy", "min_index", "first_operand"}
 )
+
+
+def _record_items[T](values: Sequence[T], *, label: str) -> tuple[T, ...]:
+    if isinstance(values, str | bytes | bytearray) or not isinstance(values, Sequence):
+        raise ValueError(f"{label} must be a sequence")
+    return tuple(values)
+
+
+def _record_indices(values: Sequence[int], *, label: str) -> tuple[int, ...]:
+    return tuple(
+        validate_nonnegative_integral(value, label=f"{label}[{index}]")
+        for index, value in enumerate(_record_items(values, label=label))
+    )
 
 
 @dataclass(frozen=True)
@@ -106,6 +123,30 @@ class DistributablePacket:
     partners: tuple[int, ...]
     gate_indices: tuple[int, ...]
     gate_partners: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        root = validate_nonnegative_integral(self.root, label="packet root")
+        partners = _record_indices(self.partners, label="packet partners")
+        indices = _record_indices(self.gate_indices, label="packet gate_indices")
+        gate_partners = _record_indices(
+            self.gate_partners, label="packet gate_partners"
+        )
+        if not indices or any(
+            right <= left for left, right in zip(indices, indices[1:])
+        ):
+            raise ValueError("packet gate_indices must be nonempty and increasing")
+        if len(indices) != len(gate_partners):
+            raise ValueError("packet needs one gate partner per gate index")
+        if root in gate_partners:
+            raise ValueError("packet root cannot be a gate partner")
+        if partners != tuple(dict.fromkeys(gate_partners)):
+            raise ValueError(
+                "packet partners must list the gate partners in first-use order"
+            )
+        object.__setattr__(self, "root", root)
+        object.__setattr__(self, "partners", partners)
+        object.__setattr__(self, "gate_indices", indices)
+        object.__setattr__(self, "gate_partners", gate_partners)
 
     @property
     def start_index(self) -> int:
@@ -143,6 +184,14 @@ class UnpackableGate:
     index: int
     qubits: tuple[int, ...]
 
+    def __post_init__(self) -> None:
+        index = validate_nonnegative_integral(self.index, label="gate index")
+        qubits = _record_indices(self.qubits, label="gate qubits")
+        if len(qubits) < 2 or len(set(qubits)) != len(qubits):
+            raise ValueError("unpackable gate must have at least two distinct qubits")
+        object.__setattr__(self, "index", index)
+        object.__setattr__(self, "qubits", qubits)
+
 
 @dataclass(frozen=True)
 class PacketDecomposition:
@@ -152,6 +201,39 @@ class PacketDecomposition:
     packets: tuple[DistributablePacket, ...]
     unpackable_gates: tuple[UnpackableGate, ...]
     two_qubit_gates: int
+
+    def __post_init__(self) -> None:
+        n_qubits = validate_nonnegative_integral(self.n_qubits, label="n_qubits")
+        two_qubit_gates = validate_nonnegative_integral(
+            self.two_qubit_gates, label="two_qubit_gates"
+        )
+        packets = _record_items(self.packets, label="packets")
+        gates = _record_items(self.unpackable_gates, label="unpackable_gates")
+        indices: set[int] = set()
+        for packet in packets:
+            if not isinstance(packet, DistributablePacket):
+                raise ValueError("packets must contain DistributablePacket instances")
+            if packet.root >= n_qubits or any(
+                qubit >= n_qubits for qubit in packet.partners
+            ):
+                raise ValueError("packet references an out-of-range qubit")
+            if not indices.isdisjoint(packet.gate_indices):
+                raise ValueError("decomposition repeats a gate index")
+            indices.update(packet.gate_indices)
+        for gate in gates:
+            if not isinstance(gate, UnpackableGate):
+                raise ValueError(
+                    "unpackable_gates must contain UnpackableGate instances"
+                )
+            if any(qubit >= n_qubits for qubit in gate.qubits):
+                raise ValueError("unpackable gate references an out-of-range qubit")
+            if gate.index in indices:
+                raise ValueError("decomposition repeats a gate index")
+            indices.add(gate.index)
+        object.__setattr__(self, "n_qubits", n_qubits)
+        object.__setattr__(self, "packets", packets)
+        object.__setattr__(self, "unpackable_gates", gates)
+        object.__setattr__(self, "two_qubit_gates", two_qubit_gates)
 
     def packed_gates(self) -> int:
         """Number of two-qubit gates covered by some packet."""
@@ -166,7 +248,7 @@ def _validate_part(part: Sequence[int], *, n_qubits: int, n_qpus: int) -> list[i
         raise ValueError("part length must match the decomposition's qubit count")
     out: list[int] = []
     for index, qpu in enumerate(part):
-        if type(qpu) is bool or not isinstance(qpu, Integral):
+        if not _is_integral_index(qpu):
             raise ValueError(f"part[{index}] must be an integer QPU index")
         value = int(qpu)
         if value < 0 or value >= n_qpus:
@@ -176,7 +258,7 @@ def _validate_part(part: Sequence[int], *, n_qubits: int, n_qpus: int) -> list[i
 
 
 def _validate_n_qpus(n_qpus: int) -> int:
-    if type(n_qpus) is bool or not isinstance(n_qpus, Integral):
+    if not _is_integral_index(n_qpus):
         raise ValueError("n_qpus must be an integer")
     value = int(n_qpus)
     if value <= 0:
@@ -276,7 +358,9 @@ def build_distributable_packets(
 
     for index, instruction in enumerate(qc.data):
         operation = instruction.operation
-        if is_directive(operation):
+        if is_directive(operation) or isinstance(
+            operation, BreakLoopOp | ContinueLoopOp
+        ):
             continue
 
         qubits = [qindex[qubit] for qubit in instruction.qubits]
@@ -445,7 +529,7 @@ def _validate_distances(
             raise ValueError("dist dimensions do not match n_qpus")
         values: list[int] = []
         for entry in row:
-            if type(entry) is bool or not isinstance(entry, Integral):
+            if not _is_integral_index(entry):
                 raise ValueError("dist must contain integer distances")
             value = int(entry)
             if value < 0:

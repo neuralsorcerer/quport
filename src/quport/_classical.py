@@ -33,6 +33,7 @@ _INDEX_BOOLEAN_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "GREATER_EQUAL": operator.ge,
 }
 _SHIFT_OPERATORS = ("SHIFT_LEFT", "SHIFT_RIGHT")
+_WORD_BITS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,9 +50,11 @@ def _negated_index_value(
 ) -> int | None:
     if width is None:
         return int(not value) if operator_name in ("BIT_NOT", "LOGIC_NOT") else None
-    if operator_name != "BIT_NOT" or width > max(index_bits, value.bit_length()):
-        # A new high bit outside the register's index range cannot prove a
-        # dependency. Avoid allocating a mask based only on the cast width.
+    if operator_name != "BIT_NOT" or width > max(
+        _WORD_BITS, index_bits, value.bit_length()
+    ):
+        # Retain small intermediate values that can later be narrowed.
+        # Avoid allocating a large mask based only on the cast width.
         return None
     return value ^ ((1 << width) - 1)
 
@@ -64,14 +67,14 @@ def _shifted_index_value(
         return value >> distance if distance < value_bits else 0
     if distance >= width or not value:
         return 0
-    # Only the low bits of the input survive. Bound intermediate allocations
-    # by the input value and the width needed to address the target register.
+    # Only the low bits of the input survive. Retain word-sized intermediates
+    # and bound larger allocations by the input and target register width.
     retained = width - distance
     if retained < value_bits:
         value &= (1 << retained) - 1
     if not value:
         return 0
-    if value.bit_length() + distance > max(index_bits, value_bits):
+    if value.bit_length() + distance > max(_WORD_BITS, index_bits, value_bits):
         return None
     return value << distance
 
@@ -80,6 +83,18 @@ def _index_bit_width(value_type: types.Type) -> int | None:
     if isinstance(value_type, types.Uint):
         return int(value_type.width)
     return 0 if value_type.kind is types.Bool else None
+
+
+def _cast_index_value(value: int | None, width: int, *, implicit: bool) -> int | None:
+    if value is None:
+        return None
+    if not width:
+        return int(value != 0)
+    if value.bit_length() <= width:
+        return value
+    # Only an explicit cast may discard high bits. The mask is smaller than
+    # the value already evaluated, even for casts declaring very wide types.
+    return None if implicit else value & ((1 << width) - 1)
 
 
 def _valid_index_binary_types(
@@ -123,7 +138,9 @@ def _binary_index_value(
     value = arithmetic(left, right)
     if value >= 0 and value.bit_length() <= width:
         return value
-    if value < 0 and width > max(index_bits, left.bit_length(), right.bit_length()):
+    if value < 0 and width > max(
+        _WORD_BITS, index_bits, left.bit_length(), right.bit_length()
+    ):
         # Unsigned underflow would add high bits beyond the index range.
         return None
     return value & ((1 << width) - 1)
@@ -132,9 +149,14 @@ def _binary_index_value(
 def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
     """Recover literal indices through typed Boolean and unsigned operations."""
     if isinstance(node, expr.Cast):
-        value = _constant_index_value(node.operand, index_bits)
-        if value is not None and node.type.kind is types.Bool:
-            return int(value != 0)
+        width = _index_bit_width(node.type)
+        if width is None:
+            return None
+        return _cast_index_value(
+            _constant_index_value(node.operand, index_bits),
+            width,
+            implicit=node.implicit,
+        )
     elif isinstance(node, expr.Value):
         value = node.value
         if (

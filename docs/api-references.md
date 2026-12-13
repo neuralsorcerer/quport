@@ -968,6 +968,9 @@ aggregate_remote_operations(mapped, arch, *, ports_per_qpu=None,
 - `build_distributable_packets` extracts placement-independent packets; `ebit_cost`
   scores any partition against them with the λ−1 metric, and `ebit_objective` adds
   the hop-weighted variant used by the `ebit` strategy.
+  Directly constructed packets require an increasing list of gate indices and
+  a partner list that matches first use. A decomposition accepts each gate
+  index once and checks that all operand indices fit its declared qubit count.
 - `ebit_report` returns `EbitReport(ebits, baseline_ebits, reduction, packets,
   active_packets, packed_gates, cut_gates, unpackable_ebits, peak_cat_copies,
   pair_ebits)`.
@@ -976,6 +979,8 @@ aggregate_remote_operations(mapped, arch, *, ports_per_qpu=None,
   port is needed. With unlimited ports its `epr_pairs` equals `ebit_cost` whenever
   every cross-QPU gate's root is forced, as for `cx`; symmetric gates (`cz`, `cp`)
   leave the root free, and the two models can then choose differently.
+  Both models charge zero EPR pairs for loop `break` and `continue` instructions
+  in standalone circuit bodies.
 
 `tpccap_partition` and `tpccap_sa_partition` accept `packets`, `w_ebit`, and
 `congestion_source`. `w_ebit=0.0` and `congestion_source="gates"` (the defaults)
@@ -990,8 +995,9 @@ The search compares congestion scores before rounding the routed demands and
 squared link loads. The published diagnostics remain floating-point values.
 Large integer objective coefficients retain their precision when comparing
 candidate placements.
-If a full placement has a cut above the floating-point range, recovery may
-use successive capacity-preserving swaps to reach a reportable cut.
+If a full placement has a cut above the floating-point range, the balanced and
+topology-aware partitioners may use successive capacity-preserving swaps to reach
+a reportable cut.
 Annealing keeps a constant temperature exact and bounds interpolated
 temperatures by their configured endpoints.
 
@@ -1031,8 +1037,8 @@ uniform.
   reported bound includes the cost of the supplied feasible partition. A cost of
   zero proves optimality for either objective, including on the last
   permitted search node. Bounds on remaining branches can also certify a
-  positive optimum without using another node visit. The heuristic cost can
-  display as `math.inf` when its cut exceeds the floating-point range. The
+  positive optimum without using another node visit. Either cost displays as
+  `math.inf` when its cut exceeds the floating-point range. The
   absolute and relative gaps are each rounded from their exact values.
 
 The tree is over set partitions, so this terminates on roughly a dozen qubits. It
@@ -1060,7 +1066,8 @@ reaches the incumbent cost.
   windows of similar communication content, returning fewer than asked for when
   the circuit has too few relevant gates.
 - `TemporalPartition(windows, assignments)` holds one assignment per window, with
-  `migrations()` and `to_dict()`. Window bounds and QPU labels supplied as
+  `migrations()` and `to_dict()`. It copies the window and assignment sequences.
+  Window bounds and QPU labels supplied as
   integral scalars are stored as Python integers for exact migration arithmetic
   and JSON output.
 - `TemporalCost(packet_ebits, unpackable_ebits, migration_ebits, moves)` and its
@@ -1140,10 +1147,10 @@ This includes nested loops, boxes, and custom definitions whose classical
 effects are entirely known measurements. A retained loop or box is one ordered
 access on each bit it uses, with its measurement count checked against the
 mapped circuit.
-An unrolled flat loop can also interleave measurements with retained `if`/`else`
-reads when the branches contain straight-line operations with no classical
-accesses. Reassembly checks the order of reads and writes on each bit before
-merging the programs.
+An unrolled flat loop can also contain retained `if`/`else` reads, including
+reads interleaved with measurements, when the branches contain straight-line
+operations with no classical accesses. Reassembly checks the order of reads
+and writes on each bit before merging the programs.
 Reading each program strictly linearly
 can deadlock; `reassemble_distributed_program` raises when the programs
 genuinely contradict each other.
@@ -1342,6 +1349,9 @@ users may import from submodules directly:
 - `quport.config.load_config` and `quport.config.dump_config` for JSON/YAML configs;
 - `quport.metrics.compute_metrics` and `quport.metrics.count_ops` for direct analysis;
 - `quport.interaction.extract_twoq_weights` and `extract_temporal_twoq_weights` for partition diagnostics;
+- `quport.layout.compute_layout_hints` selects communication logicals using the
+  ports declared by each occupied QPU block, including custom blocks.
+  NumPy integer QPU labels are stored as Python integers in the returned hints.
 - `quport.network.build_qpu_graph` for QPU-level topology inspection;
 - `quport.network.prepare_routing_tables` and `route_prepared_link_loads` to route many traffic matrices over one interconnect without re-validating the shortest-path tables each time, and `accumulate_traffic` / `accumulate_boundary_counts` for the same reason on edge weights. These reproduce their validating counterparts exactly; the caller takes on the input contract;
   Both routing entry points use the rounded midpoint when mirrored traffic

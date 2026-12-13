@@ -13,6 +13,9 @@ QuPort supports Qiskit 2.2 and later in the 2.x series. Python 3.12 and 3.13 als
 Qiskit 2.0.x. The Qiskit 2.1 series has an intermediate symbolic engine that
 is incompatible with QuPort's OpenQASM phase handling.
 
+The CLI requires Typer 0.26 or newer. These releases package the command-line
+backend with Typer so help and option parsing use compatible code.
+
 From a checked-out repository:
 
 ```bash

@@ -5,8 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import numpy as np
 import pytest
 
 from quport.config import MultiQPUConfig
@@ -28,10 +29,45 @@ def test_rejects_invalid_fields(field: str, value: object, msg: str) -> None:
         MultiQPUConfig(**kwargs)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.complex128(0.25 + 0.5j),
+        np.array(0.25 + 0j),
+        np.array(np.complex128(0.25 + 0.5j), dtype=object),
+        np.array(True),
+        np.array(np.False_, dtype=object),
+        np.array([0.25]),
+    ],
+)
+def test_async_overlap_rejects_values_that_are_not_real_numeric_scalars(
+    value: object,
+) -> None:
+    with pytest.raises(ValueError, match="async_overlap must be numeric"):
+        MultiQPUConfig(async_overlap=cast(Any, value))
+
+
+def test_async_overlap_accepts_a_numeric_scalar_in_a_numpy_object_array() -> None:
+    value = np.empty((), dtype=object)
+    value[()] = np.array(0.25)
+
+    assert MultiQPUConfig(async_overlap=cast(Any, value)).async_overlap == 0.25
+
+
+@pytest.mark.parametrize("dtype", [np.int64, object])
+def test_latency_keeps_large_integer_coefficients_in_numpy_arrays(dtype: type) -> None:
+    from quport.config import LatencyModel
+
+    coefficient = 2**53 + 1
+    array = cast(Any, np.array(coefficient, dtype=dtype))
+    model = LatencyModel(oneq=array, twoq=1.0, epr_gen=array)
+
+    assert model.estimate_latency(1, 1, 0, 0) == float(coefficient + 1)
+    assert model.expected_epr_time(3) == float(3 * coefficient)
+
+
 @pytest.mark.parametrize("unit", ["ns", "s"])
 def test_numpy_durations_do_not_become_hardware_counts(unit: str) -> None:
-    import numpy as np
-
     for field in ("n_qpus", "comm_qubits_per_qpu", "grid_rows", "optimization_level"):
         with pytest.raises(ValueError, match=f"{field} must be an integer"):
             MultiQPUConfig(**{field: np.timedelta64(2, unit)})  # type: ignore[arg-type]
@@ -103,6 +139,22 @@ def test_load_config_rejects_a_non_mapping_document(tmp_path: Path) -> None:
         load_config(str(config))
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_load_json_rejects_nonfinite_numbers_even_in_unused_fields(
+    tmp_path: Path, literal: str
+) -> None:
+    from quport.config import load_config
+
+    config = tmp_path / "config.json"
+    config.write_text(
+        f'{{"inter_topology": "ring", "switch_reconfig_delay": {literal}}}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=f"non-finite JSON number: {literal}"):
+        load_config(config)
+
+
 @pytest.mark.parametrize(
     ("suffix", "contents"),
     [
@@ -136,6 +188,40 @@ def test_load_yaml_allows_an_explicit_override_of_merged_defaults(
     )
 
     assert load_config(path) == MultiQPUConfig(n_qpus=3, inter_topology="ring")
+
+
+def test_load_yaml_requires_multiple_merge_sources_to_share_one_merge_key(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text("<<: {n_qpus: 2}\n<<: {n_qpus: 3}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="repeats field '<<'"):
+        load_config(path)
+
+    path.write_text("<<: [{n_qpus: 2}, {n_qpus: 3}]\n", encoding="utf-8")
+    assert load_config(path) == MultiQPUConfig(n_qpus=2)
+
+
+def test_load_yaml_respects_priority_in_nested_alias_merges(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "<<:\n"
+        "  - &first\n"
+        "    <<: {n_qpus: 2, inter_topology: ring}\n"
+        "    n_qpus: 3\n"
+        "  - {<<: *first, n_qpus: 4, comm_qubits_per_qpu: 2}\n",
+        encoding="utf-8",
+    )
+
+    assert load_config(path) == MultiQPUConfig(
+        n_qpus=3, inter_topology="ring", comm_qubits_per_qpu=2
+    )
 
 
 @pytest.mark.parametrize(
@@ -252,8 +338,6 @@ def test_config_round_trips_whatever_the_suffix_case(
 
 def test_dump_config_writes_numpy_and_int_subclass_values(tmp_path: Path) -> None:
     """A config the validators accept must save and load back in both formats."""
-    import numpy as np
-
     from quport.config import dump_config, load_config
 
     class FancyInt(int):
@@ -390,7 +474,15 @@ def test_config_keeps_previous_file_if_publication_fails(
 
 
 @pytest.mark.parametrize(
-    "kind", ["new", "regular", "hardlink", "short-name", "short-name-interrupted"]
+    "kind",
+    [
+        "new",
+        "regular",
+        "hardlink",
+        "short-name",
+        "short-name-interrupted",
+        "short-name-new",
+    ],
 )
 def test_dump_config_uses_a_short_stage_for_a_long_output_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
@@ -422,7 +514,7 @@ def test_dump_config_uses_a_short_stage_for_a_long_output_path(
     target.write_bytes(original)
     observed = target.stat()
     peer = tmp_path / "peer.json"
-    if kind == "new":
+    if kind in {"new", "short-name-new"}:
         target.unlink()
     elif kind == "hardlink":
         try:
@@ -454,8 +546,9 @@ def test_dump_config_uses_a_short_stage_for_a_long_output_path(
     assert list(parent.iterdir()) == [target]
     if kind == "hardlink":
         assert target.samefile(peer)
-    if short_name:
+    if short_name and kind != "short-name-new":
         assert os.path.samestat(observed, target.stat())
+    assert not list(tmp_path.rglob(".quport-file-*"))
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
@@ -833,8 +926,6 @@ def test_text_output_checks_a_descriptor_alias_before_publishing(
 )
 def test_numpy_booleans_are_rejected_like_python_booleans(call: Any) -> None:
     """``type(x) is bool`` misses ``numpy.bool_``, which ``float()`` accepts."""
-    import numpy as np
-
     with pytest.raises(ValueError, match="boolean"):
         call(np)
 
@@ -879,6 +970,22 @@ def test_dump_config_round_trips_a_coercible_switch_delay(
 
     validate_network_limits(reloaded)
     assert reloaded.switch_reconfig_delay == 2.5
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_round_trips_a_large_integer_switch_delay(
+    tmp_path: Path, suffix: str
+) -> None:
+    from quport.config import dump_config, load_config
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    delay = 2**53 + 1
+    cfg = MultiQPUConfig(switch_reconfig_delay=cast(Any, np.array(delay)))
+    path = tmp_path / f"config{suffix}"
+    dump_config(cfg, path)
+
+    assert load_config(path).switch_reconfig_delay == delay
 
 
 def test_transpiler_method_names_are_stored_stripped() -> None:

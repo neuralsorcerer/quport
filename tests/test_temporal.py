@@ -647,6 +647,41 @@ def test_static_partition_rejects_non_integer_placements(part: object) -> None:
         static_temporal_partition(cast(Any, part), windows)
 
 
+def test_static_partition_copies_placements_and_windows_in_one_pass() -> None:
+    windows = (TemporalWindow(0, 1), TemporalWindow(1, 2))
+
+    partition = static_temporal_partition(
+        cast(Any, iter((0, 1))), cast(Any, iter(windows))
+    )
+
+    assert partition == TemporalPartition(windows, ((0, 1), (0, 1)))
+
+
+@pytest.mark.parametrize("part", ["", b"\x00\x01", bytearray((0, 1))])
+def test_static_partition_rejects_string_like_placements(part: object) -> None:
+    with pytest.raises(ValueError, match="part must be a sequence of integer QPU"):
+        static_temporal_partition(cast(Any, part), (TemporalWindow(0, 1),))
+
+
+def test_temporal_partition_copies_mutable_window_and_assignment_inputs() -> None:
+    windows = [TemporalWindow(0, 1), TemporalWindow(1, 2)]
+    assignments = [[0, 1], [0, 1]]
+    expected = TemporalPartition(tuple(windows), ((0, 1), (0, 1)))
+    partition = TemporalPartition(cast(Any, windows), cast(Any, assignments))
+
+    windows.pop()
+    assignments[1][1] = 0
+    assignments.pop()
+
+    assert partition == expected
+    assert partition.migrations() == ()
+
+
+def test_temporal_partition_rejects_a_byte_string_assignment_row() -> None:
+    with pytest.raises(ValueError, match="assignment 0 must be a sequence"):
+        TemporalPartition((TemporalWindow(0, 1),), (cast(Any, b"\x00\x01"),))
+
+
 def test_optimizer_rejects_an_infeasible_seed():
     decomposition = build_distributable_packets(_shifting_neighbourhood(2))
     windows = split_windows(decomposition, 2)

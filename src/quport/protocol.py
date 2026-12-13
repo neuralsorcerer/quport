@@ -97,6 +97,7 @@ from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
+from quport._qiskit_compat import _legacy_mcx_synthesis
 from quport._validation import (
     _is_integral_index,
     is_boolean,
@@ -1244,7 +1245,8 @@ def _synthesize_verification_controls(circuit: QuantumCircuit) -> QuantumCircuit
 
     synthesis = HighLevelSynthesis(basis_gates=["u", "cx"], qubits_initially_zero=False)
     try:
-        return PassManager(synthesis).run(circuit)
+        with _legacy_mcx_synthesis():
+            return PassManager(synthesis).run(circuit)
     except TranspilerError as exc:
         raise ValueError(
             "cannot synthesize an annotated gate for verification"

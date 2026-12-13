@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from numbers import Integral
+from operator import index
 from typing import SupportsFloat, SupportsIndex, TypeGuard, cast
 
 import numpy as np
@@ -45,39 +46,40 @@ def validate_nonnegative_integral(value: object, *, label: str) -> int:
     return out
 
 
+def _unwrap_numeric_array(value: np.ndarray) -> object:
+    """Read a zero-dimensional numeric array without implicit float conversion."""
+    scalar: object = value
+    visited: set[int] = set()
+    while isinstance(scalar, np.ndarray):
+        if scalar.ndim != 0 or scalar.dtype.kind in "bcmM":
+            raise TypeError("expected a real, unitless scalar")
+        if id(scalar) in visited:
+            raise TypeError("a recursive NumPy array cannot be converted to a number")
+        visited.add(id(scalar))
+        scalar = scalar[()]
+    return scalar
+
+
 def _coerce_unitless_float(value: object) -> float:
-    """Convert numeric values without interpreting NumPy times as raw counts."""
+    """Convert real scalars without dropping units or imaginary components."""
     if type(value) is float:
         return value
-    operand = value
-    if isinstance(operand, np.ndarray) and operand.dtype.kind == "O":
-        # Check the contents of singleton object arrays while retaining
-        # NumPy's shape checks for the original argument.
-        visited: set[int] = set()
-        while (
-            isinstance(operand, np.ndarray)
-            and operand.dtype.kind == "O"
-            and operand.size == 1
-        ):
-            if id(operand) in visited:
-                raise TypeError(
-                    "a recursive NumPy array cannot be converted to a number"
-                )
-            visited.add(id(operand))
-            operand = operand.item()
-    if isinstance(operand, np.datetime64 | np.timedelta64) or (
-        isinstance(operand, np.ndarray) and operand.dtype.kind in "mM"
+    if isinstance(value, np.ndarray):
+        value = _unwrap_numeric_array(value)
+    if is_boolean(value) or isinstance(
+        value, complex | np.complexfloating | np.datetime64 | np.timedelta64
     ):
-        raise TypeError("NumPy time values require an explicit unit conversion")
+        raise TypeError("expected a real, unitless scalar")
     return float(cast(SupportsFloat | SupportsIndex | str, value))
 
 
-def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
-    """Return a finite non-negative float, rejecting booleans."""
+def _validate_nonnegative_number[Number: int | float](
+    value: object, *, label: str, coerce: Callable[[object], Number]
+) -> Number:
     if is_boolean(value):
         raise ValueError(f"{label} must be numeric, not boolean")
     try:
-        out = _coerce_unitless_float(value)
+        out = coerce(value)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(out):
@@ -87,15 +89,28 @@ def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
     return out
 
 
-def _coerce_binary_weight(value: SupportsFloat | SupportsIndex | str) -> int | float:
+def validate_nonnegative_finite_float(value: object, *, label: str) -> float:
+    """Return a finite non-negative float, rejecting booleans."""
+    return _validate_nonnegative_number(
+        value, label=label, coerce=_coerce_unitless_float
+    )
+
+
+def _coerce_binary_weight(value: object, *, allow_text: bool = True) -> int | float:
     """Use a float unless it would round a supplied integer."""
     if type(value) is float:
         return value
-    if _is_integral_index(value):
-        integer = int(value)
-        rounded = float(integer)
-        return integer if integer != rounded else rounded
-    return _coerce_unitless_float(value)
+    scalar = _unwrap_numeric_array(value) if isinstance(value, np.ndarray) else value
+    if not allow_text and isinstance(scalar, str | bytes | bytearray | memoryview):
+        raise TypeError("expected a numeric scalar")
+    if _is_integral_index(scalar):
+        integer = int(scalar)
+    elif isinstance(scalar, SupportsIndex) and not isinstance(scalar, SupportsFloat):
+        integer = index(scalar)
+    else:
+        return _coerce_unitless_float(scalar)
+    rounded = float(integer)
+    return integer if integer != rounded else rounded
 
 
 def _validate_interaction_weight(value: object) -> int | float:
@@ -103,7 +118,7 @@ def _validate_interaction_weight(value: object) -> int | float:
     if is_boolean(value):
         raise ValueError("weights must be numeric values, not booleans")
     try:
-        weight = _coerce_binary_weight(cast(SupportsFloat | SupportsIndex | str, value))
+        weight = _coerce_binary_weight(value)
     except (TypeError, ValueError, OverflowError):
         raise ValueError("weights must be numeric") from None
     if not math.isfinite(weight):

@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 from qiskit import QuantumCircuit
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
 from quport.aggregation import aggregate_remote_operations
 from quport.architecture import MultiQPUArchitecture
@@ -35,6 +36,24 @@ def _arch(
             inter_topology=inter,  # type: ignore[arg-type]
         )
     )
+
+
+@pytest.mark.parametrize("terminator", [BreakLoopOp, ContinueLoopOp])
+def test_loop_body_terminator_needs_no_entanglement(
+    terminator: type[BreakLoopOp] | type[ContinueLoopOp],
+) -> None:
+    arch = _arch(compute=1, comm=1)
+    body = QuantumCircuit(arch.n_phys)
+    body.cx(0, 2)
+    body.append(terminator(body.num_qubits, 0), body.qubits)
+
+    plan = aggregate_remote_operations(body, arch)
+    packets = build_distributable_packets(body)
+
+    assert plan.remote_gates == 1
+    assert plan.epr_pairs == 1
+    assert packets.unpackable_gates == ()
+    assert ebit_cost(packets, [0, 0, 1, 1], 2) == 1
 
 
 def test_run_of_gates_from_one_root_costs_a_single_epr_pair() -> None:

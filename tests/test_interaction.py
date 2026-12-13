@@ -44,6 +44,13 @@ def test_cut_weight_rejects_numpy_time_values(value: object) -> None:
         cut_weight({(0, 1): value}, [0, 1])  # type: ignore[dict-item]
 
 
+@pytest.mark.parametrize("dtype", [np.int64, object])
+def test_cut_weight_preserves_integer_precision_in_scalar_arrays(dtype: type) -> None:
+    weight = np.array(2**53 + 1, dtype=dtype)
+
+    assert cut_weight({(0, 1): weight, (0, 2): 1}, [0, 1, 1]) == 2**53 + 2
+
+
 def test_extract_twoq_weights_counts_undirected_edges_and_ignores_non_2q_ops() -> None:
     qc = QuantumCircuit(3)
     qc.h(0)

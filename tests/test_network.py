@@ -35,6 +35,14 @@ from quport.network import (
 ALL_INTER_TOPOLOGIES: tuple[InterTopology, ...] = get_args(InterTopology)
 
 
+class _IndexLike:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
 def test_build_qpu_graph_degree_d_respects_requested_odd_degree_on_even_n() -> None:
     cfg = MultiQPUConfig(
         n_qpus=6,
@@ -556,6 +564,29 @@ def test_routing_rejects_asymmetric_positive_traffic_at_small_scales() -> None:
             route_link_loads([[0.0, forward], [backward, 0.0]], sp)
 
 
+def test_routing_checks_symmetry_before_rounding_a_subnormal_tolerance() -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    larger = 4e-312
+    smaller = math.nextafter(larger, 0.0)
+    assert (Fraction(larger) - Fraction(smaller)) * 10**12 > Fraction(larger)
+
+    with pytest.raises(ValueError, match="traffic matrix must be symmetric"):
+        route_link_loads([[0.0, larger], [smaller, 0.0]], paths)
+
+
+def test_routing_accepts_traffic_at_the_symmetry_tolerance() -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    larger = 1e12
+    smaller = larger - 1.0
+    assert route_link_loads([[0.0, larger], [smaller, 0.0]], paths) == {
+        (0, 1): larger - 0.5
+    }
+
+    outside_tolerance = math.nextafter(smaller, 0.0)
+    with pytest.raises(ValueError, match="traffic matrix must be symmetric"):
+        route_link_loads([[0.0, larger], [outside_tolerance, 0.0]], paths)
+
+
 @pytest.mark.parametrize("weight", [1.0, 1e308])
 @pytest.mark.parametrize("mode", ["single_path", "ecmp"])
 def test_routing_uses_the_same_load_for_nearly_symmetric_entries(
@@ -582,7 +613,7 @@ def test_routing_checks_the_symmetry_tolerance_before_rounding_large_integers(
 ) -> None:
     paths = all_pairs_shortest_paths([[1], [0]])
     tables = prepare_routing_tables(paths, 2, mode)
-    tolerance = Fraction(1e-12)
+    tolerance = Fraction(1, 10**12)
 
     first, second = 2**53 + 1, 2**53 + 9008
     assert second - first < tolerance * second
@@ -669,7 +700,7 @@ def test_prepared_routing_accepts_numeric_matrix_entries(
 
 
 @pytest.mark.parametrize("mode", ["single_path", "ecmp"])
-@pytest.mark.parametrize("integer", [int, np.int64])
+@pytest.mark.parametrize("integer", [int, np.int64, _IndexLike])
 @pytest.mark.parametrize("large_pair", [1, 2])
 def test_routing_accumulates_large_integer_demands_before_rounding(
     mode: Literal["single_path", "ecmp"],
@@ -880,7 +911,16 @@ def test_route_link_loads_rejects_bool_traffic_entries() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["1.0", b"1.0", bytearray(b"1.0"), memoryview(b"1.0")]
+    "value",
+    [
+        "1.0",
+        b"1.0",
+        bytearray(b"1.0"),
+        memoryview(b"1.0"),
+        np.array("1.0"),
+        np.array(b"1.0"),
+        np.array("1.0", dtype=object),
+    ],
 )
 def test_route_link_loads_rejects_string_like_numeric_traffic_entries(
     value: object,
@@ -896,14 +936,6 @@ class _FloatLike:
         self.value = value
 
     def __float__(self) -> float:
-        return self.value
-
-
-class _IndexLike:
-    def __init__(self, value: int) -> None:
-        self.value = value
-
-    def __index__(self) -> int:
         return self.value
 
 
@@ -1102,6 +1134,20 @@ def test_qpu_shortest_paths_reject_off_graph_hops() -> None:
         path_edges(sp, 0, 2)
 
 
+@pytest.mark.parametrize(
+    "adjacency", [[[1], []], [[True], [0]], [[1], [False]], [[1.0], [0]]]
+)
+def test_qpu_shortest_paths_require_reciprocal_integer_links(
+    adjacency: list[list[int]],
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    assert paths.adj is not None
+    paths.adj[:] = adjacency
+
+    with pytest.raises(ValueError, match=r"link \(0, 1\).*missing from the graph"):
+        paths.path(0, 1)
+
+
 def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
     sp = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
     sp.next_hop[0][2] = 1
@@ -1111,6 +1157,15 @@ def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
     sp.next_hop[0][2] = -1
     with pytest.raises(ValueError, match="before reaching a connected QPU"):
         sp.path(0, 2)
+
+
+def test_qpu_shortest_paths_reject_partial_routes_to_unreachable_qpus() -> None:
+    paths = all_pairs_shortest_paths([[1], [0], []])
+    assert paths.path(0, 2) == []
+
+    paths.next_hop[0][2] = 1
+    with pytest.raises(ValueError, match="starts a route to an unreachable QPU"):
+        paths.path(0, 2)
 
 
 @pytest.mark.parametrize(
@@ -1144,8 +1199,14 @@ def test_qpu_shortest_paths_path_rejects_non_integer_src_dst_indices() -> None:
         sp.path(0, True)
 
 
-def test_qpu_shortest_paths_path_rejects_inconsistent_next_hop_dimensions() -> None:
-    sp = QpuShortestPaths(dist=[[0, 1], [1, 0]], next_hop=[[0], [0, 1]])
+@pytest.mark.parametrize("row", [[0], [0, 1], [0, 1, 2, 0]])
+def test_qpu_shortest_paths_path_rejects_inconsistent_next_hop_dimensions(
+    row: list[int],
+) -> None:
+    sp = QpuShortestPaths(
+        dist=[[0, 1, 1], [1, 0, 1], [1, 1, 0]],
+        next_hop=[row, [0, 1, 2], [0, 1, 2]],
+    )
     with pytest.raises(ValueError, match="dimensions are inconsistent"):
         sp.path(0, 1)
 

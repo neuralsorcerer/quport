@@ -291,9 +291,9 @@ def test_verification_checks_the_phase_of_a_large_controlled_matrix_evolution(
 def test_integer_power_verification_respects_the_sdk_matrix_and_definition_order() -> (
     None
 ):
-    from qiskit.circuit import AnnotatedOperation, ControlModifier, PowerModifier
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate, PowerModifier
     from qiskit.circuit.library import PauliEvolutionGate
-    from qiskit.quantum_info import Operator, SparsePauliOp
+    from qiskit.quantum_info import SparsePauliOp
     from qiskit.synthesis import MatrixExponential
 
     from quport.protocol import verify_distributed_program
@@ -311,7 +311,12 @@ def test_integer_power_verification_respects_the_sdk_matrix_and_definition_order
     mapped = QuantumCircuit(2)
     mapped.append(operation, mapped.qubits)
     expected = mapped.copy_empty_like()
-    expected.unitary(Operator(mapped).data, expected.qubits)
+    if PauliEvolutionGate.to_matrix is Gate.to_matrix:
+        # The definition supplies X; the odd power preserves it.
+        expected.cx(0, 1, ctrl_state=0)
+    else:
+        # Z evolution is an RZ rotation with twice the evolution time.
+        expected.crz(2 * 0.2 * 47, 0, 1, ctrl_state=0)
     arch = _arch(n_qpus=1, compute=2, comm=0)
     assert verify_distributed_program(mapped, {0: expected}, [], arch)
 
@@ -2556,6 +2561,7 @@ def test_wide_inherited_annotation_does_not_materialize_its_matrix(
     import numpy as np
     from qiskit.circuit import AnnotatedOperation, ControlModifier, InverseModifier
     from qiskit.circuit.library import XGate, ZGate
+    from qiskit.synthesis import synth_mcx_noaux_v24
 
     from quport.protocol import verify_distributed_program
 
@@ -2581,7 +2587,7 @@ def test_wide_inherited_annotation_does_not_materialize_its_matrix(
     reference.x(controls)
     if array_base:
         reference.h(width - 1)
-    reference.mcx(controls, width - 1)
+    reference.compose(synth_mcx_noaux_v24(len(controls)), inplace=True)
     if array_base:
         reference.h(width - 1)
     reference.x(controls)
@@ -2660,6 +2666,7 @@ def test_wide_control_of_a_definition_with_a_scalar_matrix(
     import numpy as np
     from qiskit.circuit import AnnotatedOperation, ControlModifier
     from qiskit.circuit.library import GlobalPhaseGate, UnitaryGate
+    from qiskit.synthesis import synth_mcx_noaux_v24
 
     from quport import protocol
 
@@ -2684,8 +2691,7 @@ def test_wide_control_of_a_definition_with_a_scalar_matrix(
     mapped = QuantumCircuit(width)
     mapped.append(AnnotatedOperation(body.to_gate(), ControlModifier(3)), mapped.qubits)
 
-    wrong = QuantumCircuit(width)
-    wrong.mcx(controls, width - 1)
+    wrong = synth_mcx_noaux_v24(len(controls))
     reference = wrong.copy()
     reference.mcp(phase, controls[:-1], controls[-1])
 
@@ -3110,7 +3116,7 @@ def test_wide_integer_permutation_power_uses_compact_synthesis(
         InverseModifier,
         PowerModifier,
     )
-    from qiskit.circuit.library import PermutationGate, SwapGate
+    from qiskit.circuit.library import PermutationGate, SwapGate, UnitaryGate
 
     from quport.protocol import verify_distributed_program
 
@@ -3136,7 +3142,8 @@ def test_wide_integer_permutation_power_uses_compact_synthesis(
     exponent = -power if controlled else power
     if controlled:
         expected.x(operands[1])
-        swap = SwapGate().control(2, annotated=False)
+        controlled_swap = AnnotatedOperation(SwapGate(), ControlModifier(2))
+        swap = UnitaryGate(controlled_swap.to_matrix())
     else:
         swap = SwapGate()
     for start, length in [(0, 3), (3, 5)]:
@@ -3200,9 +3207,8 @@ def test_wide_integer_linear_powers_preserve_the_executed_map(
     for _ in range(-power % 6):
         for item in primitive.data:
             targets = [operands[primitive.find_bit(q).index + 2] for q in item.qubits]
-            expected.append(
-                item.operation.control(2, annotated=False), [*operands[:2], *targets]
-            )
+            controlled = AnnotatedOperation(item.operation, ControlModifier(2))
+            expected.unitary(controlled.to_matrix(), [*operands[:2], *targets])
     expected.x(operands[1])
 
     def forbid_dense_matrix(_gate: AnnotatedOperation) -> None:
@@ -3445,6 +3451,7 @@ def test_wide_annotation_respects_bare_and_embedded_matrix_precedence(
     from qiskit.circuit import AnnotatedOperation, ControlModifier, Gate
     from qiskit.circuit.library import SGate, XGate, ZGate
     from qiskit.quantum_info import Operator
+    from qiskit.synthesis import synth_mcx_noaux_v24
 
     from quport import protocol
 
@@ -3478,15 +3485,20 @@ def test_wide_annotation_respects_bare_and_embedded_matrix_precedence(
     mapped.append(AnnotatedOperation(base, ControlModifier(controls, 1)), mapped.qubits)
 
     def controlled(gate: Gate) -> QuantumCircuit:
-        # Use the controlled X circuit for Z too, avoiding a wide matrix.
         circuit = QuantumCircuit(width)
+        if isinstance(gate, SGate):
+            circuit.append(
+                gate.control(controls, ctrl_state=1, annotated=False), circuit.qubits
+            )
+            return circuit
+        # Use the controlled X circuit for Z too, avoiding a wide matrix.
         conjugate = isinstance(gate, ZGate)
         if conjugate:
             circuit.h(controls)
-            gate = XGate()
-        circuit.append(
-            gate.control(controls, ctrl_state=1, annotated=False), circuit.qubits
-        )
+        open_controls = range(1, controls)
+        circuit.x(open_controls)
+        circuit.compose(synth_mcx_noaux_v24(controls), inplace=True)
+        circuit.x(open_controls)
         if conjugate:
             circuit.h(controls)
         return circuit

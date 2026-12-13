@@ -481,16 +481,55 @@ def test_schedule_estimators_ignore_qubit_scoped_barrier_directives() -> None:
     assert summary_topology.remote_rounds == 0
 
 
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_body_scope_markers_do_not_require_communication(jump: str) -> None:
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=2.0)
+    body = QuantumCircuit(arch.n_phys)
+    body.x(0)
+    body.x(arch.block)
+    getattr(body, jump)()
+
+    loop = QuantumCircuit(arch.n_phys)
+    loop.for_loop(range(2), None, body, loop.qubits, [])
+    scoped = loop.data[0].operation.blocks[0]
+    assert len(scoped.data[-1].qubits) == arch.n_phys
+
+    linear = estimate_parallel_makespan(scoped, arch, model)
+    layered = estimate_parallel_makespan_layered(scoped, arch, model)
+    topology = estimate_topology_schedule_plan(scoped, arch, model)
+    for summary in (linear, layered, topology.summary):
+        assert summary.makespan == 2.0
+        assert summary.remote_ops == 0
+    assert layered.steps == topology.summary.layers == 1
+    assert audit_topology_schedule_plan(topology, arch, model, scoped) == ()
+
+    entanglement = estimate_entanglement_schedule(scoped, arch, model)
+    assert entanglement.makespan == 2.0
+    assert entanglement.remote_gates == entanglement.epr_pairs == 0
+    assert audit_entanglement_schedule(entanglement, scoped, arch, model) == ()
+
+
 @pytest.mark.parametrize("unit", ["dt", "s"])
 @pytest.mark.parametrize(
     "form",
     [
         "numeric",
+        "subclass_numeric",
         "literal",
         "bound_parameter",
         "difference",
         "product",
         "numpy_scalar",
+        "numpy_boolean_scalar",
+        "numpy_unsigned_scalar",
         "cast_to_float",
         "narrowed_zero",
         "boolean_zero",
@@ -522,11 +561,16 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
         estimate_topology_schedule_plan,
     )
 
+    class DelaySubclass(Delay):
+        pass
+
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
     )
     model = LatencyModel(oneq=20.0)
-    if form == "difference":
+    if form == "subclass_numeric":
+        delay = DelaySubclass(0, unit=unit)
+    elif form == "difference":
         if unit == "dt":
             zero = expr.sub(expr.add(Duration.dt(3), Duration.dt(4)), Duration.dt(7))
         else:
@@ -535,11 +579,17 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     elif form == "product":
         magnitude = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
         delay = Delay(expr.mul(magnitude, expr.sub(1.0, 1.0)))
-    elif form == "numpy_scalar":
+    elif form in {"numpy_scalar", "numpy_boolean_scalar", "numpy_unsigned_scalar"}:
         import numpy as np
 
         duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
-        delay = Delay(expr.mul(duration, np.float64(0.0)))
+        if form == "numpy_scalar":
+            scalar = expr.lift(np.float64(0.0))
+        elif form == "numpy_boolean_scalar":
+            scalar = expr.cast(expr.Value(np.bool_(False), types.Bool()), types.Float())
+        else:
+            scalar = expr.Value(np.uint64(0), types.Uint(8))
+        delay = Delay(expr.mul(duration, scalar))
     elif form in {"cast_to_float", "narrowed_zero", "boolean_zero"}:
         duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
         if form == "boolean_zero":
@@ -944,6 +994,7 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
         "rounded_zero",
         "rounded_residue",
         "bool_to_float_rounded_residue",
+        "float_literal_rounded_residue",
         "uint_to_float_rounded_residue",
         "uint_to_float_rounded_zero",
         "true_predicate",
@@ -983,6 +1034,11 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
         for _ in range(53):
             large = expr.mul(large, two)
         # Arithmetic on Float operands rounds 2**53 + 1 back to 2**53.
+        lost = expr.sub(expr.add(large, one), large)
+        delay = Delay(expr.mul(Duration.ns(1), expr.sub(one, lost)))
+    elif form == "float_literal_rounded_residue":
+        one = expr.Value(1, types.Float())
+        large = expr.Value(2**53, types.Float())
         lost = expr.sub(expr.add(large, one), large)
         delay = Delay(expr.mul(Duration.ns(1), expr.sub(one, lost)))
     elif form in {"uint_to_float_rounded_residue", "uint_to_float_rounded_zero"}:
@@ -1575,6 +1631,63 @@ def test_topology_schedule_plan_records_switch_reconfiguration_delay() -> None:
     assert plan.summary.makespan == remote_round.duration
 
 
+@pytest.mark.parametrize(
+    "coefficient",
+    ["epr_gen", "classical_rtt", "remote_gate_overhead", "switch_reconfig_delay"],
+)
+def test_schedule_clocks_keep_integral_remote_coefficients(coefficient: str) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    large = 2**53 + 1
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        inter_topology="switch",
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=1, twoq=0, epr_gen=0, classical_rtt=0, remote_gate_overhead=0
+    )
+    if coefficient == "switch_reconfig_delay":
+        cfg = replace(cfg, switch_reconfig_delay=large)
+        old_cfg = replace(cfg, switch_reconfig_delay=float(large))
+        old_model = model
+    else:
+        model = replace(model, **{coefficient: large})
+        old_model = replace(model, **{coefficient: float(large)})
+        old_cfg = cfg
+    arch = MultiQPUArchitecture(cfg)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.x(0)
+    mapped.cx(0, arch.block)
+
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert plan.summary.makespan == float(large + 1)
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+    old_plan = estimate_topology_schedule_plan(
+        mapped, MultiQPUArchitecture(old_cfg), old_model
+    )
+    assert old_plan.summary.makespan == float(large)
+    assert audit_topology_schedule_plan(old_plan, arch, model, mapped) == ()
+
+    if coefficient != "switch_reconfig_delay":
+        for estimate in (
+            estimate_parallel_makespan,
+            estimate_parallel_makespan_layered,
+        ):
+            assert estimate(mapped, arch, model).makespan == float(large + 1)
+        summary = estimate_entanglement_schedule(mapped, arch, model)
+        payments = 2 if coefficient == "classical_rtt" else 1
+        assert summary.makespan == float(payments * large + 1)
+        assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+
 def test_topology_schedule_plan_records_zero_switch_pair_budget_penalties() -> None:
     cfg = MultiQPUConfig(
         n_qpus=2,
@@ -1640,15 +1753,17 @@ def test_topology_schedule_plan_to_dict_is_json_ready_and_stable() -> None:
         inter_topology="ring",
     )
     arch = MultiQPUArchitecture(cfg)
+    model = LatencyModel()
 
     qc = QuantumCircuit(cfg.total_physical_qubits())
     qc.x(0)
     qc.cx(0, 4)
 
-    plan = estimate_topology_schedule_plan(qc, arch, LatencyModel())
+    plan = estimate_topology_schedule_plan(qc, arch, model)
     payload = plan.to_dict()
+    loaded = json.loads(json.dumps(payload, allow_nan=False))
 
-    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+    assert loaded == payload
     assert payload["summary"] == plan.summary.to_dict()
     remote_layer_payload = next(
         layer for layer in payload["layers"] if layer["remote_rounds"]
@@ -1660,6 +1775,66 @@ def test_topology_schedule_plan_to_dict_is_json_ready_and_stable() -> None:
         {"edge": [1, 2], "count": 1},
     ]
     assert round_payload["start_time"] == remote_layer_payload["start_time"]
+
+    layers = []
+    for layer in loaded["layers"]:
+        rounds = []
+        for rnd in layer["remote_rounds"]:
+            links = [(link["edge"], link["count"]) for link in rnd["link_utilization"]]
+            rounds.append(RemoteRoundTrace(**{**rnd, "link_utilization": links}))
+        layers.append(LayerScheduleTrace(**{**layer, "remote_rounds": rounds}))
+    rebuilt = TopologySchedulePlan(TopologyScheduleSummary(**loaded["summary"]), layers)
+    assert audit_topology_schedule_plan(rebuilt, arch, model, qc) == ()
+    assert rebuilt.to_dict() == payload
+
+
+def test_schedule_audits_accept_integral_qpu_pair_endpoints() -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    def numpy_pair(pair: tuple[int, int]) -> tuple[np.int64, np.uint64]:
+        src, dst = pair
+        return np.int64(src), np.uint64(dst)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel()
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, arch.block)
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    (layer,) = topology.layers
+    (rnd,) = layer.remote_rounds
+    restored_round = replace(
+        rnd,
+        qpu_pairs=tuple(map(numpy_pair, rnd.qpu_pairs)),
+        link_utilization=tuple(
+            (numpy_pair(edge), count) for edge, count in rnd.link_utilization
+        ),
+    )
+    restored_topology = replace(
+        topology, layers=(replace(layer, remote_rounds=(restored_round,)),)
+    )
+    assert restored_topology.to_dict() == topology.to_dict()
+    assert audit_topology_schedule_plan(restored_topology, arch, model, circuit) == ()
+
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    restored_entanglement = replace(
+        entanglement,
+        link_busy_time=tuple(
+            (numpy_pair(edge), busy) for edge, busy in entanglement.link_busy_time
+        ),
+    )
+    assert restored_entanglement.to_dict() == entanglement.to_dict()
+    assert (
+        audit_entanglement_schedule(restored_entanglement, circuit, arch, model) == ()
+    )
 
 
 @pytest.mark.parametrize(
@@ -3641,6 +3816,8 @@ def test_list_estimators_follow_conditions_outside_classical_arguments(
     [
         ("none", 6.0),
         ("switch", 6.0),
+        ("box_independent", 6.0),
+        ("box_dependent", 12.0),
         ("nested_read", 12.0),
         ("store", 12.0),
         ("else_measure", 12.0),
@@ -3686,6 +3863,10 @@ def test_indexed_control_schedules_the_bits_it_accesses(
         with qc.switch(selector) as case:
             with case(1):
                 qc.x(target)
+    elif body_access in {"box_independent", "box_dependent"}:
+        with qc.box():
+            qc.store(expr.index(bits, int(body_access == "box_dependent")), True)
+            qc.x(target)
     else:
         with qc.if_test(selector) as otherwise:
             qc.x(target)
@@ -4326,3 +4507,41 @@ def test_audit_refuses_a_penalty_round_folding_several_operations() -> None:
 
         problems = audit_topology_schedule_plan(tampered, arch, lat, mapped)
         assert any("stands for exactly one" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "uint64"])
+def test_audit_does_not_overflow_when_tallying_invalid_penalties(
+    dtype_name: str,
+) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=2,
+            compute_qubits_per_qpu=2,
+            comm_qubits_per_qpu=1,
+            inter_topology="degree_d",
+            inter_degree=0,
+        )
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+    mapped.cx(1, arch.block + 1)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    (layer,) = plan.layers
+    dtype = np.dtype(dtype_name)
+    count = dtype.type(np.iinfo(dtype).max)
+    rounds = tuple(replace(rnd, unschedulable_ops=count) for rnd in layer.remote_rounds)
+    total = int(count) * len(rounds)
+    tampered = replace(
+        plan,
+        summary=replace(plan.summary, remote_ops=total),
+        layers=(replace(layer, remote_ops=total, remote_rounds=rounds),),
+    )
+
+    problems = audit_topology_schedule_plan(tampered, arch, model)
+    assert len(problems) == 2
+    assert all("stands for exactly one" in problem for problem in problems)

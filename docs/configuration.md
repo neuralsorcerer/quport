@@ -56,9 +56,10 @@ integer, an `int` subclass -- as a plain `int`, so such a config works
 everywhere a file-loaded one does. `dump_config` writes real values (a NumPy
 float, a `Fraction`, a `Decimal`) as plain numbers, and it serializes before
 opening the file, so a value the encoder rejects leaves an existing config
-untouched. JSON has no infinity or NaN, so a field holding one -- possible in a
-field the topology ignores, which is not checked -- is refused with a message
-naming it; YAML writes it. A completed config replaces an ordinary file after
+untouched. An integral `switch_reconfig_delay` keeps its exact value across a
+save and load. JSON config files require finite numbers when loading or saving,
+even for fields the selected topology ignores. YAML supports infinity and NaN
+in unused fields. A completed config replaces an ordinary file after
 the write succeeds. Symbolic links, hard links, and devices are opened directly.
 
 ### Derived quantities
@@ -119,6 +120,9 @@ quport gen-config
 JSON and YAML are supported by `load_config`/`dump_config`, selected by the file
 extension; the default output is JSON because YAML requires the `yaml` extra. Config files must contain a mapping/object and unknown fields are
 rejected so misspelled settings do not silently take effect.
+Each mapping can have one `<<` merge key. To merge multiple YAML defaults,
+list them under that key in order of highest priority first. Explicit settings
+take precedence over all merged defaults.
 
 Example JSON:
 

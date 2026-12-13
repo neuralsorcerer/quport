@@ -151,6 +151,36 @@ def test_epr_success_probability_scales_distribution_time() -> None:
     )
 
 
+def test_expected_distribution_keeps_integral_epr_latency() -> None:
+    from dataclasses import replace
+    from fractions import Fraction
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(async_classical=False)
+    model = LatencyModel(
+        twoq=0,
+        epr_gen=2**53 + 1,
+        epr_success_prob=0.7,
+        classical_rtt=0,
+        remote_gate_overhead=0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+
+    expected = float(Fraction(model.epr_gen) / Fraction(model.epr_success_prob))
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert expected == model.expected_epr_time()
+    assert summary.makespan == summary.entanglement_time == expected
+    assert summary.link_busy_time == (((0, 1), expected),)
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    old_model = replace(model, epr_gen=float(model.epr_gen))
+    historical = estimate_entanglement_schedule(mapped, arch, old_model)
+    assert historical.entanglement_time < expected
+    assert audit_entanglement_schedule(historical, mapped, arch, model) == ()
+
+
 def test_entanglement_rounds_expected_distribution_after_accumulating() -> None:
     from dataclasses import replace
     from fractions import Fraction
@@ -4140,20 +4170,37 @@ def test_an_infeasible_cat_block_still_charges_every_gate_it_served() -> None:
     assert summary.unschedulable_gates == 2
 
 
-def test_a_swap_is_charged_swap_time_not_two_qubit_time() -> None:
+@pytest.mark.parametrize("name", ["swap", "logical_swap"])
+def test_a_swap_is_charged_swap_time_not_two_qubit_time(name: str) -> None:
     """SWAP is the one two-qubit gate with its own duration in the model.
 
     A local swap occupies its QPU for ``LatencyModel.swap``; a cross-QPU swap is
     served by a teleport (neither operand is diagonal) and the gate itself still
     costs swap time on the host that runs it.
     """
-    from quport.schedule import audit_entanglement_schedule
+    from qiskit.circuit.library import SwapGate
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_parallel_makespan_topology,
+    )
 
     arch = _arch(compute_qubits_per_qpu=2)
     model = LatencyModel(oneq=1.0, twoq=10.0, swap=30.0)
 
+    swap = SwapGate().copy(name=name)
     local = QuantumCircuit(arch.n_phys)
-    local.swap(0, 1)  # both operands on QPU 0
+    local.append(swap, [0, 1])  # both operands on QPU 0
+    for estimate in (
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_parallel_makespan_topology,
+        estimate_entanglement_schedule,
+    ):
+        assert estimate(local, arch, model).makespan == 30.0
+
     local.cx(0, 3)  # a remote gate, run against a cat copy on QPU 1
 
     plan = aggregate_remote_operations(local, arch)
@@ -4163,7 +4210,7 @@ def test_a_swap_is_charged_swap_time_not_two_qubit_time() -> None:
     assert audit_entanglement_schedule(summary, local, arch, model, plan=plan) == ()
 
     remote = QuantumCircuit(arch.n_phys)
-    remote.swap(0, 3)
+    remote.append(swap, [0, 3])
 
     remote_plan = aggregate_remote_operations(remote, arch)
     assert [block.protocol for block in remote_plan.blocks] == ["teleport"]
@@ -4253,12 +4300,18 @@ def test_a_barrier_over_a_root_orders_the_gates_its_cat_copy_serves(
     ("wire", "duration", "makespan", "host_busy"),
     [(0, 8, 124.0, 124.0), (1, 8, 100.0, 24.0), (0, 0, 24.0, 24.0)],
 )
+@pytest.mark.parametrize("use_subclass", [False, True])
 def test_a_timed_delay_orders_the_gates_its_cat_copy_serves(
-    wire: int, duration: int, makespan: float, host_busy: float
+    wire: int, duration: int, makespan: float, host_busy: float, use_subclass: bool
 ) -> None:
     from dataclasses import replace
 
+    from qiskit.circuit import Delay
+
     from quport.schedule import audit_entanglement_schedule
+
+    class DelaySubclass(Delay):
+        pass
 
     arch = _arch(compute_qubits_per_qpu=2)
     model = LatencyModel(
@@ -4266,7 +4319,8 @@ def test_a_timed_delay_orders_the_gates_its_cat_copy_serves(
     )
     mapped = QuantumCircuit(arch.n_phys)
     mapped.cx(0, 3)
-    mapped.delay(duration, wire)
+    delay_type = DelaySubclass if use_subclass else Delay
+    mapped.append(delay_type(duration), [wire])
     mapped.cx(0, 4)
 
     plan = aggregate_remote_operations(mapped, arch)
@@ -4512,15 +4566,15 @@ def test_entanglement_preserves_small_port_holds_far_out_on_a_timeline():
 
 
 def test_audit_takes_a_summary_rebuilt_from_json():
-    """``to_dict`` writes each link as a list, which the audit's link checks
-    could not hash."""
+    """A reconstructed summary can be audited and exported again."""
     import dataclasses
     import json
 
     from quport.schedule import audit_entanglement_schedule
 
     summary, mapped, arch, model, plan = _scheduled_case()
-    links = json.loads(json.dumps(summary.to_dict()))["link_busy_time"]
+    payload = summary.to_dict()
+    links = json.loads(json.dumps(payload))["link_busy_time"]
     rebuilt = dataclasses.replace(
         summary,
         link_busy_time=tuple((entry["edge"], entry["busy"]) for entry in links),
@@ -4528,6 +4582,7 @@ def test_audit_takes_a_summary_rebuilt_from_json():
 
     assert isinstance(rebuilt.link_busy_time[0][0], list)
     assert audit_entanglement_schedule(rebuilt, mapped, arch, model, plan=plan) == ()
+    assert rebuilt.to_dict() == payload
 
 
 def test_audit_holds_the_makespan_to_the_penalties_on_one_qubit():

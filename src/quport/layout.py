@@ -7,29 +7,29 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
-from numbers import Integral
 
 from qiskit import QuantumCircuit
 
-from quport._validation import (
-    _validate_interaction_weight,
-    validate_nonnegative_finite_float,
-)
+from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
-from quport.interaction import extract_twoq_weights
+from quport.interaction import _iter_validated_weights, extract_twoq_weights
+from quport.partition import _validate_nonnegative_coefficient
+
+_DEFAULT_DIVERSITY_PENALTY = 0.6
 
 
 def _validate_nonnegative_int(value: object, *, label: str) -> int:
     """Return a non-negative integer, rejecting booleans and non-integral values."""
-    if type(value) is not int:
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
-    if value < 0:
+    out = int(value)
+    if out < 0:
         raise ValueError(f"{label} must be non-negative")
-    return value
+    return out
 
 
 def _validate_positive_int(value: object, *, label: str) -> int:
@@ -45,8 +45,8 @@ def _validate_layout_inputs(
     qpu_of_logical: list[int],
     n_qpus: int,
     comm_logicals: set[int] | None = None,
-) -> tuple[int, int]:
-    """Validate logical-to-QPU assignments used for layout construction."""
+) -> list[int]:
+    """Validate and normalize logical-to-QPU assignments for layout construction."""
     n_logical_value = _validate_nonnegative_int(n_logical, label="n_logical")
     n_qpus_value = _validate_positive_int(n_qpus, label="n_qpus")
     if not isinstance(qpu_of_logical, list):
@@ -54,48 +54,30 @@ def _validate_layout_inputs(
     if len(qpu_of_logical) != n_logical_value:
         raise ValueError("qpu_of_logical length must match n_logical")
 
-    for logical_index, qpu in enumerate(qpu_of_logical):
-        if type(qpu) is not int:
+    assignments = []
+    for logical_index, raw_qpu in enumerate(qpu_of_logical):
+        if not _is_integral_index(raw_qpu):
             raise ValueError(
                 f"qpu_of_logical[{logical_index}] must be an integer QPU index"
             )
+        qpu = int(raw_qpu)
         if qpu < 0 or qpu >= n_qpus_value:
             raise ValueError(
                 f"qpu_of_logical[{logical_index}] is outside the valid QPU range"
             )
+        assignments.append(qpu)
 
     if comm_logicals is not None:
         if not isinstance(comm_logicals, set):
             raise ValueError("comm_logicals must be a set of logical indices")
-        for logical_index in comm_logicals:
-            if type(logical_index) is not int:
+        for raw_logical in comm_logicals:
+            if not _is_integral_index(raw_logical):
                 raise ValueError("comm_logicals must contain integer logical indices")
+            logical_index = int(raw_logical)
             if logical_index < 0 or logical_index >= n_logical_value:
                 raise ValueError("comm_logicals contains an out-of-range logical index")
 
-    return n_logical_value, n_qpus_value
-
-
-def _iter_validated_layout_weights(
-    weights: Mapping[tuple[int, int], float], n_logical: int
-) -> Iterator[tuple[int, int, int | float]]:
-    """Yield validated, positive, non-self-loop interaction weights."""
-    if not isinstance(weights, Mapping):
-        raise ValueError("weights must be a mapping of 2-tuples to numeric values")
-
-    for edge, weight_raw in weights.items():
-        if not isinstance(edge, tuple) or len(edge) != 2:
-            raise ValueError("weights keys must be 2-tuples of logical indices")
-        for endpoint in edge:
-            if type(endpoint) is bool or not isinstance(endpoint, Integral):
-                raise ValueError("weights keys must contain integer logical indices")
-        i, j = map(int, edge)
-        if i < 0 or j < 0 or i >= n_logical or j >= n_logical:
-            raise ValueError("weights contain out-of-range logical indices")
-        weight = _validate_interaction_weight(weight_raw)
-        if i == j or weight == 0.0:
-            continue
-        yield i, j, weight
+    return assignments
 
 
 def _require_finite_external_weight(total: Fraction) -> None:
@@ -125,33 +107,11 @@ def choose_comm_logicals(
     Heuristic: for each logical qubit, compute the total interaction weight to qubits
     assigned to *other* QPUs ("external score"). In each QPU, select top-K logicals.
     """
-    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
+    assignments = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
-
-    if slots == 0:
-        # Still validate weights so invalid public inputs are rejected consistently.
-        list(_iter_validated_layout_weights(weights, n_logical_value))
-        return set()
-
-    external = [Fraction()] * n_logical_value
-    for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
-        if qpu_of_logical[i] != qpu_of_logical[j]:
-            exact = Fraction(weight)
-            external[i] += exact
-            external[j] += exact
-    for total in external:
-        _require_finite_external_weight(total)
-
-    per_qpu: dict[int, list[int]] = defaultdict(list)
-    for i, q in enumerate(qpu_of_logical):
-        per_qpu[q].append(i)
-
-    comm: set[int] = set()
-    for nodes in per_qpu.values():
-        nodes.sort(key=lambda i: (external[i], -i), reverse=True)
-        for i in nodes[:slots]:
-            comm.add(i)
-    return comm
+    return _select_comm_logicals(
+        assignments, weights, dict.fromkeys(assignments, slots)
+    )
 
 
 def choose_comm_logicals_diverse(
@@ -160,7 +120,7 @@ def choose_comm_logicals_diverse(
     weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     comm_slots_per_qpu: int,
-    diversity_penalty: float = 0.6,
+    diversity_penalty: float = _DEFAULT_DIVERSITY_PENALTY,
 ) -> set[int]:
     """Choose comm/port logicals with *neighbor diversity*.
 
@@ -180,34 +140,49 @@ def choose_comm_logicals_diverse(
         score(i) = total_external(i) - diversity_penalty * overlap(i)
 
     where overlap(i) is the maximum ext[i][q] over remote QPUs already covered by
-    previously selected comm logicals in the same QPU.
+    previously selected comm logicals in the same QPU. Integer penalties retain
+    their exact value when comparing candidates.
 
     This is a heuristic, and not a measured improvement: on random circuits
     mapped globally with two or three ports per QPU it does not consistently
     beat :func:`choose_comm_logicals`.
     """
-    n_logical_value, _ = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
+    assignments = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
     penalty = Fraction(
-        validate_nonnegative_finite_float(diversity_penalty, label="diversity_penalty")
+        _validate_nonnegative_coefficient(diversity_penalty, label="diversity_penalty")
+    )
+    return _select_comm_logicals(
+        assignments, weights, dict.fromkeys(assignments, slots), penalty
     )
 
-    if slots == 0:
+
+def _select_comm_logicals(
+    qpu_of_logical: list[int],
+    weights: Mapping[tuple[int, int], float],
+    slots_by_qpu: Mapping[int, int],
+    penalty: Fraction | None = None,
+) -> set[int]:
+    n_logical = len(qpu_of_logical)
+    if not any(slots_by_qpu.values()):
         # Still validate weights so invalid public inputs are rejected consistently.
-        list(_iter_validated_layout_weights(weights, n_logical_value))
+        list(_iter_validated_weights(weights, n_logical))
         return set()
 
-    ext_by_qpu: list[dict[int, Fraction]] = [
-        defaultdict(Fraction) for _ in range(n_logical_value)
-    ]
-    for i, j, weight in _iter_validated_layout_weights(weights, n_logical_value):
+    total_ext = [Fraction()] * n_logical
+    ext_by_qpu: list[dict[int, Fraction]] = []
+    if penalty is not None:
+        ext_by_qpu = [defaultdict(Fraction) for _ in qpu_of_logical]
+    for i, j, weight in _iter_validated_weights(weights, n_logical):
         qi, qj = qpu_of_logical[i], qpu_of_logical[j]
         if qi != qj:
             exact = Fraction(weight)
-            ext_by_qpu[i][qj] += exact
-            ext_by_qpu[j][qi] += exact
+            total_ext[i] += exact
+            total_ext[j] += exact
+            if penalty is not None:
+                ext_by_qpu[i][qj] += exact
+                ext_by_qpu[j][qi] += exact
 
-    total_ext = [sum(remote.values(), Fraction()) for remote in ext_by_qpu]
     for total in total_ext:
         _require_finite_external_weight(total)
 
@@ -216,7 +191,14 @@ def choose_comm_logicals_diverse(
         per_qpu[q].append(i)
 
     comm: set[int] = set()
-    for nodes in per_qpu.values():
+    for qpu, nodes in per_qpu.items():
+        slots = slots_by_qpu[qpu]
+        if not slots:
+            continue
+        if penalty is None:
+            nodes.sort(key=lambda i: (total_ext[i], -i), reverse=True)
+            comm.update(nodes[:slots])
+            continue
         selected: list[int] = []
         covered_remote: set[int] = set()
 
@@ -275,6 +257,13 @@ def choose_comm_logicals_diverse(
     return comm
 
 
+def _uses_standard_blocks(arch: MultiQPUArchitecture) -> bool:
+    return (
+        getattr(arch.block_of_qpu, "__func__", None)
+        is MultiQPUArchitecture.block_of_qpu
+    )
+
+
 def build_initial_layout(
     arch: MultiQPUArchitecture,
     n_logical: int,
@@ -286,20 +275,17 @@ def build_initial_layout(
     # required.
     if not isinstance(comm_logicals, set):
         raise ValueError("comm_logicals must be a set of logical indices")
-    n_logical_value, _n_qpus = _validate_layout_inputs(
+    assignments = _validate_layout_inputs(
         n_logical, qpu_of_logical, arch.cfg.n_qpus, comm_logicals=comm_logicals
     )
-    layout = [-1] * n_logical_value
+    layout = [-1] * len(assignments)
     per_qpu: dict[int, list[int]] = defaultdict(list)
-    for logical_index in range(n_logical_value):
-        per_qpu[qpu_of_logical[logical_index]].append(logical_index)
+    for logical_index, qpu in enumerate(assignments):
+        per_qpu[qpu].append(logical_index)
 
-    block_of_qpu = arch.block_of_qpu
     # Use the lazy ranges only for the standard block implementation. A custom
     # block can choose different wire numbers or port positions.
-    standard_blocks = (
-        getattr(block_of_qpu, "__func__", None) is MultiQPUArchitecture.block_of_qpu
-    )
+    standard_blocks = _uses_standard_blocks(arch)
 
     for qpu_id, logicals in per_qpu.items():
         comp_phys: Sequence[int]
@@ -309,7 +295,7 @@ def build_initial_layout(
             capacity = arch.block
             comm_slots = arch.cfg.comm_qubits_per_qpu
         else:
-            block = block_of_qpu(qpu_id)
+            block = arch.block_of_qpu(qpu_id)
             comp_phys, comm_phys = block.compute, block.comm
             comm_slots = len(comm_phys)
             capacity = len(comp_phys) + comm_slots
@@ -363,7 +349,8 @@ def compute_layout_hints(
 ) -> LayoutHints:
     """Compute partition-aware layout hints.
 
-    The returned hints keep their own copy of the QPU assignments.
+    The returned hints keep their own copy of the QPU assignments. Each QPU's
+    actual number of communication positions determines how many it selects.
 
     Parameters
     ----------
@@ -374,30 +361,27 @@ def compute_layout_hints(
         Include the operand links used to gather whole control-flow blocks for
         distributed execution.
     """
-    weights = extract_twoq_weights(qc, block_operands=block_operands)
-
-    if comm_mode == "diverse":
-        comm = choose_comm_logicals_diverse(
-            n_logical=qc.num_qubits,
-            qpu_of_logical=qpu_of_logical,
-            weights=weights,
-            n_qpus=arch.cfg.n_qpus,
-            comm_slots_per_qpu=arch.cfg.comm_qubits_per_qpu,
-        )
-    elif comm_mode == "topk":
-        comm = choose_comm_logicals(
-            n_logical=qc.num_qubits,
-            qpu_of_logical=qpu_of_logical,
-            weights=weights,
-            n_qpus=arch.cfg.n_qpus,
-            comm_slots_per_qpu=arch.cfg.comm_qubits_per_qpu,
-        )
-    else:
+    if not isinstance(comm_mode, str) or comm_mode not in ("topk", "diverse"):
         raise ValueError("comm_mode must be one of: topk, diverse")
+    assignments = _validate_layout_inputs(
+        qc.num_qubits, qpu_of_logical, arch.cfg.n_qpus
+    )
+    if _uses_standard_blocks(arch):
+        slots = _validate_nonnegative_int(
+            arch.cfg.comm_qubits_per_qpu, label="comm_slots_per_qpu"
+        )
+        ports = dict.fromkeys(assignments, slots)
+    else:
+        ports = {
+            qpu: len(arch.block_of_qpu(qpu).comm) for qpu in dict.fromkeys(assignments)
+        }
+    penalty = Fraction(_DEFAULT_DIVERSITY_PENALTY) if comm_mode == "diverse" else None
+    weights = extract_twoq_weights(qc, block_operands=block_operands)
+    comm = _select_comm_logicals(assignments, weights, ports, penalty)
 
-    init_layout = build_initial_layout(arch, qc.num_qubits, qpu_of_logical, comm)
+    init_layout = build_initial_layout(arch, qc.num_qubits, assignments, comm)
     return LayoutHints(
-        qpu_of_logical=qpu_of_logical.copy(),
+        qpu_of_logical=assignments,
         comm_logicals=comm,
         initial_layout=init_layout,
     )

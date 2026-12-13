@@ -16,13 +16,15 @@ import os
 import re
 import shutil
 import stat
+import tokenize
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from datetime import date
 from fractions import Fraction
 from functools import cache, partial
-from numbers import Integral
+from io import StringIO
+from keyword import iskeyword
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -73,6 +75,7 @@ from quport._artifacts import (
 from quport._classical import (
     _SHIFT_OPERATORS,
     _binary_index_value,
+    _cast_index_value,
     _negated_index_value,
     _UnusedUintDeclaration,
     _valid_index_binary_types,
@@ -88,6 +91,7 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
+from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_gate, is_standard_namesake
 
@@ -96,7 +100,7 @@ _PathLike: TypeAlias = str | os.PathLike[str]
 
 def _validate_manifest_int(value: object, *, label: str) -> int:
     """Return a non-negative integer manifest field, rejecting bools."""
-    if type(value) is bool or not isinstance(value, Integral):
+    if not _is_integral_index(value):
         raise ValueError(f"{label} must be an integer")
     out = int(value)
     if out < 0:
@@ -148,7 +152,13 @@ class _JsonForm:
 
     def opaque(self, value: object) -> Any:
         """A value with no JSON form: its type and its text."""
-        return {"type": type(value).__name__, "repr": str(value)}
+        if isinstance(value, QuantumCircuit):
+            # A control-flow body can address individual classical wires.
+            # Selecting that display directly avoids a drawer warning.
+            value_text = str(value.draw(output="text", cregbundle=False))
+        else:
+            value_text = str(value)
+        return {"type": type(value).__name__, "repr": value_text}
 
     def set_items(self, value: Set[object], items: list[Any]) -> Any:
         """A set, its items ordered by what they are written as: a value's
@@ -958,6 +968,7 @@ def qasm3_text(
     """
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
+    _reject_unscoped_loop_exits(circuit)
     try:
         safe_inputs, originals = _qasm_safe_inputs(circuit)
         aliases: dict[Parameter, str] = {}
@@ -1860,16 +1871,32 @@ def _qasm_duration_parts(
     return duration, unit
 
 
+def _require_finite_qasm_number(value: object, *, label: str) -> None:
+    """Reject values without a finite real literal in the emitted program."""
+    message = f"{label} must be a finite real value in OpenQASM 3"
+    if isinstance(value, Duration):
+        value = value.value()
+    if isinstance(value, ParameterExpression) and not value.parameters:
+        try:
+            value = float(value)
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise ValueError(message) from exc
+    if isinstance(value, (complex, np.complexfloating)) or (
+        isinstance(value, (float, np.floating)) and not math.isfinite(value)
+    ):
+        raise ValueError(message)
+
+
 def _qasm3_dumps_with_phase(
     circuit: QuantumCircuit, *, input_names: Mapping[Parameter, str]
 ) -> str:
     """Export circuit phases and instantiated custom gates with Qiskit's builder."""
     from contextlib import contextmanager
-    from io import StringIO
     from itertools import count
 
     from qiskit import qasm3
     from qiskit.circuit import ControlledGate
+    from qiskit.circuit.library import RGate
     from qiskit.qasm3 import ast
     from qiskit.qasm3.exceptions import QASM3ExporterError
     from qiskit.qasm3.exporter import (
@@ -1877,6 +1904,7 @@ def _qasm3_dumps_with_phase(
         QASM3Builder,
         SymbolTable,
         _ExprBuilder,
+        _gate_canonical_form,
     )
     from qiskit.qasm3.printer import BasicPrinter
 
@@ -2052,6 +2080,11 @@ def _qasm3_dumps_with_phase(
             self.width = width
 
     class ClassicalExprBuilder(_ExprBuilder):
+        def visit_value(self, node: expr.Value, /) -> ast.Expression:
+            _require_finite_qasm_number(node.value, label="a classical literal")
+            rendered: ast.Expression = super().visit_value(node)
+            return rendered
+
         def _preserve_width(
             self, node: expr.Expr, rendered: ast.Expression, *, literal: bool = False
         ) -> ast.Expression:
@@ -2199,6 +2232,7 @@ def _qasm3_dumps_with_phase(
     class DurationExprBuilder(ClassicalExprBuilder):
         def visit_value(self, node: expr.Value, /) -> ast.Expression:
             if isinstance(node.value, Duration) and node.value.unit() == "ps":
+                _require_finite_qasm_number(node.value, label="a duration")
                 duration, _ = _qasm_duration_parts(node, "expr")
                 if isinstance(duration, expr.Expr):
                     return duration.accept(self)
@@ -2230,9 +2264,36 @@ def _qasm3_dumps_with_phase(
             return ClassicalExprBuilder._contextual_truth(node, self._build_value(node))
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
+            if type(gate) is RGate:
+                return self._define_equatorial_rotation(gate)
             with visiting_definition(gate):
                 identifier: ast.Identifier = super().define_gate(gate)
                 return identifier
+
+        def _define_equatorial_rotation(self, gate: Gate) -> ast.Identifier:
+            canonical: Gate = _gate_canonical_form(gate)
+            angle, axis = canonical.params
+            definition = QuantumCircuit(1)
+            # Conjugate RX by RZ to rotate its axis. Translating to U adds
+            # a quarter turn to the axis, which can round away at large values.
+            definition.rz(-axis, 0)
+            definition.rx(angle, 0)
+            definition.rz(axis, 0)
+            with self.new_context(definition):
+                parameters = [
+                    self.symbols.register_variable(param.name, param, allow_rename=True)
+                    for param in (angle, axis)
+                ]
+                wire = self.symbols.register_variable(
+                    f"{self.gate_qubit_prefix}_0",
+                    definition.qubits[0],
+                    allow_rename=True,
+                )
+                body = ast.QuantumBlock(self.build_current_scope())
+            identifier: ast.Identifier = self.symbols.register_gate(
+                canonical.name, canonical, parameters, (wire,), body
+            )
+            return identifier
 
         @contextmanager
         def new_context(self, body: QuantumCircuit) -> Iterator[BuildScope]:
@@ -2255,10 +2316,9 @@ def _qasm3_dumps_with_phase(
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
-            source = _qasm_phase_text(
-                self._rebind_scoped_parameters(phase),
-                wire=True,
-            )
+            scoped = self._rebind_scoped_parameters(phase)
+            _require_finite_qasm_number(scoped, label="a phase angle")
+            source = _qasm_phase_text(scoped, wire=True)
             source = _qasm_phase_with_division(source, division)
             # Qiskit prints asin/acos/atan, while OpenQASM spells them with arc.
             expression: ast.Expression = ast.StringifyAndPray(
@@ -2342,6 +2402,7 @@ def _qasm3_dumps_with_phase(
 
         def build_duration(self, duration: Any, unit: str) -> ast.Expression | None:
             duration, unit = _qasm_duration_parts(duration, unit)
+            _require_finite_qasm_number(duration, label="a duration")
             if unit == "expr" and isinstance(duration, expr.Expr):
                 rendered: ast.Expression = duration.accept(
                     DurationExprBuilder(self._lookup_variable_for_expression)
@@ -2427,6 +2488,7 @@ def _qasm3_dumps_with_phase(
                 for parameter in statement.parameters:
                     if isinstance(parameter, ast.StringifyAndPray):
                         value = _closed_gate_parameter(parameter.obj)
+                        _require_finite_qasm_number(value, label="a gate angle")
                         if isinstance(value, ParameterExpression) and not isinstance(
                             value, Parameter
                         ):
@@ -2634,6 +2696,26 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
             f"bundle write already in progress or pending recovery: {staging}"
         ) from exc
 
+    observed_staging = staging.lstat()
+
+    def verify_staging() -> None:
+        # A rename can leave a different directory at either path. Backups
+        # and cleanup belong to the entry created for this publication only.
+        verify_output_directory(directory, observed_directory)
+        current = _stat_output_entry(staging)
+        if (
+            current is None
+            or not stat.S_ISDIR(current.st_mode)
+            or not os.path.samestat(observed_staging, current)
+        ):
+            raise OSError(
+                f"bundle staging directory changed during publication: {staging}"
+            )
+
+    def verify_destination() -> None:
+        verify_output_directory(requested_directory, observed_directory)
+        verify_staging()
+
     ready = staging / "new"
     previous = staging / "previous"
     existing: dict[Path, os.stat_result] = {}
@@ -2642,19 +2724,22 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
     publishing = False
     remove_staging = True
     try:
+        verify_destination()
         existing = _existing_bundle_files(directory, files)
         ready.mkdir()
         previous.mkdir()
         for name, content in files.items():
+            verify_staging()
             artifact = ready / name
             artifact.write_text(content, encoding="utf-8")
             prepared[name] = artifact.lstat()
-        verify_output_directory(requested_directory, observed_directory)
+        verify_destination()
         # Move directory entries, including symlinks and hard links, without
         # changing their referents. Moving stale entries here also makes their
         # removal part of the same rollback as the replacements.
         moved_links: dict[tuple[int, int], os.stat_result] = {}
         for path, observed in existing.items():
+            verify_staging()
             identity = (observed.st_dev, observed.st_ino)
             observed = moved_links.get(identity, observed)
             if not _same_output_entry(
@@ -2670,9 +2755,10 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
                 if moved is None or not _same_output_entry(observed, moved):
                     raise OSError(f"bundle artifact changed during backup: {path}")
                 moved_links[identity] = moved
-        verify_output_directory(requested_directory, observed_directory)
+        verify_destination()
         publishing = True
         for name, observed in prepared.items():
+            verify_staging()
             path = directory / name
             if _stat_output_entry(path) is not None:
                 raise OSError(f"bundle artifact changed before publication: {path}")
@@ -2695,7 +2781,7 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
                 and os.path.normcase(path.name) not in expected_names
             ):
                 raise OSError(f"bundle artifact changed during publication: {path}")
-        verify_output_directory(requested_directory, observed_directory)
+        verify_destination()
     except BaseException:
         remove_staging = False
         _restore_bundle_files(
@@ -2705,11 +2791,13 @@ def _write_bundle_files(out_dir: _PathLike, files: Mapping[str, str]) -> None:
             tuple(existing),
             prepared if publishing else {},
             installed,
+            verify_staging=verify_staging,
         )
         remove_staging = True
         raise
     finally:
         if remove_staging:
+            verify_staging()
             shutil.rmtree(staging)
 
 
@@ -2720,8 +2808,16 @@ def _restore_bundle_files(
     existing: Sequence[Path],
     prepared: Mapping[str, os.stat_result],
     installed: Mapping[str, os.stat_result],
+    *,
+    verify_staging: Callable[[], None],
 ) -> None:
     """Restore every recoverable entry, retaining backups for blocked ones."""
+    try:
+        verify_staging()
+    except OSError as exc:
+        raise OSError(
+            f"could not restore the previous bundle from {previous}: {exc}"
+        ) from exc
     failure: OSError | None = None
     prepared_entries = {
         os.path.normcase(name): entry for name, entry in prepared.items()
@@ -2735,6 +2831,7 @@ def _restore_bundle_files(
     for path in reversed(existing):
         backup = previous / path.name
         try:
+            verify_staging()
             if _stat_output_entry(backup) is None:
                 continue
             current = _stat_output_entry(path)
@@ -2760,6 +2857,7 @@ def _restore_bundle_files(
         if os.path.normcase(name) in old_names:
             continue
         try:
+            verify_staging()
             if _stat_output_entry(ready / name) is not None:
                 continue
             path = directory / name
@@ -3273,6 +3371,7 @@ def reassemble_distributed_program(
     if routing_permutation is not None and not restore_layout:
         raise ValueError("routing_permutation requires restore_layout=True")
     reject_classical_storage(mapped, what="reassemble_distributed_program")
+    _reject_unscoped_loop_exits(mapped)
     mapped_at = {qubit: index for index, qubit in enumerate(mapped.qubits)}
     clbit_declarations = _qasm_clbit_declarations(mapped)
     phase_names = cache(partial(_qasm_phase_input_names, mapped))
@@ -3456,6 +3555,7 @@ def reassemble_distributed_program(
                 )
         # Routing can unroll a custom instruction into a store of its own.
         reject_classical_storage(circuit, what="reassemble_distributed_program")
+        _reject_unscoped_loop_exits(circuit)
         if any(bit not in clbit_at for bit in circuit.clbits):
             circuit = _rebind_qasm_clbits(circuit, mapped)
         if input_claim is not None or any(
@@ -4175,9 +4275,11 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
         and record["kind"] == "cast"
         and type(record["implicit"]) is bool
     ):
-        value = _constant_index_value(record["operand"], index_bits)
-        if not width:
-            return int(value != 0) if value is not None else None
+        return _cast_index_value(
+            _constant_index_value(record["operand"], index_bits),
+            width,
+            implicit=record["implicit"],
+        )
     elif (
         record.keys() == fields | {"operator", "operand"} and record["kind"] == "unary"
     ):
@@ -6288,6 +6390,20 @@ def _may_exit_control_scope(operation: object) -> bool:
     )
 
 
+def _reject_unscoped_loop_exits(circuit: QuantumCircuit) -> None:
+    """Require a loop around every break or continue in an executable circuit."""
+    pending = [circuit]
+    while pending:
+        for instruction in pending.pop().data:
+            operation = instruction.operation
+            if isinstance(operation, BreakLoopOp | ContinueLoopOp):
+                raise ValueError(f"{operation.name} must appear inside a loop")
+            if isinstance(operation, ControlFlowOp) and not isinstance(
+                operation, ForLoopOp | WhileLoopOp
+            ):
+                pending.extend(operation.blocks)
+
+
 def _has_typed_loop(operation: object) -> bool:
     return _typed_loop_index(operation) is not None or (
         isinstance(operation, ControlFlowOp)
@@ -6725,6 +6841,38 @@ def _verified_qasm_input_bindings(
     return None if normalized else bindings
 
 
+def _assign_qasm_input_identities(
+    circuit: QuantumCircuit, bindings: Mapping[Parameter, Parameter]
+) -> QuantumCircuit:
+    """Replace imported identities even when a phase uses same-named inputs."""
+    if not bindings:
+        return circuit
+    names = {parameter.name for parameter in circuit.parameters}
+    target_names = {parameter.name for parameter in bindings.values()}
+    if names.isdisjoint(target_names):
+        return circuit.assign_parameters(bindings)
+
+    # Qiskit updates its parameter table as it substitutes each input in a
+    # symbolic global phase. A later substitution can find the old identity
+    # still registered under a source name. Rename to an unused namespace first.
+    _, indices = _qasm_parameter_scopes(circuit)
+    names.update(target_names)
+    names.update(parameter.name for parameter in indices)
+    prefix = "quport_rebind_"
+    while any(name.startswith(prefix) for name in names):
+        prefix = "_" + prefix
+    temporary = {
+        original: Parameter(f"{prefix}{index}")
+        for index, original in enumerate(bindings)
+    }
+    updated = circuit.assign_parameters(temporary)
+    updated.assign_parameters(
+        {temporary[original]: target for original, target in bindings.items()},
+        inplace=True,
+    )
+    return updated
+
+
 def _rebind_qasm_parameters(
     circuit: QuantumCircuit,
     source: QuantumCircuit,
@@ -6747,7 +6895,7 @@ def _rebind_qasm_parameters(
             input_claim,
         )
         if verified is not None:
-            return circuit.assign_parameters(verified) if verified else circuit
+            return _assign_qasm_input_identities(circuit, verified)
     candidates: list[dict[Parameter, Parameter]] = []
     partial: dict[Parameter, Parameter] | None = None
     if source_parameters <= coordinated_names.keys():
@@ -6802,7 +6950,7 @@ def _rebind_qasm_parameters(
         raise ValueError(
             "cannot uniquely identify local OpenQASM inputs across export scopes"
         )
-    return circuit.assign_parameters(bindings) if bindings else circuit
+    return _assign_qasm_input_identities(circuit, bindings)
 
 
 def _qasm_parameter_bindings(
@@ -6825,7 +6973,7 @@ def _qasm_parameter_bindings(
             raise ValueError(
                 "cannot uniquely identify local OpenQASM inputs from the source aliases"
             )
-        source = source.assign_parameters(renamed)
+        source = _assign_qasm_input_identities(source, renamed)
         _, source_indices = _qasm_parameter_scopes(source)
     safe_inputs, aliases = _qasm_safe_inputs(source)
     export_view = _qasm_export_view(safe_inputs)
@@ -6963,42 +7111,67 @@ def _legacy_gate_parameter(value: object, expected: object) -> object:
     return value
 
 
-def _gate_expression_key(node: ast.expr, inputs: set[str]) -> tuple[object, ...] | None:
-    if isinstance(node, ast.Name) and node.id in inputs:
-        return ("input", node.id)
+def _negated_gate_key(key: tuple[object, ...]) -> tuple[object, ...]:
+    return key[1:] if key[0] == "USub" else ("USub", *key)
+
+
+def _gate_expression_key(
+    node: ast.expr, inputs: set[str], source: str
+) -> tuple[object, ...] | None:
+    if isinstance(node, ast.Name):
+        # Python's AST normalizes identifiers. OpenQASM inputs keep their
+        # spelling, so distinguish Unicode names by the original source text.
+        name = ast.get_source_segment(source, node)
+        if name is not None and name in inputs:
+            return ("input", name)
     if isinstance(node, ast.Constant):
         if type(node.value) is int:
             return ("integer", node.value)
         if type(node.value) is float and math.isfinite(node.value):
             return ("float", node.value.hex())
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = _gate_expression_key(node.operand, inputs)
+        operand = _gate_expression_key(node.operand, inputs, source)
         if operand is not None:
-            return (type(node.op).__name__, operand)
+            if isinstance(node.op, ast.USub):
+                return _negated_gate_key(operand)
+            return ("UAdd", operand)
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and len(node.args) == 1
         and not node.keywords
     ):
-        operand = _gate_expression_key(node.args[0], inputs)
-        if operand is not None:
-            function = _PHASE_FUNCTION_ALIASES.get(node.func.id, node.func.id)
+        operand = _gate_expression_key(node.args[0], inputs, source)
+        name = ast.get_source_segment(source, node.func)
+        if operand is not None and name is not None and name.isascii():
+            function = _PHASE_FUNCTION_ALIASES.get(name, name)
             return ("function", function, operand)
     if isinstance(node, ast.BinOp) and isinstance(
         node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
     ):
-        left = _gate_expression_key(node.left, inputs)
-        right = _gate_expression_key(node.right, inputs)
+        left = _gate_expression_key(node.left, inputs, source)
+        right = _gate_expression_key(node.right, inputs, source)
         if left is not None and right is not None:
             operation = type(node.op).__name__
-            # Older SDKs print x - 0.5 where others print -0.5 + x.
-            if isinstance(node.op, ast.Sub) and isinstance(node.right, ast.Constant):
+            negative = False
+            if isinstance(node.op, ast.Sub):
+                # Qiskit can print a negative term as subtraction or addition.
                 operation = "Add"
-                right = ("USub", right)
+                right = _negated_gate_key(right)
+            elif isinstance(node.op, ast.Mult):
+                # A factor can carry the sign of a product without changing
+                # how any of its arithmetic is grouped.
+                left_negative = left[0] == "USub"
+                right_negative = right[0] == "USub"
+                if left_negative:
+                    left = left[1:]
+                if right_negative:
+                    right = right[1:]
+                negative = left_negative != right_negative
             if operation in {"Add", "Mult"} and repr(left) > repr(right):
                 left, right = right, left
-            return (operation, left, right)
+            result = (operation, left, right)
+            return _negated_gate_key(result) if negative else result
     return None
 
 
@@ -7016,22 +7189,41 @@ def _same_gate_expression(named: object, actual: object) -> bool:
     inputs = {parameter.name for parameter in actual.parameters}
     # Raw source parameter names are allowed to look like an expression. The
     # saved text cannot prove a different spelling of those ambiguous names.
-    if not inputs or any(
-        not name.isascii() or not name.isidentifier() for name in inputs
-    ):
+    if not inputs or any(not name.isidentifier() for name in inputs):
         return False
+    spellings = (named["repr"], _qasm_gate_argument_text(actual))
+    if any(len(spelling) > 4096 for spelling in spellings):
+        return False
+    keywords = {name for name in inputs if iskeyword(name)}
+    aliases = {}
+    if keywords:
+        prefix = "quport_keyword_"
+        while any(prefix in spelling for spelling in (*spellings, *inputs)):
+            prefix = "_" + prefix
+        aliases = {
+            name: f"{prefix}{index}" for index, name in enumerate(sorted(keywords))
+        }
+        inputs = inputs - keywords | set(aliases.values())
     keys = []
-    for spelling in (named["repr"], _qasm_gate_argument_text(actual)):
-        # Python's AST normalizes Unicode identifiers, but OpenQASM keeps
-        # distinct spellings. The fallback must prove the same inputs.
-        if len(spelling) > 4096 or not spelling.isascii():
-            return False
+    for spelling in spellings:
         try:
+            if aliases:
+                # OpenQASM allows inputs such as import and True. Give exact
+                # lexical name tokens temporary spellings Python can parse.
+                tokens = tokenize.generate_tokens(StringIO(spelling).readline)
+                spelling = tokenize.untokenize(
+                    (
+                        token._replace(string=aliases[token.string])
+                        if token.type == tokenize.NAME and token.string in aliases
+                        else token
+                    )
+                    for token in tokens
+                )
             tree = ast.parse(spelling, mode="eval").body
             if sum(1 for _ in ast.walk(tree)) > 128:
                 return False
-            key = _gate_expression_key(tree, inputs)
-        except (RecursionError, SyntaxError, ValueError):
+            key = _gate_expression_key(tree, inputs, spelling)
+        except (RecursionError, SyntaxError, ValueError, tokenize.TokenError):
             return False
         if key is None:
             return False
@@ -7861,15 +8053,15 @@ def _ordered_loop_period(
         for local, outer in zip(body.clbits, instruction.clbits, strict=True)
     }
     period: dict[int, list[_OrderedClassicalEvent]] = {}
-    kinds: set[str] = set()
+    has_read = False
     for child in body.data:
         effects = _ordered_local_accesses(child, outside)
         if effects is None:
             return None
         for bit, event in effects.items():
             period.setdefault(bit, []).append(event)
-            kinds.add(event[0])
-    return (iterations, period) if kinds == {"measure", "if_else"} else None
+            has_read |= event[0] == "if_else"
+    return (iterations, period) if has_read else None
 
 
 def _routed_ordered_loop_accesses(
@@ -8352,6 +8544,7 @@ def split_into_qpus(
       phase.
     """
     reject_classical_storage(mapped, what="split_into_qpus")
+    _reject_unscoped_loop_exits(mapped)
     n_qpus = arch.cfg.n_qpus
     local: dict[int, QuantumCircuit] = {}
     # Create per-QPU circuits with the full physical register for clarity.
@@ -8969,7 +9162,10 @@ def _unbox_gate(instruction: CircuitInstruction) -> Iterator[CircuitInstruction]
 
 
 def _transpile_preserving_residual_phases(
-    circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
+    circuit: QuantumCircuit,
+    run: Callable[[QuantumCircuit], QuantumCircuit],
+    *,
+    translate_box: Callable[[QuantumCircuit], QuantumCircuit] | None = None,
 ) -> QuantumCircuit:
     """Keep scalar offsets and phases owned by their control-flow scopes."""
     if not any(
@@ -9283,6 +9479,16 @@ def _transpile_preserving_residual_phases(
                     raise ValueError(
                         "transpilation moved a phased gate across a loop exit"
                     )
+                if translate_box is not None:
+                    # Older Qiskit can leave foreign gates in a box when its
+                    # neighbor already uses the basis. Translate before unboxing
+                    # so any resulting phase stays after the same exit.
+                    box = operation.blocks[0]
+                    translated = translate_box(box)
+                    if translated is not box:
+                        instruction = instruction.replace(
+                            operation=BoxOp(translated, label=label)
+                        )
                 instructions.extend(_unbox_gate(instruction))
                 restored_gates.add(label)
                 continue

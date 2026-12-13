@@ -300,7 +300,7 @@ class QpuShortestPaths:
             row = next_hop[cur]
             if not _is_nonstring_sequence(row):
                 raise ValueError("shortest-path next_hop rows must be sequences")
-            if dst >= len(row):
+            if len(row) != n:
                 raise ValueError("shortest-path next_hop dimensions are inconsistent")
             hop = row[dst]
             if not _is_integral_index(hop):
@@ -318,20 +318,31 @@ class QpuShortestPaths:
                     _require_no_shorter_graph_path(
                         adjacency, src, dst, UNREACHABLE_DISTANCE
                     )
+                    if cur != src:
+                        raise ValueError(
+                            "shortest-path next_hop starts a route to an unreachable QPU"
+                        )
                 return []
             if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")
-            if adjacency is not None:
-                neighbors = adjacency[cur]
-                if not _is_nonstring_sequence(neighbors) or nxt not in neighbors:
-                    raise ValueError(
-                        f"shortest-path next_hop uses link ({cur}, {nxt}), "
-                        "which is missing from the graph"
-                    )
+            if adjacency is not None and not (
+                _has_graph_neighbor(adjacency[cur], nxt)
+                and _has_graph_neighbor(adjacency[nxt], cur)
+            ):
+                raise ValueError(
+                    f"shortest-path next_hop uses link ({cur}, {nxt}), "
+                    "which is missing from the graph"
+                )
             out.append(nxt)
             cur = nxt
 
         raise ValueError("shortest-path next_hop contains a cycle")
+
+
+def _has_graph_neighbor(row: Sequence[int], neighbor: int) -> bool:
+    return _is_nonstring_sequence(row) and any(
+        _is_integral_index(index) and int(index) == neighbor for index in row
+    )
 
 
 def _require_no_shorter_graph_path(
@@ -466,10 +477,10 @@ def _coerce_traffic_value(value: object) -> int | float:
     """Validate a traffic entry without losing precision in integer demands."""
     if is_boolean(value):
         raise ValueError("traffic matrix must contain numeric values, not booleans")
-    if isinstance(value, str | bytes | bytearray | memoryview):
-        raise ValueError("traffic matrix must contain numeric values")
     try:
-        out = _coerce_binary_weight(cast(SupportsFloat | SupportsIndex, value))
+        out = _coerce_binary_weight(
+            cast(SupportsFloat | SupportsIndex, value), allow_text=False
+        )
     except (TypeError, ValueError, OverflowError):
         raise ValueError("traffic matrix must contain numeric values") from None
     if not math.isfinite(out):
@@ -688,12 +699,9 @@ def _rounded_traffic_midpoint(forward: float, backward: float) -> float:
 
 
 def _traffic_pair_is_close(forward: int | float, backward: int | float) -> bool:
-    """Check mirrored traffic in the original integer units when necessary."""
-    tolerance = 1e-12
-    if isinstance(forward, int) or isinstance(backward, int):
-        first, second = Fraction(forward), Fraction(backward)
-        return abs(first - second) <= Fraction(tolerance) * max(first, second)
-    return math.isclose(forward, backward, rel_tol=tolerance)
+    """Compare mirrored traffic against the exact relative tolerance of 1e-12."""
+    first, second = Fraction(forward), Fraction(backward)
+    return abs(first - second) * 10**12 <= max(first, second)
 
 
 def route_link_loads(

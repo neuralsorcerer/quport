@@ -16,6 +16,7 @@ import typer
 pytest.importorskip("qiskit")
 
 from qiskit import QuantumCircuit, qasm2
+from qiskit.circuit import Gate
 from qiskit.exceptions import MissingOptionalLibraryError
 from typer.testing import CliRunner
 
@@ -119,7 +120,10 @@ def _write_qasm(path: Path, *, leading_text: str = "") -> None:
         ("OPENQASM\u00a03;", None),
         ("OPENQASM 3.;", None),
         ("OPENQASM 3.\u0661;", None),
-        ("OPENQASM 3 /* block comment */;", None),
+        ("OPENQASM 3 /* block comment */;", 3),
+        ("OPENQASM 03.0 /* block comment ; */;", 3),
+        ("OPENQASM 3.0 /* unterminated comment ;", None),
+        ("OPENQASM 2.0 /* block comment */;", None),
         ("OPENQASM 3 // ;", None),
         ("OPENQASM 4.0;\n", None),
     ],
@@ -1509,13 +1513,23 @@ def test_input_qasm_keeps_independent_symbolic_phases_through_binding(
         assert Operator(bound).data[1, 0] == pytest.approx(expected, rel=0, abs=7e-16)
 
 
+def _expected_controlled_x(controls: int, state: int) -> Gate:
+    import numpy as np
+    from qiskit.circuit.library import UnitaryGate
+
+    matrix = np.eye(1 << (controls + 1))
+    target_on = state | (1 << controls)
+    matrix[[state, target_on]] = matrix[[target_on, state]]
+    return UnitaryGate(matrix)
+
+
 @pytest.mark.parametrize("controls", [1, 2, 3])
 @pytest.mark.parametrize("negative", [False, True])
 def test_input_qasm_controls_independent_symbolic_phases_separately(
     tmp_path: Path, controls: int, negative: bool
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.circuit.library import GlobalPhaseGate
     from qiskit.quantum_info import Operator
 
     from quport.distributed import qasm3_text
@@ -1541,7 +1555,7 @@ def test_input_qasm_controls_independent_symbolic_phases_separately(
     expected.append(
         GlobalPhaseGate(0.375).control(controls, ctrl_state=state), control_wires
     )
-    expected.append(XGate().control(controls, ctrl_state=state), [*control_wires, 0])
+    expected.append(_expected_controlled_x(controls, state), [*control_wires, 0])
     matrix = Operator(expected).data
     for candidate in (before, _load_qasm_circuit(path)):
         bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
@@ -1570,7 +1584,7 @@ def test_input_qasm_preserves_scalar_phases_in_gate_modifier_compositions(
     sign: int,
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.circuit.library import GlobalPhaseGate
     from qiskit.quantum_info import Operator
 
     from quport.distributed import qasm3_text
@@ -1600,13 +1614,14 @@ def test_input_qasm_preserves_scalar_phases_in_gate_modifier_compositions(
         GlobalPhaseGate(sign * 0.375).control(controls, ctrl_state=state),
         control_wires,
     )
-    expected.append(XGate().control(controls, ctrl_state=state), all_wires)
+    expected.append(_expected_controlled_x(controls, state), all_wires)
     if nested:
         expected.h(0)
     matrix = Operator(expected).data
     for candidate in (before, _load_qasm_circuit(path)):
         bound = candidate.assign_parameters({"hi": 1e16, "lo": 0.125})
-        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=2e-15)
+        # Nested multi-control decompositions accumulate a few binary64 ulps.
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=3e-15)
 
 
 @pytest.mark.parametrize(
@@ -1631,7 +1646,7 @@ def test_input_qasm_preserves_controlled_phases_beside_tagged_header(
     sign: int,
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from qiskit.circuit.library import GlobalPhaseGate, XGate
+    from qiskit.circuit.library import GlobalPhaseGate
     from qiskit.quantum_info import Operator
 
     from quport.distributed import qasm3_text
@@ -1675,7 +1690,7 @@ def test_input_qasm_preserves_controlled_phases_beside_tagged_header(
         GlobalPhaseGate(angle).control(controls, ctrl_state=state), control_wires
     )
     if target_gate:
-        expected.append(XGate().control(controls, ctrl_state=state), all_wires)
+        expected.append(_expected_controlled_x(controls, state), all_wires)
     if nested:
         expected.h(0)
     matrix = Operator(expected).data
@@ -2980,6 +2995,7 @@ def test_persisted_qasm_bundle_preserves_constant_register_index_access(
         ("uint[2](false)", 0),
         ("uint[2](bool(2))", 1),
         ("uint[2](2) ^ uint[2](3)", 1),
+        ("uint[2](9)", 1),
         ("uint[2](1) | uint[2](0)", 1),
         ("uint[2](3) & uint[2](1)", 1),
         ("uint[2](true & true)", 1),
@@ -5416,6 +5432,40 @@ def test_staged_output_preserves_a_destination_changed_during_rendering(
         assert path.samefile(alias)
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["regular", "hardlink"])
+@pytest.mark.parametrize("render_fails", [False, True], ids=["publish", "render-error"])
+def test_staged_output_does_not_use_or_remove_a_replacement_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool, render_fails: bool
+) -> None:
+    import tempfile
+
+    from quport._artifacts import stage_output
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    path = tmp_path / "result.txt"
+    path.write_bytes(b"previous")
+    if linked:
+        try:
+            (tmp_path / "alias.txt").hardlink_to(path)
+        except OSError as exc:
+            pytest.skip(f"this filesystem does not support hard links: {exc}")
+    moved = tmp_path / "moved"
+    message = "rendering failed" if render_fails else "output staging directory changed"
+
+    with pytest.raises(OSError, match=message):
+        with stage_output(path, stage_linked_files=True) as staged:
+            staged.write_bytes(b"prepared")
+            staged.parent.rename(moved)
+            staged.parent.mkdir()
+            staged.write_bytes(b"other writer")
+            if render_fails:
+                raise OSError("rendering failed")
+
+    assert path.read_bytes() == b"previous"
+    assert staged.read_bytes() == b"other writer"
+    assert (moved / staged.name).read_bytes() == b"prepared"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX change times")
 @pytest.mark.parametrize("link_kind", ["regular", "symlink", "hardlink"])
 def test_bench_preserves_a_timestamped_csv_edit_during_rendering(
@@ -5744,7 +5794,8 @@ def test_bench_writes_one_csv_row_per_trial_and_strategy(tmp_path: Path) -> None
         ]
     )
 
-    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    with out.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
     assert len(rows) == 4
     assert {row["strategy"] for row in rows} == {"balanced", "cluster"}
     assert {row["seed"] for row in rows} == {"0.0", "1.0"}
@@ -5996,7 +6047,8 @@ def test_sweep_writes_summary_csv(tmp_path: Path) -> None:
         ]
     )
 
-    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    with out.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
     assert rows
     assert {row["intra"] for row in rows} <= {"clique", "line", "ring"}
     assert {row["inter"] for row in rows} <= {"switch", "ring", "degree_d", "clos"}
@@ -6035,7 +6087,8 @@ def test_bench_accepts_strategies_with_surrounding_whitespace(tmp_path: Path) ->
         ]
     )
 
-    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    with out.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
     assert {row["strategy"] for row in rows} == {"balanced", "cluster"}
 
 
@@ -6107,18 +6160,18 @@ def test_sweep_writes_a_plot_when_asked(
     import matplotlib
 
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.axes import Axes
 
     from quport.pipeline import benchmark_method_labels
 
     series: list[str] = []
-    real_scatter = plt.scatter
+    real_scatter = Axes.scatter
 
-    def recording_scatter(*args: object, **kwargs: object) -> object:
+    def recording_scatter(axes: Axes, *args: object, **kwargs: object) -> object:
         series.append(str(kwargs.get("label")))
-        return real_scatter(*args, **kwargs)
+        return real_scatter(axes, *args, **kwargs)
 
-    monkeypatch.setattr(plt, "scatter", recording_scatter)
+    monkeypatch.setattr(Axes, "scatter", recording_scatter)
 
     out_csv = tmp_path / "sweep.csv"
     out_png = tmp_path / "sweep.png"
@@ -6311,6 +6364,51 @@ def test_sweep_plots_from_its_plain_local_csv(
 
     assert Path(csv_name).read_text(encoding="utf-8").startswith("intra,inter,ports")
     assert Path("sweep.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_sweep_draws_its_plot_when_another_figure_becomes_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+    from matplotlib.figure import Figure
+
+    unrelated: list[Figure] = []
+    save = Figure.savefig
+
+    def sweep_with_another_figure(*, out_csv: str, **_options: object) -> None:
+        Path(out_csv).write_text("method,ports,cost_mean\n0,2,3\n", encoding="utf-8")
+        unrelated.append(plt.figure())
+
+    def check_plot(figure: Figure, path: Path, **options: object) -> None:
+        (axes,) = figure.axes
+        assert axes.get_xlabel() == "comm ports per QPU"
+        assert axes.get_ylabel() == "mean estimated cost"
+        assert axes.collections[0].get_offsets().tolist() == [[2, 3]]
+        assert unrelated and not unrelated[0].axes
+        save(figure, path, **options)
+
+    monkeypatch.setattr("quport.cli.sweep_topologies", sweep_with_another_figure)
+    monkeypatch.setattr(Figure, "savefig", check_plot)
+    try:
+        _run(
+            [
+                "sweep",
+                "--n-logical",
+                "1",
+                "--out",
+                str(tmp_path / "summary.csv"),
+                "--plot",
+                str(tmp_path / "sweep.png"),
+            ]
+        )
+    finally:
+        for figure in unrelated:
+            plt.close(figure)
 
 
 @pytest.mark.parametrize("link_kind", [None, "symlink", "hardlink"])
@@ -6562,6 +6660,20 @@ def test_input_qasm_loader_reports_a_bad_qasm3_body(tmp_path: Path) -> None:
                 depth=1,
                 seed=0,
             )
+
+
+def test_commented_qasm3_header_reports_the_declared_parser_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_path = tmp_path / "commented_header.qasm"
+    input_path.write_text("OPENQASM 3.0 /* version */; invalid body;", encoding="utf-8")
+
+    def invalid_qasm3(_source: str) -> QuantumCircuit:
+        raise ValueError("invalid program body")
+
+    monkeypatch.setattr("quport.cli.qasm3.loads", invalid_qasm3)
+    with pytest.raises(typer.BadParameter, match="^Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(str(input_path))
 
 
 def test_headerless_input_falls_back_from_qasm3_to_qasm2(tmp_path: Path) -> None:
@@ -8770,6 +8882,57 @@ def test_ebits_does_not_restore_over_a_changed_plan(
     assert program.read_bytes() == b"previous program"
     (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
     assert backup.read_bytes() == b"previous plan"
+
+
+@pytest.mark.parametrize("companion_fails", [False, True], ids=["cleanup", "rollback"])
+def test_ebits_ignores_a_replacement_backup_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, companion_fails: bool
+) -> None:
+    plan = tmp_path / "plan.json"
+    program = tmp_path / "protocol.qasm"
+    plan.write_bytes(b"previous plan")
+    program.write_bytes(b"previous program")
+    moved = tmp_path / "moved"
+    replace = Path.replace
+
+    def replace_backup_directory(source: Path, destination: Path) -> Path:
+        if destination == program:
+            (backup,) = tmp_path.glob(".quport-rollback-*/plan.json")
+            backup.parent.rename(moved)
+            backup.parent.mkdir()
+            backup.write_bytes(b"other writer")
+            if companion_fails:
+                raise OSError("could not publish companion program")
+        return replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", replace_backup_directory)
+    result = CliRunner().invoke(
+        app,
+        [
+            "ebits",
+            "--n-logical",
+            "2",
+            "--depth",
+            "1",
+            "--out",
+            str(plan),
+            "--emit-qasm",
+            str(program),
+        ],
+    )
+
+    if companion_fails:
+        assert result.exit_code == 1, result.output
+        assert "could not publish companion program" in result.output
+        assert "output staging directory changed" in " ".join(result.output.split())
+        assert program.read_bytes() == b"previous program"
+    else:
+        assert result.exit_code == 0, result.output
+        assert program.read_bytes() != b"previous program"
+    assert json.loads(plan.read_bytes())["aggregation"]
+    (replacement,) = tmp_path.glob(".quport-rollback-*/plan.json")
+    assert replacement.read_bytes() == b"other writer"
+    assert (moved / plan.name).read_bytes() == b"previous plan"
 
 
 @pytest.mark.parametrize("backup_kind", ["plan", "companion"])

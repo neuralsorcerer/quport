@@ -187,12 +187,19 @@ def is_standard_gate(operation: Any, name: str | None = None) -> bool:
     return bool(_standard_gates_by_name().get(own) == standard)
 
 
+def _is_native_swap(operation: Any) -> bool:
+    """Identify SWAP by its Qiskit gate type, even if renamed."""
+    return bool(
+        getattr(operation, "_standard_gate", None) == _standard_gates_by_name()["swap"]
+    )
+
+
 @cache
-def _standard_gate_classes_by_mark() -> dict[Any, type]:
+def _standard_gates_by_mark() -> dict[Any, Gate]:
     from qiskit.circuit.library import get_standard_gate_name_mapping
 
     return {
-        gate._standard_gate: gate.base_class
+        gate._standard_gate: gate
         for gate in get_standard_gate_name_mapping().values()
         if getattr(gate, "_standard_gate", None) is not None
     }
@@ -203,11 +210,11 @@ def _standard_gate_array_overridden(operation: Any) -> bool:
     mark = getattr(operation, "_standard_gate", None)
     if mark is None:
         return False
-    native = _standard_gate_classes_by_mark().get(mark)
+    native = _standard_gates_by_mark().get(mark)
     # Operator reads the array protocol before to_matrix on a bare gate.
     return native is not None and (
         getattr(type(operation), "__array__", None)
-        is not getattr(native, "__array__", None)
+        is not getattr(native.base_class, "__array__", None)
     )
 
 
@@ -242,17 +249,6 @@ def is_standard_namesake(operation: Any) -> bool:
     if kind is not None:
         return not isinstance(operation, kind)
     return name in _standard_gates_by_name() and not is_standard_gate(operation)
-
-
-def _is_named_operation(operation: Any) -> bool:
-    """True when ``operation`` is Qiskit's own operation of its name.
-
-    Only then can a table keyed by name speak for it. ``delay`` is not a gate,
-    so it is recognised by its class.
-    """
-    return is_standard_gate(operation) or (
-        isinstance(operation, Delay) and operation.name == "delay"
-    )
 
 
 def _num_qubits(operation: Any) -> int:
@@ -361,15 +357,23 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
                 return frozenset()
         return annotated_positions
 
-    name = getattr(operation, "name", None)
-    named = _is_named_operation(operation)
-    if isinstance(name, str) and named:
+    native = _standard_gates_by_mark().get(getattr(operation, "_standard_gate", None))
+    name = native.name if native is not None else None
+    if isinstance(operation, Delay) and operation.name == "delay":
+        name = "delay"
+    if name is not None:
         explicit = DIAGONAL_QARG_POSITIONS.get(name)
         if explicit is not None:
             return frozenset(explicit)
 
     if isinstance(operation, ControlledGate):
-        if not _is_qiskit_operation(operation) or _uses_cached_definition(operation):
+        if isinstance(native, ControlledGate):
+            # Qiskit executes the native gate even when a mutable instance's
+            # base_gate metadata has been replaced.
+            if operation.num_qubits != native.num_qubits:
+                return frozenset()
+            operation = native
+        elif not _is_qiskit_operation(operation) or _uses_cached_definition(operation):
             # The executed definition can differ from the nominal base gate.
             return _definition_diagonal_positions(operation, ancestors)
         num_ctrl = operation.num_ctrl_qubits
@@ -385,9 +389,8 @@ def _diagonal_positions(operation: Any, ancestors: frozenset[int]) -> frozenset[
                 positions.update(num_ctrl + position for position in base_positions)
         return frozenset(positions)
 
-    if _num_qubits(operation) == 1 and isinstance(name, str) and named:
-        if name in DIAGONAL_1Q_GATES:
-            return frozenset({0})
+    if _num_qubits(operation) == 1 and name in DIAGONAL_1Q_GATES:
+        return frozenset({0})
 
     if type(operation) in (
         PauliGate,

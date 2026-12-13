@@ -46,6 +46,7 @@ from qiskit.circuit.library import (
 from qiskit.quantum_info import Clifford, Operator, SparseObservable, SparsePauliOp
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
+from quport._qiskit_compat import _legacy_mcx_synthesis
 from quport.entanglement import (
     DIAGONAL_1Q_GATES,
     acts_diagonally,
@@ -928,11 +929,17 @@ def test_renamed_unitary_keeps_matrix_when_definition_is_replaced() -> None:
 
 
 @pytest.mark.parametrize(
-    ("make", "name"),
-    [("XGate", "t"), ("SwapGate", "rzz"), ("HGate", "rz")],
+    ("make", "name", "positions"),
+    [
+        ("XGate", "t", set()),
+        ("SwapGate", "rzz", set()),
+        ("HGate", "rz", set()),
+        ("ZGate", "x", {0}),
+        ("SGate", "h", {0}),
+    ],
 )
 def test_a_standard_gate_copied_under_another_name_keeps_its_own_identity(
-    make: str, name: str
+    make: str, name: str, positions: set[int]
 ) -> None:
     """Qiskit's ``X`` copied as ``t`` still carries the X mark; only the name
     changed, and the diagonality tables used to answer for the name."""
@@ -942,13 +949,18 @@ def test_a_standard_gate_copied_under_another_name_keeps_its_own_identity(
 
     renamed = getattr(library, make)().copy(name=name)
 
-    assert diagonal_positions(renamed) == frozenset()
+    assert diagonal_positions(renamed) == positions
     assert not is_standard_gate(renamed)
 
 
-def test_a_renamed_x_closes_the_cat_copy_it_would_break() -> None:
+@pytest.mark.parametrize(
+    ("gate", "pairs"),
+    [(XGate().copy(name="t"), 2), (ZGate().copy(name="x"), 1)],
+)
+def test_renamed_gates_preserve_cat_copies_according_to_their_native_type(
+    gate: Gate, pairs: int
+) -> None:
     from qiskit import QuantumCircuit
-    from qiskit.circuit.library import XGate
 
     from quport.aggregation import aggregate_remote_operations
     from quport.architecture import MultiQPUArchitecture
@@ -961,12 +973,12 @@ def test_a_renamed_x_closes_the_cat_copy_it_would_break() -> None:
     mapped = QuantumCircuit(arch.n_phys)
     mapped.h(0)
     mapped.cx(0, 3)
-    mapped.append(XGate().copy(name="t"), [0])
+    mapped.append(gate, [0])
     mapped.cx(0, 3)
 
     plan = aggregate_remote_operations(mapped, arch)
 
-    assert plan.epr_pairs == 2
+    assert plan.epr_pairs == pairs
     assert verify_telegate_equivalence(mapped, arch, plan)
 
 
@@ -1057,7 +1069,8 @@ def test_a_library_controlled_gate_with_a_replaced_definition_breaks_cat_copies(
     remote = width + 1
     actual = QuantumCircuit(width)
     actual.x(0)
-    gate = MCXGate(width - 1)
+    with _legacy_mcx_synthesis():
+        gate = MCXGate(width - 1)
     gate.definition = actual
     mapped = QuantumCircuit(arch.n_phys)
     mapped.h(0)
@@ -1082,15 +1095,42 @@ def test_stock_library_control_diagonality_does_not_force_wide_synthesis(
 ) -> None:
     from qiskit.circuit.library import MCXGate
 
-    cached = MCXGate(3)
-    _ = cached.definition
+    with _legacy_mcx_synthesis():
+        cached = MCXGate(3)
+        _ = cached.definition
     assert set(diagonal_positions(cached)) == _commuting_positions(cached) == {0, 1, 2}
 
     def unexpected_synthesis(_gate: MCXGate) -> None:
         pytest.fail("diagonality analysis synthesized the lazy wide MCX")
 
     monkeypatch.setattr(MCXGate, "_define", unexpected_synthesis)
-    assert diagonal_positions(MCXGate(7)) == set(range(7))
+    with _legacy_mcx_synthesis():
+        wide = MCXGate(7)
+    assert diagonal_positions(wide) == set(range(7))
+
+
+def test_native_controlled_gate_respects_its_matrix_after_base_replacement() -> None:
+    from quport.aggregation import aggregate_remote_operations
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import MultiQPUConfig
+    from quport.protocol import verify_telegate_equivalence
+
+    gate = CXGate().to_mutable()
+    gate.base_gate = ZGate()
+    assert Operator(gate) == Operator(CXGate())
+    assert diagonal_positions(gate) == {0}
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+    mapped.append(gate, [1, 0])
+    mapped.cx(0, arch.block)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.gate_indices for block in plan.blocks] == [(0,), (2,)]
+    assert verify_telegate_equivalence(mapped, arch, plan)
 
 
 def test_controlled_gates_built_by_qiskit_keep_their_exact_diagonal_operands() -> None:
@@ -1100,15 +1140,17 @@ def test_controlled_gates_built_by_qiskit_keep_their_exact_diagonal_operands() -
     from qiskit.circuit import Parameter
     from qiskit.circuit.library import HGate, RZGate, ZGate
 
-    for gate in (
-        HGate().control(2, annotated=False),
-        HGate().control(2, ctrl_state=0, annotated=False),
-        RZGate(0.3).control(2, annotated=False),
-        ZGate().control(3, annotated=False),
-    ):
+    with _legacy_mcx_synthesis():
+        gates = (
+            HGate().control(2, annotated=False),
+            HGate().control(2, ctrl_state=0, annotated=False),
+            RZGate(0.3).control(2, annotated=False),
+            ZGate().control(3, annotated=False),
+        )
+        wide = HGate().control(6, annotated=False)
+    for gate in gates:
         assert set(diagonal_positions(gate)) == _commuting_positions(gate)
 
-    wide = HGate().control(6, annotated=False)
     assert set(diagonal_positions(wide)) == set(range(6))
 
     unbound = RZGate(Parameter("theta")).control(2, annotated=False)

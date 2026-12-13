@@ -1336,6 +1336,20 @@ def test_single_path_partitioner_rejects_false_disconnections() -> None:
         )
 
 
+@pytest.mark.parametrize("partitioner", [tpccap_partition, tpccap_sa_partition])
+def test_ecmp_partitioners_reject_false_disconnections_on_empty_input(
+    partitioner: Any,
+) -> None:
+    missing = UNREACHABLE_DISTANCE
+    paths = QpuShortestPaths(
+        dist=[[0, 1, missing], [1, 0, 1], [missing, 1, 0]],
+        next_hop=[[0, 1, -1], [0, 1, 2], [-1, 1, 2]],
+    )
+
+    with pytest.raises(ValueError, match="does not match the graph's distance"):
+        partitioner(0, {}, 3, 1, 1, paths)
+
+
 def test_tpccap_sa_partition_rejects_negative_distances() -> None:
     sp = QpuShortestPaths(
         dist=[[0, -1], [-1, 0]],
@@ -2431,9 +2445,17 @@ def test_partition_can_recover_a_reportable_cut_by_swapping(
     assert result.cut == maximum
 
 
-@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
-@pytest.mark.parametrize("distance_weight", [0.0, 1.0])
-def test_topology_partition_can_recover_through_two_swaps(
+@pytest.mark.parametrize(
+    ("variant", "distance_weight"),
+    [
+        ("balanced", 0.0),
+        ("tpccap", 0.0),
+        ("tpccap", 1.0),
+        ("tpccap_sa", 0.0),
+        ("tpccap_sa", 1.0),
+    ],
+)
+def test_partition_can_recover_through_two_swaps(
     variant: str, distance_weight: float
 ) -> None:
     weights = {
@@ -2460,19 +2482,23 @@ def test_topology_partition_can_recover_through_two_swaps(
 
     # Both QPUs start full. The cheapest first swap cuts 1.9e308, which
     # still cannot be reported. One more swap brings the cut to 1.7e308.
-    with pytest.raises(ValueError, match="cut weight must be finite"):
-        tpccap_partition(8, weights, 2, 4, 0, paths, max_passes=1, **controls)
-    if variant == "tpccap":
+    if variant == "balanced":
+        result = balanced_greedy_partition(8, weights, 2, 4, seed=0)
+    elif variant == "tpccap":
+        with pytest.raises(ValueError, match="cut weight must be finite"):
+            tpccap_partition(8, weights, 2, 4, 0, paths, max_passes=1, **controls)
         result, diagnostics = tpccap_partition(
             8, weights, 2, 4, 0, paths, max_passes=2, **controls
         )
+        assert result.cut == diagnostics.weighted_cut_distance
     else:
         result, diagnostics, _ = tpccap_sa_partition(
             8, weights, 2, 4, 0, paths, steps=0, anneal_w_cong=None, **controls
         )
+        assert result.cut == diagnostics.weighted_cut_distance
 
     assert result.loads == [4, 4]
-    assert result.cut == diagnostics.weighted_cut_distance == 1.7e308
+    assert result.cut == 1.7e308
 
 
 def test_balanced_partition_recovers_an_overflowing_cut_when_one_qpu_fits() -> None:

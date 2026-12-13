@@ -60,6 +60,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from qiskit import QuantumCircuit
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
@@ -80,6 +81,13 @@ BlockProtocol = Literal["cat", "teleport"]
 
 #: E-bits consumed by one block of each protocol.
 _EPR_PER_PROTOCOL: dict[str, int] = {"cat": 1, "teleport": 2}
+
+
+def _uses_quantum_operands(operation: Any) -> bool:
+    """Loop terminators carry qubits for scope, as directives do for ordering."""
+    return not (
+        is_directive(operation) or isinstance(operation, BreakLoopOp | ContinueLoopOp)
+    )
 
 
 @dataclass(frozen=True)
@@ -297,7 +305,7 @@ def _require_plan_for(
             instruction = mapped.data[index]
             operands = [qindex[qubit] for qubit in instruction.qubits]
             if (
-                is_directive(instruction.operation)
+                not _uses_quantum_operands(instruction.operation)
                 or root not in operands
                 or not any(phys_to_qpu[operand] == host for operand in operands)
             ):
@@ -343,7 +351,7 @@ def _require_cat_copy_semantics(plan: AggregationPlan, mapped: QuantumCircuit) -
     for index, instruction in enumerate(mapped.data):
         live.update(starts.get(index, ()))
         operation = instruction.operation
-        if live and not is_directive(operation):
+        if live and _uses_quantum_operands(operation):
             roots = {
                 position: qindex[qubit]
                 for position, qubit in enumerate(instruction.qubits)
@@ -628,7 +636,7 @@ def aggregate_remote_operations(
 
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
-        if is_directive(operation):
+        if not _uses_quantum_operands(operation):
             continue
 
         qubits = [qindex[qubit] for qubit in instruction.qubits]
