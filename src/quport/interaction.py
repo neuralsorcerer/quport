@@ -20,6 +20,7 @@ from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 from quport._validation import (
     _coerce_unitless_float,
     _is_integral_index,
+    _precise_unit_endpoint,
     _sum_finite_weights,
     _validate_interaction_weight,
     is_boolean,
@@ -196,7 +197,7 @@ def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(decay_value):
         raise ValueError(f"{label} must be finite")
-    if decay_value <= 0.0 or decay_value > 1.0:
+    if decay_value <= 0.0 or _precise_unit_endpoint(decay, decay_value) > 1:
         raise ValueError(f"{label} must be within (0, 1]")
     return decay_value
 

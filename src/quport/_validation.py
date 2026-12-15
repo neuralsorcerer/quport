@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from numbers import Integral
+from numbers import Integral, Real
 from operator import index
 from typing import SupportsFloat, SupportsIndex, TypeGuard, cast
 
@@ -73,6 +74,52 @@ def _coerce_unitless_float(value: object) -> float:
     return float(cast(SupportsFloat | SupportsIndex | str, value))
 
 
+def _unwrapped_numeric_scalar(value: object) -> object:
+    if isinstance(value, np.ndarray):
+        value = _unwrap_numeric_array(value)
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value).decode("ascii")
+    return value
+
+
+def _ordered_scalar(value: object, rounded: float) -> float | Decimal:
+    """Recover an ordered real scalar after successful float coercion."""
+    try:
+        value = _unwrapped_numeric_scalar(value)
+        if isinstance(value, str):
+            parsed = Decimal(value)
+            return parsed if parsed.is_finite() else rounded
+    except (InvalidOperation, UnicodeDecodeError):
+        return rounded
+    if isinstance(value, Real | Decimal):
+        return cast(float | Decimal, value)
+    return rounded
+
+
+def _precise_unit_endpoint(value: object, rounded: float) -> float | Decimal:
+    """Recover the input value when rounding placed it at 0 or 1."""
+    if type(value) is float or rounded not in (0.0, 1.0):
+        return rounded
+    return _ordered_scalar(value, rounded)
+
+
+def _is_negative_number(value: object, rounded: int | float) -> bool:
+    """Distinguish negative underflow from a supplied signed zero."""
+    if rounded != 0 or math.copysign(1.0, rounded) > 0:
+        return rounded < 0
+    if _precise_unit_endpoint(value, rounded) < 0:
+        return True
+    # float() can underflow exponents outside Decimal's supported range.
+    # In a successfully parsed decimal the significand still gives its sign.
+    try:
+        scalar = _unwrapped_numeric_scalar(value)
+        if isinstance(scalar, str):
+            return Decimal(scalar.lower().partition("e")[0]) < 0
+    except (InvalidOperation, UnicodeDecodeError):
+        pass
+    return False
+
+
 def _validate_nonnegative_number[Number: int | float](
     value: object, *, label: str, coerce: Callable[[object], Number]
 ) -> Number:
@@ -84,7 +131,7 @@ def _validate_nonnegative_number[Number: int | float](
         raise ValueError(f"{label} must be numeric") from None
     if not math.isfinite(out):
         raise ValueError(f"{label} must be finite")
-    if out < 0.0:
+    if _is_negative_number(value, out):
         raise ValueError(f"{label} must be non-negative")
     return out
 
@@ -108,7 +155,14 @@ def _coerce_binary_weight(value: object, *, allow_text: bool = True) -> int | fl
     elif isinstance(scalar, SupportsIndex) and not isinstance(scalar, SupportsFloat):
         integer = index(scalar)
     else:
-        return _coerce_unitless_float(scalar)
+        rounded = _coerce_unitless_float(scalar)
+        if math.isfinite(rounded) and abs(rounded) >= 2**53:
+            original = _ordered_scalar(scalar, rounded)
+            if isinstance(original, Decimal | Fraction | np.floating):
+                numerator, denominator = original.as_integer_ratio()
+                if denominator == 1 and numerator != rounded:
+                    return int(numerator)
+        return rounded
     rounded = float(integer)
     return integer if integer != rounded else rounded
 
@@ -123,7 +177,7 @@ def _validate_interaction_weight(value: object) -> int | float:
         raise ValueError("weights must be numeric") from None
     if not math.isfinite(weight):
         raise ValueError("weights must be finite")
-    if weight < 0.0:
+    if _is_negative_number(value, weight):
         raise ValueError("weights must be non-negative")
     return weight
 

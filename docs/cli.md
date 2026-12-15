@@ -46,8 +46,9 @@ custom workflows, use the Python API documented in [API reference](api-reference
   `optimal`, `migrate`, and `compile-dist`) can either generate a random
   benchmark with `--n-logical` or
   load a user OpenQASM 2/3 circuit with `--input-qasm path/to/circuit.qasm`.
-  OpenQASM 2 loads with Qiskit's built-in parser. OpenQASM 3 requires Qiskit's
-  optional `qiskit_qasm3_import` package. QuPort also loads Boolean predicates
+  OpenQASM 2 supports parameterized gates in nested include files and reports
+  non-finite gate arguments while loading the input. OpenQASM 3 requires
+  Qiskit's optional `qiskit_qasm3_import` package. QuPort also loads Boolean predicates
   using `&&`, `||`, and `!` in `if` and `while` statements.
   As with `QuantumCircuit.from_qasm_file`,
   gates Qiskit's exporter writes but `qelib1.inc` lacks (`sx`, `swap`, `cp`, ...)

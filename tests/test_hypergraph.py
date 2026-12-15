@@ -66,6 +66,17 @@ def test_decomposition_rejects_a_gate_placed_in_two_transactions() -> None:
         PacketDecomposition(2, (packet,), (gate,), 1)
 
 
+@pytest.mark.parametrize("packed", [True, False])
+def test_decomposition_rejects_a_two_qubit_gate_count_below_listed_gates(
+    packed: bool,
+) -> None:
+    packets = (DistributablePacket(0, (1,), (0,), (1,)),) if packed else ()
+    gates = () if packed else (UnpackableGate(0, (0, 1)),)
+
+    with pytest.raises(ValueError, match="two_qubit_gates must cover every listed"):
+        PacketDecomposition(2, packets, gates, 0)
+
+
 def test_unpackable_gate_rejects_duplicate_operands() -> None:
     with pytest.raises(ValueError, match="distinct qubits"):
         UnpackableGate(0, (0, 1, 1))
@@ -286,7 +297,7 @@ def test_report_counts_baseline_and_reduction() -> None:
     assert report.ebits == 1
     assert report.baseline_ebits == 3
     assert report.cut_gates == 3
-    assert report.reduction == pytest.approx(1.0 - 1.0 / 3.0)
+    assert report.reduction == 2 / 3
     assert report.active_packets == 1
     assert report.pair_ebits == (((0, 1), 1),)
     assert report.to_dict()["ebits"] == 1

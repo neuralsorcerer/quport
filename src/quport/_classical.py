@@ -97,6 +97,26 @@ def _cast_index_value(value: int | None, width: int, *, implicit: bool) -> int |
     return None if implicit else value & ((1 << width) - 1)
 
 
+def _integral_float_index(value: object, width: int) -> int | None:
+    """Prove a Float literal converts losslessly to a given unsigned width."""
+    if isinstance(value, float):
+        binary = float.__float__(value)
+        if not binary.is_integer():
+            return None
+        index = int(binary)
+    elif type(value) is int:
+        # An explicitly Float-typed Qiskit literal can store an integer.
+        try:
+            if float(value) != value:
+                return None
+        except OverflowError:
+            return None
+        index = value
+    else:
+        return None
+    return index if index >= 0 and index.bit_length() <= width else None
+
+
 def _valid_index_binary_types(
     operator_name: str, result: int | None, left: int | None, right: int | None
 ) -> bool:
@@ -152,8 +172,16 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
         width = _index_bit_width(node.type)
         if width is None:
             return None
+        operand = node.operand
+        if (
+            width
+            and not node.implicit
+            and isinstance(operand, expr.Value)
+            and operand.type.kind is types.Float
+        ):
+            return _integral_float_index(operand.value, width)
         return _cast_index_value(
-            _constant_index_value(node.operand, index_bits),
+            _constant_index_value(operand, index_bits),
             width,
             implicit=node.implicit,
         )

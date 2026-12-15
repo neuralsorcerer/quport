@@ -10,19 +10,26 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 from math import isfinite, pi, prod, tau, ulp
 from sys import float_info
 from typing import Literal, TypeAlias
 
 from qiskit import QuantumCircuit
-from qiskit.circuit import Gate, ParameterExpression
+from qiskit.circuit import Gate, Parameter, ParameterExpression
 from qiskit.circuit.library import GlobalPhaseGate
 
 _MAX_FINITE = Fraction(float_info.max)
 _TAU = Fraction(tau)
 
 _PhaseBinding: TypeAlias = Literal[
-    "header", "gate", "wrapped-gate", "deferred", "deferred-quotient"
+    "header",
+    "gate",
+    "wrapped-gate",
+    "deferred",
+    "deferred-quotient",
+    "deferred-product",
+    "deferred-chain",
 ]
 _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "header": "// quport: phase binding header",
@@ -30,6 +37,8 @@ _QASM_PHASE_BINDING_COMMENTS: dict[_PhaseBinding, str] = {
     "wrapped-gate": "// quport: phase binding wrapped gate",
     "deferred": "// quport: phase binding deferred",
     "deferred-quotient": "// quport: phase binding deferred quotient",
+    "deferred-product": "// quport: phase binding deferred product",
+    "deferred-chain": "// quport: phase binding deferred chain",
 }
 _PHASE_FUNCTION_ALIASES = {
     "Abs": "abs",
@@ -49,6 +58,14 @@ _ORDERED_PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
     "sqrt": math.sqrt,
     "tan": math.tan,
 }
+
+
+@cache
+def _symbolic_phase_scale_loses_small_inputs() -> bool:
+    """Detect SDK binding that drops a scale applied to a tiny input."""
+    angle = Parameter("quport_phase_probe")
+    value = 2.0**-54
+    return float((2 * angle).bind({angle: value})) != 2 * value
 
 
 def finite_phase_angle(value: object) -> float | None:
@@ -106,20 +123,51 @@ class _DeferredPhaseDivision:
     function: str | None = None
 
 
-class _DeferredScalarPhaseGate(Gate):
-    """Apply an exact integer scale after Qiskit binds a scalar angle."""
+@dataclass(frozen=True)
+class _DeferredPhaseProduct:
+    multiplier: float
+
+
+_DeferredPhaseOperation: TypeAlias = _DeferredPhaseDivision | _DeferredPhaseProduct
+
+
+class _DeferredPhaseGate(Gate):
+    """Apply an exact integer scale after Qiskit binds an angle."""
 
     def __init__(
         self,
+        name: str,
+        width: int,
         angle: float | ParameterExpression,
         factors: tuple[int, ...],
         *,
         division: _DeferredPhaseDivision | None = None,
+        multiplication: _DeferredPhaseProduct | None = None,
+        operations: tuple[_DeferredPhaseOperation, ...] = (),
     ) -> None:
-        super().__init__("quport_deferred_scalar_phase", 0, [angle])
+        single = tuple(step for step in (division, multiplication) if step is not None)
+        if len(single) > 1 or (operations and single):
+            raise ValueError("specify one form of deferred phase arithmetic")
+        super().__init__(name, width, [angle])
         self.factors = factors
-        self.division = division
+        self.operations = operations or single
         self._scale = prod(factors)
+
+    @property
+    def division(self) -> _DeferredPhaseDivision | None:
+        if len(self.operations) == 1 and isinstance(
+            step := self.operations[0], _DeferredPhaseDivision
+        ):
+            return step
+        return None
+
+    @property
+    def multiplication(self) -> _DeferredPhaseProduct | None:
+        if len(self.operations) == 1 and isinstance(
+            step := self.operations[0], _DeferredPhaseProduct
+        ):
+            return step
+        return None
 
     @property
     def scale(self) -> int:
@@ -127,35 +175,58 @@ class _DeferredScalarPhaseGate(Gate):
 
     @property
     def phase_binding(self) -> _PhaseBinding:
+        if len(self.operations) > 1:
+            return "deferred-chain"
+        if self.multiplication is not None:
+            return "deferred-product"
         if self.division is not None and self.division.function != "sqrt":
             return "deferred-quotient"
         return "deferred"
 
     def __eq__(self, other: object) -> bool:
         return (
-            isinstance(other, _DeferredScalarPhaseGate)
+            isinstance(other, _DeferredPhaseGate)
             and self.factors == other.factors
-            and self.division == other.division
+            and self.operations == other.operations
             and super().__eq__(other)
         )
 
-    def inverse(self, annotated: bool = False) -> "_DeferredScalarPhaseGate":
-        return _DeferredScalarPhaseGate(
-            self.params[0], (*self.factors, -1), division=self.division
-        )
+    def _symbolic_attenuation(self) -> tuple[ParameterExpression, int] | None:
+        """Return an input and an SDK-safe binary denominator for synthesis."""
+        angle = self.params[0]
+        if not isinstance(angle, Parameter) or abs(self.scale) != 1:
+            return None
+        if self.division is not None and self.division.function is None:
+            divisor = Fraction(self.division.divisor)
+        elif self.multiplication is not None and self.multiplication.multiplier:
+            divisor = 1 / Fraction(self.multiplication.multiplier)
+        else:
+            return None
+        magnitude = abs(divisor.numerator)
+        if (
+            divisor.denominator != 1
+            or not 0 < magnitude < 1 << 63
+            or magnitude & (magnitude - 1)
+        ):
+            return None
+        if self.scale * divisor < 0:
+            angle = -angle
+        return angle, magnitude
 
-    def _define(self) -> None:
-        if self.is_parameterized():
-            return
+    def _phase_terms(self) -> tuple[float, ...]:
         angle = finite_phase_angle(self.params[0])
         if angle is None:
-            raise ValueError("a deferred scalar phase requires a finite angle")
-        if self.division is not None:
-            # Keep binary64 division separate from symbolic simplification and
-            # the exact outer phase multiplier.
-            angle /= self.division.divisor
-            if self.division.function is not None:
-                angle = _ORDERED_PHASE_FUNCTIONS[self.division.function](angle)
+            raise ValueError("a deferred phase requires a finite angle")
+        for step in self.operations:
+            # Round each authored operation before applying integer powers.
+            if isinstance(step, _DeferredPhaseDivision):
+                angle /= step.divisor
+                if step.function is not None:
+                    angle = _ORDERED_PHASE_FUNCTIONS[step.function](angle)
+            else:
+                angle *= step.multiplier
+            if not isfinite(angle):
+                raise ValueError("the evaluated deferred phase angle must be finite")
         product = Fraction(angle) * self._scale
         if abs(product) > _TAU:
             # The compiler can turn the scalar gates in this definition into
@@ -163,7 +234,200 @@ class _DeferredScalarPhaseGate(Gate):
             # binary64 full turn cannot corrupt a large angle.
             quantum = Fraction(ulp(0.0))
             product = round(_principal_raw_phase(product) / quantum) * quantum
+        return split_raw_phase(product)
+
+
+class _DeferredScalarPhaseGate(_DeferredPhaseGate):
+    """Apply a deferred angle as a zero-wire phase."""
+
+    def __init__(
+        self,
+        angle: float | ParameterExpression,
+        factors: tuple[int, ...],
+        *,
+        division: _DeferredPhaseDivision | None = None,
+        multiplication: _DeferredPhaseProduct | None = None,
+        operations: tuple[_DeferredPhaseOperation, ...] = (),
+    ) -> None:
+        super().__init__(
+            "quport_deferred_scalar_phase",
+            0,
+            angle,
+            factors,
+            division=division,
+            multiplication=multiplication,
+            operations=operations,
+        )
+
+    def inverse(self, annotated: bool = False) -> "_DeferredScalarPhaseGate":
+        return _DeferredScalarPhaseGate(
+            self.params[0],
+            (*self.factors, -1),
+            operations=self.operations,
+        )
+
+    def _define(self) -> None:
+        if self.is_parameterized():
+            return
         definition = QuantumCircuit()
-        for term in split_raw_phase(product):
+        for term in self._phase_terms():
             definition.append(GlobalPhaseGate(term), [])
         self.definition = definition
+
+
+def _flip_with_borrowed_bit(
+    body: QuantumCircuit, controls: list[int], target: int, borrowed: int
+) -> None:
+    """Use reversible permutations to flip a target and restore a borrowed bit."""
+    if len(controls) == 1:
+        body.cx(controls[0], target)
+    elif len(controls) == 2:
+        body.ccx(*controls, target)
+    else:
+        middle = (len(controls) + 1) // 2
+        first, second = controls[:middle], controls[middle:]
+        # Two passes cancel the borrowed bit's initial value at the target.
+        for _ in range(2):
+            _flip_with_borrowed_bit(body, first, borrowed, second[0])
+            _flip_with_borrowed_bit(body, [*second, borrowed], target, first[0])
+
+
+def _small_controlled_phase(
+    body: QuantumCircuit, wires: list[int], angle: float
+) -> None:
+    """Condition a small angle without introducing unrelated phases."""
+    while len(wires) > 2:
+        control, *others, target = wires
+        # The two conditional phases contribute the difference of the target
+        # bit before and after toggling it. The smaller phase on the remaining
+        # controls cancels that difference when the target was zero.
+        angle /= 2
+        body.cp(angle, control, target)
+        _flip_with_borrowed_bit(body, others, target, control)
+        body.cp(-angle, control, target)
+        _flip_with_borrowed_bit(body, others, target, control)
+        wires = wires[:-1]
+    body.cp(angle, *wires)
+
+
+class _DeferredControlledPhaseGate(_DeferredPhaseGate):
+    """Apply a deferred angle to one computational basis state."""
+
+    def __init__(
+        self,
+        angle: float | ParameterExpression,
+        factors: tuple[int, ...],
+        controls: int,
+        ctrl_state: int,
+        *,
+        division: _DeferredPhaseDivision | None = None,
+        multiplication: _DeferredPhaseProduct | None = None,
+        operations: tuple[_DeferredPhaseOperation, ...] = (),
+    ) -> None:
+        super().__init__(
+            "quport_deferred_controlled_phase",
+            controls,
+            angle,
+            factors,
+            division=division,
+            multiplication=multiplication,
+            operations=operations,
+        )
+        self.ctrl_state = ctrl_state
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _DeferredControlledPhaseGate)
+            and self.ctrl_state == other.ctrl_state
+            and super().__eq__(other)
+        )
+
+    def inverse(self, annotated: bool = False) -> "_DeferredControlledPhaseGate":
+        return _DeferredControlledPhaseGate(
+            self.params[0],
+            (*self.factors, -1),
+            self.num_qubits,
+            self.ctrl_state,
+            operations=self.operations,
+        )
+
+    def _define(self) -> None:
+        if self.is_parameterized():
+            return
+        terms = self._phase_terms()
+        if self.num_qubits > 2 and len(terms) > 1:
+            # Synthesize the wide controlled phase once. Repeating its
+            # decomposition for sub-ULP corrections adds numerical error.
+            terms = (math.fsum(terms),)
+        self.definition = self._control_definition(terms)
+
+    def _symbolic_repetition_definition(self) -> QuantumCircuit | None:
+        """Lower a bare input as one or two separate phase rotations."""
+        angle = self.params[0]
+        repetitions = abs(self.scale)
+        if (
+            repetitions not in (1, 2)
+            or self.operations
+            or not isinstance(angle, Parameter)
+        ):
+            return None
+        if self.scale < 0:
+            angle = -angle
+        width = self.num_qubits
+        if not 3 <= width <= 6:
+            return self._control_definition((angle,) * repetitions)
+
+        # Diagonal parity synthesis uses only phase gates and CX. Limit this
+        # exponential expansion to at most sixty-three parities.
+        definition = QuantumCircuit(width)
+        phase = angle / (1 << (width - 1))
+        for _ in range(repetitions):
+            if not self.ctrl_state:
+                definition.append(GlobalPhaseGate(angle), [])
+            for mask in range(1, 1 << width):
+                *controls, target = [
+                    wire for wire in range(width) if mask & (1 << wire)
+                ]
+                for control in controls:
+                    definition.cx(control, target)
+                odd = (mask & self.ctrl_state).bit_count() % 2
+                definition.p(phase if odd else -phase, target)
+                for control in reversed(controls):
+                    definition.cx(control, target)
+        return definition
+
+    def _control_definition(
+        self, terms: tuple[float | ParameterExpression, ...]
+    ) -> QuantumCircuit:
+        definition = QuantumCircuit(self.num_qubits)
+        if self.num_qubits == 1 and self.ctrl_state == 0:
+            for term in terms:
+                definition.append(GlobalPhaseGate(term), [])
+                definition.p(-term, 0)
+        elif terms:
+            wires = list(range(self.num_qubits))
+            halvings = self.num_qubits - 2
+            open_controls = [
+                wire for wire in wires if not self.ctrl_state & (1 << wire)
+            ]
+            if open_controls:
+                definition.x(open_controls)
+            for term in terms:
+                if self.num_qubits == 1:
+                    definition.p(term, 0)
+                elif self.num_qubits == 2:
+                    definition.cp(term, 0, 1)
+                elif (
+                    self.num_qubits > 3
+                    and isinstance(term, float)
+                    and abs(term) < 8 * ulp(1.0)
+                    and math.ldexp(math.ldexp(term, -halvings), halvings) == term
+                ):
+                    # The SDK's general synthesis can lose part of a small
+                    # phase when decomposing a multi-controlled gate.
+                    _small_controlled_phase(definition, wires, term)
+                else:
+                    definition.mcp(term, wires[:-1], wires[-1])
+            if open_controls:
+                definition.x(open_controls)
+        return definition

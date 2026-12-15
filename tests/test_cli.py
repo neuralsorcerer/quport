@@ -7690,6 +7690,52 @@ def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
     assert Operator(loaded).equiv(Operator(expected))
 
 
+def test_qasm2_loads_parameterized_gates_from_nested_includes(tmp_path: Path) -> None:
+    from qiskit.quantum_info import Operator
+
+    (tmp_path / "rotations.inc").write_text(
+        '// include "not-a-file.inc";\ngate rotate(t) a { rx(t*t) a; }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "library.inc").write_text(
+        'include "rotations.inc"; gate wrapped(t) a { rotate(t) a; }\n',
+        encoding="utf-8",
+    )
+    source = tmp_path / "source.qasm"
+    code = (
+        'OPENQASM 2.0; include "qelib1.inc"; include "library.inc"; '
+        "qreg q[2]; wrapped(0.5) q[0]; wrapped(0.75) q[1];"
+    )
+    source.write_text(code, encoding="utf-8")
+    includes: list[Path] = []
+    loaded = _load_qasm_circuit(str(source), include_files=includes)
+
+    expected = QuantumCircuit(2)
+    expected.rx(0.25, 0)
+    expected.rx(0.5625, 1)
+    assert Operator(loaded).equiv(Operator(expected))
+    assert includes == [tmp_path / "library.inc", tmp_path / "rotations.inc"]
+
+    source.write_text(code.replace("wrapped(0.75)", "wrapped(1e308)"), encoding="utf-8")
+    with pytest.raises(
+        typer.BadParameter, match="numeric values for 'rx' must be finite"
+    ):
+        _load_qasm_circuit(str(source))
+
+
+def test_qasm2_does_not_expand_an_include_inside_a_gate(tmp_path: Path) -> None:
+    (tmp_path / "body.inc").write_text("rx(0.5) a;\n", encoding="utf-8")
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; gate custom a { include "body.inc"; } '
+        "qreg q[1]; custom q[0];",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 2"):
+        _load_qasm_circuit(str(source))
+
+
 def test_qasm2_scans_deep_include_chains(tmp_path: Path) -> None:
     from quport.cli import _qasm2_declarations
 
@@ -7753,6 +7799,31 @@ def test_qasm2_reader_preserves_legacy_math_functions(tmp_path: Path) -> None:
     assert loaded == QuantumCircuit.from_qasm_str(program)
 
 
+@pytest.mark.parametrize("guard", ["", "if (c == 1) "], ids=["direct", "conditional"])
+def test_qasm2_rejects_nonfinite_values_inside_called_gates(
+    tmp_path: Path, guard: str
+) -> None:
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; '
+        "gate rotate(t) a { rx(t*t) a; } gate wrapped(t) a { rotate(t) a; } "
+        f"qreg q[2]; creg c[1]; wrapped(2) q[0]; {guard}wrapped(1e308) q[1];",
+        encoding="utf-8",
+    )
+    destination = tmp_path / "mapped.qasm"
+    destination.write_bytes(b"previous output")
+
+    result = CliRunner().invoke(
+        app, ["map", "--input-qasm", str(source), "--out", str(destination)]
+    )
+
+    assert result.exit_code == 2, result.output
+    output = " ".join(result.output.split())
+    assert "Unable to parse OpenQASM 2" in output
+    assert "numeric values for 'rx' must be finite" in output
+    assert destination.read_bytes() == b"previous output"
+
+
 def test_qasm2_reader_does_not_reserve_legacy_function_names(tmp_path: Path) -> None:
     source = tmp_path / "source.qasm"
     program = "OPENQASM 2.0; gate asin a { U(0,0,0) a; } qreg q[1]; asin q[0];"
@@ -7763,6 +7834,40 @@ def test_qasm2_reader_does_not_reserve_legacy_function_names(tmp_path: Path) -> 
     )
 
     assert loaded == qasm2.loads(program)
+
+
+@pytest.mark.parametrize(
+    ("definition", "body"),
+    [
+        (
+            "gate asin a { U(pi,0,pi) a; }",
+            "qreg q[1]; asin q[0]; rx(atan(0.125)) q[0];",
+        ),
+        ("opaque asin a;", "qreg q[1]; rx(atan(0.125)) q[0];"),
+        ("creg asin[1];", "qreg q[1]; rx(atan(0.125)) q[0];"),
+        ("qreg asin[1];", "rx(atan(0.125)) asin[0];"),
+    ],
+    ids=["declared-gate", "opaque-gate", "classical-register", "quantum-register"],
+)
+def test_qasm2_legacy_math_respects_names_declared_in_include_files(
+    tmp_path: Path, definition: str, body: str
+) -> None:
+    from math import atan
+
+    (tmp_path / "definitions.inc").write_text(definition, encoding="utf-8")
+    source = tmp_path / "source.qasm"
+    source.write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "definitions.inc"; ' + body,
+        encoding="utf-8",
+    )
+
+    loaded = _load_qasm_circuit(str(source))
+
+    assert loaded.data[-1].operation.name == "rx"
+    assert loaded.data[-1].operation.params == pytest.approx([atan(0.125)])
+    if definition.startswith("gate"):
+        assert loaded.data[0].operation.name == "asin"
+        assert loaded.data[0].operation.definition is not None
 
 
 def test_an_opaque_legacy_gate_with_another_signature_stays_custom(
@@ -7869,6 +7974,13 @@ def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
         ["map", "--n-logical", "4", "--seed", "-1"],
         ["compile-dist", "--n-logical", "4", "--temporal-decay", "0"],
         ["compile-dist", "--n-logical", "4", "--temporal-decay", "nan"],
+        [
+            "compile-dist",
+            "--n-logical",
+            "4",
+            "--temporal-decay",
+            "1.00000000000000000001",
+        ],
         ["map", "--n-logical", "4", "--depth", "2", "--out", "."],
     ],
     ids=[
@@ -7883,6 +7995,7 @@ def test_a_rerun_on_fewer_qpus_leaves_no_stale_programs(
         "seed",
         "temporal-decay",
         "temporal-decay-nan",
+        "temporal-decay-rounds-to-one",
         "out-directory",
     ],
 )
@@ -8455,6 +8568,7 @@ def test_cli_writers_protect_nested_qasm2_includes(
     )
 
     assert result.exit_code == 2, result.output
+    assert "--input-qasm include" in " ".join(result.output.replace("│", "").split())
     assert gate.read_text(encoding="utf-8") == original
     assert list(bundle.iterdir()) == [gate]
 

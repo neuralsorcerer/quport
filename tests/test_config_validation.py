@@ -4,6 +4,8 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -54,6 +56,115 @@ def test_async_overlap_accepts_a_numeric_scalar_in_a_numpy_object_array() -> Non
     assert MultiQPUConfig(async_overlap=cast(Any, value)).async_overlap == 0.25
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        Decimal("1.00000000000000000001"),
+        Fraction(2**60 + 1, 2**60),
+        b"1.00000000000000000001",
+        np.array(Decimal("1.00000000000000000001"), dtype=object),
+    ],
+)
+def test_probabilities_reject_values_that_round_down_to_one(value: object) -> None:
+    from quport.config import LatencyModel
+
+    with pytest.raises(ValueError, match=r"async_overlap must be in \[0, 1\]"):
+        MultiQPUConfig(async_overlap=cast(Any, value))
+    with pytest.raises(ValueError, match=r"epr_success_prob must be within \(0, 1\]"):
+        LatencyModel(epr_success_prob=cast(Any, value)).expected_epr_time()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Decimal("-1e-400"),
+        "-1e-99999999999999999999999999999",
+        b"-1e-99999999999999999999999999999",
+    ],
+)
+def test_async_overlap_rejects_negative_values_that_round_to_zero(
+    value: object,
+) -> None:
+    with pytest.raises(ValueError, match="async_overlap must be non-negative"):
+        MultiQPUConfig(async_overlap=cast(Any, value))
+
+    assert MultiQPUConfig(async_overlap=cast(Any, Decimal("-0"))).async_overlap == 0
+    signed_zero = cast(Any, "-0e-99999999999999999999999999999")
+    assert MultiQPUConfig(async_overlap=signed_zero).async_overlap == 0
+
+
+@pytest.mark.parametrize("extension", ["json", "yaml"])
+@pytest.mark.parametrize(
+    ("spelling", "message"),
+    [
+        ("1.00000000000000000001", r"async_overlap must be in \[0, 1\]"),
+        ("-1.0e-400", "async_overlap must be non-negative"),
+        ("-1.0e-99999999999999999999999999999", "async_overlap must be non-negative"),
+    ],
+)
+def test_config_file_validates_overlap_before_rounding(
+    tmp_path: Path, extension: str, spelling: str, message: str
+) -> None:
+    from quport.config import load_config
+
+    path = tmp_path / f"config.{extension}"
+    if extension == "yaml":
+        pytest.importorskip("yaml")
+        source = f"<<: {{async_overlap: {spelling}}}\n"
+    else:
+        source = f'{{"async_overlap": {spelling}}}'
+    path.write_text(source, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+    path.write_text(
+        source.replace(spelling, "0.99999999999999999999"), encoding="utf-8"
+    )
+    assert load_config(path).async_overlap == 1.0
+
+
+def test_yaml_base_sixty_floats_keep_exact_config_boundaries(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    from quport.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text("<<: {async_overlap: 0:01.0000000000000001}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"async_overlap must be in \[0, 1\]"):
+        load_config(path)
+
+    path.write_text(
+        "async_overlap: 0:00.99999999999999999\n"
+        "switch_reconfig_delay: 2501999792983:36:33.0\n",
+        encoding="utf-8",
+    )
+    config = load_config(path)
+    assert config.async_overlap == 1.0
+    assert config.switch_reconfig_delay == 2**53 + 1
+
+
+@pytest.mark.parametrize("offset", [0, 2**970 - 1])
+def test_yaml_base_sixty_loads_a_finite_delay_at_the_float_ceiling(
+    tmp_path: Path, offset: int
+) -> None:
+    from sys import float_info
+
+    from quport.config import load_config
+    from quport.schedule import validate_network_limits
+
+    pytest.importorskip("yaml")
+    path = tmp_path / "config.yaml"
+    expected = int(float_info.max) + offset
+    minutes, seconds = divmod(expected, 60)
+    path.write_text(
+        f"switch_reconfig_delay: {minutes}:{seconds:02}.0\n", encoding="utf-8"
+    )
+
+    config = load_config(path)
+    assert config.switch_reconfig_delay == expected
+    validate_network_limits(config)
+
+
 @pytest.mark.parametrize("dtype", [np.int64, object])
 def test_latency_keeps_large_integer_coefficients_in_numpy_arrays(dtype: type) -> None:
     from quport.config import LatencyModel
@@ -64,6 +175,22 @@ def test_latency_keeps_large_integer_coefficients_in_numpy_arrays(dtype: type) -
 
     assert model.estimate_latency(1, 1, 0, 0) == float(coefficient + 1)
     assert model.expected_epr_time(3) == float(3 * coefficient)
+
+
+@pytest.mark.parametrize(
+    "coefficient", [Decimal(2**53 + 1), Fraction(2**53 + 1), str(2**53 + 1)]
+)
+def test_latency_keeps_exact_integer_values_across_scalar_types(
+    coefficient: Decimal | Fraction | str,
+) -> None:
+    from quport.config import LatencyModel
+
+    integer = 2**53 + 1
+    coefficient_arg = cast(Any, coefficient)
+    model = LatencyModel(oneq=coefficient_arg, twoq=1.0, epr_gen=coefficient_arg)
+
+    assert model.estimate_latency(1, 1, 0, 0) == float(integer + 1)
+    assert model.expected_epr_time(3) == float(3 * integer)
 
 
 @pytest.mark.parametrize("unit", ["ns", "s"])
@@ -973,19 +1100,125 @@ def test_dump_config_round_trips_a_coercible_switch_delay(
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("value", [np.array(2**53 + 1), Decimal(2**53 + 1)])
 def test_dump_config_round_trips_a_large_integer_switch_delay(
-    tmp_path: Path, suffix: str
+    tmp_path: Path, suffix: str, value: object
 ) -> None:
     from quport.config import dump_config, load_config
 
     if suffix == ".yaml":
         pytest.importorskip("yaml")
-    delay = 2**53 + 1
-    cfg = MultiQPUConfig(switch_reconfig_delay=cast(Any, np.array(delay)))
+    cfg = MultiQPUConfig(switch_reconfig_delay=cast(Any, value))
     path = tmp_path / f"config{suffix}"
     dump_config(cfg, path)
 
-    assert load_config(path).switch_reconfig_delay == delay
+    assert load_config(path).switch_reconfig_delay == 2**53 + 1
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("literal", ["9007199254740993.0", "9.007199254740993e+15"])
+def test_load_config_keeps_a_whole_number_switch_delay_in_decimal_notation(
+    tmp_path: Path, suffix: str, literal: str
+) -> None:
+    from quport.config import load_config
+
+    path = tmp_path / f"config{suffix}"
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+        source = (
+            "<<: {switch_reconfig_delay: 9007199254740997.0}\n"
+            f"switch_reconfig_delay: {literal}\n"
+        )
+    else:
+        source = f'{{"switch_reconfig_delay": {literal}}}'
+    path.write_text(source, encoding="utf-8")
+
+    assert load_config(path).switch_reconfig_delay == 2**53 + 1
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize(
+    "literal", ["-1.0e-400", "-1.0e-99999999999999999999999999999"]
+)
+def test_negative_switch_delay_remains_invalid_after_rounding_and_saving(
+    tmp_path: Path, suffix: str, literal: str
+) -> None:
+    from dataclasses import replace
+
+    from quport.config import dump_config, load_config
+    from quport.schedule import validate_network_limits
+
+    path = tmp_path / f"config{suffix}"
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+        source = f"switch_reconfig_delay: {literal}\n"
+    else:
+        source = f'{{"switch_reconfig_delay": {literal}}}'
+    path.write_text(source, encoding="utf-8")
+    config = load_config(path)
+
+    with pytest.raises(ValueError, match="switch_reconfig_delay must be non-negative"):
+        validate_network_limits(config)
+
+    ignored = replace(config, inter_topology="ring")
+    validate_network_limits(ignored)
+    dump_config(ignored, path)
+    with pytest.raises(ValueError, match="switch_reconfig_delay must be non-negative"):
+        validate_network_limits(replace(load_config(path), inter_topology="switch"))
+
+    path.write_text(source.replace(literal, "-0.0"), encoding="utf-8")
+    validate_network_limits(load_config(path))
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("delay", [Decimal("-1e-400"), Fraction(-1, 10**400)])
+def test_saving_a_direct_config_keeps_its_unused_negative_switch_delay(
+    tmp_path: Path, suffix: str, delay: Decimal | Fraction
+) -> None:
+    from dataclasses import replace
+
+    from quport.config import dump_config, load_config
+    from quport.schedule import validate_network_limits
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    path = tmp_path / f"config{suffix}"
+    config = MultiQPUConfig(
+        inter_topology="ring", switch_reconfig_delay=cast(Any, delay)
+    )
+    validate_network_limits(config)
+    dump_config(config, path)
+    reloaded = load_config(path)
+    validate_network_limits(reloaded)
+    with pytest.raises(ValueError, match="switch_reconfig_delay must be non-negative"):
+        validate_network_limits(replace(reloaded, inter_topology="switch"))
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("unit", ["ns", "s"])
+def test_saving_an_unused_switch_delay_preserves_its_units(
+    tmp_path: Path, suffix: str, unit: str
+) -> None:
+    from dataclasses import replace
+
+    from quport.config import dump_config, load_config
+    from quport.schedule import validate_network_limits
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    path = tmp_path / f"config{suffix}"
+    delay = np.timedelta64(3, unit)
+    config = MultiQPUConfig(
+        inter_topology="ring", switch_reconfig_delay=cast(Any, delay)
+    )
+    validate_network_limits(config)
+    dump_config(config, path)
+
+    reloaded = load_config(path)
+    assert reloaded.switch_reconfig_delay == str(delay)
+    validate_network_limits(reloaded)
+    with pytest.raises(ValueError, match="switch_reconfig_delay must be numeric"):
+        validate_network_limits(replace(reloaded, inter_topology="switch"))
 
 
 def test_transpiler_method_names_are_stored_stripped() -> None:

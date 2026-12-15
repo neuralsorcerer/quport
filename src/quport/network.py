@@ -29,11 +29,12 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from sys import float_info
-from typing import Literal, SupportsFloat, SupportsIndex, cast, get_args
+from typing import Literal, cast, get_args
 
 from quport._validation import (
     _coerce_binary_weight,
     _is_integral_index,
+    _is_negative_number,
     _sum_finite_weights,
     _validate_interaction_weight,
     is_boolean,
@@ -478,9 +479,7 @@ def _coerce_traffic_value(value: object) -> int | float:
     if is_boolean(value):
         raise ValueError("traffic matrix must contain numeric values, not booleans")
     try:
-        out = _coerce_binary_weight(
-            cast(SupportsFloat | SupportsIndex, value), allow_text=False
-        )
+        out = _coerce_binary_weight(value, allow_text=False)
     except (TypeError, ValueError, OverflowError):
         raise ValueError("traffic matrix must contain numeric values") from None
     if not math.isfinite(out):
@@ -526,7 +525,7 @@ def accumulate_traffic(
     by_source: list[dict[int, list[float]]] = [{} for _ in traffic]
     for i, j, w in edges:
         a, b = part[i], part[j]
-        if a == b:
+        if a == b or w == 0.0:
             continue
         if a > b:
             a, b = b, a
@@ -611,9 +610,9 @@ def accumulate_boundary_counts(
     # storage (0/1 byte markers).
     is_boundary = bytearray(part_len)
     counts = [0] * n_qpus
-    for i, j, _w in edges:
+    for i, j, w in edges:
         a, b = part[i], part[j]
-        if a == b:
+        if a == b or w == 0.0:
             continue
         if not is_boundary[i]:
             is_boundary[i] = 1
@@ -742,9 +741,11 @@ def route_link_loads(
             if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError("traffic matrix diagonal must be zero")
             for b in range(a + 1, n):
-                w = coerce_traffic(row_a[b])
-                w_back = coerce_traffic(traffic_matrix[b][a])
-                if w < 0 or w_back < 0:
+                forward, backward = row_a[b], traffic_matrix[b][a]
+                w, w_back = coerce_traffic(forward), coerce_traffic(backward)
+                if _is_negative_number(forward, w) or _is_negative_number(
+                    backward, w_back
+                ):
                     raise ValueError("traffic matrix must be non-negative")
                 if w != w_back:
                     if not _traffic_pair_is_close(w, w_back):
@@ -1219,7 +1220,7 @@ def congestion_metrics(loads: Mapping[QpuEdge, float]) -> CongestionMetrics:
             raise ValueError("link loads must be numeric") from None
         if not math.isfinite(w):
             raise ValueError("link loads must be finite")
-        if w < 0:
+        if _is_negative_number(w_raw, w):
             raise ValueError("link loads must be non-negative")
 
         key = (u, v) if u < v else (v, u)

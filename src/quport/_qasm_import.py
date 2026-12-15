@@ -59,10 +59,14 @@ from quport._phase import (
     _ORDERED_PHASE_FUNCTIONS,
     _PHASE_FUNCTION_ALIASES,
     _QASM_PHASE_BINDING_COMMENTS,
+    _DeferredControlledPhaseGate,
     _DeferredPhaseDivision,
+    _DeferredPhaseOperation,
+    _DeferredPhaseProduct,
     _DeferredScalarPhaseGate,
     _PhaseBinding,
     _principal_raw_phase,
+    _symbolic_phase_scale_loses_small_inputs,
     finite_phase_angle,
     split_numeric_phase,
     split_raw_phase,
@@ -122,6 +126,18 @@ _PHASE_FUNCTIONS: dict[str, Callable[[float], float]] = {
     "sign": lambda value: math.copysign(1.0, value) if value else 0.0,
 }
 _ODD_DEFERRED_PHASE_FUNCTIONS = {"arcsin", "arctan", "sin", "tan"}
+_DEFERRED_PHASE_BINDINGS = {
+    "deferred",
+    "deferred-quotient",
+    "deferred-product",
+    "deferred-chain",
+}
+
+
+@dataclass(frozen=True)
+class _PhaseMarker:
+    binding: _PhaseBinding
+    operation_count: int = 0
 
 
 def _signed_phase_literal(expression: ast.Expression) -> int | float | None:
@@ -161,17 +177,47 @@ def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | 
 
 
 def _literal_phase_quotient(
-    node: ast.Expression,
+    node: ast.Expression, *, allow_small: bool = False
 ) -> tuple[ast.Expression, int | float] | None:
     """Read a literal attenuation evaluated as binary64 after binding."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name != "/":
         return None
     literal = _signed_phase_literal(node.rhs)
     value = finite_phase_angle(literal)
-    if value is None or abs(value) < 1 or value != literal:
+    if (
+        value is None
+        or not value
+        or (abs(value) < 1 and not allow_small)
+        or value != literal
+    ):
         return None
     divisor = int(value) if abs(value) < 1 << 63 and value.is_integer() else value
     return node.lhs, divisor
+
+
+def _literal_phase_product(
+    node: ast.Expression,
+) -> tuple[ast.Expression, float] | None:
+    if not isinstance(node, ast.BinaryExpression) or node.op.name != "*":
+        return None
+    for operand, factor in ((node.lhs, node.rhs), (node.rhs, node.lhs)):
+        literal = _signed_phase_literal(factor)
+        multiplier = finite_phase_angle(literal)
+        if multiplier is not None and multiplier == literal:
+            return operand, multiplier
+    return None
+
+
+def _literal_phase_operation(
+    node: ast.Expression,
+) -> tuple[ast.Expression, _DeferredPhaseOperation] | None:
+    if (quotient := _literal_phase_quotient(node, allow_small=True)) is not None:
+        operand, divisor = quotient
+        return operand, _DeferredPhaseDivision(divisor)
+    if (product := _literal_phase_product(node)) is not None:
+        operand, multiplier = product
+        return operand, _DeferredPhaseProduct(multiplier)
+    return None
 
 
 def _deferred_sqrt_input(
@@ -207,11 +253,53 @@ def _deferred_phase_quotient(
         ):
             return None
         node = node.arguments[0]
-    quotient = _literal_phase_quotient(node)
+    quotient = _literal_phase_quotient(node, allow_small=function is None)
     if quotient is None:
         return None
     operand, divisor = quotient
     return operand, _DeferredPhaseDivision(divisor, function)
+
+
+def _deferred_binding_input(
+    argument: ast.Expression, marker: _PhaseMarker | None
+) -> tuple[ast.Expression, tuple[_DeferredPhaseOperation, ...]]:
+    binding = marker.binding if marker is not None else None
+    if binding == "deferred" and (root := _deferred_sqrt_input(argument)) is not None:
+        operand, divisor = root
+        return operand, (_DeferredPhaseDivision(divisor, "sqrt"),)
+    if binding == "deferred-quotient":
+        quotient = _deferred_phase_quotient(argument)
+        if quotient is None:
+            raise QASM3ImporterError(
+                "a deferred quotient requires a supported expression "
+                "with a finite nonzero literal divisor"
+            )
+        operand, division = quotient
+        return operand, (division,)
+    if binding == "deferred-product":
+        product = _literal_phase_product(argument)
+        if product is None:
+            raise QASM3ImporterError(
+                "a deferred product requires a finite literal multiplier"
+            )
+        operand, multiplier = product
+        return operand, (_DeferredPhaseProduct(multiplier),)
+    if marker is not None and marker.binding == "deferred-chain":
+        if marker.operation_count < 2:
+            raise QASM3ImporterError(
+                "a deferred chain requires at least two operations"
+            )
+        operations: list[_DeferredPhaseOperation] = []
+        for _ in range(marker.operation_count):
+            link = _literal_phase_operation(argument)
+            if link is None:
+                raise QASM3ImporterError(
+                    "a deferred phase chain link requires a finite literal operand"
+                )
+            argument, operation = link
+            operations.append(operation)
+        return argument, tuple(reversed(operations))
+    return argument, ()
 
 
 class _ScalarAngleResolver(ValueResolver):
@@ -460,14 +548,16 @@ def _principal_scalar_phase(
 
 def _phase_positions(
     program: ast.Program, source: str
-) -> tuple[set[int], dict[int, int], dict[int, _PhaseBinding]]:
+) -> tuple[set[int], dict[int, int], dict[int, _PhaseMarker]]:
     """Identify ordered phases and group entry phases in each lexical scope."""
     ordered: set[int] = set()
     groups: dict[int, int] = {}
-    bindings: dict[int, _PhaseBinding] = {}
+    bindings: dict[int, _PhaseMarker] = {}
     comments = {
-        comment: binding for binding, comment in _QASM_PHASE_BINDING_COMMENTS.items()
+        comment: _PhaseMarker(binding)
+        for binding, comment in _QASM_PHASE_BINDING_COMMENTS.items()
     }
+    chain_comment = _QASM_PHASE_BINDING_COMMENTS["deferred-chain"] + " "
     lines = source.split("\n")
     switch_type = getattr(ast, "SwitchStatement", ())
     compound_type = getattr(ast, "CompoundStatement", ())
@@ -479,21 +569,26 @@ def _phase_positions(
             if isinstance(statement, (ast.BreakStatement, ast.ContinueStatement)):
                 may_exit = True
             elif isinstance(statement, ast.QuantumPhase):
-                if _is_scalar_phase(statement):
-                    span = statement.span
-                    binding = (
-                        comments.get(lines[span.start_line - 2].strip())
-                        if (
-                            span is not None
-                            and span.start_line >= 2
-                            and not lines[span.start_line - 1][
-                                : span.start_column
-                            ].strip()
-                        )
-                        else None
+                span = statement.span
+                comment = (
+                    lines[span.start_line - 2].strip()
+                    if (
+                        span is not None
+                        and span.start_line >= 2
+                        and not lines[span.start_line - 1][: span.start_column].strip()
                     )
-                    if binding is not None:
-                        bindings[id(statement)] = binding
+                    else ""
+                )
+                binding = comments.get(comment)
+                if comment.startswith(chain_comment):
+                    try:
+                        operation_count = int(comment[len(chain_comment) :])
+                    except ValueError:
+                        operation_count = 0
+                    binding = _PhaseMarker("deferred-chain", operation_count)
+                if binding is not None:
+                    bindings[id(statement)] = binding
+                if _is_scalar_phase(statement):
                     if may_exit:
                         ordered.add(id(statement))
                     elif binding is None:
@@ -539,6 +634,16 @@ def _is_range_index(index: ast.IndexElement) -> bool:
         and len(index) == 1
         and isinstance(index[0], ast.RangeDefinition)
     )
+
+
+def _uses_typed_wire_index(node: ast.Expression | ast.RangeDefinition | None) -> bool:
+    if isinstance(node, ast.Cast):
+        return True
+    if isinstance(node, ast.UnaryExpression):
+        return _uses_typed_wire_index(node.expression)
+    if isinstance(node, ast.BinaryExpression):
+        return _uses_typed_wire_index(node.lhs) or _uses_typed_wire_index(node.rhs)
+    return False
 
 
 def _is_bit_view(node: ast.IndexExpression) -> bool:
@@ -632,6 +737,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.compound_durations = False
         self.exact_box_durations: set[int] = set()
         self.gate_math_arguments: set[int] = set()
+        self.gate_powers = False
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
@@ -691,9 +797,7 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_IndexedIdentifier(self, node: ast.IndexedIdentifier) -> None:
         for index in node.indices:
             operands = index.values if isinstance(index, ast.DiscreteSet) else index
-            if _is_range_index(index) or any(
-                isinstance(operand, ast.Cast) for operand in operands
-            ):
+            if _is_range_index(index) or any(map(_uses_typed_wire_index, operands)):
                 self.register_view_operands.add(id(node))
                 break
         self.generic_visit(node)
@@ -706,6 +810,9 @@ class _ControlFlowUsage(QASMVisitor):
         self.generic_visit(node)
 
     def visit_QuantumGate(self, node: ast.QuantumGate) -> None:
+        self.gate_powers |= any(
+            modifier.modifier is ast.GateModifierName.pow for modifier in node.modifiers
+        )
         span = node.span
         if (
             span is not None
@@ -1155,27 +1262,22 @@ class _RegisterViewResolver(ValueResolver):
         strict: bool,
         *,
         integer_constant: Callable[
-            [ast.Cast], tuple[int, import_types.Int | import_types.Uint]
+            [ast.Expression], tuple[int, import_types.Int | import_types.Uint]
         ],
-        check_bounds: bool = False,
     ) -> None:
         super().__init__(context, strict=strict)
         self._integer_constant = integer_constant
-        self._check_bounds = check_bounds
-        self._index_casts: set[int] = set()
+        self._typed_indices: set[int] = set()
         self.repaired = False
 
-    def visit_Cast(
-        self, node: ast.Cast
-    ) -> tuple[int, import_types.Int | import_types.Uint]:
-        if (
-            id(node) not in self._index_casts
-            or not isinstance(node.type, (ast.IntType, ast.UintType))
-            or node.type.size is None
-        ):
-            raise_from_node(node, "a bit view index cast needs a sized integer type")
-        value, value_type = self._integer_constant(node)
-        self.repaired = True
+    def visit(
+        self, node: ast.QASMNode, context: None = None
+    ) -> tuple[Any, import_types.Type]:
+        if isinstance(node, ast.Expression) and id(node) in self._typed_indices:
+            value, value_type = self._integer_constant(node)
+            self.repaired = True
+        else:
+            value, value_type = super().visit(node, context)
         return value, value_type
 
     def visit_Concatenation(
@@ -1225,12 +1327,11 @@ class _RegisterViewResolver(ValueResolver):
             operands = (range_operand.start, range_operand.step, range_operand.end)
         else:
             operands = indexer
-        # Fold casts directly in selector positions. The ordinary resolver's
-        # arithmetic cannot model overflow at a declared integer width.
-        index_casts = {
-            id(operand) for operand in operands if isinstance(operand, ast.Cast)
-        }
-        self._index_casts.update(index_casts)
+        # Fold typed selectors as a whole to preserve the width of each
+        # intermediate arithmetic result.
+        self._typed_indices.update(
+            id(operand) for operand in operands if _uses_typed_wire_index(operand)
+        )
         if (
             isinstance(
                 collection_type, (import_types.BitArray, import_types.QubitArray)
@@ -1250,9 +1351,13 @@ class _RegisterViewResolver(ValueResolver):
                 end += size
             valid_start = start is None or -size <= start < size
             valid_end = end is None or 0 <= end < size
-            if (self._check_bounds or index_casts) and not (valid_start and valid_end):
-                raise_from_node(base, "a bit view endpoint is outside its register")
-            if step and valid_start and valid_end and end is not None:
+            if not valid_start or not valid_end:
+                # The SDK can silently clip this range. Reject it before
+                # the caller can fall back to the shortened SDK circuit.
+                raise QASM3ImporterError(
+                    "a wire range endpoint is outside its register"
+                )
+            if step and end is not None:
                 stop = end + direction
                 corrected = slice(start, None if stop == -1 else stop, resolved.step)
                 native_indices = range(*resolved.indices(size))
@@ -1269,7 +1374,7 @@ class _RegisterViewResolver(ValueResolver):
 @dataclass(frozen=True)
 class _SeparatedScalarControl:
     operation: Gate
-    phases: tuple[GlobalPhaseGate, ...]
+    phases: tuple[GlobalPhaseGate | _DeferredScalarPhaseGate, ...]
     residual: Gate | None
     controls: int
     state: int
@@ -1371,7 +1476,7 @@ class _CompatibilityConverter(ConvertVisitor):
         preserve_phases: bool,
         ordered_phases: set[int],
         phase_groups: dict[int, int],
-        phase_bindings: dict[int, _PhaseBinding],
+        phase_bindings: dict[int, _PhaseMarker],
         exact_box_durations: set[int],
         gate_math_arguments: set[int],
         exact_numeric: bool = True,
@@ -1416,6 +1521,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self.register_view_repaired = False
         self.duration_expression_repaired = False
         self.gate_order_repaired = False
+        self.gate_power_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
         converted: State = super().visit(node, context)
@@ -1585,22 +1691,15 @@ class _CompatibilityConverter(ConvertVisitor):
     @classmethod
     def _separate_gate_phases(
         cls, gate: Gate
-    ) -> tuple[list[GlobalPhaseGate], Gate | None]:
+    ) -> tuple[list[GlobalPhaseGate | _DeferredScalarPhaseGate], Gate | None]:
         if type(gate) is not Gate or gate.definition is None:
             return [], gate
         body = gate.definition
-        phases: list[GlobalPhaseGate] = []
+        phases: list[GlobalPhaseGate | _DeferredScalarPhaseGate] = []
         instructions = []
         for item in body.data:
             operation = item.operation
-            if (
-                isinstance(operation, _DeferredScalarPhaseGate)
-                and operation.is_parameterized()
-            ):
-                raise QASM3ImporterError(
-                    "bind an overflowing scalar phase scale before controlling its custom gate"
-                )
-            if type(operation) is GlobalPhaseGate:
+            if type(operation) in (GlobalPhaseGate, _DeferredScalarPhaseGate):
                 phases.append(operation)
                 continue
             if type(operation) is Gate:
@@ -1629,6 +1728,22 @@ class _CompatibilityConverter(ConvertVisitor):
         self, modifier: ast.QuantumGateModifier, gate: Gate, context: State
     ) -> Gate:
         kind = modifier.modifier
+        if (
+            self._exact_numeric
+            and kind is ast.GateModifierName.pow
+            and modifier.argument is not None
+            and isinstance(gate, Gate)
+            and type(gate).power is Gate.power
+        ):
+            exponent = self._resolve_constant_float(modifier.argument, context)
+            if isinstance(exponent, int) or (
+                isfinite(exponent) and exponent == int(exponent)
+            ):
+                self.gate_power_repaired = True
+                if exponent != -1:
+                    return self._repeat_integer_power(gate, int(exponent))
+                kind = ast.GateModifierName.inv
+                modifier = replace(modifier, modifier=kind, argument=None)
         if not self._exact_numeric or type(gate) is not Gate:
             return super()._apply_gate_modifier(modifier, gate, context)
         previous = self._separated_scalar_control
@@ -1680,6 +1795,18 @@ class _CompatibilityConverter(ConvertVisitor):
         if open_controls:
             controlled.x(open_controls)
         for phase in phases:
+            if isinstance(phase, _DeferredScalarPhaseGate):
+                controlled.append(
+                    _DeferredControlledPhaseGate(
+                        phase.params[0],
+                        phase.factors,
+                        controls,
+                        (1 << controls) - 1,
+                        operations=phase.operations,
+                    ),
+                    control_wires,
+                )
+                continue
             conditional = PhaseGate(phase.params[0])
             if controls > 2:
                 # Keep the primitive gates visible to OpenQASM export. An
@@ -1719,6 +1846,41 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         return result
 
+    @staticmethod
+    def _repeat_integer_power(gate: Gate, count: int) -> Gate:
+        """Retain gate parameters and definitions through an integer power."""
+        if count < 0:
+            gate = gate.inverse()
+            count = -count
+        if count == 1:
+            return gate
+        name = f"{gate.name}_power"
+        label = gate.label
+        wires = range(gate.num_qubits)
+
+        def as_gate(body: QuantumCircuit) -> Gate:
+            result = Gate(
+                body.name, body.num_qubits, list(body.parameters), label=label
+            )
+            result.definition = body
+            return result
+
+        body = QuantumCircuit(gate.num_qubits, name=name)
+        level = 0
+        while count:
+            if count & 1:
+                body.append(gate, wires, copy=False)
+            count >>= 1
+            if count:
+                level += 1
+                # Share each doubled definition instead of expanding the
+                # number of source instructions in proportion to the power.
+                doubled = QuantumCircuit(gate.num_qubits, name=f"{name}_{level}")
+                doubled.append(gate, wires, copy=False)
+                doubled.append(gate, wires, copy=False)
+                gate = as_gate(doubled)
+        return as_gate(body)
+
     def _resolve_angle(
         self, node: ast.Expression, context: State
     ) -> float | ParameterExpression:
@@ -1745,9 +1907,88 @@ class _CompatibilityConverter(ConvertVisitor):
                 return True
         return False
 
+    def _wired_phase_terms(
+        self,
+        node: ast.QuantumPhase,
+        context: State,
+        marker: _PhaseMarker | None,
+        *,
+        defer_unit_scale: bool,
+    ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...] | None:
+        if marker is not None:
+            argument, operations = _deferred_binding_input(node.argument, marker)
+            angle = self._resolve_scalar_phase_angle(argument, context)
+            return (
+                self._read_deferred_phase(
+                    node, angle, context, operations, allow_bound=True
+                ),
+            )
+        # Keep the native angle grammar for phases with explicit operands.
+        ignored_turn_nodes: set[int] | None = (
+            set() if _has_turn_constant(node.argument) else None
+        )
+        try:
+            angle = _ScalarAngleResolver(context, ignored_turn_nodes).angle(
+                node.argument
+            )
+        except ZeroDivisionError:
+            deferred = self._recover_literal_phase_quotient(node, context)
+            if deferred is None:
+                raise
+            return (deferred,)
+        addends: tuple[float | ParameterExpression, ...]
+        if isinstance(angle, ParameterExpression):
+            # Bind the symbolic term separately from its numeric offsets.
+            # Combining them first can erase a relative phase on binding.
+            addends = self._phase_addends(node.argument, angle, context)
+            if (
+                not node.modifiers
+                and len(addends) == 1
+                and not (defer_unit_scale and isinstance(angle, Parameter))
+                and not isinstance(
+                    node.argument, (ast.BinaryExpression, ast.UnaryExpression)
+                )
+            ):
+                return None
+        else:
+            numeric = finite_phase_angle(angle)
+            if numeric is None or (not node.modifiers and 0 <= numeric < tau):
+                return None
+            addends = (angle,)
+        has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
+        named = (
+            _phase_turn_fraction(
+                node.argument,
+                ignored_turn_nodes,
+                partial(self._resolve_angle, context=context),
+            )
+            if has_turn and not isinstance(angle, ParameterExpression)
+            else None
+        )
+        phases = self._modify_scalar_phase(
+            node,
+            addends,
+            context,
+            has_turn=has_turn,
+            turn_multiple=named[0] if named is not None and named[1] else None,
+            defer_unit_scale=defer_unit_scale,
+        )
+        if (
+            not node.modifiers
+            and isinstance(angle, ParameterExpression)
+            and len(phases) == 1
+            and not isinstance(phases[0], _DeferredScalarPhaseGate)
+        ):
+            return None
+        return phases
+
     def _restore_wired_phase(self, node: ast.QuantumPhase, context: State) -> bool:
+        marker = self._phase_bindings.get(id(node))
+        if marker is not None and marker.binding not in _DEFERRED_PHASE_BINDINGS:
+            raise QASM3ImporterError("a wired phase binding must be deferred")
         controls = []
         scalar_modifiers = []
+        width = state = 0
         for modifier in reversed(node.modifiers):
             if modifier.modifier in (
                 ast.GateModifierName.ctrl,
@@ -1759,56 +2000,64 @@ class _CompatibilityConverter(ConvertVisitor):
                     else self._resolve_constant_int(modifier.argument, context)
                 )
                 if count < 0:
+                    if marker is not None:
+                        raise QASM3ImporterError(
+                            "a deferred phase requires nonnegative controls"
+                        )
                     return False
                 if count:
                     controls.append(modifier)
+                    state <<= count
+                    if modifier.modifier is ast.GateModifierName.ctrl:
+                        state |= (1 << count) - 1
+                    width += count
             else:
                 scalar_modifiers.append(modifier)
-        if not controls:
+        if marker is not None and width != len(node.qubits):
+            raise QASM3ImporterError(
+                "a deferred phase requires one operand per control"
+            )
+        if not width:
             return False
 
-        # Keep the native angle grammar for phases with explicit operands.
-        ignored_turn_nodes: set[int] | None = (
-            set() if _has_turn_constant(node.argument) else None
-        )
-        angle = _ScalarAngleResolver(context, ignored_turn_nodes).angle(node.argument)
-        numeric = finite_phase_angle(angle)
-        if numeric is None or (not scalar_modifiers and 0 <= numeric < tau):
-            return False
-        has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
-        named = (
-            _phase_turn_fraction(
-                node.argument,
-                ignored_turn_nodes,
-                partial(self._resolve_angle, context=context),
-            )
-            if has_turn
-            else None
-        )
         # Inactive control states are identity, so inverse and power may
         # act on the selected scalar before its controls are added.
         scalar = replace(node, modifiers=list(reversed(scalar_modifiers)), qubits=[])
-        phases = self._modify_scalar_phase(
-            scalar,
-            (angle,),
-            context,
-            has_turn=has_turn,
-            turn_multiple=named[0] if named is not None and named[1] else None,
+        # The SDK's wide controlled-phase decomposition can change a small
+        # bound angle and introduce phases on inactive states.
+        phases = self._wired_phase_terms(
+            scalar, context, marker, defer_unit_scale=width >= 3
         )
+        if phases is None:
+            return False
         base = QuantumCircuit(name="quport_scalar")
+        gates: list[Gate] = []
         for phase in phases:
-            if not isinstance(phase, (int, float)):
-                return False
-            base.append(GlobalPhaseGate(phase), [])
-        gate = base.to_gate()
-        try:
-            for modifier in controls:
-                gate = self._apply_gate_modifier(modifier, gate, context)
-        finally:
-            self._separated_scalar_control = None
+            if isinstance(phase, _DeferredScalarPhaseGate):
+                gates.append(
+                    _DeferredControlledPhaseGate(
+                        phase.params[0],
+                        phase.factors,
+                        width,
+                        state,
+                        operations=phase.operations,
+                    )
+                )
+            else:
+                base.append(GlobalPhaseGate(phase), [])
+        if base.data:
+            gate = base.to_gate()
+            try:
+                for modifier in controls:
+                    gate = self._apply_gate_modifier(modifier, gate, context)
+            finally:
+                self._separated_scalar_control = None
+            gates.append(gate)
         operands = [self._resolve_qarg(argument, context) for argument in node.qubits]
         for wires in self._broadcast_gate(operands, node):
-            context.circuit.append(gate, wires)
+            for gate in gates:
+                context.circuit.append(gate, wires)
+        self.phase_repaired = True
         return True
 
     def visit_QuantumPhase(self, node: ast.QuantumPhase, context: State) -> State:
@@ -1819,21 +2068,9 @@ class _CompatibilityConverter(ConvertVisitor):
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
-        binding = self._phase_bindings.get(id(node))
-        argument = node.argument
-        division = None
-        if binding == "deferred":
-            if (root := _deferred_sqrt_input(argument)) is not None:
-                argument, divisor = root
-                division = _DeferredPhaseDivision(divisor, "sqrt")
-        elif binding == "deferred-quotient":
-            quotient = _deferred_phase_quotient(argument)
-            if quotient is None:
-                raise QASM3ImporterError(
-                    "a deferred quotient requires a supported expression "
-                    "with a finite literal divisor of magnitude at least one"
-                )
-            argument, division = quotient
+        marker = self._phase_bindings.get(id(node))
+        binding = marker.binding if marker is not None else None
+        argument, operations = _deferred_binding_input(node.argument, marker)
         has_turn = _has_turn_constant(node.argument)
         ignored_turn_nodes: set[int] | None = (
             set() if self._exact_numeric and has_turn else None
@@ -1843,13 +2080,15 @@ class _CompatibilityConverter(ConvertVisitor):
             angle = self._resolve_scalar_phase_angle(
                 argument, context, ignored_turn_nodes=ignored_turn_nodes
             )
+        except ZeroDivisionError:
+            if not self._exact_numeric or binding is not None:
+                raise
+            deferred = self._recover_literal_phase_quotient(node, context)
+            if deferred is None:
+                raise
+            angle = deferred.params[0]
         except TypeError:
-            if (
-                not self._exact_numeric
-                or binding is not None
-                or node.modifiers
-                or context.scope is Scope.GATE
-            ):
+            if not self._exact_numeric or binding is not None or node.modifiers:
                 raise
             factored = self._scalar_phase_integer_factors(argument, context)
             if factored is None or not any(
@@ -1865,23 +2104,9 @@ class _CompatibilityConverter(ConvertVisitor):
         if self._exact_numeric and deferred is None and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
         ordered = id(node) in self._ordered_phases
-        if binding in {"deferred", "deferred-quotient"}:
-            powers = self._scalar_phase_powers(node, context)
-            if (
-                not isinstance(angle, ParameterExpression)
-                or not angle.parameters
-                or not powers
-                or any(
-                    not isinstance(exponent, (int, float)) or exponent != int(exponent)
-                    for _, exponent in powers
-                )
-            ):
-                raise QASM3ImporterError(
-                    "a deferred phase binding requires an unbound angle and integer powers"
-                )
-            factors = tuple(int(exponent) for _, exponent in powers)
+        if binding in _DEFERRED_PHASE_BINDINGS:
             context.circuit.append(
-                _DeferredScalarPhaseGate(angle, factors, division=division), []
+                self._read_deferred_phase(node, angle, context, operations), []
             )
             self.phase_repaired = True
             return context
@@ -1959,7 +2184,6 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         can_defer_scale = (
             self._exact_numeric
-            and context.scope is not Scope.GATE
             and isinstance(angle, ParameterExpression)
             and isinstance(node.argument, (ast.BinaryExpression, ast.UnaryExpression))
         )
@@ -1971,15 +2195,33 @@ class _CompatibilityConverter(ConvertVisitor):
                 has_turn=has_turn,
                 turn_multiple=turn_multiple,
             )
+            retained = []
             for term in modified:
                 if isinstance(term, _DeferredScalarPhaseGate):
-                    context.circuit.append(term, [])
+                    base = term.params[0]
+                    if (
+                        not term.operations
+                        and abs(term.scale) == 2
+                        and isinstance(base, Parameter)
+                    ):
+                        # Keep both factors independent so the phase can still
+                        # be compiled before the parameter is bound.
+                        phase = base if term.scale > 0 else -base
+                        context.circuit.append(GlobalPhaseGate(phase), [])
+                        context.circuit.append(GlobalPhaseGate(phase), [])
+                    else:
+                        context.circuit.append(term, [])
                     self.phase_repaired = True
-            addends = tuple(
-                term
-                for term in modified
-                if not isinstance(term, _DeferredScalarPhaseGate)
-            )
+                else:
+                    retained.append(term)
+            if len(retained) != len(modified):
+                # These offsets shared one authored phase with the deferred
+                # input. Wrapping them into the header can change their angle.
+                for term in retained:
+                    context.circuit.append(GlobalPhaseGate(term), [])
+                addends = ()
+            else:
+                addends = tuple(retained)
         if group is not None:
             pending = self._pending_phases.setdefault(group, [])
             pending.append((node, angle, addends, has_turn))
@@ -2013,6 +2255,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.QuantumPhase, context: State
     ) -> None:
         sources = []
+        phase_marker = self._phase_bindings.get(id(node))
         for argument in (
             node.argument,
             *(
@@ -2040,7 +2283,9 @@ class _CompatibilityConverter(ConvertVisitor):
             ):
                 source = None
             proof = _qasm_phase_divisor_source(
-                source, bindings, self._phase_bindings.get(id(node))
+                source,
+                bindings,
+                phase_marker.binding if phase_marker is not None else None,
             )
             if proof.divisors is None or proof.divisors:
                 sources.append(proof)
@@ -2277,17 +2522,46 @@ class _CompatibilityConverter(ConvertVisitor):
                 circuit.data.insert(0, CircuitInstruction(GlobalPhaseGate(residual)))
 
     def _scalar_phase_integer_factors(
-        self, node: ast.Expression, context: State
+        self,
+        node: ast.Expression,
+        context: State,
+        *,
+        skip_additive_offsets: bool = False,
     ) -> tuple[Parameter, tuple[int, ...]] | None:
         """Recognize a single input scaled by integer-valued constants."""
         if isinstance(node, ast.Identifier):
             value = self._resolve_scalar_phase_angle(node, context)
             return (value, ()) if isinstance(value, Parameter) else None
         if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
-            inner = self._scalar_phase_integer_factors(node.expression, context)
+            inner = self._scalar_phase_integer_factors(
+                node.expression, context, skip_additive_offsets=skip_additive_offsets
+            )
             if inner is not None:
                 parameter, factors = inner
                 return parameter, (*factors, -1)
+        if (
+            skip_additive_offsets
+            and isinstance(node, ast.BinaryExpression)
+            and node.op.name in ("+", "-")
+        ):
+            # Only skip terms already detached by _phase_addends. Offsets
+            # inside a multiplication must stay part of the expression.
+            if isinstance(
+                self._resolve_scalar_phase_angle(node.lhs, context), (int, float)
+            ):
+                inner = self._scalar_phase_integer_factors(
+                    node.rhs, context, skip_additive_offsets=True
+                )
+                if inner is not None and node.op.name == "-":
+                    parameter, factors = inner
+                    return parameter, (*factors, -1)
+                return inner
+            if isinstance(
+                self._resolve_scalar_phase_angle(node.rhs, context), (int, float)
+            ):
+                return self._scalar_phase_integer_factors(
+                    node.lhs, context, skip_additive_offsets=True
+                )
         if isinstance(node, ast.BinaryExpression) and node.op.name == "*":
             inner = self._scalar_phase_integer_factors(node.lhs, context)
             constant = node.rhs
@@ -2304,6 +2578,95 @@ class _CompatibilityConverter(ConvertVisitor):
                     parameter, factors = inner
                     return parameter, (*factors, int(value))
         return None
+
+    def _direct_phase_operations(
+        self,
+        node: ast.Expression,
+        context: State,
+        *,
+        skip_additive_offsets: bool,
+    ) -> tuple[Parameter, tuple[_DeferredPhaseOperation, ...]] | None:
+        """Recover ordered binary64 operations on a single angle parameter."""
+        sign = 1
+        while True:
+            if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+                sign, node = -sign, node.expression
+            elif (
+                skip_additive_offsets
+                and isinstance(node, ast.BinaryExpression)
+                and node.op.name in {"+", "-"}
+            ):
+                if isinstance(
+                    self._resolve_scalar_phase_angle(node.rhs, context), (int, float)
+                ):
+                    node = node.lhs
+                elif isinstance(
+                    self._resolve_scalar_phase_angle(node.lhs, context), (int, float)
+                ):
+                    if node.op.name == "-":
+                        sign = -sign
+                    node = node.rhs
+                else:
+                    return None
+            else:
+                break
+
+        operations: list[_DeferredPhaseOperation] = []
+        while not isinstance(node, ast.Identifier):
+            if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+                sign, node = -sign, node.expression
+                continue
+            link = _literal_phase_operation(node)
+            if link is None:
+                return None
+            node, operation = link
+            operations.append(operation)
+        if not operations or all(
+            isinstance(operation, _DeferredPhaseProduct)
+            and operation.multiplier.is_integer()
+            for operation in operations
+        ):
+            # Multiplication by integer constants uses the exact scale path.
+            return None
+        first = operations[-1]
+        if (
+            len(operations) == 1
+            and isinstance(first, _DeferredPhaseDivision)
+            and abs(first.divisor) == 1
+        ):
+            return None
+        parameter = self._resolve_scalar_phase_angle(node, context)
+        if not isinstance(parameter, Parameter):
+            return None
+        if sign < 0:
+            # Negation commutes with each finite multiplication and division.
+            operations[-1] = (
+                replace(first, divisor=-first.divisor)
+                if isinstance(first, _DeferredPhaseDivision)
+                else replace(first, multiplier=-first.multiplier)
+            )
+        return parameter, tuple(reversed(operations))
+
+    def _recover_literal_phase_quotient(
+        self, node: ast.QuantumPhase, context: State
+    ) -> _DeferredScalarPhaseGate | None:
+        """Keep a nonzero literal that the SDK treats as a symbolic zero."""
+        direct = self._direct_phase_operations(
+            node.argument, context, skip_additive_offsets=False
+        )
+        if direct is None:
+            return None
+        base, operations = direct
+        if not any(isinstance(step, _DeferredPhaseDivision) for step in operations):
+            return None
+        powers = self._scalar_phase_powers(node, context)
+        if any(
+            not isinstance(exponent, (int, float)) or exponent != int(exponent)
+            for _, exponent in powers
+        ):
+            return None
+        factors = tuple(int(exponent) for _, exponent in powers) or (1,)
+        return _DeferredScalarPhaseGate(base, factors, operations=operations)
 
     def _portable_deferred_phase_base(
         self,
@@ -2398,6 +2761,35 @@ class _CompatibilityConverter(ConvertVisitor):
             powers.append((modifier, exponent))
         return powers
 
+    def _read_deferred_phase(
+        self,
+        node: ast.QuantumPhase,
+        angle: float | ParameterExpression,
+        context: State,
+        operations: tuple[_DeferredPhaseOperation, ...],
+        *,
+        allow_bound: bool = False,
+    ) -> _DeferredScalarPhaseGate:
+        powers = self._scalar_phase_powers(node, context)
+        unbound = isinstance(angle, ParameterExpression) and bool(angle.parameters)
+        if (
+            not (unbound or (allow_bound and finite_phase_angle(angle) is not None))
+            or not powers
+            or any(
+                not isinstance(exponent, (int, float)) or exponent != int(exponent)
+                for _, exponent in powers
+            )
+        ):
+            kind = "a finite" if allow_bound else "an unbound"
+            raise QASM3ImporterError(
+                f"a deferred phase binding requires {kind} angle and integer powers"
+            )
+        return _DeferredScalarPhaseGate(
+            angle,
+            tuple(int(exponent) for _, exponent in powers),
+            operations=operations,
+        )
+
     def _modify_scalar_phase(
         self,
         node: ast.QuantumPhase,
@@ -2406,6 +2798,7 @@ class _CompatibilityConverter(ConvertVisitor):
         *,
         has_turn: bool,
         turn_multiple: Fraction | None,
+        defer_unit_scale: bool = False,
     ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...]:
         powers = self._scalar_phase_powers(node, context)
         integer_powers = all(
@@ -2440,38 +2833,51 @@ class _CompatibilityConverter(ConvertVisitor):
                 abs(scale) > float_info.max
                 for scale in accumulate(factors, operator.mul)
             )
-            # Preserve the existing symbolic operator in custom gate
-            # definitions while the coefficient fits in binary64. Qiskit
-            # can need to control those gates before binding.
-            limit = (
-                float_info.max
-                if context.scope is Scope.GATE
-                else 1 << float_info.mant_dig
-            )
+            limit = 1 << float_info.mant_dig
+            loses_small_inputs = _symbolic_phase_scale_loses_small_inputs()
             ordinary = []
             for term in addends:
                 factored: tuple[ParameterExpression, tuple[int, ...]] | None = None
                 division = None
+                if isinstance(term, ParameterExpression) and term.parameters:
+                    direct = self._direct_phase_operations(
+                        node.argument,
+                        context,
+                        skip_additive_offsets=len(addends) > 1,
+                    )
+                    if direct is not None:
+                        base, operations = direct
+                        deferred.append(
+                            _DeferredScalarPhaseGate(
+                                base, factors or (1,), operations=operations
+                            )
+                        )
+                        continue
                 if isinstance(term, Parameter):
                     factored = term, ()
                 elif isinstance(term, ParameterExpression) and term.parameters:
-                    if len(addends) == 1:
-                        factored = self._scalar_phase_integer_factors(
-                            node.argument, context
+                    factored = self._scalar_phase_integer_factors(
+                        node.argument,
+                        context,
+                        skip_additive_offsets=len(addends) > 1,
+                    )
+                    if (
+                        factored is None
+                        and len(addends) == 1
+                        and context.scope is not Scope.GATE
+                    ):
+                        portable = self._portable_deferred_phase_base(
+                            node.argument,
+                            context,
+                            term,
+                            overflowing_scale=overflows,
                         )
-                        if factored is None and context.scope is not Scope.GATE:
-                            portable = self._portable_deferred_phase_base(
-                                node.argument,
-                                context,
-                                term,
-                                overflowing_scale=overflows,
-                            )
-                            if portable is not None:
-                                base, division = portable
-                                # Ordered division evaluates a finite input
-                                # without ever binding the overflowing scale.
-                                if not overflows or division is not None:
-                                    factored = base, ()
+                        if portable is not None:
+                            base, division = portable
+                            # Ordered division evaluates a finite input without
+                            # ever binding the overflowing scale.
+                            if not overflows or division is not None:
+                                factored = base, ()
                     if factored is None and overflows:
                         raise QASM3ImporterError(
                             "an overflowing scalar phase scale requires an unscaled input parameter"
@@ -2479,15 +2885,26 @@ class _CompatibilityConverter(ConvertVisitor):
                 if factored is not None:
                     base, initial_factors = factored
                     combined = (*initial_factors, *factors)
+                    magnitude = abs(math.prod(combined))
                     # Keep large integer prefixes out of the SDK's floating
                     # symbolic evaluator, which can erase small inputs even
                     # when the coefficient is still a finite float.
                     if any(
                         abs(scale) > limit
                         for scale in accumulate(combined, operator.mul)
+                    ) or (
+                        isinstance(base, Parameter)
+                        and division is None
+                        and (
+                            magnitude == 2
+                            or (loses_small_inputs and magnitude > 1)
+                            or (defer_unit_scale and magnitude == 1)
+                        )
                     ):
                         deferred.append(
-                            _DeferredScalarPhaseGate(base, combined, division=division)
+                            _DeferredScalarPhaseGate(
+                                base, combined or (1,), division=division
+                            )
                         )
                         continue
                 ordinary.append(term)
@@ -2677,14 +3094,30 @@ class _CompatibilityConverter(ConvertVisitor):
         return value, value_type
 
     def _register_view_resolver(
-        self, context: State, strict: bool, *, check_bounds: bool = False
+        self, context: State, strict: bool
     ) -> _RegisterViewResolver:
         return _RegisterViewResolver(
             context,
             strict,
-            integer_constant=partial(self._resolve_integer_constant, context=context),
-            check_bounds=check_bounds,
+            integer_constant=partial(self._resolve_wire_index, context=context),
         )
+
+    def _resolve_wire_index(
+        self, node: ast.Expression, context: State
+    ) -> tuple[int, import_types.Int | import_types.Uint]:
+        if not _uses_typed_wire_index(node):
+            return self._resolve_integer_constant(node, context)
+        if isinstance(node, ast.Cast):
+            try:
+                return self._resolve_integer_constant(node, context)
+            except ConversionError:
+                pass
+        value = self._resolve_operand(node, context)
+        if isinstance(value, expr.Expr) and isinstance(value.type, types.Uint):
+            constant = _constant_index_value(value, 0)
+            if constant is not None:
+                return constant, import_types.Uint(const=True, size=value.type.width)
+        raise ConversionError("a wire index must be a constant integer", node)
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -2695,12 +3128,10 @@ class _CompatibilityConverter(ConvertVisitor):
             isinstance(reference, ast.IndexExpression)
             and (index := _single_index_operand(reference)) is not None
         ):
-            resolver = self._register_view_resolver(
-                context, strict=True, check_bounds=True
-            )
+            resolver = self._register_view_resolver(context, strict=True)
             collection, value_type = resolver.resolve(reference.collection)
             if isinstance(value_type, (import_types.BitArray, import_types.QubitArray)):
-                position, _ = self._resolve_integer_constant(index, context)
+                position, _ = self._resolve_wire_index(index, context)
                 if not -len(collection) <= position < len(collection):
                     raise_from_node(index, "an alias index is outside its bit array")
                 value = collection[position]
@@ -3084,7 +3515,7 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_view_bits(
         self, node: ast.IndexExpression, context: State
     ) -> tuple[Clbit | expr.Expr, ...]:
-        resolver = self._register_view_resolver(context, strict=True, check_bounds=True)
+        resolver = self._register_view_resolver(context, strict=True)
         try:
             register_bits, bit_type = resolver.resolve(node)
         except ConversionError:
@@ -3495,6 +3926,7 @@ def load_compatible_qasm3(
         and not collector.duration_repaired
         and not collector.compound_durations
         and not collector.gate_math_arguments
+        and not collector.gate_powers
     ):
         return None
     conversion_errors = (
@@ -3505,6 +3937,7 @@ def load_compatible_qasm3(
         TypeError,
         ValueError,
         OverflowError,
+        ZeroDivisionError,
     )
     make_converter = partial(
         _CompatibilityConverter,
@@ -3552,6 +3985,7 @@ def load_compatible_qasm3(
         or converter.compound_condition_repaired
         or converter.register_view_repaired
         or converter.gate_order_repaired
+        or converter.gate_power_repaired
         or switches.selectors
         or collector.duration_repaired
         or converter.duration_expression_repaired

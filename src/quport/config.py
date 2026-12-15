@@ -12,6 +12,7 @@ import json
 import math
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, fields
 from decimal import Decimal
 from fractions import Fraction
@@ -22,8 +23,13 @@ from typing import Any, Literal
 from quport._artifacts import open_text_output
 from quport._validation import (
     _coerce_binary_weight,
+    _coerce_unitless_float,
     _is_integral_index,
+    _is_negative_number,
+    _ordered_scalar,
+    _precise_unit_endpoint,
     _sum_finite_floats,
+    _unwrapped_numeric_scalar,
     _validate_nonnegative_number,
     validate_finite_result,
     validate_nonnegative_finite_float,
@@ -59,6 +65,19 @@ def _validate_nonempty_string(value: object, *, label: str) -> str:
     return out
 
 
+def _validate_unit_interval(value: object, *, label: str, allow_zero: bool) -> float:
+    """Keep rounding from moving an out-of-range input onto an endpoint."""
+    number = validate_nonnegative_finite_float(value, label=label)
+    exceeds_upper_bound = _precise_unit_endpoint(value, number) > 1
+
+    if allow_zero:
+        if exceeds_upper_bound:
+            raise ValueError(f"{label} must be in [0, 1]")
+    elif number == 0.0 or exceeds_upper_bound:
+        raise ValueError(f"{label} must be within (0, 1]")
+    return number
+
+
 def validate_epr_success_prob(
     value: object, *, label: str = "epr_success_prob"
 ) -> float:
@@ -68,10 +87,7 @@ def validate_epr_success_prob(
     unbounded number of attempts, which is a modelling error rather than a
     schedule with an infinite makespan.
     """
-    probability = validate_nonnegative_finite_float(value, label=label)
-    if probability <= 0.0 or probability > 1.0:
-        raise ValueError(f"{label} must be within (0, 1]")
-    return probability
+    return _validate_unit_interval(value, label=label, allow_zero=False)
 
 
 def _sum_latency_terms(*terms: float, label: str) -> float:
@@ -183,11 +199,9 @@ class MultiQPUConfig:
                 object.__setattr__(self, name, int(value))
         if not isinstance(self.async_classical, bool):
             raise ValueError("async_classical must be a boolean")
-        async_overlap = validate_nonnegative_finite_float(
-            self.async_overlap, label="async_overlap"
+        async_overlap = _validate_unit_interval(
+            self.async_overlap, label="async_overlap", allow_zero=True
         )
-        if async_overlap > 1.0:
-            raise ValueError("async_overlap must be in [0, 1]")
         object.__setattr__(self, "async_overlap", async_overlap)
 
         object.__setattr__(
@@ -408,6 +422,15 @@ def _resolve_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
                 else:
                     pending.append(source)
             elif key.tag == string_tag:
+                if key.value in (
+                    "async_overlap",
+                    "switch_reconfig_delay",
+                ) and isinstance(source, yaml.ScalarNode):
+                    decimal = _yaml_original_number(source.tag, source.value)
+                    if decimal != source.value:
+                        # Preserve the scalar backing any aliases on other fields.
+                        source = copy(source)
+                        source.value = decimal
                 fields_by_priority.append((key, source))
             else:
                 raise ValueError(
@@ -416,6 +439,28 @@ def _resolve_yaml_config_fields(yaml: Any, root: Any, path: str) -> None:
     # A mapping's explicit fields win over its defaults. Within a sequence
     # of defaults, earlier mappings win. PyYAML versions differ on the latter.
     root.value = list(reversed(fields_by_priority))
+
+
+def _yaml_original_number(tag: str, value: str) -> str:
+    """Spell a YAML base-60 float as an equivalent exact decimal."""
+    if tag != "tag:yaml.org,2002:float" or ":" not in value:
+        return value
+    text = value.replace("_", "")
+    sign = "-" if text.startswith("-") else ""
+    *parts, final = text.lstrip("+-").split(":")
+    seconds, point, fraction = final.partition(".")
+    digits = (*parts, seconds)
+    if any(not part.isdecimal() for part in digits) or (
+        fraction and not fraction.isdecimal()
+    ):
+        return value
+    try:
+        total = 0
+        for part in digits:
+            total = 60 * total + int(part)
+    except ValueError:
+        return value
+    return f"{sign}{total}{point}{fraction}"
 
 
 def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
@@ -454,13 +499,57 @@ def load_config(path: str | os.PathLike[str]) -> MultiQPUConfig:
             finally:
                 loader.dispose()
         else:
-            data = json.load(
-                handle,
+            source = handle.read()
+            data = json.loads(
+                source,
                 object_pairs_hook=json_object,
                 parse_float=json_float,
                 parse_constant=json_float,
             )
-    return MultiQPUConfig(**_validate_config_data(data, filename))
+    values = _validate_config_data(data, filename)
+    overlap = values.get("async_overlap")
+    delay = values.get("switch_reconfig_delay")
+    restore_overlap = (
+        overlap if isinstance(overlap, float) and overlap in (0.0, 1.0) else None
+    )
+    restore_delay = (
+        delay
+        if isinstance(delay, float)
+        and math.isfinite(delay)
+        and (abs(delay) >= 2**53 or (delay == 0.0 and math.copysign(1.0, delay) < 0))
+        else None
+    )
+    if restore_overlap is not None or restore_delay is not None:
+        # Read the original scalars where parser rounding could change a
+        # range check or lose an integer tick. Reuse the same file snapshot.
+        originals: dict[str, Any] = {}
+        if yaml is None:
+            originals = json.loads(source, parse_float=str)
+        elif isinstance(node, yaml.MappingNode):
+            originals = {
+                key.value: value.value
+                for key, value in node.value
+                if isinstance(value, yaml.ScalarNode)
+            }
+        if restore_overlap is not None:
+            original_overlap = originals.get("async_overlap", restore_overlap)
+            values["async_overlap"] = (
+                original_overlap
+                if _is_negative_number(original_overlap, restore_overlap)
+                else _precise_unit_endpoint(original_overlap, restore_overlap)
+            )
+        if restore_delay is not None:
+            original_delay = originals.get("switch_reconfig_delay", restore_delay)
+            original = _ordered_scalar(original_delay, restore_delay)
+            # An unused delay may be saved again. Keep a negative value that
+            # underflows as text, so the next reader can still validate it.
+            values["switch_reconfig_delay"] = (
+                str(original_delay)
+                if restore_delay == 0.0
+                and _is_negative_number(original_delay, restore_delay)
+                else _coerce_binary_weight(original)
+            )
+    return MultiQPUConfig(**values)
 
 
 def _plain_value(value: object) -> object:
@@ -475,7 +564,9 @@ def _plain_value(value: object) -> object:
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, Integral):
-        return int(value)
+        # NumPy classifies timedelta scalars as Integral, but dropping their
+        # units would make an invalid delay valid when reloaded.
+        return int(value) if _is_integral_index(value) else str(value)
     if isinstance(value, Real | Decimal):
         return float(value)
     if isinstance(value, str):
@@ -504,7 +595,19 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     except ValueError:
         # Keep settings for topologies that ignore this field. A valid delay,
         # including a float-convertible value such as bytes, is saved as a number.
-        pass
+        delay = values["switch_reconfig_delay"]
+        try:
+            rounded = _coerce_unitless_float(delay)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if rounded == 0.0 and _is_negative_number(delay, rounded):
+                # JSON and YAML encoders would otherwise turn this into a
+                # valid signed zero if the topology later uses the delay.
+                scalar = _unwrapped_numeric_scalar(delay)
+                if isinstance(scalar, Fraction):
+                    scalar = format(scalar, ".17e")
+                values["switch_reconfig_delay"] = str(scalar)
     data = {key: _plain_value(value) for key, value in values.items()}
     # Serialize before opening the target: a value the encoder rejects must
     # not leave the file that was there truncated or empty.

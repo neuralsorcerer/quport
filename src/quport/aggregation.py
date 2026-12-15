@@ -216,7 +216,7 @@ class AggregationPlan:
         """Fraction of baseline EPR pairs saved by aggregation, in ``[0, 1]``."""
         if self.baseline_epr_pairs <= 0:
             return 0.0
-        return 1.0 - (self.epr_pairs / self.baseline_epr_pairs)
+        return (self.baseline_epr_pairs - self.epr_pairs) / self.baseline_epr_pairs
 
     def blocks_by_gate_index(self) -> dict[int, tuple[RemoteBlock, ...]]:
         """Map every served instruction index to the blocks that serve it.

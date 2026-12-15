@@ -227,7 +227,8 @@ by the installed Qiskit parser.
 
 Classical registers retain their source names through layout and routing.
 When a classical register is named `q`, QuPort gives the physical quantum
-register a distinct name.
+register a distinct name. This also applies to registers referenced inside
+control-flow blocks.
 
 With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
@@ -365,10 +366,20 @@ Export preserves these factors through nested zero-wire gate definitions and
 reload restores them at the written position in a control-flow body.
 Distributed control-flow records can retain the exact scale and scoped input
 of an unbound deferred phase.
-For a scalar phase at the top level or in a classical control-flow body,
-one input multiplied by integer-valued constants retains its exact scale
-until binding when the scale's magnitude exceeds `2**53`, even when the scale
-is finite in binary64.
+For a supported scalar phase, one input multiplied by integer-valued constants
+retains its exact scale until binding when the scale's magnitude exceeds
+`2**53`, even when the scale is finite in binary64.
+Explicitly controlled phases can also defer the scale. Export and reload
+preserve the control state, and binding applies the phase only to that state.
+When the SDK can lose a scale on binding, supported phases also defer smaller
+non-unit integer scales. A direct product with a fractional literal or a
+quotient with a nonzero literal is evaluated in binary64 after binding the
+input and before applying exact integer powers. Export preserves chains of
+products and quotients that round each operation in its authored order.
+The compiler can apply an unscaled or doubled input phase or a signed
+power-of-two attenuation before binding. With three to six controls, it can
+use parity rotations to avoid fixed-angle gates when lowering a bare symbolic
+phase. Other deferred phases require binding before basis translation.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
 One real input attenuated by a literal power of two can also defer its scale,
@@ -378,8 +389,8 @@ attenuation before taking the root. It can also preserve a square-root quotient
 with an exactly representable finite literal divisor of magnitude at least one.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
-evaluation. Controlling a custom gate with a deferred scale requires its phase
-parameter to be bound.
+evaluation. OpenQASM controls apply the deferred scalar phases from a plain
+custom gate only on the selected control state.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -393,6 +404,9 @@ a protected gate across one. Basis translation also preserves the phase of an
 annotated gate, including phases that become relative when the gate is controlled.
 It preserves the principal branch when evaluating negative or sequential
 fractional powers of a bound gate before synthesizing controls.
+Basis translation preserves supported subnormal rotations when the component
+angles are representable. Routing preserves those angles in native basis
+gates through optimization.
 For a bound zero-qubit phase or scalar matrix, the compiler and verifier apply
 inverse and power modifiers to the scalar angle first. Basis translation then
 places the result on the designated control state.
@@ -589,7 +603,9 @@ Field meanings:
   skipped when the source has explicit scalar gates or a symbolic global
   phase. Reassembly uses it when OpenQASM import changes how those phases are
   represented.
-- `definition_sha256` verifies a portable, fully bound custom gate definition.
+- `definition_sha256` verifies a portable, fully bound custom gate definition
+  or a supported generated two-wire phase. For a generated phase, the digest
+  covers the selected control state and the scoped phase expression.
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
   in the JSON record and the OpenQASM call.
@@ -646,14 +662,25 @@ Field meanings:
   Other arguments use `null`.
   Supported fully bound custom gates add a `definition_sha256` digest of
   their portable definitions, including bound angles and internal operand order.
+  The digest includes any bound deferred controlled phase in those definitions.
+  Supported generated two-wire phases also record the digest of their selected
+  control state and scoped angle.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
   `deferred_phases` records exact hexadecimal scales, scoped inputs, and
   intervals separated by possible exits.
   An entry with `evaluation` set to `binary64-division` divides the bound input
   by its literal divisor in binary64 before applying the exact integer scale.
+  An entry with `binary64-multiplication` similarly rounds the literal product
+  before applying that scale.
+  A `binary64-chain` record also gives the number of ordered arithmetic steps
+  applied to the input expression.
   A supported unary function around the quotient runs after the division and
   before the scale.
+  The `control` record for a deferred controlled phase includes
+  `deferred_controlled_phase` at the operation's entry. It records the width,
+  hexadecimal control state, hexadecimal scale, scoped angle, and any ordered
+  input arithmetic. The least significant control-state bit selects the first operand.
   Supported input quotients and square roots of quotients preserve integer
   power stacks even when an intermediate scale exceeds binary64 range.
   With `phase_encoding` set to `2`, it also records exact numeric entry
@@ -970,7 +997,8 @@ aggregate_remote_operations(mapped, arch, *, ports_per_qpu=None,
   the hop-weighted variant used by the `ebit` strategy.
   Directly constructed packets require an increasing list of gate indices and
   a partner list that matches first use. A decomposition accepts each gate
-  index once and checks that all operand indices fit its declared qubit count.
+  index once, checks that all operand indices fit its declared qubit count, and
+  requires its two-qubit gate count to cover the listed two-qubit operations.
 - `ebit_report` returns `EbitReport(ebits, baseline_ebits, reduction, packets,
   active_packets, packed_gates, cut_gates, unpackable_ebits, peak_cat_copies,
   pair_ebits)`.
@@ -1027,8 +1055,8 @@ uniform.
 
 - `ExactPartition(part, objective, proved_optimal, nodes)`. `proved_optimal` is
   false when `max_nodes` ran out first. The objective is then an upper bound on
-  the optimum, and `part` is the best feasible placement found. The bound is
-  `math.inf` if that placement's cut exceeds the floating-point range.
+  the optimum, and `part` is the best feasible placement found. A cut beyond the
+  floating-point range is displayed as `math.inf`, including when proved optimal.
 - `PartitionGap(heuristic, optimal, proved_optimal)` with `absolute` and `relative`
   properties. `relative` is `0.0` when the heuristic is optimal and `math.inf` when
   the optimum is zero and the heuristic is not. `partition_gap` raises if `part` is
@@ -1352,6 +1380,11 @@ users may import from submodules directly:
 - `quport.layout.compute_layout_hints` selects communication logicals using the
   ports declared by each occupied QPU block, including custom blocks.
   NumPy integer QPU labels are stored as Python integers in the returned hints.
+  Layouts from custom blocks use distinct physical positions on the assigned QPUs.
+  `choose_comm_logicals` and `choose_comm_logicals_diverse` compare external
+  traffic totals in exact arithmetic, including totals above floating-point range.
+  The diverse selector scores every candidate, including qubits with no
+  external traffic.
 - `quport.network.build_qpu_graph` for QPU-level topology inspection;
 - `quport.network.prepare_routing_tables` and `route_prepared_link_loads` to route many traffic matrices over one interconnect without re-validating the shortest-path tables each time, and `accumulate_traffic` / `accumulate_boundary_counts` for the same reason on edge weights. These reproduce their validating counterparts exactly; the caller takes on the input contract;
   Both routing entry points use the rounded midpoint when mirrored traffic

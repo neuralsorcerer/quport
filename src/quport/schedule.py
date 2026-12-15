@@ -555,6 +555,7 @@ def _dag_layer_work(
     replacements: dict[int, CircuitInstruction | None] = {}
     qubits = tuple(mapped.qubits)
     clbits = set(mapped.clbits)
+    variables = set(mapped.iter_vars())
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         if _is_timing_noop(operation):
@@ -568,15 +569,19 @@ def _dag_layer_work(
                 qubits=qubits,
             )
         else:
-            wires = _dag_timing_arguments(instruction, clbits)
-            if wires is not None:
+            arguments = _dag_timing_arguments(instruction, clbits, variables)
+            if arguments is not None:
                 # Layering only uses this node's wires and operation count.
-                # Keep the physical operands and omit idle classical arguments.
+                # A placeholder box carries variable dependencies when needed.
+                bits, captures = arguments
+                width = len(instruction.qubits)
+                timing_op = (
+                    BoxOp(QuantumCircuit(width, len(bits), captures=captures))
+                    if captures
+                    else Instruction("classical_timing", width, len(bits), [])
+                )
                 replacements[index] = instruction.replace(
-                    operation=Instruction(
-                        "classical_timing", len(instruction.qubits), len(wires), []
-                    ),
-                    clbits=wires,
+                    operation=timing_op, clbits=bits
                 )
     if replacements:
         normalized = mapped.copy_empty_like()
@@ -657,15 +662,16 @@ def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, .
     if not isinstance(operation, ControlFlowOp):
         return cast(tuple[Clbit, ...], instruction.clbits)
 
+    known_control = type(operation) in _KNOWN_CONTROL_FLOW
     wires: list[_ClassicalWire] = []
-    if type(operation) not in _KNOWN_CONTROL_FLOW:
+    if not known_control:
         wires.extend(instruction.clbits)
     for reference in _control_references(operation):
         wires.extend(_classical_reference_wires(reference))
     for block in operation.blocks:
-        # Standalone variables declared in the block are local; captured
-        # variables already carry their outer identity.
-        wires.extend(block.iter_captured_vars())
+        captures = tuple(block.iter_captured_vars())
+        if not known_control:
+            wires.extend(captures)
         # Qiskit may carry idle formal bits for an entire register. The
         # actual body accesses refer to the outer bits by position.
         if len(block.clbits) != len(instruction.clbits):
@@ -675,15 +681,22 @@ def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, .
             for wire in _classical_wires(item):
                 if isinstance(wire, Clbit):
                     wires.append(outer_bits.get(wire, wire))
+                elif wire in captures:
+                    # Captures keep their outer identity. Locally declared
+                    # variables do not appear in the parent schedule.
+                    wires.append(wire)
     return tuple(dict.fromkeys(wires))
 
 
 def _dag_timing_arguments(
-    instruction: CircuitInstruction, parent_bits: set[Clbit]
-) -> tuple[Clbit, ...] | None:
-    """Narrow the timing DAG's classical wires for analyzable bit accesses."""
+    instruction: CircuitInstruction,
+    parent_bits: set[Clbit],
+    parent_vars: set[expr.Var],
+) -> tuple[tuple[Clbit, ...], tuple[expr.Var, ...]] | None:
+    """Narrow the timing DAG's classical dependencies to actual accesses."""
     operation = instruction.operation
     references: tuple[object, ...]
+    captures: set[expr.Var] = set()
     if type(operation) is Store:
         references = operation.lvalue, operation.rvalue
     elif type(operation) in _KNOWN_CONTROL_FLOW:
@@ -693,6 +706,8 @@ def _dag_timing_arguments(
         ):
             return None
         references = _control_references(operation)
+        for block in operation.blocks:
+            captures.update(block.iter_captured_vars())
     else:
         return None
 
@@ -702,17 +717,22 @@ def _dag_timing_arguments(
             for variable in expr.iter_vars(reference):
                 if isinstance(variable.var, ClassicalRegister):
                     explicit_or_register.update(variable.var)
-    if not explicit_or_register:
+    if not explicit_or_register and not captures:
         return None
 
     bits: list[Clbit] = []
+    variables: list[expr.Var] = []
     for wire in _classical_wires(instruction):
-        if not isinstance(wire, Clbit) or wire not in parent_bits:
-            # Keep Qiskit's dependencies when a variable is captured or an
-            # operand cannot be located in the containing circuit.
+        if isinstance(wire, Clbit) and wire in parent_bits:
+            bits.append(wire)
+        elif isinstance(wire, expr.Var) and wire in parent_vars:
+            variables.append(wire)
+        else:
+            # Keep Qiskit's dependencies if a wire cannot be located.
             return None
-        bits.append(wire)
-    return tuple(bits) if explicit_or_register.difference(bits) else None
+    if explicit_or_register.difference(bits) or captures.difference(variables):
+        return tuple(bits), tuple(variables)
+    return None
 
 
 def estimate_parallel_makespan(
@@ -2031,7 +2051,10 @@ def audit_topology_schedule_plan(
                         f"{spot}: reports ports {list(rnd.qpu_ports_used)}, but its "
                         f"pairs consume {expected_ports}"
                     )
-                if sorted(expected_link.items()) != reported_link:
+                if (
+                    len(reported_link) != len(expected_link)
+                    or dict(reported_link) != expected_link
+                ):
                     problems.append(
                         f"{spot}: reports links {list(rnd.link_utilization)}, but its "
                         f"pairs consume {sorted(expected_link.items())}"
@@ -2281,7 +2304,12 @@ class _EntanglementClock:
     """An integer grid shared by gate, expected distribution, and message times."""
 
     def __init__(
-        self, cfg: MultiQPUConfig, model: LatencyModel, lat: _ValidatedLatencyValues
+        self,
+        cfg: MultiQPUConfig,
+        model: LatencyModel,
+        lat: _ValidatedLatencyValues,
+        *,
+        round_custom_distribution: bool = False,
     ) -> None:
         probability = validate_epr_success_prob(model.epr_success_prob)
         expected_epr = model.expected_epr_time
@@ -2292,6 +2320,11 @@ class _EntanglementClock:
         else:
             self._custom_distribution = expected_epr
             distribution, success = 0, 1
+        self._validate_distribution = (
+            validate_nonnegative_finite_float
+            if round_custom_distribution
+            else _validate_latency_coefficient
+        )
         divisor = math.gcd(distribution, success)
         epr_scale = success // divisor
         classical, classical_scale = _effective_classical_rtt_tick_ratio(cfg, lat)
@@ -2302,7 +2335,7 @@ class _EntanglementClock:
     def distribution(self, hops: int) -> int:
         if self._custom_distribution is None:
             return hops * self.distribute_per_hop
-        modeled = validate_nonnegative_finite_float(
+        modeled = self._validate_distribution(
             self._custom_distribution(hops), label="expected EPR time"
         )
         return self.ticks(modeled)
@@ -3340,8 +3373,10 @@ def audit_entanglement_schedule(
     if previous_blocks is not blocks and not audit_work(lat, clock, previous_blocks):
         return tuple(problems)
     rounded_lat = lat.with_rounded_remote_inputs()
-    if rounded_lat != lat:
-        rounded_clock = _EntanglementClock(arch.cfg, model, rounded_lat)
+    if rounded_lat != lat or clock._custom_distribution is not None:
+        rounded_clock = _EntanglementClock(
+            arch.cfg, model, rounded_lat, round_custom_distribution=True
+        )
         if not audit_work(rounded_lat, rounded_clock, blocks) or (
             previous_blocks is not blocks
             and not audit_work(rounded_lat, rounded_clock, previous_blocks)

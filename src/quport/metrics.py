@@ -79,13 +79,13 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
             ):
                 continue
             qubits = [qubit_index[qubit] for qubit in inst.qubits]
-            if check_physical_indices:
-                for position in qubits:
-                    qpu_of(position)
             if isinstance(operation, ControlFlowOp):
                 for block in operation.blocks:
                     walk(block, qubits)
                 continue
+            if check_physical_indices:
+                for position in qubits:
+                    qpu_of(position)
             if _is_native_swap(operation):
                 swaps += 1
             k = len(qubits)

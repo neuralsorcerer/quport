@@ -85,6 +85,22 @@ def test_compute_metrics_rejects_operations_on_nonphysical_qubits(boxed: bool) -
         compute_metrics(circuit, arch)
 
 
+def test_compute_metrics_accepts_idle_nonphysical_operands_in_a_box() -> None:
+    from qiskit.circuit import BoxOp
+
+    arch = _two_qpu_arch()
+    body = QuantumCircuit(2)
+    body.x(0)
+    body.barrier(1)
+    circuit = QuantumCircuit(arch.n_phys + 1)
+    circuit.append(BoxOp(body), [0, arch.n_phys])
+
+    metrics = compute_metrics(circuit, arch)
+
+    assert metrics.n_1q == 1
+    assert metrics.n_2q == metrics.remote_2q == 0
+
+
 def test_count_ops_tallies_each_instruction_once() -> None:
     from qiskit import QuantumCircuit
 

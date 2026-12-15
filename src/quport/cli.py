@@ -12,7 +12,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
@@ -173,21 +173,34 @@ def _qasm_version(source: str) -> int | None:
 
 
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
+_QASM2_INCLUDE = r'\binclude\s+"(?P<include>[^"]+)"\s*;'
 _QASM2_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 # Keep opaque declarations within their name lists, even if a terminator is missing.
 _QASM2_NAMES = rf"{_QASM2_NAME}(?:\s*,\s*{_QASM2_NAME})*(?:\s*,)?"
 _QASM2_DECLARATION_RE = re.compile(
-    r'\binclude\s+"(?P<include>[^"]+)"\s*;|"[^"]*"|'
+    rf'{_QASM2_INCLUDE}|"[^"]*"|'
     rf"\b(?P<kind>gate|qreg|creg)\s+(?P<defined>{_QASM2_NAME})|"
     rf"\bopaque\s+(?P<opaque>{_QASM2_NAME})(?![A-Za-z0-9_])\s*"
     rf"(?:\((?:\s*(?P<params>{_QASM2_NAMES}))?\s*\)\s*)?"
     rf"(?P<qubits>{_QASM2_NAMES})\s*;"
 )
+_QASM2_STATEMENT_BOUNDARY_RE = re.compile(rf'{_QASM2_INCLUDE}|"[^"]*"|[{{}};]')
 _QASM3_DISCRETE_VIEW_RE = re.compile(r"\[(?:\s|//[^\r\n]*|/\*(?:[^*]|\*(?!/))*\*/)*\{")
 
 
+def _qasm2_without_comments(source: str) -> str:
+    return _QASM2_COMMENT_OR_STRING_RE.sub(
+        lambda match: match[0] if match[0].startswith('"') else " " * len(match[0]),
+        source,
+    )
+
+
 def _qasm2_declarations(
-    source: str, include_path: tuple[str, ...], includes: dict[str, Path]
+    source: str,
+    include_path: tuple[str, ...],
+    includes: dict[str, Path],
+    *,
+    include_sources: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
     """Return defined OpenQASM 2 name kinds and opaque gate signatures.
 
@@ -198,15 +211,9 @@ def _qasm2_declarations(
     one of them. A file that cannot be read is left for the parser to report.
     """
 
-    def scan(text: str) -> Iterator[re.Match[str]]:
-        code = _QASM2_COMMENT_OR_STRING_RE.sub(
-            lambda match: match[0] if match[0].startswith('"') else " ", text
-        )
-        return _QASM2_DECLARATION_RE.finditer(code)
-
     names: dict[str, str] = {}
     opaque: dict[str, tuple[int, int]] = {}
-    pending = [scan(source)]
+    pending = [_QASM2_DECLARATION_RE.finditer(_qasm2_without_comments(source))]
     while pending:
         declaration = next(pending[-1], None)
         if declaration is None:
@@ -232,9 +239,65 @@ def _qasm2_declarations(
                     text = candidate.read_text(encoding="utf-8-sig")
                 except (OSError, UnicodeDecodeError):
                     break
-                pending.append(scan(text))
+                if include_sources is not None:
+                    include_sources[included] = text
+                pending.append(
+                    _QASM2_DECLARATION_RE.finditer(_qasm2_without_comments(text))
+                )
                 break
     return names, opaque
+
+
+def _inline_qasm2_includes(source: str, include_sources: Mapping[str, str]) -> str:
+    """Inline local includes after the SDK fails to parse its file stream."""
+
+    def pieces(text: str) -> Iterator[str | re.Match[str]]:
+        code = _qasm2_without_comments(text)
+        depth = boundary = start = 0
+        for token in _QASM2_STATEMENT_BOUNDARY_RE.finditer(code):
+            if token[0] == "{":
+                depth += 1
+            elif token[0] == "}":
+                depth -= 1
+                if depth == 0:
+                    boundary = token.end()
+            elif depth == 0 and token[0] == ";":
+                boundary = token.end()
+            elif (
+                depth == 0
+                and token["include"]
+                and not code[boundary : token.start()].strip()
+            ):
+                boundary = token.end()
+                if token["include"] in include_sources:
+                    yield text[start : token.start()]
+                    yield token
+                    start = boundary
+        yield text[start:]
+
+    expanded = []
+    frames: list[tuple[str | None, Iterator[str | re.Match[str]]]] = [
+        (None, pieces(source))
+    ]
+    active: set[str] = set()
+    while frames:
+        name, pending = frames[-1]
+        piece = next(pending, None)
+        if piece is None:
+            frames.pop()
+            if name is not None:
+                active.remove(name)
+                expanded.append("\n")
+        elif isinstance(piece, str):
+            expanded.append(piece)
+        else:
+            included = piece["include"]
+            if included in active:
+                return source  # Let the SDK report the original include cycle.
+            active.add(included)
+            expanded.append("\n")
+            frames.append((included, pieces(include_sources[included])))
+    return "".join(expanded)
 
 
 def _count_qasm2_names(text: str) -> int:
@@ -286,10 +349,13 @@ def _qasm2_custom_instructions(
     return instructions
 
 
-def _validate_qasm_numbers(circuit: QuantumCircuit) -> QuantumCircuit:
-    """Check numeric circuit data without expanding lazy gate definitions."""
+def _validate_qasm_numbers(
+    circuit: QuantumCircuit, *, declared_qasm2_gates: Collection[str] = ()
+) -> QuantumCircuit:
+    """Check numeric data, including lazily bound user-authored QASM 2 gates."""
     pending = [circuit]
     seen: dict[int, QuantumCircuit] = {}
+    checked_bindings: set[tuple[str, tuple[object, ...]]] = set()
     while pending:
         body = pending.pop()
         if id(body) in seen:
@@ -300,12 +366,6 @@ def _validate_qasm_numbers(circuit: QuantumCircuit) -> QuantumCircuit:
             raise ValueError("an OpenQASM global phase must be finite")
         for instruction in body.data:
             operation = instruction.operation
-            if isinstance(operation, ControlFlowOp):
-                pending.extend(operation.blocks)
-            elif isinstance(
-                definition := getattr(operation, "_definition", None), QuantumCircuit
-            ):
-                pending.append(definition)
             values = operation.params
             if isinstance(operation, BoxOp):
                 values = [*values, operation.duration]
@@ -316,6 +376,24 @@ def _validate_qasm_numbers(circuit: QuantumCircuit) -> QuantumCircuit:
                 raise ValueError(
                     f"numeric values for {operation.name!r} must be finite"
                 )
+            if isinstance(operation, ControlFlowOp):
+                pending.extend(operation.blocks)
+                continue
+            if operation.name in declared_qasm2_gates:
+                # Gates are defined once, so one expansion per binding also
+                # covers repeated and broadcast calls. Keep signed zero distinct.
+                binding = operation.name, tuple(
+                    value.hex() if isinstance(value, float) else value
+                    for value in values
+                )
+                if binding in checked_bindings:
+                    continue
+                checked_bindings.add(binding)
+                definition = operation.definition
+            else:
+                definition = getattr(operation, "_definition", None)
+            if isinstance(definition, QuantumCircuit):
+                pending.append(definition)
     return circuit
 
 
@@ -340,23 +418,51 @@ def _load_qasm_circuit(
         # path; keep that, so a program including a sibling file still resolves.
         include_path = (".", str(input_path.parent))
         includes: dict[str, Path] = {}
-        defined, opaque = _qasm2_declarations(source, include_path, includes)
+        include_sources: dict[str, str] = {}
+        defined, opaque = _qasm2_declarations(
+            source, include_path, includes, include_sources=include_sources
+        )
         read = functools.partial(
             qasm2.loads,
-            source,
             include_path=include_path,
             custom_instructions=_qasm2_custom_instructions(defined, opaque),
         )
-        try:
+        legacy_math = qasm2.LEGACY_CUSTOM_CLASSICAL
+        declared_names = defined.keys() | opaque.keys()
+        functions = (math.asin, math.acos, math.atan)
+        if any(function.__name__ in declared_names for function in functions):
+            # Qiskit installs each custom function in the top-level symbol
+            # table, where it can collide with a gate or register declaration.
+            legacy_math = tuple(
+                qasm2.CustomClassical(function.__name__, 1, function)
+                for function in functions
+                if function.__name__ not in declared_names
+            )
+
+        def parse(text: str) -> QuantumCircuit:
             try:
-                circuit = read()
+                return read(text)
             except qasm2.QASM2ParseError as without_legacy_math:
                 # Legacy functions reserve additional names. Retry only when
                 # needed so ordinary programs can still define those names.
                 try:
-                    circuit = read(custom_classical=qasm2.LEGACY_CUSTOM_CLASSICAL)
+                    return read(text, custom_classical=legacy_math)
                 except qasm2.QASM2ParseError:
                     raise without_legacy_math from None
+
+        try:
+            try:
+                circuit = parse(source)
+            except qasm2.QASM2ParseError as original:
+                if not include_sources:
+                    raise
+                expanded = _inline_qasm2_includes(source, include_sources)
+                if expanded == source:
+                    raise
+                try:
+                    circuit = parse(expanded)
+                except qasm2.QASM2ParseError:
+                    raise original from None
         except IndexError as exc:
             if defined.get("store") == "gate" or "store" in opaque:
                 raise ValueError(
@@ -364,7 +470,12 @@ def _load_qasm_circuit(
                     "gate and its uses in the OpenQASM 2 input"
                 ) from exc
             raise
-        _validate_qasm_numbers(circuit)
+        _validate_qasm_numbers(
+            circuit,
+            declared_qasm2_gates={
+                name for name, kind in defined.items() if kind == "gate"
+            },
+        )
         if include_files is not None:
             include_files.extend(includes.values())
         return circuit
@@ -375,6 +486,9 @@ def _load_qasm_circuit(
         may_have_wire_ranges = "[" in source and ":" in source
         may_have_discrete_view = (
             "{" in source and _QASM3_DISCRETE_VIEW_RE.search(source) is not None
+        )
+        may_have_gate_power = (
+            "@" in source and re.search(r"\bpow\b", source) is not None
         )
 
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
@@ -388,6 +502,7 @@ def _load_qasm_circuit(
                 and not may_have_control
                 and not may_have_wire_ranges
                 and not may_have_discrete_view
+                and not may_have_gate_power
                 and re.search(r"\b(?:box|delay|gate|let|for|int)\b", source) is None
             ):
                 return None
@@ -399,10 +514,13 @@ def _load_qasm_circuit(
                 source, required_comparisons=required_comparisons
             )
 
-        has_phase_modifier = "gphase" in source and "@" in source
+        has_compatible_modifier = may_have_gate_power or (
+            "gphase" in source and "@" in source
+        )
         # Some Qiskit versions pass a zero-wire fractional phase to the
-        # native unitary decomposer. Handle supported scalar modifiers first.
-        if has_phase_modifier:
+        # native unitary decomposer. Matrix powers of symbolic gates also
+        # need the compatibility converter before the native parser.
+        if has_compatible_modifier:
             if (compatible := parse_compatible(required_comparisons=True)) is not None:
                 return compatible
 
@@ -415,6 +533,7 @@ def _load_qasm_circuit(
             TypeError,
             ValueError,
             IndexError,
+            ZeroDivisionError,
         ) as exc:
             # Qiskit can pass a real-time loop offset to a register's Python
             # indexing API before it wraps the error as an importer diagnostic.
@@ -466,6 +585,11 @@ def _load_qasm_circuit(
                     )
                 )
             )
+            # The SDK can treat a finite nonzero literal phase divisor as
+            # zero before binding. The compatibility parser reads the literal.
+            phase_literal_division = (
+                isinstance(exc, ZeroDivisionError) and "gphase" in source
+            )
             if not (
                 isinstance(exc, QASM3ImporterError)
                 or typed_index_error
@@ -475,9 +599,10 @@ def _load_qasm_circuit(
                 or repeated_bit_error
                 or phase_binding_conflict
                 or phase_integer_scale
+                or phase_literal_division
             ):
                 raise
-            if not has_phase_modifier:
+            if not has_compatible_modifier:
                 if (
                     compatible := parse_compatible(required_comparisons=True)
                 ) is not None:
@@ -624,7 +749,7 @@ def _qasm3_or_exit(
         raise typer.Exit(code=1) from exc
 
 
-def _checked_temporal_decay(value: float) -> float:
+def _checked_temporal_decay(value: str) -> float:
     """Refuse a ``--temporal-decay`` outside ``(0, 1]`` as a usage error."""
     try:
         return validate_temporal_decay(value, label="--temporal-decay")
@@ -1803,7 +1928,8 @@ def compile_dist(
     ),
     temporal_decay: float = typer.Option(
         0.98,
-        callback=_checked_temporal_decay,
+        parser=_checked_temporal_decay,
+        metavar="FLOAT",
         help="Time-decay factor for 2Q weights (<=1). Use 1 for uniform.",
     ),
     config: str | None = typer.Option(None, help="Path to config JSON/YAML"),

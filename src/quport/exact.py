@@ -56,7 +56,7 @@ from typing import ClassVar, Literal, Protocol
 
 from quport._validation import _is_integral_index
 from quport.hypergraph import PacketDecomposition, _ebit_cost_fast
-from quport.interaction import WeightValue, _iter_validated_weights, cut_weight
+from quport.interaction import WeightValue, _iter_validated_weights
 
 __all__ = [
     "DEFAULT_MAX_NODES",
@@ -81,8 +81,8 @@ class ExactPartition:
     part:
         Logical-qubit-to-QPU assignment, one entry per qubit.
     objective:
-        Its cost under the chosen objective. An exhausted cut search reports
-        infinity if its best feasible cut exceeds the floating-point range.
+        Its cost under the chosen objective. A cut beyond the floating-point
+        range is displayed as infinity.
     proved_optimal:
         True when the search closed, i.e. every remaining branch was bounded
         away. False means ``max_nodes`` ran out first and ``objective`` is an
@@ -343,7 +343,7 @@ def _validate_nonnegative_int(value: object, *, label: str) -> int:
 def _edge_list(
     weights: Mapping[tuple[int, int], WeightValue] | None, n: int
 ) -> list[tuple[int, int, float]]:
-    """Normalize interaction weights exactly as :func:`cut_weight` does.
+    """Normalize weights as :func:`quport.interaction.cut_weight` does.
 
     Sharing the validator is what makes the exact cut objective and the reported
     cut weight the same function of the same inputs, rather than two readings
@@ -572,16 +572,7 @@ def _solve_partition(
         stack.append((iter(range(limit)), total, next_blocks_used))
 
     if objective == "cut":
-        assert weights is not None
-        if exhausted or incumbent is not None:
-            # Gap calculations retain the exact costs, so they can still
-            # compare two cuts that both display as infinity.
-            try:
-                reported = best_cost / cost.units_per_weight
-            except OverflowError:
-                reported = math.inf
-        else:
-            reported = cut_weight(weights, best_part)
+        reported = _round_cost(Fraction(best_cost, cost.units_per_weight))
     else:
         assert packets is not None
         reported = float(_ebit_cost_fast(packets, best_part, max_blocks))

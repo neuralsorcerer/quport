@@ -210,6 +210,7 @@ class PacketDecomposition:
         packets = _record_items(self.packets, label="packets")
         gates = _record_items(self.unpackable_gates, label="unpackable_gates")
         indices: set[int] = set()
+        listed_two_qubit_gates = 0
         for packet in packets:
             if not isinstance(packet, DistributablePacket):
                 raise ValueError("packets must contain DistributablePacket instances")
@@ -220,6 +221,7 @@ class PacketDecomposition:
             if not indices.isdisjoint(packet.gate_indices):
                 raise ValueError("decomposition repeats a gate index")
             indices.update(packet.gate_indices)
+            listed_two_qubit_gates += packet.size()
         for gate in gates:
             if not isinstance(gate, UnpackableGate):
                 raise ValueError(
@@ -230,6 +232,9 @@ class PacketDecomposition:
             if gate.index in indices:
                 raise ValueError("decomposition repeats a gate index")
             indices.add(gate.index)
+            listed_two_qubit_gates += len(gate.qubits) == 2
+        if two_qubit_gates < listed_two_qubit_gates:
+            raise ValueError("two_qubit_gates must cover every listed two-qubit gate")
         object.__setattr__(self, "n_qubits", n_qubits)
         object.__setattr__(self, "packets", packets)
         object.__setattr__(self, "unpackable_gates", gates)
@@ -645,7 +650,7 @@ class EbitReport:
         sits off the gate's host QPU. This is what a per-gate telegate compiler
         consumes.
     reduction:
-        ``1 - ebits / baseline_ebits``, or ``0.0`` when no e-bits are needed.
+        Fraction of baseline e-bits saved, or ``0.0`` when no e-bits are needed.
     packets / active_packets:
         Distributable packets in the circuit, and how many of them reach at
         least one remote QPU under this partition.
@@ -781,7 +786,7 @@ def ebit_report(
                 best = live
         peak.append(best)
 
-    reduction = 1.0 - (ebits / baseline) if baseline > 0 else 0.0
+    reduction = (baseline - ebits) / baseline if baseline > 0 else 0.0
 
     return EbitReport(
         ebits=ebits,

@@ -8,6 +8,7 @@
 # These tests intentionally pass malformed runtime values to verify validation errors.
 import math
 from collections.abc import Callable
+from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
 from sys import float_info
@@ -496,7 +497,9 @@ def test_graph_aggregates_round_finite_totals_at_the_float_ceiling() -> None:
     weights[0, 4] = math.nextafter(terms[-1], math.inf)
     assert math.isinf(degree(weights, 5)[0])
     with pytest.raises(ValueError, match="cut weight must be finite"):
-        optimal_partition(5, 5, 1, weights=weights)
+        cut_weight(weights, separate)
+    result = optimal_partition(5, 5, 1, weights=weights)
+    assert result.proved_optimal and result.objective == math.inf
     with pytest.raises(ValueError, match="traffic between QPU .* must be finite"):
         compute_traffic_matrix(weights, together, 2)
     traffic = compute_traffic_matrix(weights, separate, 5)
@@ -555,6 +558,34 @@ def test_routing_rejects_tiny_traffic_in_only_one_direction() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     with pytest.raises(ValueError, match="symmetric"):
         route_link_loads([[0.0, 1e-13], [0.0, 0.0]], sp)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [Decimal("-1e-400"), Fraction(-1, 10**400), np.array(Decimal("-1e-400"))],
+)
+def test_network_weights_are_nonnegative_before_rounding(value: object) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    weights = {(0, 1): value}
+    traffic = [[0.0, value], [value, 0.0]]
+    for evaluate in (
+        lambda: compute_traffic_matrix(weights, [0, 1], 2),
+        lambda: compute_boundary_counts(weights, [0, 1], 2),
+        lambda: route_link_loads(traffic, paths),
+        lambda: congestion_metrics(weights),
+    ):
+        with pytest.raises(ValueError, match="must be non-negative"):
+            evaluate()
+
+
+def test_network_weights_still_accept_signed_zero() -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    zero = Decimal("-0")
+    weights = {(0, 1): zero}
+    assert compute_traffic_matrix(weights, [0, 1], 2) == [[0.0, 0.0], [0.0, 0.0]]
+    assert compute_boundary_counts(weights, [0, 1], 2) == [0, 0]
+    assert route_link_loads([[0.0, zero], [zero, 0.0]], paths) == {}
+    assert congestion_metrics(weights).max_load == 0.0
 
 
 def test_routing_rejects_asymmetric_positive_traffic_at_small_scales() -> None:
@@ -1878,8 +1909,8 @@ def test_prepare_routing_tables_rejects_what_routing_rejects() -> None:
 def test_accumulate_helpers_match_their_validating_wrappers() -> None:
     from quport.network import accumulate_boundary_counts, accumulate_traffic
 
-    weights = {(0, 1): 2.0, (1, 2): 3.5, (0, 3): 1.25, (2, 3): 0.75}
-    part = [0, 1, 1, 2]
+    weights = {(0, 1): 2.0, (1, 2): 3.5, (0, 3): 1.25, (2, 3): 0.75, (1, 4): 0.0}
+    part = [0, 1, 1, 2, 0]
     n_qpus = 3
 
     edges = tuple((i, j, float(w)) for (i, j), w in weights.items())
@@ -1900,6 +1931,16 @@ def test_accumulate_traffic_is_additive_into_an_existing_matrix() -> None:
     accumulate_traffic([(0, 1, 2.5)], [0, 1], traffic)
 
     assert traffic == [[0.0, 4.0], [4.0, 0.0]]
+
+
+def test_accumulate_traffic_does_not_round_existing_loads_for_zero_weight() -> None:
+    from quport.network import accumulate_traffic
+
+    exact = 2**53 + 1
+    traffic = [[0.0, exact], [exact, 0.0]]
+    accumulate_traffic([(0, 1, 0.0)], [0, 1], traffic)
+
+    assert traffic == [[0.0, exact], [exact, 0.0]]
 
 
 @pytest.mark.parametrize("integer", [np.int64, np.uint64])

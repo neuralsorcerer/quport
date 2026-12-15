@@ -16,9 +16,12 @@ import typer
 
 pytest.importorskip("qiskit_qasm3_import")
 
+from qiskit import QuantumCircuit
+from qiskit.circuit import Parameter
 from qiskit.circuit.classical import expr
 from qiskit.quantum_info import Operator
 
+from quport._phase import _DeferredControlledPhaseGate
 from quport.cli import _load_qasm_circuit
 from quport.distributed import qasm3_text
 
@@ -38,6 +41,61 @@ def test_direct_quantum_operands_preserve_sized_indices(
     circuit = _load_qasm_circuit(path)
 
     assert [circuit.find_bit(item.qubits[0]).index for item in circuit.data] == indices
+
+
+@pytest.mark.parametrize(
+    ("statement", "qubits", "clbits"),
+    [
+        ("x q[uint[2](3) + uint[2](1)];", [0], []),
+        ("let wire = q[uint[2](3) + uint[2](2)]; x wire;", [1], []),
+        ("c[uint[2](0) - uint[2](1)] = measure q[1];", [1], [3]),
+        ("c[uint[2](2.0)] = measure q[uint[2](1.0)];", [1], [2]),
+        ("x q[{uint[2](3) + uint[2](1), uint[2](2.0)}];", [0, 2], []),
+        ("x q[uint[2](3) + uint[2](1):uint[2](1) + uint[2](1):3];", [0, 2], []),
+    ],
+)
+def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
+    tmp_path: Path, statement: str, qubits: list[int], clbits: list[int]
+) -> None:
+    path = tmp_path / "typed_wire_selectors.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] c; ' + statement,
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        assert [
+            circuit.find_bit(bit).index for item in circuit.data for bit in item.qubits
+        ] == qubits
+        assert [
+            circuit.find_bit(bit).index for item in circuit.data for bit in item.clbits
+        ] == clbits
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "x q[2:7];",
+        "x q[7:-1:0];",
+        "let selected = q[-7:-1]; x selected;",
+        "c[0:4] = measure q[0:7];",
+        "c[0:7] = measure q[0:4];",
+        "delay[1dt] q[0:7];",
+    ],
+)
+def test_wire_ranges_reject_endpoints_outside_the_register(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "wire_range_bounds.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[5] q; bit[5] c; ' + statement,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="outside its register"):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize(
@@ -366,6 +424,544 @@ def test_wired_scalar_phases_preserve_the_selected_basis_phase(
 
     for circuit in (loaded, _load_qasm_circuit(path)):
         assert Operator(circuit).data == pytest.approx(matrix, rel=0, abs=tolerance)
+
+
+@pytest.mark.parametrize(
+    ("modifiers", "cancellation", "offset", "theta", "expected", "tolerance"),
+    [
+        ("ctrl", "ctrl", 0.125, 1e16, 0.125, 1e-15),
+        ("ctrl", "ctrl", 1e-15, 0.0, 1e-15, 1e-18),
+        ("pow(3) @ ctrl", "ctrl @ pow(3)", 0.125, 1e16, 0.375, 1e-15),
+        ("negctrl @ inv", "negctrl", 0.125, 1e16, -0.125, 1e-15),
+    ],
+)
+def test_wired_symbolic_phases_preserve_independent_offsets(
+    tmp_path: Path,
+    modifiers: str,
+    cancellation: str,
+    offset: float,
+    theta: float,
+    expected: float,
+    tolerance: float,
+) -> None:
+    path = tmp_path / "symbolic_wired_phase.qasm"
+    control = 0 if modifiers.startswith("negctrl") else 1
+    opposite = "theta" if modifiers.endswith("@ inv") else "-theta"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        f"{modifiers} @ gphase(theta + {offset}) q; "
+        f"{cancellation} @ gphase({opposite}) q;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    matrix = np.eye(2, dtype=complex)
+    matrix[control, control] = exp(1j * expected)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": theta})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=tolerance)
+
+
+@pytest.mark.parametrize(
+    ("statement", "width", "selected", "expected"),
+    [
+        ("ctrl @ gphase(theta * 1e308) q[0];", 1, 1, 0.5),
+        ("negctrl @ ctrl(2) @ gphase(theta * 1e308) q[0],q[1],q[2];", 3, 6, 0.5),
+        ("pow(2) @ ctrl @ gphase(theta * 1e308 + 0.125) q[0];", 1, 1, 1.25),
+        ("ctrl @ gphase(0.125 - theta * 1e308) q[0];", 1, 1, -0.375),
+        (
+            "gate phase_around(a) target { ctrl @ gphase(a * 1e308) target; }"
+            " phase_around(theta) q[0];",
+            1,
+            1,
+            0.5,
+        ),
+    ],
+)
+def test_wired_large_phase_scales_bind_exactly_before_and_after_round_trip(
+    tmp_path: Path, statement: str, width: int, selected: int, expected: float
+) -> None:
+    path = tmp_path / "deferred_wired_phase.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit[{width}] q; {statement}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    matrix = np.eye(1 << width, dtype=complex)
+    matrix[selected, selected] = exp(1j * expected)
+
+    for circuit in (loaded, reloaded):
+        bound = circuit.assign_parameters({"theta": 5e-309})
+        path.write_text(qasm3_text(bound), encoding="utf-8")
+        for candidate in (bound, _load_qasm_circuit(path)):
+            assert Operator(candidate).data == pytest.approx(matrix, rel=0, abs=1e-15)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected", "selected"),
+    [
+        ("gphase(theta * 2);", 2e-16, None),
+        ("gphase(theta * -2);", -2e-16, None),
+        ("gphase(theta * 1e12);", 1e-4, None),
+        ("pow(2) @ gphase(theta);", 2e-16, None),
+        ("ctrl @ gphase(theta * 2) q;", 2e-16, 1),
+        ("negctrl @ gphase(theta * -1e12) q;", -1e-4, 0),
+        (
+            "gate phased(a) t { ctrl @ gphase(a * 1e12) t; } phased(theta) q;",
+            1e-4,
+            1,
+        ),
+    ],
+)
+def test_integer_phase_scales_preserve_tiny_inputs_through_reload_and_compilation(
+    tmp_path: Path, statement: str, expected: float, selected: int | None
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "small_scaled_phase.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit q; {statement}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    matrix = np.eye(2, dtype=complex)
+    if selected is None:
+        matrix *= exp(1j * expected)
+    else:
+        matrix[selected, selected] = exp(1j * expected)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 1e-16})
+        compiled = compile_distributed(bound, config, seed=0).physical_circuit
+        binding_tolerance = abs(expected) * 2e-13
+        synthesis_tolerance = 5e-16 if selected == 0 else binding_tolerance
+        assert Operator(bound).data == pytest.approx(
+            matrix, rel=0, abs=binding_tolerance
+        )
+        assert Operator(compiled).data == pytest.approx(
+            matrix, rel=0, abs=synthesis_tolerance
+        )
+        if selected is None and abs(expected) == 2e-16:
+            compiled_unbound = compile_distributed(
+                circuit, config, seed=0
+            ).physical_circuit
+            assert Operator(
+                compiled_unbound.assign_parameters({"theta": 1e-16})
+            ).data == pytest.approx(matrix, rel=0, abs=binding_tolerance)
+
+
+def test_unscaled_scalar_and_controlled_phases_still_compile_before_binding(
+    tmp_path: Path,
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "unscaled_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        "gphase(theta); ctrl @ gphase(theta) q;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    compiled = compile_distributed(loaded, config, seed=0).physical_circuit
+    bound = compiled.assign_parameters({"theta": 0.125})
+
+    assert Operator(bound).data == pytest.approx(np.diag([exp(0.125j), exp(0.25j)]))
+
+
+def test_scaled_scalar_phase_only_applies_each_term_once(tmp_path: Path) -> None:
+    path = tmp_path / "scaled_scalar_offset.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        "gphase(0.125 + theta * 1e12);",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        for theta in (1e-16, 1.25e-13):
+            unitary = Operator(circuit.assign_parameters({"theta": theta})).data
+            expected = np.eye(2) * exp((0.125 + theta * 1e12) * 1j)
+            assert unitary == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+def test_doubled_mixed_control_phase_round_trips_before_binding(tmp_path: Path) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "doubled_mixed_control_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit[2] q; "
+        "ctrl @ negctrl @ gphase(2 * theta) q[0], q[1];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        compiled = compile_distributed(circuit, config, seed=0).physical_circuit
+        for candidate in (circuit, compiled):
+            unitary = Operator(candidate.assign_parameters({"theta": 1e-16})).data
+            expected = np.diag([1, exp(2e-16j), 1, 1])
+            assert unitary == pytest.approx(expected, rel=0, abs=2e-28)
+
+
+@pytest.mark.parametrize("wired", [False, True])
+def test_fractional_product_is_distinct_from_quotient_under_amplification(
+    tmp_path: Path, wired: bool
+) -> None:
+    from fractions import Fraction
+
+    theta = float.fromhex("0x0.002c2e1b755b5p-1022")
+    path = tmp_path / "scaled_fractional_input.qasm"
+    for expression, rounded in (
+        ("0.1 * theta", theta * 0.1),
+        ("theta / 10", theta / 10),
+    ):
+        control, operand = ("negctrl @ ", " q") if wired else ("", "")
+        path.write_text(
+            "OPENQASM 3.1; input float[64] theta; qubit q; "
+            f"pow(1e308) @ {control}gphase({expression}){operand};",
+            encoding="utf-8",
+        )
+        loaded = _load_qasm_circuit(path)
+        path.write_text(qasm3_text(loaded), encoding="utf-8")
+        expected = exp(complex(0, float(Fraction(rounded) * int(1e308))))
+        for circuit in (loaded, _load_qasm_circuit(path)):
+            bound = circuit.assign_parameters({"theta": theta})
+            assert Operator(bound).data[0, 0] == pytest.approx(
+                expected, rel=0, abs=1e-16
+            )
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize(
+    ("argument", "value", "expected", "power"),
+    [
+        ("(theta * 0.1) / 2", 1e-16, 5e-18, ""),
+        ("(theta / -2.5) * -3", 1e-16, (1e-16 / -2.5) * -3, ""),
+        ("(theta * -1.25) / 3", 1e-16, (1e-16 * -1.25) / 3, ""),
+        ("(theta * 0.1) / 2", 5e-323, 0, "pow(1e308) @ "),
+        ("(theta / 2) * 0.1", 5e-323, 5e-324 * 1e308, "pow(1e308) @ "),
+        ("(theta / 2) * 2", 5e-324, 0, "pow(1e308) @ "),
+    ],
+)
+def test_literal_phase_chain_rounds_each_link_before_any_power(
+    tmp_path: Path,
+    wired: bool,
+    argument: str,
+    value: float,
+    expected: float,
+    power: str,
+) -> None:
+    path = tmp_path / "phase_arithmetic_chain.qasm"
+    control, operand = ("ctrl @ ", " q") if wired else ("", "")
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        f"{power}{control}gphase({argument}){operand};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    scalar = exp(1j * expected)
+    matrix = np.diag([1 if wired else scalar, scalar])
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": value})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=4e-29)
+
+
+def test_marked_phase_chain_keeps_compound_input_outside_recorded_steps(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "marked_phase_chain.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q;\n"
+        "// quport: phase binding deferred chain 2\n"
+        "ctrl @ pow(1) @ gphase(((theta * 2) * 0.1) / 2) q;\n",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        gate = circuit.data[0].operation
+        assert isinstance(gate, _DeferredControlledPhaseGate)
+        assert len(gate.operations) == 2
+        assert not isinstance(gate.params[0], Parameter)
+        bound = circuit.assign_parameters([0.125])
+        matrix = np.diag([1, exp(0.0125j)])
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=1e-16)
+
+
+@pytest.mark.parametrize(("width", "theta"), [(4, 2e-16), (5, -2e-16), (6, 2e-16)])
+def test_wide_fractional_phase_changes_only_the_selected_state(
+    tmp_path: Path, width: int, theta: float
+) -> None:
+    path = tmp_path / "wide_small_phase.qasm"
+    operands = ", ".join(f"q[{index}]" for index in range(width))
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit[{width}] q; "
+        f"negctrl(2) @ ctrl({width - 2}) @ gphase(theta * 0.5) {operands};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    selected = (1 << width) - 4
+    expected = np.eye(1 << width, dtype=complex)
+    expected[selected, selected] = exp(0.5j * theta)
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": theta})
+        np.testing.assert_allclose(Operator(bound).data, expected, atol=2e-30, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("width", "modifiers", "selected", "sign"),
+    [
+        (3, "inv @ ctrl(2) @ negctrl", 3, -1),
+        (4, "negctrl(4)", 0, 1),
+        (6, "ctrl(3) @ negctrl(2) @ ctrl", 39, 1),
+    ],
+)
+def test_wide_bare_phase_preserves_tiny_input_and_still_compiles_unbound(
+    tmp_path: Path, width: int, modifiers: str, selected: int, sign: int
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "wide_bare_phase.qasm"
+    operands = ", ".join(f"q[{i}]" for i in range(width))
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit[{width}] q; "
+        f"{modifiers} @ gphase(theta) {operands};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    config = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=width, comm_qubits_per_qpu=0
+    )
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        matrix = np.eye(1 << width, dtype=complex)
+        matrix[selected, selected] = exp(sign * 1e-16j)
+        bound = circuit.assign_parameters({"theta": 1e-16})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=5e-31)
+
+        compiled = compile_distributed(circuit, config, seed=0).physical_circuit
+        compiled_tiny = compiled.assign_parameters({"theta": 1e-16})
+        np.testing.assert_allclose(
+            Operator(compiled_tiny).data.diagonal().imag,
+            matrix.diagonal().imag,
+            rtol=0,
+            atol=2e-30,
+        )
+        matrix[selected, selected] = exp(sign * 0.125j)
+        bound = compiled.assign_parameters({"theta": 0.125})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=3e-13)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected", "can_compile_unbound"),
+    [
+        ("gphase(-0.5 * theta);", [-5e-17, -5e-17], True),
+        ("ctrl @ gphase(theta / -2) q;", [0, -5e-17], True),
+        ("negctrl @ gphase(theta * 0.5) q;", [5e-17, 0], True),
+        ("gphase(theta / 0.25);", [4e-16, 4e-16], False),
+    ],
+)
+def test_signed_fractional_inputs_round_trip(
+    tmp_path: Path, statement: str, expected: list[float], can_compile_unbound: bool
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    path = tmp_path / "fractional_input.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit q; {statement}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    matrix = np.diag([exp(1j * value) for value in expected])
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 1e-16})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=2e-28)
+        compiled = compile_distributed(
+            circuit if can_compile_unbound else bound, config, seed=0
+        ).physical_circuit
+        if can_compile_unbound:
+            compiled = compiled.assign_parameters({"theta": 1e-16})
+        assert Operator(compiled).data == pytest.approx(matrix, rel=0, abs=2e-28)
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [("gphase(theta / 1e-320);", [1, 1]), ("ctrl @ gphase(theta / 1e-320) q;", [0, 1])],
+)
+def test_nonzero_subnormal_divisor_binds_without_reciprocal_overflow(
+    tmp_path: Path, statement: str, expected: list[int]
+) -> None:
+    path = tmp_path / "tiny_divisor.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; input float[64] theta; qubit q; {statement}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    matrix = np.diag([exp(1j * value) for value in expected])
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 1e-320})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=5e-16)
+
+
+def test_inverse_power_between_mixed_controls_keeps_independent_phases(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "inverse_power.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; input float[64] theta; qubit[3] q; '
+        "gate g(a) w { gphase(1e16); gphase(a); x w; } "
+        "negctrl @ pow(-1) @ ctrl @ g(theta) q[0], q[1], q[2];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    matrix = np.eye(8, dtype=complex)
+    matrix[2, 2] = matrix[6, 6] = 0
+    matrix[2, 6] = matrix[6, 2] = exp(-1e16j) * exp(-0.375j)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 0.375})
+        assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("operation", "selected"),
+    [
+        ("scaled(theta) q[0];", [0, 1, 2, 3]),
+        ("negctrl @ scaled(theta) q[0], q[1];", [0, 2]),
+    ],
+)
+def test_custom_scalar_phase_keeps_its_scale_when_binding(
+    tmp_path: Path, operation: str, selected: list[int]
+) -> None:
+    path = tmp_path / "custom_scaled_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit[2] q; "
+        "gate inner(a) t { gphase(a * 1e12); gphase(a * 2.5); } "
+        f"gate scaled(a) t {{ inner(a) t; }} {operation}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.eye(4, dtype=complex)
+    expected[selected, selected] = exp(1j * 1e-4) * exp(1j * 2.5e-16)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 1e-16})
+        assert Operator(bound).data == pytest.approx(expected, rel=0, abs=1e-16)
+
+
+def test_wired_deferred_quotient_keeps_the_binding_order_and_control_state(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "deferred_wired_quotient.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q;\n"
+        "// quport: phase binding deferred quotient\n"
+        "pow(1e308) @ negctrl @ gphase(sin(theta / 2.5)) q;\n",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    matrix = np.diag([exp(0.2j), 1])
+
+    for circuit in (original, reloaded):
+        bound = circuit.assign_parameters({"theta": 5e-309})
+        path.write_text(qasm3_text(bound), encoding="utf-8")
+        reload = _load_qasm_circuit(path)
+        for candidate in (bound, reload):
+            operation = candidate.data[0].operation
+            assert isinstance(operation, _DeferredControlledPhaseGate)
+            assert operation.ctrl_state == 0
+            assert operation.division is not None
+            assert operation.division.divisor == 2.5
+            assert operation.division.function == "sin"
+            assert Operator(candidate).data == pytest.approx(matrix, rel=0, abs=1e-15)
+
+
+@pytest.mark.parametrize(
+    ("modifiers", "argument", "exponent", "controlled"),
+    [
+        ("pow(5)", "theta", 5, False),
+        ("pow(-2)", "theta", -2, False),
+        ("pow(0)", "theta", 0, False),
+        ("ctrl @ pow(3)", "theta", 3, True),
+        ("pow(-2) @ ctrl", "theta", -2, True),
+        ("pow(5)", "0.375", 5, False),
+    ],
+)
+def test_integer_gate_powers_round_trip_with_bound_and_symbolic_angles(
+    tmp_path: Path, modifiers: str, argument: str, exponent: int, controlled: bool
+) -> None:
+    path = tmp_path / "integer_gate_power.qasm"
+    symbolic = argument == "theta"
+    declaration = "input float[64] theta; " if symbolic else ""
+    qubits = "qubit[2] q; " if controlled else "qubit[1] q; "
+    operands = "q[0], q[1]" if controlled else "q[0]"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; '
+        f"{declaration}{qubits}gate work(a) t {{ rx(a) t; h t; }} "
+        f"{modifiers} @ work({argument}) {operands};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    base = QuantumCircuit(1)
+    base.rx(0.375, 0)
+    base.h(0)
+    expected = np.linalg.matrix_power(Operator(base).data, exponent)
+    if controlled:
+        matrix = np.eye(4, dtype=complex)
+        matrix[np.ix_([1, 3], [1, 3])] = expected
+        expected = matrix
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        assert circuit.num_parameters == int(symbolic)
+        if symbolic:
+            circuit = circuit.assign_parameters({"theta": 0.375})
+        assert Operator(circuit).data == pytest.approx(expected, rel=0, abs=3e-15)
+
+
+def test_integer_builtin_gate_power_round_trips_without_a_matrix_parameter(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "builtin_integer_power.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; pow(3) @ h q;',
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    expected = QuantumCircuit(1)
+    expected.h(0)
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        assert Operator(circuit).data == pytest.approx(Operator(expected).data)
 
 
 @pytest.mark.filterwarnings("error::PendingDeprecationWarning")

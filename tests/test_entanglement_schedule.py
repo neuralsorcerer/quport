@@ -267,6 +267,35 @@ def test_entanglement_uses_a_custom_distribution_model() -> None:
     assert audit_entanglement_schedule(summary, qc, arch, model) == ()
 
 
+def test_custom_distribution_keeps_integral_time_until_reporting() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    class IntegerDistribution(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> int:
+            return hops * (2**53 + 1)
+
+    class RoundedDistribution(LatencyModel):
+        def expected_epr_time(self, hops: int = 1) -> float:
+            return float(hops * (2**53 + 1))
+
+    arch = _arch(async_classical=False)
+    settings = dict(twoq=1, classical_rtt=0, remote_gate_overhead=0)
+    model = IntegerDistribution(**settings)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == float(2**53 + 2)
+    assert summary.port_busy_time == (float(2**53), float(2**53 + 2))
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    historical = estimate_entanglement_schedule(
+        mapped, arch, RoundedDistribution(**settings)
+    )
+    assert historical.makespan == float(2**53)
+    assert audit_entanglement_schedule(historical, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("positive_first", [True, False])
 @pytest.mark.parametrize("comm_ports", [1, 2], ids=["shared-port", "separate-ports"])
 def test_zero_duration_distribution_overlaps_busy_resources(

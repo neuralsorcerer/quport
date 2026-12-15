@@ -279,6 +279,19 @@ def test_exhausted_cut_search_reports_an_overflowing_incumbent_as_an_upper_bound
     assert full.objective == 1.0
 
 
+def test_cut_search_preserves_the_proof_when_every_feasible_cut_overflows() -> None:
+    weight = sys.float_info.max
+    weights = {(0, 1): weight, (0, 2): weight, (1, 2): weight}
+
+    limited = optimal_partition(3, 2, 2, weights=weights, max_nodes=1)
+    full = optimal_partition(3, 2, 2, weights=weights)
+
+    assert limited.objective == full.objective == math.inf
+    assert not limited.proved_optimal
+    assert full.proved_optimal
+    assert sorted(full.part.count(qpu) for qpu in range(2)) == [1, 2]
+
+
 def test_larger_budget_never_returns_a_worse_answer():
     rng = random.Random(12)
     weights = random_weights(rng, 10, 0.5)

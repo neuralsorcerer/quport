@@ -78,7 +78,7 @@ def test_run_of_gates_from_one_root_costs_a_single_epr_pair() -> None:
     assert plan.epr_pairs == 1
     assert plan.baseline_epr_pairs == 3
     assert plan.remote_gates == 3
-    assert plan.reduction == pytest.approx(1.0 - 1.0 / 3.0)
+    assert plan.reduction == 2 / 3
     assert plan.peak_cat_copies == (0, 1)
     assert plan.evictions == 0
     assert plan.unschedulable_gates == 0

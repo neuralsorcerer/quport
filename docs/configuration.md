@@ -56,9 +56,14 @@ integer, an `int` subclass -- as a plain `int`, so such a config works
 everywhere a file-loaded one does. `dump_config` writes real values (a NumPy
 float, a `Fraction`, a `Decimal`) as plain numbers, and it serializes before
 opening the file, so a value the encoder rejects leaves an existing config
-untouched. An integral `switch_reconfig_delay` keeps its exact value across a
-save and load. JSON config files require finite numbers when loading or saving,
-even for fields the selected topology ignores. YAML supports infinity and NaN
+untouched. A whole-number `switch_reconfig_delay` keeps its exact value across
+a save and load, including decimal, exponent, or YAML base-60 notation.
+An ignored negative switch delay keeps its sign across save and load, including
+values that would round to zero, so a topology change can still validate it.
+An ignored duration with units retains its units in saved text and remains
+invalid as a switch delay if a topology later uses it.
+JSON config files require finite numbers when loading or saving, even for
+fields the selected topology ignores. YAML supports infinity and NaN
 in unused fields. A completed config replaces an ordinary file after
 the write succeeds. Symbolic links, hard links, and devices are opened directly.
 

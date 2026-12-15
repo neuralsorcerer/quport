@@ -24,8 +24,10 @@ from datetime import date
 from fractions import Fraction
 from functools import cache, partial
 from io import StringIO
+from itertools import groupby, islice
 from keyword import iskeyword
 from pathlib import Path
+from sys import float_info
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -40,6 +42,7 @@ from qiskit.circuit import (
     Clbit,
     ContinueLoopOp,
     ControlFlowOp,
+    ControlledGate,
     Delay,
     Duration,
     ForLoopOp,
@@ -63,7 +66,14 @@ from qiskit.circuit.controlflow import (
     get_control_flow_name_mapping,
 )
 from qiskit.circuit.exceptions import CircuitError
-from qiskit.circuit.library import GlobalPhaseGate
+from qiskit.circuit.library import (
+    CPhaseGate,
+    DiagonalGate,
+    GlobalPhaseGate,
+    MCPhaseGate,
+    PauliGate,
+    UCRZGate,
+)
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
 from quport._artifacts import (
@@ -76,6 +86,7 @@ from quport._classical import (
     _SHIFT_OPERATORS,
     _binary_index_value,
     _cast_index_value,
+    _integral_float_index,
     _negated_index_value,
     _UnusedUintDeclaration,
     _valid_index_binary_types,
@@ -84,7 +95,9 @@ from quport._classical import (
 from quport._phase import (
     _PHASE_FUNCTION_ALIASES,
     _QASM_PHASE_BINDING_COMMENTS,
-    _DeferredPhaseDivision,
+    _DeferredControlledPhaseGate,
+    _DeferredPhaseOperation,
+    _DeferredPhaseProduct,
     _DeferredScalarPhaseGate,
     _PhaseBinding,
     finite_phase_angle,
@@ -155,7 +168,14 @@ class _JsonForm:
         if isinstance(value, QuantumCircuit):
             # A control-flow body can address individual classical wires.
             # Selecting that display directly avoids a drawer warning.
-            value_text = str(value.draw(output="text", cregbundle=False))
+            try:
+                value_text = str(value.draw(output="text", cregbundle=False))
+            except ValueError:
+                # The text drawer cannot render some valid control-only gates.
+                value_text = (
+                    f"{value.num_qubits} qubits, {value.num_clbits} classical bits, "
+                    f"{len(value.data)} instructions"
+                )
         else:
             value_text = str(value)
         return {"type": type(value).__name__, "repr": value_text}
@@ -1660,6 +1680,46 @@ def _is_qasm_scalar_gate(operation: Any) -> bool:
     return isinstance(operation, Gate) and not operation.num_qubits
 
 
+def _qasm_pauli_gate(operation: PauliGate) -> Gate:
+    """Represent a native Pauli word by its quantum definition in OpenQASM."""
+    gate = Gate(operation.name, operation.num_qubits, [], label=operation.label)
+    # Qiskit's native matrix reads the current word even if a definition
+    # was previously cached or replaced. The word is not a numeric angle.
+    gate.definition = PauliGate(operation.params[0]).definition
+    return gate
+
+
+def _qasm_diagonal_gate(operation: DiagonalGate) -> Gate | None:
+    """Expose the executed diagonal definition as a zero-argument gate."""
+    body = operation.definition
+    if (
+        body is None
+        or body.num_qubits != operation.num_qubits
+        or body.num_clbits
+        or body.num_parameters
+    ):
+        return None
+    definition = body.copy_empty_like()
+    if definition.global_phase != body.global_phase:
+        # A negative phase can round to a full turn in the native header.
+        # Copying that header normalizes it again, losing its binary64 value.
+        definition.append(GlobalPhaseGate(body.global_phase), [])
+    for item in body.data:
+        gate = item.operation
+        if type(gate) is UCRZGate:
+            # Qiskit wraps these rotations in an ordinary instruction.
+            # Expose its RZ/CX body, preserving both scope phases.
+            rotation = gate.definition
+            if rotation is None:
+                return None
+            definition.compose(rotation.decompose(), qubits=item.qubits, inplace=True)
+        else:
+            definition.append(item)
+    portable = Gate(operation.name, operation.num_qubits, [], label=operation.label)
+    portable.definition = definition
+    return portable
+
+
 def _qasm_gate_wire_literal(match: re.Match[str]) -> str:
     digits = match[0]
     if (
@@ -1693,17 +1753,18 @@ def _gate_argument_manifest_value(value: object) -> object:
     return value
 
 
-def _qasm_phase_with_division(
-    argument: str, division: _DeferredPhaseDivision | None
+def _qasm_phase_with_arithmetic(
+    argument: str,
+    operations: tuple[_DeferredPhaseOperation, ...],
 ) -> str:
-    if division is None:
-        return argument
-    quotient = f"({argument}) / {division.divisor}"
-    return (
-        f"{division.function}({quotient})"
-        if division.function is not None
-        else quotient
-    )
+    for operation in operations:
+        if isinstance(operation, _DeferredPhaseProduct):
+            argument = f"({argument}) * {operation.multiplier!r}"
+        else:
+            argument = f"({argument}) / {operation.divisor}"
+            if operation.function is not None:
+                argument = f"{operation.function}({argument})"
+    return argument
 
 
 def _argument_parameters(gate: Gate) -> set[Parameter]:
@@ -1895,8 +1956,7 @@ def _qasm3_dumps_with_phase(
     from itertools import count
 
     from qiskit import qasm3
-    from qiskit.circuit import ControlledGate
-    from qiskit.circuit.library import RGate
+    from qiskit.circuit.library import CU3Gate, CUGate, RGate
     from qiskit.qasm3 import ast
     from qiskit.qasm3.exceptions import QASM3ExporterError
     from qiskit.qasm3.exporter import (
@@ -1920,6 +1980,7 @@ def _qasm3_dumps_with_phase(
     gate_contexts = count()
     gate_signatures: dict[int, tuple[Gate, tuple[object, ...]]] = {}
     instantiated_gates: dict[int, tuple[Gate, Gate]] = {}
+    mcphase_identifiers: dict[tuple[str, int, int], ast.Identifier] = {}
     active_definitions: set[int] = set()
 
     @contextmanager
@@ -1937,8 +1998,15 @@ def _qasm3_dumps_with_phase(
         identity = id(gate)
         if identity in instantiated_gates:
             return instantiated_gates[identity][1]
-        operation = gate
-        body = gate.definition
+        operation = _qasm_pauli_gate(gate) if type(gate) is PauliGate else gate
+        if type(gate) is DiagonalGate:
+            diagonal = _qasm_diagonal_gate(gate)
+            if diagonal is None:
+                raise QASM3ExporterError(
+                    f"cannot export the executed definition of gate '{gate.name}'"
+                )
+            operation = diagonal
+        body = operation.definition
         if body is not None and body.num_parameters:
             parameters = list(body.parameters)
             arguments = gate.params
@@ -1962,6 +2030,18 @@ def _qasm3_dumps_with_phase(
         return operation
 
     def gate_signature(gate: Gate) -> tuple[object, ...]:
+        if isinstance(gate, _DeferredControlledPhaseGate | _DeferredScalarPhaseGate):
+            state = (
+                gate.ctrl_state
+                if isinstance(gate, _DeferredControlledPhaseGate)
+                else None
+            )
+            return (
+                state,
+                gate.factors,
+                gate.operations,
+                tuple(gate.params),
+            )
         if gate._standard_gate is not None:
             # A controlled global phase may be lowered to a standard rotation.
             return (gate._standard_gate, tuple(gate.params)) if gate.params else ()
@@ -1985,6 +2065,16 @@ def _qasm3_dumps_with_phase(
             signature = ()
         gate_signatures[identity] = (gate, signature)
         return signature
+
+    def has_native_mcphase_definition(gate: MCPhaseGate) -> bool:
+        if gate._definition is None:
+            return True
+        stock = MCPhaseGate(
+            gate.params[0], gate.num_ctrl_qubits, ctrl_state=gate.ctrl_state
+        )
+        return bool(gate.definition == stock.definition) and gate_signature(
+            gate
+        ) == gate_signature(stock)
 
     class PhaseSymbols(SymbolTable):
         def __init__(self) -> None:
@@ -2065,11 +2155,11 @@ def _qasm3_dumps_with_phase(
     class QuantumGlobalPhase(ast.QuantumInstruction):
         def __init__(
             self,
-            terms: Iterable[
-                tuple[ast.Expression, _PhaseBinding | None, tuple[int, ...]]
-            ],
+            terms: Iterable[tuple[ast.Expression, str | None, tuple[int, ...]]],
+            controls: Sequence[tuple[int, ast.Expression]] = (),
         ) -> None:
             self.terms = tuple(terms)
+            self.controls = controls
 
     class UnsignedForLoop(ast.ForLoopStatement):
         def __init__(self, statement: ast.ForLoopStatement, width: int) -> None:
@@ -2264,36 +2354,77 @@ def _qasm3_dumps_with_phase(
             return ClassicalExprBuilder._contextual_truth(node, self._build_value(node))
 
         def define_gate(self, gate: Gate) -> ast.Identifier:
-            if type(gate) is RGate:
-                return self._define_equatorial_rotation(gate)
+            if type(gate) in (RGate, CU3Gate):
+                return self._define_rotation(gate)
             with visiting_definition(gate):
                 identifier: ast.Identifier = super().define_gate(gate)
                 return identifier
 
-        def _define_equatorial_rotation(self, gate: Gate) -> ast.Identifier:
+        def _define_rotation(self, gate: Gate) -> ast.Identifier:
             canonical: Gate = _gate_canonical_form(gate)
-            angle, axis = canonical.params
-            definition = QuantumCircuit(1)
-            # Conjugate RX by RZ to rotate its axis. Translating to U adds
-            # a quarter turn to the axis, which can round away at large values.
-            definition.rz(-axis, 0)
-            definition.rx(angle, 0)
-            definition.rz(axis, 0)
+            definition = QuantumCircuit(canonical.num_qubits)
+            if isinstance(canonical, RGate):
+                angle, axis = canonical.params
+                # Conjugating RX by RZ avoids the quarter-turn offset of U.
+                definition.rz(-axis, 0)
+                definition.rx(angle, 0)
+                definition.rz(axis, 0)
+            else:
+                assert isinstance(canonical, CU3Gate)
+                # CU implements the same controlled matrix at zero phase.
+                # Its direct spelling keeps both azimuths independent.
+                definition.append(
+                    CUGate(*canonical.params, 0, ctrl_state=canonical.ctrl_state),
+                    [0, 1],
+                )
+            return self._define_parameterized_gate(
+                canonical, definition, canonical.params
+            )
+
+        def _define_parameterized_gate(
+            self, gate: Gate, definition: QuantumCircuit, formals: Sequence[Parameter]
+        ) -> ast.Identifier:
             with self.new_context(definition):
                 parameters = [
                     self.symbols.register_variable(param.name, param, allow_rename=True)
-                    for param in (angle, axis)
+                    for param in formals
                 ]
-                wire = self.symbols.register_variable(
-                    f"{self.gate_qubit_prefix}_0",
-                    definition.qubits[0],
-                    allow_rename=True,
-                )
+                wires = [
+                    self.symbols.register_variable(
+                        f"{self.gate_qubit_prefix}_{index}", qubit, allow_rename=True
+                    )
+                    for index, qubit in enumerate(definition.qubits)
+                ]
                 body = ast.QuantumBlock(self.build_current_scope())
             identifier: ast.Identifier = self.symbols.register_gate(
-                canonical.name, canonical, parameters, (wire,), body
+                gate.name, gate, parameters, wires, body
             )
             return identifier
+
+        def _build_native_mcphase(
+            self, gate: MCPhaseGate, qubits: Sequence[Qubit]
+        ) -> ast.QuantumGateCall:
+            key = (gate.name, gate.num_ctrl_qubits, gate.ctrl_state)
+            identifier = mcphase_identifiers.get(key)
+            if identifier is None:
+                # The SDK definition already embeds the initial call expression.
+                # Use a fresh formal before emitting that expression at the call.
+                angle = Parameter("phase")
+                canonical = MCPhaseGate(
+                    angle, gate.num_ctrl_qubits, ctrl_state=gate.ctrl_state
+                )
+                identifier = self._define_parameterized_gate(
+                    gate, canonical.definition, (angle,)
+                )
+                mcphase_identifiers[key] = identifier
+            statement: ast.QuantumGateCall = ast.QuantumGateCall(
+                identifier,
+                [self._lookup_bit(qubit) for qubit in qubits],
+                parameters=[
+                    ast.StringifyAndPray(self._rebind_scoped_parameters(gate.params[0]))
+                ],
+            )
+            return statement
 
         @contextmanager
         def new_context(self, body: QuantumCircuit) -> Iterator[BuildScope]:
@@ -2312,14 +2443,14 @@ def _qasm3_dumps_with_phase(
             self,
             phase: float | ParameterExpression,
             *,
-            division: _DeferredPhaseDivision | None = None,
+            operations: tuple[_DeferredPhaseOperation, ...] = (),
         ) -> ast.Expression:
             # Use Qiskit's scoped expression spelling without rounding decimal
             # phases to nearby special angles, including zero.
             scoped = self._rebind_scoped_parameters(phase)
             _require_finite_qasm_number(scoped, label="a phase angle")
             source = _qasm_phase_text(scoped, wire=True)
-            source = _qasm_phase_with_division(source, division)
+            source = _qasm_phase_with_arithmetic(source, operations)
             # Qiskit prints asin/acos/atan, while OpenQASM spells them with arc.
             expression: ast.Expression = ast.StringifyAndPray(
                 re.sub(r"(?<!\w)a(?=(?:sin|cos|tan)\()", "arc", source)
@@ -2328,10 +2459,27 @@ def _qasm3_dumps_with_phase(
 
         def _phase_term(
             self, phase: float | ParameterExpression, binding: _PhaseBinding
-        ) -> tuple[ast.Expression, _PhaseBinding | None, tuple[int, ...]]:
+        ) -> tuple[ast.Expression, str | None, tuple[int, ...]]:
             if not isinstance(phase, ParameterExpression) or not phase.parameters:
                 return self._phase_expression(phase), None, ()
-            return self._phase_expression(phase), binding, ()
+            return (
+                self._phase_expression(phase),
+                _QASM_PHASE_BINDING_COMMENTS[binding],
+                (),
+            )
+
+        def _deferred_phase_term(
+            self, gate: _DeferredScalarPhaseGate | _DeferredControlledPhaseGate
+        ) -> tuple[ast.Expression, str, tuple[int, ...]]:
+            binding = gate.phase_binding
+            comment = _QASM_PHASE_BINDING_COMMENTS[binding]
+            if binding == "deferred-chain":
+                comment = f"{comment} {len(gate.operations)}"
+            return (
+                self._phase_expression(gate.params[0], operations=gate.operations),
+                comment,
+                gate.factors,
+            )
 
         def build_current_scope(self) -> list[ast.Statement]:
             body = self.scope.circuit
@@ -2463,27 +2611,41 @@ def _qasm3_dumps_with_phase(
 
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
+            if isinstance(operation, _DeferredControlledPhaseGate):
+                return QuantumGlobalPhase(
+                    [self._deferred_phase_term(operation)],
+                    [
+                        ((operation.ctrl_state >> index) & 1, self._lookup_bit(qubit))
+                        for index, qubit in enumerate(instruction.qubits)
+                    ],
+                )
             if not operation.num_qubits:
                 # An OpenQASM gate definition must declare at least one wire.
                 return QuantumGlobalPhase(
                     (
-                        (
-                            self._phase_expression(
-                                term.params[0], division=term.division
-                            ),
-                            term.phase_binding,
-                            term.factors,
-                        )
+                        self._deferred_phase_term(term)
                         if isinstance(term, _DeferredScalarPhaseGate)
                         else self._phase_term(*term)
                     )
                     for term in _qasm_scalar_terms(operation)
                 )
-            if type(operation) in (Gate, ControlledGate):
-                updated = instantiated_gate(operation)
-                if updated is not operation:
-                    instruction = instruction.replace(operation=updated)
-            statement: ast.Statement = super().build_gate_call(instruction)
+            statement: ast.Statement
+            if type(operation) is MCPhaseGate and has_native_mcphase_definition(
+                operation
+            ):
+                statement = self._build_native_mcphase(operation, instruction.qubits)
+            else:
+                if type(operation) in (
+                    Gate,
+                    ControlledGate,
+                    PauliGate,
+                    DiagonalGate,
+                    MCPhaseGate,
+                ):
+                    updated = instantiated_gate(operation)
+                    if updated is not operation:
+                        instruction = instruction.replace(operation=updated)
+                statement = super().build_gate_call(instruction)
             if isinstance(statement, ast.QuantumGateCall):
                 for parameter in statement.parameters:
                     if isinstance(parameter, ast.StringifyAndPray):
@@ -2524,11 +2686,20 @@ def _qasm3_dumps_with_phase(
             self._end_line()
 
         def _visit_QuantumGlobalPhase(self, node: QuantumGlobalPhase) -> None:
-            for expression, binding, factors in node.terms:
-                if binding is not None:
+            for expression, comment, factors in node.terms:
+                if comment is not None:
                     self._start_line()
-                    self.stream.write(_QASM_PHASE_BINDING_COMMENTS[binding] + "\n")
+                    self.stream.write(comment + "\n")
                 self._start_line()
+                for state, controls in groupby(
+                    node.controls, key=operator.itemgetter(0)
+                ):
+                    count = sum(1 for _ in controls)
+                    modifier = "ctrl" if state else "negctrl"
+                    self.stream.write(
+                        modifier if count == 1 else f"{modifier}({count})"
+                    )
+                    self.stream.write(" @ ")
                 for factor in reversed(factors):
                     rounded = float(factor)
                     exponent = (
@@ -2540,6 +2711,9 @@ def _qasm3_dumps_with_phase(
                 self.stream.write("gphase(")
                 self.visit(expression)
                 self.stream.write(")")
+                for index, (_, qubit) in enumerate(node.controls):
+                    self.stream.write(", " if index else " ")
+                    self.visit(qubit)
                 self._end_statement()
 
     # Qiskit's symbolic angle formatting rounds near-zero rotations to zero
@@ -3649,6 +3823,7 @@ def reassemble_distributed_program(
     ordinal_at = {index: ordinal for ordinal, index in enumerate(source_indices)}
     clbit_owners: list[list[tuple[str, int]]] = [[] for _ in mapped.clbits]
     source_measurements: Counter[tuple[int, int]] = Counter()
+    measurement_accesses: dict[int, dict[int, int | None]] = {}
     verified_loop_accesses: set[tuple[int, int]] = set()
     other_source_accesses: set[tuple[int, int]] = set()
     for position, instruction in enumerate(mapped.data):
@@ -3664,8 +3839,13 @@ def reassemble_distributed_program(
             )
             owner = ("local", qpu)
             operation = instruction.operation
+            primitive: Mapping[int, int] | None = None
             if isinstance(operation, Measure):
-                source_measurements[qpu, accesses[0]] += 1
+                primitive = {accesses[0]: 1}
+            elif isinstance(operation, IfElseOp) and not _has_classical_branch_work(
+                operation
+            ):
+                primitive = {}
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
             replayed = _routed_structured_accesses(
@@ -3679,10 +3859,12 @@ def reassemble_distributed_program(
                     other_source_accesses.update((qpu, bit) for bit in accesses)
             else:
                 accesses, primitive = replayed
-                source_measurements.update(
-                    {(qpu, bit): count for bit, count in primitive.items()}
-                )
                 verified_loop_accesses.update((qpu, bit) for bit in accesses)
+            for bit in set(accesses):
+                count = None if primitive is None else primitive.get(bit, 0)
+                if count:
+                    source_measurements[qpu, bit] += count
+                measurement_accesses.setdefault(bit, {})[len(clbit_owners[bit])] = count
         else:
             owner = ("remote", ordinal)
         for bit in accesses:
@@ -3692,7 +3874,7 @@ def reassemble_distributed_program(
     # When a QPU has a single run of accesses, it can keep the bit until its
     # program finishes those accesses even if routing changed their count.
     local_runs: list[dict[int, int]] = []
-    for owners in clbit_owners:
+    for bit, owners in enumerate(clbit_owners):
         runs: dict[int, int] = {}
         previous: tuple[str, int] | None = None
         for owner in owners:
@@ -3700,6 +3882,44 @@ def reassemble_distributed_program(
                 runs[owner[1]] = runs.get(owner[1], 0) + 1
             previous = owner
         local_runs.append(runs)
+
+        expected_writes = measurement_accesses.get(bit)
+        if not expected_writes:
+            continue
+        # When a QPU returns to a bit, successive runs are separated by an
+        # access elsewhere. A later write cannot satisfy an earlier run's
+        # measurement dependency, and a proven read-only run cannot write.
+        occurrences = {
+            qpu: iter(clbit_queues.get(qpu, {}).get(bit, ()))
+            for qpu, count in runs.items()
+            if count > 1
+        }
+        if not occurrences:
+            continue
+        offset = 0
+        for (kind, qpu), run in groupby(owners):
+            length = sum(1 for _ in run)
+            if kind == "local" and qpu in occurrences:
+                observed = sum(
+                    isinstance(data[qpu][index].operation, Measure)
+                    for index in islice(occurrences[qpu], length)
+                )
+                counts = [
+                    expected_writes.get(index, 0)
+                    for index in range(offset, offset + length)
+                ]
+                required = sum(count for count in counts if count is not None)
+                if observed < required:
+                    raise _MissingLocalMeasurement(
+                        f"program for QPU {qpu} is missing a mapped measurement "
+                        f"into classical bit {bit} in one of its access runs"
+                    )
+                if observed > required and None not in counts:
+                    raise ValueError(
+                        f"program for QPU {qpu} has an unexpected measurement "
+                        f"into classical bit {bit} in one of its access runs"
+                    )
+            offset += length
 
     def owns_next(owner: tuple[str, int], clbits: Iterable[int]) -> bool:
         """True when ``owner`` makes the next access to each of these bits."""
@@ -4275,8 +4495,18 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
         and record["kind"] == "cast"
         and type(record["implicit"]) is bool
     ):
+        operand = record["operand"]
+        if (
+            width > 0
+            and record["implicit"] is False
+            and isinstance(operand, Mapping)
+            and operand.keys() == {"kind", "type", "value"}
+            and operand["kind"] == "value"
+            and operand["type"] == "Float"
+        ):
+            return _integral_float_index(operand["value"], width)
         return _cast_index_value(
-            _constant_index_value(record["operand"], index_bits),
+            _constant_index_value(operand, index_bits),
             width,
             implicit=record["implicit"],
         )
@@ -4653,7 +4883,30 @@ def _control_body_gate(
 ) -> dict[str, Any] | None:
     """Record a portable gate's name and angles or its closed definition."""
     if not is_standard_gate(operation) or operation.name not in _QASM_BODY_GATES:
-        if type(operation) is Gate and (
+        if phase_names is not None:
+            if written_gate is None:
+                name = (
+                    operation.name
+                    if _generated_two_wire_source_state(operation) is not None
+                    else None
+                )
+            else:
+                name = written_gate.get("gate")
+            if (
+                isinstance(name, str)
+                and (state := _generated_two_wire_phase_state(name)) is not None
+                and (
+                    name == operation.name or _qasm3_renamed_gate(name, operation.name)
+                )
+                and (
+                    digest := _generated_two_wire_phase_digest(
+                        operation, state, phase_names, indices
+                    )
+                )
+                is not None
+            ):
+                return {"gate": name, "definition_sha256": digest}
+        if type(operation) in (Gate, PauliGate, DiagonalGate) and (
             written_gate is None or "definition_sha256" in written_gate
         ):
             return _control_custom_gate(operation)
@@ -4686,11 +4939,18 @@ def _control_body_gate(
 
 
 def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
-    """Describe fully bound definitions over the portable standard gates."""
+    """Describe fully bound definitions over portable quantum gates."""
     active: set[int] = set()
     known: dict[int, tuple[QuantumCircuit, dict[str, str]]] = {}
 
     def visit(gate: Gate) -> dict[str, str] | None:
+        if type(gate) is PauliGate:
+            gate = _qasm_pauli_gate(gate)
+        elif type(gate) is DiagonalGate:
+            diagonal = _qasm_diagonal_gate(gate)
+            if diagonal is None:
+                return None
+            gate = diagonal
         if type(gate) is not Gate or any(
             _control_gate_angle(argument) is None for argument in gate.params
         ):
@@ -4701,9 +4961,19 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
             or not definition.num_qubits
             or definition.num_clbits
             or definition.parameters
-            or _has_qasm3_phase(definition)
         ):
             return None
+        diagonal_name = gate.name == "diagonal" or _qasm3_renamed_gate(
+            "diagonal", gate.name
+        )
+        phase = 0.0
+        if _has_qasm3_phase(definition):
+            if not diagonal_name:
+                return None
+            global_phase = _control_gate_angle(definition.global_phase)
+            if global_phase is None:
+                return None
+            phase = global_phase
         identity = id(definition)
         if identity in active:
             return None
@@ -4715,9 +4985,25 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
             positions = {qubit: index for index, qubit in enumerate(definition.qubits)}
             body = []
             for item in definition.data:
-                child = _control_body_gate(item.operation, None, (), {})
+                operation = item.operation
+                child: dict[str, Any] | None
+                if diagonal_name and type(operation) is GlobalPhaseGate:
+                    child = {
+                        "gate": "gphase",
+                        "angles": [_control_gate_angle(operation.params[0])],
+                    }
+                elif isinstance(operation, _DeferredControlledPhaseGate):
+                    if _control_gate_angle(operation.params[0]) is None:
+                        return None
+                    child = {
+                        "deferred_controlled_phase": _deferred_controlled_phase_record(
+                            operation
+                        )
+                    }
+                else:
+                    child = _control_body_gate(operation, None, (), {})
                 if child is None:
-                    child = visit(item.operation)
+                    child = visit(operation)
                 if child is None or None in child.get("angles", ()):
                     return None
                 body.append({"qubits": [positions[q] for q in item.qubits], **child})
@@ -4726,8 +5012,11 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
 
         # Source identifiers can be renamed in OpenQASM. The digest covers
         # the actual gate definitions and their ordered operands instead.
+        payload = [definition.num_qubits, body]
+        if phase:
+            payload.append(phase)
         encoded = json.dumps(
-            [definition.num_qubits, body],
+            payload,
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -4745,22 +5034,126 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
 
 def _portable_gate_definition_digest(operation: object) -> str | None:
     if (
-        type(operation) is Gate
+        type(operation) in (Gate, PauliGate, DiagonalGate)
         and (record := _control_custom_gate(operation)) is not None
     ):
         return record["definition_sha256"]
     return None
 
 
-def _deferred_phase_record(
-    gate: _DeferredScalarPhaseGate,
+def _generated_two_wire_phase_state(name: str) -> int | None:
+    """Identify Qiskit's generated names for a two-wire controlled scalar."""
+    match = re.fullmatch(r"cccircuit-[0-9]+(?:_o([12]))?", name)
+    if match is None:
+        return None
+    return int(match[1] or 3)
+
+
+def _two_wire_phase_definition(operation: object) -> QuantumCircuit | None:
+    if not isinstance(operation, Gate) or type(operation) not in (
+        Gate,
+        ControlledGate,
+        MCPhaseGate,
+    ):
+        return None
+    definition: QuantumCircuit | None = operation.definition
+    if (
+        definition is None
+        or definition.num_qubits != 2
+        or definition.num_clbits
+        or _has_qasm3_phase(definition)
+    ):
+        return None
+    return definition
+
+
+def _generated_two_wire_phase_digest(
+    operation: object,
+    state: int,
     phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...] = (),
+) -> str | None:
+    """Prove the open-wire flips and sole relative phase through QASM aliases."""
+    gate: Any = operation
+    if state != 3:
+        outer = _two_wire_phase_definition(operation)
+        if outer is None or len(outer.data) != 3:
+            return None
+        first, middle, last = outer.data
+        if not (
+            is_standard_gate(first.operation)
+            and first.operation.name == "x"
+            and is_standard_gate(last.operation)
+            and last.operation.name == "x"
+            and first.qubits == last.qubits
+            and 3 ^ (1 << outer.find_bit(first.qubits[0]).index) == state
+        ):
+            return None
+        gate = middle.operation
+
+    seen = set()
+    while type(gate) is not CPhaseGate:
+        definition = _two_wire_phase_definition(gate)
+        if definition is None or len(definition.data) != 1 or id(gate) in seen:
+            return None
+        seen.add(id(gate))
+        gate = definition.data[0].operation
+    if gate.ctrl_state != 1:
+        return None
+    argument = gate.params[0]
+    angle: float | dict[str, Any] | None = _control_gate_angle(argument)
+    if angle is None and isinstance(argument, ParameterExpression):
+        angle = _control_affine_angle(argument, phase_names, indices, portable=True)
+    if angle is None:
+        return None
+    payload = json.dumps(
+        ["generated two-wire phase", state, angle],
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _generated_two_wire_source_state(operation: Any) -> int | None:
+    if (
+        type(operation) is ControlledGate
+        and operation.num_ctrl_qubits == 2
+        and operation.base_gate is not None
+        and not operation.base_gate.num_qubits
+        and (state := _generated_two_wire_phase_state(operation.name)) is not None
+        and state == operation.ctrl_state
+    ):
+        return state
+    return None
+
+
+def _remote_gate_definition_digest(
+    operation: object, phase_names: Callable[[], Mapping[Parameter, str]]
+) -> str | None:
+    if (state := _generated_two_wire_source_state(operation)) is not None:
+        return _generated_two_wire_phase_digest(operation, state, phase_names)
+    return _portable_gate_definition_digest(operation)
+
+
+def _deferred_phase_record(
+    gate: _DeferredScalarPhaseGate | _DeferredControlledPhaseGate,
+    phase_names: Callable[[], Mapping[Parameter, str]] | None,
     indices: tuple[Parameter | None, ...],
 ) -> dict[str, Any]:
     """Record the exact multiplier and the expression evaluated before scaling."""
-    angle = _scoped_qasm_expression(gate.params[0], phase_names, indices)
+    argument = gate.params[0]
+    angle: float | ParameterExpression | None
+    if isinstance(argument, ParameterExpression) and argument.parameters:
+        angle = (
+            None
+            if phase_names is None
+            else _scoped_qasm_expression(argument, phase_names, indices)
+        )
+    else:
+        angle = _control_gate_angle(argument)
     if angle is None:
-        raise ValueError("cannot record the inputs of a deferred scalar phase")
+        raise ValueError("cannot record the inputs of a deferred phase")
 
     class NormalizeAngle(ast.NodeTransformer):
         def visit_BinOp(self, node: ast.BinOp) -> ast.BinOp:
@@ -4774,16 +5167,35 @@ def _deferred_phase_record(
             return node
 
     expression = ast.parse(
-        _qasm_phase_with_division(_qasm_phase_text(angle, wire=True), gate.division),
+        _qasm_phase_with_arithmetic(
+            _qasm_phase_text(angle, wire=True), gate.operations
+        ),
         mode="eval",
     )
-    record = {
+    record: dict[str, Any] = {
         "scale": hex(gate.scale),
         "angle": ast.unparse(NormalizeAngle().visit(expression)),
     }
     if gate.phase_binding == "deferred-quotient":
         record["evaluation"] = "binary64-division"
+    elif gate.phase_binding == "deferred-product":
+        record["evaluation"] = "binary64-multiplication"
+    elif gate.phase_binding == "deferred-chain":
+        record["evaluation"] = "binary64-chain"
+        record["operation_count"] = len(gate.operations)
     return record
+
+
+def _deferred_controlled_phase_record(
+    gate: _DeferredControlledPhaseGate,
+    phase_names: Callable[[], Mapping[Parameter, str]] | None = None,
+    indices: tuple[Parameter | None, ...] = (),
+) -> dict[str, Any]:
+    return {
+        "width": gate.num_qubits,
+        "control_state": hex(gate.ctrl_state),
+        **_deferred_phase_record(gate, phase_names, indices),
+    }
 
 
 def _control_compound_duration(duration: expr.Expr) -> dict[str, Any] | None:
@@ -4879,6 +5291,13 @@ def _control_record(
             leaf["qubits"] = wires
         if classical_args:
             leaf["clbits"] = classical_args
+        if (
+            isinstance(operation, _DeferredControlledPhaseGate)
+            and phase_names is not None
+        ):
+            leaf["deferred_controlled_phase"] = _deferred_controlled_phase_record(
+                operation, phase_names, phase_indices
+            )
         if (
             include_structure
             and wires
@@ -6489,13 +6908,27 @@ def _inline_definition(
     if not any(isinstance(item.operation, ControlFlowOp) for item in definition.data):
         out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
         return
+    _inline_scope(out, definition, qubits, clbits)
 
+
+def _inline_scope(
+    out: QuantumCircuit,
+    definition: QuantumCircuit,
+    qubits: list[Any],
+    clbits: list[Any],
+    *,
+    registers: Mapping[ClassicalRegister, ClassicalRegister] | None = None,
+) -> None:
     # Qiskit's compose maps classical conditions recursively but leaves the
     # nested circuits' own bit lists intact. Move the definition's outer
     # instructions by position and keep each child circuit in its own scope.
     qargs = dict(zip(definition.qubits, qubits, strict=True))
     cargs = dict(zip(definition.clbits, clbits, strict=True))
     mapper = VariableMapper(out.cregs, cargs, add_register=out.add_register)
+    if registers is not None:
+        mapper.register_map.update(
+            {original.name: alias for original, alias in registers.items()}
+        )
     for var in definition.iter_input_vars():
         out.add_input(var)
     for var in definition.iter_captures():
@@ -7231,6 +7664,39 @@ def _same_gate_expression(named: object, actual: object) -> bool:
     return keys[0] == keys[1]
 
 
+def _manifest_diagonal_gate(
+    params: Sequence[object], width: int
+) -> DiagonalGate | None:
+    """Recover a finite diagonal from a native or JSON gate payload."""
+    size = len(params)
+    if size.bit_length() != width + 1 or size & (size - 1):
+        return None
+    diagonal = []
+    for parameter in params:
+        if type(parameter) is complex:
+            entry = parameter
+        elif (
+            isinstance(parameter, Mapping)
+            and parameter.keys() == {"type", "real", "imag"}
+            and parameter["type"] == "complex"
+            and type(parameter["real"]) in (int, float)
+            and type(parameter["imag"]) in (int, float)
+        ):
+            try:
+                entry = complex(parameter["real"], parameter["imag"])
+            except OverflowError:
+                return None
+        else:
+            return None
+        if not math.isfinite(entry.real) or not math.isfinite(entry.imag):
+            return None
+        diagonal.append(entry)
+    try:
+        return DiagonalGate(diagonal)
+    except CircuitError:
+        return None
+
+
 def _check_manifest_describes(
     entry: int,
     op: RemoteOp,
@@ -7256,8 +7722,14 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
         )
-    if digest is not None and digest != _portable_gate_definition_digest(
-        source.operation
+    if (
+        digest is not None
+        and digest != _portable_gate_definition_digest(source.operation)
+        and (
+            (state := _generated_two_wire_phase_state(op.name)) is None
+            or digest
+            != _generated_two_wire_phase_digest(source.operation, state, phase_names)
+        )
     ):
         raise ValueError(
             f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
@@ -7277,6 +7749,22 @@ def _check_manifest_describes(
     named_params = _validate_manifest_sequence(
         op.params, label=f"remote_ops[{entry}].params"
     )
+    if digest is not None and type(source.operation) is Gate and not params:
+        # Imported matrix and Pauli definitions take no angles. The saved
+        # payload can still be proven through its exact executable definition.
+        width = source.operation.num_qubits
+        if (
+            len(named_params) == 1
+            and isinstance(word := named_params[0], str)
+            and len(word) == width
+            and all(letter in "IXYZ" for letter in word)
+            and _portable_gate_definition_digest(PauliGate(word)) == digest
+        ):
+            params = (word,)
+        elif (
+            diagonal := _manifest_diagonal_gate(named_params, width)
+        ) is not None and _portable_gate_definition_digest(diagonal) == digest:
+            params = tuple(diagonal.params)
     input_names: dict[Parameter, str] = {}
     aliases = _manifest_qasm_input_aliases(op.qasm_input_aliases)
     gate_arguments = isinstance(source.operation, Gate) and len(named_params) == len(
@@ -7350,7 +7838,11 @@ def _check_manifest_describes(
     classical_slots = None
     classical_accesses_only = False
     matching_clbits = manifest_clbits == clbits
-    has_control = op.control is not None or _has_typed_loop(source.operation)
+    has_control = (
+        op.control is not None
+        or isinstance(source.operation, _DeferredControlledPhaseGate)
+        or _has_typed_loop(source.operation)
+    )
     if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
         if declarations is None or not isinstance(source.operation, ControlFlowOp):
             raise ValueError(
@@ -7993,6 +8485,17 @@ def _structured_measurement_counts(
 _OrderedClassicalEvent: TypeAlias = tuple[str, object]
 
 
+def _has_classical_branch_work(operation: IfElseOp) -> bool:
+    return any(
+        child.clbits
+        or isinstance(
+            child.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
+        )
+        for block in operation.blocks
+        for child in block.data
+    )
+
+
 def _ordered_local_accesses(
     instruction: CircuitInstruction, positions: Mapping[Clbit, int]
 ) -> dict[int, _OrderedClassicalEvent] | None:
@@ -8006,14 +8509,7 @@ def _ordered_local_accesses(
         ):
             return None
         return {}
-    if any(
-        child.clbits
-        or isinstance(
-            child.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
-        )
-        for block in operation.blocks
-        for child in block.data
-    ):
+    if _has_classical_branch_work(operation):
         return None
 
     condition = operation.condition
@@ -8724,7 +9220,9 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
-                        definition_sha256=_portable_gate_definition_digest(op),
+                        definition_sha256=_remote_gate_definition_digest(
+                            op, phase_names
+                        ),
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
                 )
@@ -8783,7 +9281,9 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
-                        definition_sha256=_portable_gate_definition_digest(op),
+                        definition_sha256=_remote_gate_definition_digest(
+                            op, phase_names
+                        ),
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
                 )
@@ -9541,58 +10041,196 @@ def _transpile_preserving_residual_phases(
     return result
 
 
+def _routing_scopes(circuit: QuantumCircuit) -> Iterator[QuantumCircuit]:
+    yield circuit
+    for item in circuit.data:
+        if isinstance(item.operation, ControlFlowOp):
+            for block in item.operation.blocks:
+                yield from _routing_scopes(block)
+
+
 def _transpile_with_classical_q(
     circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
 ) -> QuantumCircuit:
-    """Keep a classical register named q through Qiskit's physical layout."""
-    original = next((reg for reg in circuit.cregs if reg.name == "q"), None)
-    if original is None:
+    """Keep classical registers named q through Qiskit's physical layout."""
+    originals = dict.fromkeys(
+        reg
+        for scope in _routing_scopes(circuit)
+        for reg in scope.cregs
+        if reg.name == "q"
+    )
+    if not originals:
         return _transpile_preserving_residual_phases(circuit, run)
 
     def with_registers(
         source: QuantumCircuit,
-        qregs: Sequence[QuantumRegister],
-        cregs: Sequence[ClassicalRegister],
+        aliases: Mapping[ClassicalRegister, ClassicalRegister],
+        physical_name: str | None = None,
     ) -> QuantumCircuit:
+        replacements = {}
+        for index, item in enumerate(source.data):
+            operation = item.operation
+            if isinstance(operation, ControlFlowOp):
+                old_blocks = operation.blocks
+                blocks = [
+                    with_registers(block, aliases, physical_name)
+                    for block in old_blocks
+                ]
+                if any(old is not new for old, new in zip(old_blocks, blocks)):
+                    updated = operation.replace_blocks(blocks)
+                    updated.label = operation.label
+                    replacements[index] = item.replace(operation=updated)
+        if replacements:
+            updated_source = source.copy_empty_like()
+            updated_source.data = [
+                replacements.get(index, item) for index, item in enumerate(source.data)
+            ]
+            source = updated_source
+        cregs = [aliases.get(reg, reg) for reg in source.cregs]
+        if cregs == source.cregs:
+            return source
+        qregs = [
+            (
+                QuantumRegister(bits=list(reg), name=physical_name)
+                if physical_name is not None and reg.name == "q"
+                else reg
+            )
+            for reg in source.qregs
+        ]
         view = QuantumCircuit(name=source.name, metadata=source.metadata)
         view.add_bits([*source.qubits, *source.clbits])
         view.add_register(*qregs, *cregs)
-        _inline_definition(view, source, view.qubits, view.clbits)
+        # Some routed leaf blocks use noncontiguous physical indices. The
+        # native batch compose can misread them when replacing registers.
+        _inline_scope(
+            view,
+            source,
+            view.qubits,
+            view.clbits,
+            registers=dict(zip(source.cregs, cregs, strict=True)),
+        )
         return view
 
-    # Older Qiskit creates a physical register named q and rejects a classical
-    # register with that name. Alias the same bits for layout, then restore the
-    # source register and give the physical register a separate name.
-    alias = ClassicalRegister(
-        bits=list(original),
-        name=_fresh_register_name(
-            "quport_classical", (reg.name for reg in (*circuit.qregs, *circuit.cregs))
-        ),
-    )
-    temporary = with_registers(
-        circuit,
-        circuit.qregs,
-        [alias if reg == original else reg for reg in circuit.cregs],
-    )
+    # The router creates a quantum register named q in physical blocks too.
+    names = {
+        reg.name
+        for scope in _routing_scopes(circuit)
+        for reg in (*scope.qregs, *scope.cregs)
+    }
+    aliases = {}
+    for original in originals:
+        name = _fresh_register_name("quport_classical", names)
+        names.add(name)
+        aliases[original] = ClassicalRegister(bits=list(original), name=name)
+    temporary = with_registers(circuit, aliases)
     routed = _transpile_preserving_residual_phases(temporary, run)
     output_name = _fresh_register_name(
-        "quport_physical", (reg.name for reg in (*routed.qregs, *routed.cregs))
+        "quport_physical",
+        (
+            reg.name
+            for scope in _routing_scopes(routed)
+            for reg in (*scope.qregs, *scope.cregs)
+        ),
     )
     restored = with_registers(
-        routed,
-        [
-            (
-                QuantumRegister(bits=list(reg), name=output_name)
-                if reg.name == "q"
-                else reg
-            )
-            for reg in routed.qregs
-        ],
-        [original if reg == alias else reg for reg in routed.cregs],
+        routed, {alias: original for original, alias in aliases.items()}, output_name
     )
     # Both aliases keep the original bits, including the keys in the layout.
     restored._layout = routed.layout
     return restored
+
+
+def _transpile_with_subnormal_angles(
+    circuit: QuantumCircuit,
+    run: Callable[[QuantumCircuit], QuantumCircuit],
+    basis: set[str],
+) -> QuantumCircuit:
+    """Keep native subnormal angles out of tolerance-based optimizations."""
+    protected: dict[Parameter, tuple[float, str, int]] = {}
+    names: set[str] = set()
+
+    def prepare(source: QuantumCircuit) -> QuantumCircuit:
+        items = []
+        changed = False
+        for item in source.data:
+            original = operation = item.operation
+            if isinstance(operation, ControlFlowOp):
+                blocks = [prepare(block) for block in operation.blocks]
+                if any(new is not old for new, old in zip(blocks, operation.blocks)):
+                    label = operation.label
+                    operation = operation.replace_blocks(blocks)
+                    operation.label = label
+            elif operation.name in basis and is_standard_gate(operation):
+                params = list(operation.params)
+                for index, value in enumerate(params):
+                    if (
+                        not isinstance(value, float)
+                        or not 0 < abs(value) < float_info.min
+                    ):
+                        continue
+                    if not protected:
+                        for scope in _routing_scopes(circuit):
+                            names.update(
+                                parameter.name for parameter in scope.parameters
+                            )
+                            # An unused loop input does not occur in parameters.
+                            for scoped_item in scope.data:
+                                loop = scoped_item.operation
+                                if isinstance(loop, ForLoopOp) and isinstance(
+                                    index_parameter := loop.params[1], Parameter
+                                ):
+                                    names.add(index_parameter.name)
+                    name = _fresh_register_name(
+                        f"_quport_subnormal_{len(protected)}", names
+                    )
+                    parameter = Parameter(name)
+                    names.add(name)
+                    protected[parameter] = (value, operation.name, index)
+                    params[index] = parameter
+                if params != operation.params:
+                    operation = operation.to_mutable()
+                    operation.params = params
+            if operation is not original:
+                changed = True
+                item = item.replace(operation=operation)
+            items.append(item)
+        if not changed:
+            return source
+        prepared = source.copy_empty_like()
+        prepared.data = items
+        return prepared
+
+    routed = run(prepare(circuit))
+    if not protected:
+        return routed
+
+    restored: dict[Parameter, float] = {}
+    for scope in _routing_scopes(routed):
+        phase = scope.global_phase
+        if (
+            isinstance(phase, ParameterExpression)
+            and protected.keys() & phase.parameters
+        ):
+            raise ValueError(
+                "routing moved a preserved subnormal angle into a global phase"
+            )
+        for item in scope.data:
+            for index, value in enumerate(getattr(item.operation, "params", ())):
+                if not isinstance(value, ParameterExpression) or not (
+                    protected.keys() & value.parameters
+                ):
+                    continue
+                if not isinstance(value, Parameter) or value in restored:
+                    raise ValueError("routing combined a preserved subnormal angle")
+                angle, name, position = protected[value]
+                if (item.operation.name, index) != (name, position):
+                    raise ValueError(
+                        "routing changed a preserved subnormal angle's gate"
+                    )
+                restored[value] = angle
+    if restored.keys() != protected.keys():
+        raise ValueError("routing removed a preserved subnormal angle")
+    return routed.assign_parameters(restored)
 
 
 def _route_keeping_order(
@@ -9627,17 +10265,55 @@ def _route_keeping_order(
                 box_label = _fresh_register_name(
                     "quport_loop_gate", _box_labels(circuit)
                 )
-    if box_label is None and not _holds_wire_order(
+    holds_order = box_label is not None or _holds_wire_order(
         circuit, order_label, hold_remote_markers
-    ):
-        return _transpile_with_classical_q(circuit, partial(transpile, **options))
+    )
+    from qiskit import __version__ as qiskit_version
+
+    preserve_legacy_phase = (
+        qiskit_version.startswith("2.0.")
+        and options.get("optimization_level") in (2, 3)
+        and basis_gates is not None
+        and {"rz", "sx", "cx"}.issubset(basis_gates)
+    )
+    target = options.get("target")
+    native_basis = set(basis_gates or (target.operation_names if target else ()))
+
+    def run_with_phases(
+        run: Callable[[QuantumCircuit], QuantumCircuit],
+    ) -> QuantumCircuit:
+        if native_basis and options.get("optimization_level") in (1, 2, 3):
+            run = partial(_transpile_with_subnormal_angles, run=run, basis=native_basis)
+        return _transpile_with_classical_q(circuit, run)
+
+    if not (holds_order or preserve_legacy_phase):
+        return run_with_phases(partial(transpile, **options))
 
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import ElidePermutations, Split2QUnitaries
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
     manager = generate_preset_pass_manager(**options)
-    if manager.init is not None:
+    if preserve_legacy_phase and manager.optimization is not None:
+        from qiskit.passmanager import DoWhileController
+        from qiskit.transpiler.passes import ConsolidateBlocks, UnitarySynthesis
+
+        # Qiskit 2.0's optimization-stage resynthesis can change the exact
+        # phase of consolidated RZ/SX/CX blocks. Keep translation, routing and
+        # the other optimization passes of the requested preset.
+        resynthesis = (ConsolidateBlocks, UnitarySynthesis)
+        tasks = []
+        for task in manager.optimization.to_flow_controller().tasks:
+            if isinstance(task, resynthesis):
+                continue
+            if isinstance(task, DoWhileController):
+                task = DoWhileController(
+                    [item for item in task.tasks if not isinstance(item, resynthesis)],
+                    do_while=task.do_while,
+                )
+            tasks.append(task)
+        manager.optimization = PassManager(tasks)
+    if holds_order and manager.init is not None:
         tasks = []
         for task in manager.init.to_flow_controller().tasks:
             if isinstance(task, ElidePermutations):
@@ -9654,12 +10330,12 @@ def _route_keeping_order(
             tasks.append(task)
         manager.init = PassManager(tasks)
     if box_label is None:
-        return _transpile_with_classical_q(circuit, manager.run)
+        return run_with_phases(manager.run)
 
     def route_loop(circuit: QuantumCircuit) -> QuantumCircuit:
         return manager.run(_protect_loop_exits(circuit, box_label))
 
-    routed = _transpile_with_classical_q(circuit, route_loop)
+    routed = run_with_phases(route_loop)
     return _unbox_loop_routing(routed, box_label)
 
 

@@ -15,7 +15,7 @@ from itertools import chain
 from qiskit import QuantumCircuit
 
 from quport._validation import _is_integral_index
-from quport.architecture import MultiQPUArchitecture
+from quport.architecture import MultiQPUArchitecture, QPUBlock
 from quport.interaction import _iter_validated_weights, extract_twoq_weights
 from quport.partition import _validate_nonnegative_coefficient
 
@@ -80,14 +80,6 @@ def _validate_layout_inputs(
     return assignments
 
 
-def _require_finite_external_weight(total: Fraction) -> None:
-    """Keep the finite traffic range of the layout APIs."""
-    try:
-        float(total)
-    except OverflowError:
-        raise ValueError("external traffic weight must be finite") from None
-
-
 @dataclass(frozen=True)
 class LayoutHints:
     qpu_of_logical: list[int]
@@ -106,6 +98,8 @@ def choose_comm_logicals(
 
     Heuristic: for each logical qubit, compute the total interaction weight to qubits
     assigned to *other* QPUs ("external score"). In each QPU, select top-K logicals.
+    Scores are compared exactly for finite edge weights, even when their totals
+    exceed the floating-point range.
     """
     assignments = _validate_layout_inputs(n_logical, qpu_of_logical, n_qpus)
     slots = _validate_nonnegative_int(comm_slots_per_qpu, label="comm_slots_per_qpu")
@@ -141,7 +135,8 @@ def choose_comm_logicals_diverse(
 
     where overlap(i) is the maximum ext[i][q] over remote QPUs already covered by
     previously selected comm logicals in the same QPU. Integer penalties retain
-    their exact value when comparing candidates.
+    their exact value when comparing candidates. A qubit with zero external
+    traffic can outscore a qubit whose traffic attracts a larger overlap penalty.
 
     This is a heuristic, and not a measured improvement: on random circuits
     mapped globally with two or three ports per QPU it does not consistently
@@ -183,9 +178,6 @@ def _select_comm_logicals(
                 ext_by_qpu[i][qj] += exact
                 ext_by_qpu[j][qi] += exact
 
-    for total in total_ext:
-        _require_finite_external_weight(total)
-
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for i, q in enumerate(qpu_of_logical):
         per_qpu[q].append(i)
@@ -199,69 +191,43 @@ def _select_comm_logicals(
             nodes.sort(key=lambda i: (total_ext[i], -i), reverse=True)
             comm.update(nodes[:slots])
             continue
-        selected: list[int] = []
+        remaining = set(nodes)
         covered_remote: set[int] = set()
 
-        for _ in range(slots):
-            best = None
-            best_score = None
-            for i in nodes:
-                if i in selected:
-                    continue
-                if total_ext[i] <= 0.0:
-                    continue
+        def rank(logical: int) -> tuple[Fraction, int]:
+            overlap = max(
+                (
+                    value
+                    for remote, value in ext_by_qpu[logical].items()
+                    if remote in covered_remote
+                ),
+                default=0,
+            )
+            return total_ext[logical] - penalty * overlap, -logical
 
-                overlap = max(
-                    (
-                        value
-                        for remote, value in ext_by_qpu[i].items()
-                        if remote in covered_remote
-                    ),
-                    default=0,
+        for _ in range(min(slots, len(nodes))):
+            best = max(remaining, key=rank)
+            remaining.remove(best)
+            comm.add(best)
+            remote_traffic = ext_by_qpu[best]
+            if remote_traffic:
+                covered_remote.add(
+                    max(remote_traffic, key=lambda qpu: (remote_traffic[qpu], -qpu))
                 )
-                # Cancel the overlapping traffic exactly. An ordinary float
-                # subtraction can erase small traffic to an uncovered QPU.
-                score = total_ext[i] - penalty * overlap
-                # `nodes` is built in ascending logical order, so a tie is always
-                # reached with i > best. Requiring a strict improvement therefore
-                # already resolves ties toward the lowest logical index.
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best = i
-
-            if best is None:
-                break
-            selected.append(best)
-            # mark the strongest remote neighbor as covered, with deterministic ties
-            best_logical = best
-            if ext_by_qpu[best_logical]:
-                remote_best = max(
-                    ext_by_qpu[best_logical],
-                    key=lambda r: (ext_by_qpu[best_logical][r], -r),
-                )
-                covered_remote.add(remote_best)
-
-        if len(selected) < slots:
-            # Communication ports are part of the physical capacity advertised by
-            # MultiQPUConfig.capacity_per_qpu().  Even when there is no external
-            # traffic (or all candidates have zero external score), fill the
-            # remaining port slots deterministically so dense local partitions do
-            # not overflow the compute-only region during initial-layout creation.
-            remaining = [i for i in nodes if i not in selected]
-            remaining.sort(key=lambda i: (total_ext[i], -i), reverse=True)
-            selected.extend(remaining[: slots - len(selected)])
-
-        for i in selected:
-            comm.add(i)
 
     return comm
 
 
-def _uses_standard_blocks(arch: MultiQPUArchitecture) -> bool:
-    return (
+def _custom_blocks(
+    arch: MultiQPUArchitecture, assignments: list[int]
+) -> dict[int, QPUBlock] | None:
+    """Read the custom blocks used by the placement once."""
+    if (
         getattr(arch.block_of_qpu, "__func__", None)
         is MultiQPUArchitecture.block_of_qpu
-    )
+    ):
+        return None
+    return {qpu: arch.block_of_qpu(qpu) for qpu in dict.fromkeys(assignments)}
 
 
 def build_initial_layout(
@@ -278,24 +244,31 @@ def build_initial_layout(
     assignments = _validate_layout_inputs(
         n_logical, qpu_of_logical, arch.cfg.n_qpus, comm_logicals=comm_logicals
     )
+    return _build_layout(
+        arch, assignments, comm_logicals, _custom_blocks(arch, assignments)
+    )
+
+
+def _build_layout(
+    arch: MultiQPUArchitecture,
+    assignments: list[int],
+    comm_logicals: set[int],
+    custom_blocks: Mapping[int, QPUBlock] | None,
+) -> list[int]:
     layout = [-1] * len(assignments)
     per_qpu: dict[int, list[int]] = defaultdict(list)
     for logical_index, qpu in enumerate(assignments):
         per_qpu[qpu].append(logical_index)
 
-    # Use the lazy ranges only for the standard block implementation. A custom
-    # block can choose different wire numbers or port positions.
-    standard_blocks = _uses_standard_blocks(arch)
-
     for qpu_id, logicals in per_qpu.items():
         comp_phys: Sequence[int]
         comm_phys: Sequence[int]
-        if standard_blocks:
+        if custom_blocks is None:
             comp_phys, comm_phys = arch._block_ranges(qpu_id)
             capacity = arch.block
             comm_slots = arch.cfg.comm_qubits_per_qpu
         else:
-            block = arch.block_of_qpu(qpu_id)
+            block = custom_blocks[qpu_id]
             comp_phys, comm_phys = block.compute, block.comm
             comm_slots = len(comm_phys)
             capacity = len(comp_phys) + comm_slots
@@ -330,6 +303,16 @@ def build_initial_layout(
 
     if any(x < 0 for x in layout):
         raise RuntimeError("Initial layout incomplete")
+    if custom_blocks is not None:
+        if len(set(layout)) != len(layout):
+            raise ValueError("initial layout reuses a physical qubit")
+        for physical, expected_qpu in zip(layout, assignments, strict=True):
+            owner = arch.qpu_of_phys(physical)
+            if owner != expected_qpu:
+                raise ValueError(
+                    f"physical qubit {physical} belongs to QPU {owner}, "
+                    f"expected QPU {expected_qpu}"
+                )
 
     return layout
 
@@ -366,20 +349,19 @@ def compute_layout_hints(
     assignments = _validate_layout_inputs(
         qc.num_qubits, qpu_of_logical, arch.cfg.n_qpus
     )
-    if _uses_standard_blocks(arch):
+    blocks = _custom_blocks(arch, assignments)
+    if blocks is None:
         slots = _validate_nonnegative_int(
             arch.cfg.comm_qubits_per_qpu, label="comm_slots_per_qpu"
         )
         ports = dict.fromkeys(assignments, slots)
     else:
-        ports = {
-            qpu: len(arch.block_of_qpu(qpu).comm) for qpu in dict.fromkeys(assignments)
-        }
+        ports = {qpu: len(block.comm) for qpu, block in blocks.items()}
     penalty = Fraction(_DEFAULT_DIVERSITY_PENALTY) if comm_mode == "diverse" else None
     weights = extract_twoq_weights(qc, block_operands=block_operands)
     comm = _select_comm_logicals(assignments, weights, ports, penalty)
 
-    init_layout = build_initial_layout(arch, qc.num_qubits, assignments, comm)
+    init_layout = _build_layout(arch, assignments, comm, blocks)
     return LayoutHints(
         qpu_of_logical=assignments,
         comm_logicals=comm,

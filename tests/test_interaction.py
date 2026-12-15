@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, SupportsIndex
 
 import numpy as np
@@ -200,12 +201,28 @@ def test_degree_and_cut_weight_handle_empty_inputs() -> None:
 
 
 @pytest.mark.parametrize(
+    "weight", [Decimal(2**53 + 1), Fraction(2**53 + 1), str(2**53 + 1)]
+)
+def test_integer_weight_is_exact_across_scalar_types(
+    weight: Decimal | Fraction | str,
+) -> None:
+    integer = 2**53 + 1
+    weights = {(0, 1): weight, (0, 2): 1}
+
+    assert cut_weight(weights, [0, 1, 1]) == float(integer + 1)
+    assert degree(weights, 3)[0] == float(integer + 1)
+
+
+@pytest.mark.parametrize(
     ("decay", "match"),
     [
         (True, "numeric, not boolean"),
         (0.0, r"within \(0, 1\]"),
         (-0.1, r"within \(0, 1\]"),
         (1.01, r"within \(0, 1\]"),
+        (Decimal("1.00000000000000000001"), r"within \(0, 1\]"),
+        (Fraction(2**60 + 1, 2**60), r"within \(0, 1\]"),
+        ("1.00000000000000000001", r"within \(0, 1\]"),
         (math.nan, "finite"),
         (math.inf, "finite"),
         (object(), "numeric"),
@@ -222,7 +239,9 @@ def test_validate_temporal_decay_rejects_invalid_values(
         validate_temporal_decay(decay, label="temporal_decay")
 
 
-@pytest.mark.parametrize("decay", [1, 1.0, "0.5", Decimal("0.25")])
+@pytest.mark.parametrize(
+    "decay", [1, 1.0, "0.5", Decimal("0.25"), Fraction(2**60 - 1, 2**60)]
+)
 def test_validate_temporal_decay_accepts_valid_values(decay: object) -> None:
     assert 0.0 < validate_temporal_decay(decay) <= 1.0
 

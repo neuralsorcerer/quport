@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from math import inf, nan
+from sys import float_info
 from typing import Any, cast
 
 import pytest
@@ -75,6 +76,26 @@ def test_comm_selection_preserves_small_external_weights(
 
     assert chooser(5, assignments, weights, 2, 1) == {1, 2}
     assert chooser(5, assignments, dict(reversed(weights.items())), 2, 1) == {1, 2}
+
+
+@pytest.mark.parametrize(
+    "chooser", [choose_comm_logicals, choose_comm_logicals_diverse]
+)
+def test_comm_selection_ranks_external_totals_beyond_float_range(
+    chooser: Chooser,
+) -> None:
+    largest = float_info.max
+    weights = {
+        (0, 2): largest,
+        (0, 3): largest,
+        (1, 2): largest / 2,
+        (1, 3): largest / 2,
+    }
+    assignments = [0, 0, 1, 1]
+
+    assert chooser(4, assignments, weights, 2, 1) == {0, 2}
+    scaled = {edge: weight / 4 for edge, weight in weights.items()}
+    assert chooser(4, assignments, scaled, 2, 1) == {0, 2}
 
 
 @pytest.mark.parametrize(
@@ -207,6 +228,17 @@ def test_diverse_comm_selection_orders_scores_with_overflowing_penalties() -> No
     assert result == {0, 2, 3, 5}
 
 
+def test_diverse_comm_selection_compares_idle_qubits_with_negative_scores() -> None:
+    assignments = [0, 0, 0, 1]
+    weights = {(0, 3): 6.0, (1, 3): 4.0}
+
+    # Qubit 0 covers QPU 1 first. The remaining scores on QPU 0 are -4 and 0.
+    assert choose_comm_logicals_diverse(
+        4, assignments, weights, 2, 2, diversity_penalty=2.0
+    ) == {0, 2, 3}
+    assert choose_comm_logicals_diverse(4, assignments, weights, 2, 2) == {0, 1, 3}
+
+
 def test_diverse_comm_selection_prefers_remote_qpu_coverage() -> None:
     comm = choose_comm_logicals_diverse(
         5,
@@ -268,8 +300,11 @@ def test_layout_hints_use_an_architectures_custom_communication_positions() -> N
 def test_layout_hints_use_each_custom_blocks_actual_port_count(
     mode: str, first_qpu_ports: int
 ) -> None:
+    queried_qpus = []
+
     class CustomArchitecture(MultiQPUArchitecture):
         def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            queried_qpus.append(qpu_id)
             block = super().block_of_qpu(qpu_id)
             wires = block.compute + block.comm
             ports = first_qpu_ports if qpu_id == 0 else 3
@@ -287,6 +322,7 @@ def test_layout_hints_use_each_custom_blocks_actual_port_count(
 
     hints = compute_layout_hints(circuit, arch, partition, comm_mode=mode)
 
+    assert queried_qpus == [0, 1]
     assert hints.comm_logicals == ({2, 3, 4, 5} if first_qpu_ports else {3, 4, 5})
     actual = {
         logical
@@ -294,6 +330,31 @@ def test_layout_hints_use_each_custom_blocks_actual_port_count(
         if physical in arch.block_of_qpu(partition[logical]).comm
     }
     assert actual == hints.comm_logicals
+
+
+@pytest.mark.parametrize(
+    ("wires", "message"),
+    [
+        ([0, 0], "reuses a physical qubit"),
+        ([2, 3], "belongs to QPU 1, expected QPU 0"),
+        ([0, 4], "physical qubit index out of range"),
+    ],
+)
+def test_custom_layout_rejects_invalid_physical_wires(
+    wires: list[int], message: str
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            return QPUBlock(compute=wires, comm=[])
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+
+    with pytest.raises(ValueError, match=message):
+        build_initial_layout(arch, 2, [0, 0], set())
+    with pytest.raises(ValueError, match=message):
+        compute_layout_hints(QuantumCircuit(2), arch, [0, 0])
 
 
 def test_initial_layout_uses_spare_ports_from_a_sparse_communication_range() -> None:

@@ -1584,6 +1584,8 @@ def test_topology_schedule_plan_handles_circuits_without_dag_layers() -> None:
 
 
 def test_topology_schedule_plan_records_multihop_link_utilization() -> None:
+    from dataclasses import replace
+
     cfg = MultiQPUConfig(
         n_qpus=4,
         compute_qubits_per_qpu=1,
@@ -1597,7 +1599,8 @@ def test_topology_schedule_plan_records_multihop_link_utilization() -> None:
     # the ring.  The deterministic shortest path is 0 -> 1 -> 2.
     qc.cx(0, 4)
 
-    plan = estimate_topology_schedule_plan(qc, arch, LatencyModel())
+    model = LatencyModel()
+    plan = estimate_topology_schedule_plan(qc, arch, model)
 
     round_trace = next(
         layer.remote_rounds[0] for layer in plan.layers if layer.remote_ops
@@ -1605,6 +1608,28 @@ def test_topology_schedule_plan_records_multihop_link_utilization() -> None:
     assert round_trace.qpu_pairs == ((0, 2),)
     assert round_trace.qpu_ports_used == (1, 0, 1, 0)
     assert round_trace.link_utilization == (((0, 1), 1), ((1, 2), 1))
+
+    (layer,) = plan.layers
+    reordered_round = replace(
+        round_trace, link_utilization=round_trace.link_utilization[::-1]
+    )
+    reordered = replace(
+        plan, layers=(replace(layer, remote_rounds=(reordered_round,)),)
+    )
+    assert audit_topology_schedule_plan(reordered, arch, model, qc) == ()
+
+    repeated_round = replace(
+        round_trace,
+        link_utilization=(
+            *round_trace.link_utilization,
+            round_trace.link_utilization[0],
+        ),
+    )
+    repeated = replace(plan, layers=(replace(layer, remote_rounds=(repeated_round,)),))
+    assert any(
+        "pairs consume" in problem
+        for problem in audit_topology_schedule_plan(repeated, arch, model, qc)
+    )
 
 
 def test_topology_schedule_plan_records_switch_reconfiguration_delay() -> None:
@@ -3818,6 +3843,9 @@ def test_list_estimators_follow_conditions_outside_classical_arguments(
         ("switch", 6.0),
         ("box_independent", 6.0),
         ("box_dependent", 12.0),
+        ("float_literal", 6.0),
+        ("float_integer_literal", 6.0),
+        ("float_fraction", 12.0),
         ("nested_read", 12.0),
         ("store", 12.0),
         ("else_measure", 12.0),
@@ -3853,11 +3881,17 @@ def test_indexed_control_schedules_the_bits_it_accesses(
     if body_access == "captured_var":
         flag = qc.add_var("flag", False)
         qc.store(flag, bits[1])
-    index = (
-        qc.add_var("index", expr.lift(0, types.Uint(1)))
-        if body_access == "dynamic_index"
-        else 0
-    )
+    if body_access == "dynamic_index":
+        index = qc.add_var("index", expr.lift(0, types.Uint(1)))
+    elif body_access.startswith("float_"):
+        value = {
+            "float_literal": 0.0,
+            "float_integer_literal": 0,
+            "float_fraction": 0.5,
+        }[body_access]
+        index = expr.cast(expr.Value(value, types.Float()), types.Uint(1))
+    else:
+        index = 0
     selector = expr.index(bits, index)
     if body_access == "switch":
         with qc.switch(selector) as case:
@@ -3932,6 +3966,55 @@ def test_indexed_control_maps_body_bits_by_operand_position() -> None:
     summary = estimate_entanglement_schedule(qc, arch, model)
     assert summary.makespan == 12.0
     assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("read", "expected", "expected_layered"),
+    [("none", 6.0, 6.0), ("ready", 6.0, 7.0), ("delayed", 12.0, 12.0)],
+)
+def test_box_waits_only_for_captured_variables_it_uses(
+    read: str, expected: float, expected_layered: float
+) -> None:
+    from qiskit.circuit import BoxOp
+
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        estimate_entanglement_schedule,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    circuit = QuantumCircuit(arch.n_phys, 1)
+    ready = circuit.add_var("ready", True)
+    delayed = circuit.add_var("delayed", False)
+    for _ in range(5):
+        circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.store(delayed, circuit.clbits[0])
+
+    body = QuantumCircuit(1, captures=[ready, delayed])
+    if read == "none":
+        body.x(0)
+    else:
+        with body.if_test(ready if read == "ready" else delayed):
+            body.x(0)
+    circuit.append(BoxOp(body), [arch.block])
+    assert set(body.iter_captured_vars()) == {ready, delayed}
+    for _ in range(5):
+        circuit.x(arch.block)
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    # The ready variable's initial Store occupies a DAG layer alongside an X.
+    layered = estimate_parallel_makespan_layered(circuit, arch, model)
+    assert layered.makespan == expected_layered
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert topology.summary.makespan == expected_layered
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    assert entanglement.makespan == expected
+    assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
 
 
 def test_indexed_store_does_not_wait_for_an_unrelated_register_bit() -> None:
