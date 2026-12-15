@@ -18,9 +18,16 @@ pytest.importorskip("qiskit")
 from qiskit import QuantumCircuit, qasm2
 from qiskit.circuit import Gate
 from qiskit.exceptions import MissingOptionalLibraryError
+from rich.text import Text
 from typer.testing import CliRunner
 
 from quport.cli import _load_or_random_circuit, _load_qasm_circuit, _qasm_version, app
+
+
+def _diagnostic_text(output: str) -> str:
+    """Read the message across Rich panel lines and ANSI styles."""
+    plain = Text.from_ansi(output).plain
+    return " ".join(plain.replace("│", "").split())
 
 
 @pytest.mark.parametrize(
@@ -7818,7 +7825,7 @@ def test_qasm2_rejects_nonfinite_values_inside_called_gates(
     )
 
     assert result.exit_code == 2, result.output
-    output = " ".join(result.output.split())
+    output = _diagnostic_text(result.output)
     assert "Unable to parse OpenQASM 2" in output
     assert "numeric values for 'rx' must be finite" in output
     assert destination.read_bytes() == b"previous output"
@@ -8568,7 +8575,7 @@ def test_cli_writers_protect_nested_qasm2_includes(
     )
 
     assert result.exit_code == 2, result.output
-    assert "--input-qasm include" in " ".join(result.output.replace("│", "").split())
+    assert "--input-qasm include" in _diagnostic_text(result.output)
     assert gate.read_text(encoding="utf-8") == original
     assert list(bundle.iterdir()) == [gate]
 

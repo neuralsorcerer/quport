@@ -587,6 +587,20 @@ def _unitary_diagonal_positions(
     explicit = _uses_stored_unitary(operation)
     if not explicit and num_qubits > _MAX_UNITARY_QUBITS:
         return None
+
+    definition = getattr(operation, "_definition", None)
+    if (
+        not explicit
+        and isinstance(definition, QuantumCircuit)
+        and definition.num_qubits == num_qubits
+        and _needs_compiled_definition_proof(operation)
+    ):
+        # An empty executed proof leaves nothing for the nominal matrix to
+        # confirm. In particular, that matrix can exponentiate a Pauli
+        # generator whose compiled definition does something else.
+        if not _circuit_diagonal_positions(definition, ancestors | {id(operation)}):
+            return frozenset()
+
     from qiskit.quantum_info import Operator
 
     try:

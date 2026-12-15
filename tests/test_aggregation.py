@@ -138,10 +138,11 @@ def test_native_basis_maps_keep_a_cat_copy_on_a_fixed_label(family: str) -> None
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("replacement", [False, True])
 def test_executed_pauli_evolution_breaks_the_cat_copy(
-    wrapped: bool, replacement: bool
+    wrapped: bool, replacement: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dataclasses import replace
 
+    import numpy as np
     from qiskit.circuit.library import PauliEvolutionGate
     from qiskit.quantum_info import Operator, SparsePauliOp
     from qiskit.synthesis import MatrixExponential
@@ -167,6 +168,15 @@ def test_executed_pauli_evolution_breaks_the_cat_copy(
         body.append(evolution, [0])
         operation = body.to_gate()
 
+    nominal_matrix = PauliEvolutionGate.to_matrix
+    matrix_calls = 0
+
+    def count_nominal_matrix(gate: PauliEvolutionGate) -> np.ndarray:
+        nonlocal matrix_calls
+        matrix_calls += 1
+        return nominal_matrix(gate)
+
+    monkeypatch.setattr(PauliEvolutionGate, "to_matrix", count_nominal_matrix)
     arch = _arch(compute=1)
     circuit = QuantumCircuit(arch.n_phys)
     circuit.cx(0, 2)
@@ -182,6 +192,7 @@ def test_executed_pauli_evolution_breaks_the_cat_copy(
     )
     with pytest.raises(ValueError, match="instruction 1 .*not diagonal"):
         build_telegate_circuit(circuit, arch, supplied)
+    assert matrix_calls == 0
 
 
 def test_local_gates_do_not_disturb_an_unrelated_cat_copy() -> None:
