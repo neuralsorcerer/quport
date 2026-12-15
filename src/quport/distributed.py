@@ -100,6 +100,7 @@ from quport._phase import (
     _DeferredPhaseProduct,
     _DeferredScalarPhaseGate,
     _PhaseBinding,
+    _symbolic_phase_scale_loses_small_inputs,
     finite_phase_angle,
     split_numeric_phase,
     split_raw_phase,
@@ -1155,7 +1156,11 @@ def _phase_finite_power_base(value: object) -> bool:
 
 
 def _phase_replay_expression(
-    phase: ParameterExpression, *, legacy: bool
+    phase: ParameterExpression,
+    *,
+    legacy: bool,
+    allow_snapshot: bool = True,
+    parameter_name: Callable[[Parameter], str] | None = None,
 ) -> ast.expr | None:
     remaining = _MAX_PHASE_REPLAY_STEPS
     remaining_nodes = _MAX_PHASE_REPLAY_NODES
@@ -1165,6 +1170,11 @@ def _phase_replay_expression(
     if len({parameter.uuid for parameter in parameters}) != len(parameters):
         return None
     labels: dict[Parameter, str] = {}
+
+    def name_for(parameter: Parameter) -> str:
+        return (
+            parameter_name(parameter) if parameter_name is not None else parameter.name
+        )
 
     def label(parameter: Parameter) -> str:
         # Earlier replay operands can have been removed or renamed by a
@@ -1199,7 +1209,7 @@ def _phase_replay_expression(
         if value is None:
             return stack.pop() if stack else None
         if isinstance(value, Parameter):
-            name = label(value) if legacy else value.name
+            name = label(value) if legacy else name_for(value)
             return (
                 ast.Name(id=name, ctx=ast.Load())
                 if name and name.isidentifier()
@@ -1310,19 +1320,26 @@ def _phase_replay_expression(
         return expression
     if expression is not None:
         names = {
-            label(parameter): ast.Name(id=parameter.name, ctx=ast.Load())
+            label(parameter): ast.Name(id=name_for(parameter), ctx=ast.Load())
             for parameter in parameters
-            if parameter.name.isidentifier()
+            if name_for(parameter).isidentifier()
         }
         expression = replace_names(expression, names, final=True)
     if not user_substitution and (expression is not None or not saw_substitution):
         return expression
     # Legacy QPY retains the caller's substitution dictionaries by reference.
     # Check their replay against the immutable, grouped symbolic expression.
-    if expression is not None and _phase_substitution_matches(phase, expression):
+    parameter_symbols = (
+        {name_for(parameter): parameter.name for parameter in parameters}
+        if parameter_name is not None
+        else None
+    )
+    if expression is not None and _phase_substitution_matches(
+        phase, expression, parameter_symbols=parameter_symbols
+    ):
         return expression
     # The snapshot's own spelling can retain that grouping when replay fails.
-    if remaining < 0 or remaining_nodes < 0:
+    if not allow_snapshot or remaining < 0 or remaining_nodes < 0:
         return None
     return _legacy_phase_snapshot(phase)
 
@@ -1406,7 +1423,11 @@ def _legacy_phase_snapshot(phase: ParameterExpression) -> ast.expr | None:
 
 
 def _phase_substitution_matches(
-    phase: ParameterExpression, expression: ast.expr, *, immutable: bool = False
+    phase: ParameterExpression,
+    expression: ast.expr,
+    *,
+    immutable: bool = False,
+    parameter_symbols: Mapping[str, str] | None = None,
 ) -> bool:
     """Prove bounded scalar arithmetic preserves Symengine's grouping."""
     import symengine
@@ -1473,7 +1494,11 @@ def _phase_substitution_matches(
 
     def symbolic(node: ast.expr) -> Any:
         if isinstance(node, ast.Name):
-            return symengine.Symbol(node.id)
+            return symengine.Symbol(
+                parameter_symbols.get(node.id, node.id)
+                if parameter_symbols is not None
+                else node.id
+            )
         if isinstance(node, ast.Constant):
             return symengine.sympify(node.value)
         if isinstance(node, ast.UnaryOp):
@@ -3569,6 +3594,8 @@ def reassemble_distributed_program(
     source_indices: list[int] = []
     marker_qpus_by_ordinal: list[list[int]] = []
     permutations: list[list[int] | None] = []
+    phase_upgrades_by_ordinal: dict[int, _VerifiedPhaseUpgrades] = {}
+    restore_phase_precision = _symbolic_phase_scale_loses_small_inputs()
     declared_markers: dict[tuple[int, int], int] = {}
     source_input_names: dict[Parameter, str] = {}
     source_inputs: dict[str, Parameter] = {}
@@ -3634,6 +3661,9 @@ def reassemble_distributed_program(
         source_indices.append(index)
         marker_qpus_by_ordinal.append(marker_qpus)
         permutations.append(permutation)
+        phase_upgrades: _VerifiedPhaseUpgrades | None = (
+            {} if restore_phase_precision else None
+        )
         operation_inputs = _check_manifest_describes(
             entry,
             op,
@@ -3642,7 +3672,10 @@ def reassemble_distributed_program(
             wires=wires,
             declarations=clbit_declarations,
             phase_names=phase_names,
+            phase_upgrades=phase_upgrades,
         )
+        if phase_upgrades:
+            phase_upgrades_by_ordinal[entry] = phase_upgrades
         for parameter, name in operation_inputs.items():
             if (
                 source_input_names.setdefault(parameter, name) != name
@@ -4058,8 +4091,11 @@ def reassemble_distributed_program(
             permutation = permutations[ordinal]
             if permutation is not None:
                 operands = [operands[slot] for slot in permutation]
+            operation = source.operation
+            if (upgrades := phase_upgrades_by_ordinal.get(ordinal)) is not None:
+                operation = _apply_verified_phase_upgrades(operation, upgrades)
             out.append(
-                source.operation,
+                operation,
                 [out.qubits[operand] for operand in operands],
                 carried_clbits(source),
             )
@@ -5043,7 +5079,7 @@ def _portable_gate_definition_digest(operation: object) -> str | None:
 
 def _generated_two_wire_phase_state(name: str) -> int | None:
     """Identify Qiskit's generated names for a two-wire controlled scalar."""
-    match = re.fullmatch(r"cccircuit-[0-9]+(?:_o([12]))?", name)
+    match = re.fullmatch(r"cccircuit-[0-9]+(?:_o([012]))?", name)
     if match is None:
         return None
     return int(match[1] or 3)
@@ -5067,29 +5103,27 @@ def _two_wire_phase_definition(operation: object) -> QuantumCircuit | None:
     return definition
 
 
-def _generated_two_wire_phase_digest(
-    operation: object,
-    state: int,
-    phase_names: Callable[[], Mapping[Parameter, str]],
-    indices: tuple[Parameter | None, ...] = (),
-) -> str | None:
-    """Prove the open-wire flips and sole relative phase through QASM aliases."""
+def _generated_two_wire_phase_argument(operation: object, state: int) -> object:
+    """Find the sole phase after proving the two-wire wrapper's open controls."""
     gate: Any = operation
     if state != 3:
         outer = _two_wire_phase_definition(operation)
-        if outer is None or len(outer.data) != 3:
+        flips = 2 - state.bit_count()
+        if outer is None or len(outer.data) != 2 * flips + 1:
             return None
-        first, middle, last = outer.data
-        if not (
-            is_standard_gate(first.operation)
-            and first.operation.name == "x"
-            and is_standard_gate(last.operation)
-            and last.operation.name == "x"
-            and first.qubits == last.qubits
-            and 3 ^ (1 << outer.find_bit(first.qubits[0]).index) == state
-        ):
-            return None
-        gate = middle.operation
+        open_wires = {
+            qubit for bit, qubit in enumerate(outer.qubits) if not state & (1 << bit)
+        }
+        for side in (outer.data[:flips], outer.data[flips + 1 :]):
+            if (
+                any(
+                    not is_standard_gate(item.operation) or item.operation.name != "x"
+                    for item in side
+                )
+                or {item.qubits[0] for item in side} != open_wires
+            ):
+                return None
+        gate = outer.data[flips].operation
 
     seen = set()
     while type(gate) is not CPhaseGate:
@@ -5100,9 +5134,111 @@ def _generated_two_wire_phase_digest(
         gate = definition.data[0].operation
     if gate.ctrl_state != 1:
         return None
-    argument = gate.params[0]
+    return gate.params[0]
+
+
+def _generated_phase_parameter_token(parameter: Parameter) -> str:
+    return f"input_{parameter.uuid.hex}"
+
+
+def _generated_phase_expression(
+    argument: ParameterExpression, *, live_wrapper: bool = False
+) -> ast.expr | None:
+    expression = _phase_replay_expression(
+        argument,
+        legacy=hasattr(argument, "_symbol_expr"),
+        allow_snapshot=False,
+        parameter_name=_generated_phase_parameter_token,
+    )
+    if (
+        live_wrapper
+        and isinstance(expression, ast.BinOp)
+        and isinstance(expression.op, ast.Add)
+        and _phase_numeric_literal(expression.left) == 0
+    ):
+        # Qiskit's floor control synthesis adds a zero circuit phase.
+        expression = expression.right
+    return expression
+
+
+def _generated_phase_multiplier(
+    expression: ast.expr, parameter: Parameter
+) -> float | None:
+    if not isinstance(expression, ast.BinOp) or not isinstance(expression.op, ast.Mult):
+        return None
+    symbol, literal = expression.left, expression.right
+    if not isinstance(symbol, ast.Name):
+        symbol, literal = literal, symbol
+    if not isinstance(
+        symbol, ast.Name
+    ) or symbol.id != _generated_phase_parameter_token(parameter):
+        return None
+    coefficient = _phase_numeric_literal(literal)
+    multiplier = finite_phase_angle(coefficient)
+    return multiplier if multiplier is not None and multiplier == coefficient else None
+
+
+def _portable_generated_phase_expression(
+    argument: ParameterExpression, *, live_wrapper: bool
+) -> bool:
+    if isinstance(argument, Parameter):
+        return True
+    parameters = tuple(argument.parameters)
+    if not 1 <= len(parameters) <= 2:
+        return False
+    expression = _generated_phase_expression(argument, live_wrapper=live_wrapper)
+    if expression is None:
+        return False
+
+    def phase_parameter(node: ast.expr) -> Parameter | None:
+        for parameter in parameters:
+            if (
+                isinstance(node, ast.Name)
+                and node.id == _generated_phase_parameter_token(parameter)
+                or _generated_phase_multiplier(node, parameter) is not None
+            ):
+                return parameter
+        return None
+
+    if isinstance(expression, ast.BinOp) and isinstance(
+        expression.op, ast.Add | ast.Sub
+    ):
+        base, offset = expression.left, expression.right
+        if len(parameters) == 2:
+            first, second = phase_parameter(base), phase_parameter(offset)
+            return first is not None and second is not None and first != second
+        if (
+            isinstance(expression.op, ast.Add)
+            and _phase_numeric_literal(base) is not None
+        ):
+            base, offset = offset, base
+        literal = _phase_numeric_literal(offset)
+        if (
+            (value := finite_phase_angle(literal)) is None
+            or not value
+            or value != literal
+        ):
+            return False
+        expression = base
+    return len(parameters) == 1 and phase_parameter(expression) is not None
+
+
+def _generated_two_wire_phase_digest(
+    operation: object,
+    state: int,
+    phase_names: Callable[[], Mapping[Parameter, str]],
+    indices: tuple[Parameter | None, ...] = (),
+) -> str | None:
+    """Digest a proven control state and a phase with unambiguous evaluation order."""
+    argument = _generated_two_wire_phase_argument(operation, state)
     angle: float | dict[str, Any] | None = _control_gate_angle(argument)
-    if angle is None and isinstance(argument, ParameterExpression):
+    if (
+        angle is None
+        and isinstance(argument, ParameterExpression)
+        and _portable_generated_phase_expression(
+            argument, live_wrapper=type(operation) is ControlledGate
+        )
+    ):
         angle = _control_affine_angle(argument, phase_names, indices, portable=True)
     if angle is None:
         return None
@@ -5113,6 +5249,77 @@ def _generated_two_wire_phase_digest(
         sort_keys=True,
     ).encode("ascii")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _restore_generated_phase_precision(
+    operation: object, state: int, indices: tuple[Parameter | None, ...] = ()
+) -> Gate | None:
+    """Restore a verified wrapper's single binary64 product on affected SDKs."""
+    if not isinstance(operation, Gate) or type(operation) is not Gate:
+        return None
+    argument = _generated_two_wire_phase_argument(operation, state)
+    if not isinstance(argument, ParameterExpression) or len(argument.parameters) != 1:
+        return None
+    expression = _generated_phase_expression(argument)
+    if expression is None:
+        return None
+    (parameter,) = argument.parameters
+    multiplier = _generated_phase_multiplier(expression, parameter)
+    if (
+        multiplier is None
+        or parameter in indices
+        or _argument_parameters(operation) != {parameter}
+    ):
+        return None
+    restored = _DeferredControlledPhaseGate(
+        parameter, (1,), 2, state, multiplication=_DeferredPhaseProduct(multiplier)
+    )
+    restored.label = operation.label
+    return restored
+
+
+_VerifiedPhaseUpgrades: TypeAlias = dict[tuple[int, ...], Gate]
+
+
+def _apply_verified_phase_upgrades(
+    operation: Any, upgrades: _VerifiedPhaseUpgrades
+) -> Any:
+    """Replace only the verified instructions using their original block positions."""
+    parents = {path[:depth] for path in upgrades for depth in range(0, len(path), 2)}
+
+    def visit(operation: Any, path: tuple[int, ...]) -> Any:
+        if (replacement := upgrades.get(path)) is not None:
+            return replacement
+        if path not in parents or not isinstance(operation, ControlFlowOp):
+            return operation
+        blocks = []
+        for index, block in enumerate(operation.blocks):
+            items = []
+            changed = False
+            for offset, item in enumerate(block.data):
+                original = item.operation
+                updated = visit(original, (*path, index, offset))
+                changed |= updated is not original
+                items.append(
+                    item if updated is original else item.replace(operation=updated)
+                )
+            if changed:
+                rebuilt = block.copy_empty_like()
+                if rebuilt.global_phase != block.global_phase:
+                    rebuilt.global_phase = 0
+                    rebuilt.append(GlobalPhaseGate(block.global_phase), [])
+                for item in items:
+                    rebuilt.append(item, copy=False)
+                blocks.append(rebuilt)
+            else:
+                blocks.append(block)
+        updated = operation.replace_blocks(blocks)
+        updated.label = operation.label
+        if isinstance(operation, ForLoopOp):
+            _carry_unused_uint_loop_declaration(operation, updated)
+        return updated
+
+    return visit(operation, ())
 
 
 def _generated_two_wire_source_state(operation: Any) -> int | None:
@@ -5274,6 +5481,8 @@ def _control_record(
     trim_padding: bool = False,
     phase_names: Callable[[], Mapping[Parameter, str]] | None = None,
     phase_indices: tuple[Parameter | None, ...] = (),
+    phase_upgrades: _VerifiedPhaseUpgrades | None = None,
+    phase_path: tuple[int, ...] = (),
 ) -> dict[str, Any] | None:
     """Describe control selectors without treating a body drawing as code."""
     from qiskit.qasm3.exceptions import QASM3ExporterError
@@ -5528,6 +5737,11 @@ def _control_record(
                 # OpenQASM spells a bare barrier with every wire in its
                 # scope. Older manifests only omitted the original bare form.
                 instruction_qubits = block.qubits
+            child_path = (
+                (*phase_path, block_index, raw_offset)
+                if phase_upgrades is not None
+                else ()
+            )
             child = _control_record(
                 instruction.operation,
                 block_positions,
@@ -5540,6 +5754,8 @@ def _control_record(
                 record_body_gates=record_body_gates,
                 phase_names=phase_names,
                 phase_indices=phase_indices,
+                phase_upgrades=phase_upgrades,
+                phase_path=child_path,
                 classical_args=(
                     None
                     if classical_args is None
@@ -5555,23 +5771,32 @@ def _control_record(
                 nested.append(
                     {"block": block_index, "instruction": offset, "control": child}
                 )
-            if (
-                record_body_gates
-                and (
-                    gate := _control_body_gate(
-                        instruction.operation,
-                        phase_names,
-                        phase_indices,
-                        (
-                            None
-                            if written_control is None
-                            else written_gates.get((block_index, offset), {})
-                        ),
-                    )
+            if record_body_gates:
+                written_gate = (
+                    None
+                    if written_control is None
+                    else written_gates.get((block_index, offset), {})
                 )
-                is not None
-            ):
-                body_gates.append({"block": block_index, "instruction": offset, **gate})
+                gate = _control_body_gate(
+                    instruction.operation, phase_names, phase_indices, written_gate
+                )
+                if gate is not None:
+                    record = {"block": block_index, "instruction": offset, **gate}
+                    body_gates.append(record)
+                    if (
+                        phase_upgrades is not None
+                        and record == written_gate
+                        and "definition_sha256" in gate
+                        and isinstance(name := gate.get("gate"), str)
+                        and (state := _generated_two_wire_phase_state(name)) is not None
+                        and (
+                            upgrade := _restore_generated_phase_precision(
+                                instruction.operation, state, phase_indices
+                            )
+                        )
+                        is not None
+                    ):
+                        phase_upgrades[child_path] = upgrade
             if phase_aware and _may_exit_control_scope(instruction.operation):
                 after_exits.append([])
                 if exact_phases:
@@ -7706,6 +7931,7 @@ def _check_manifest_describes(
     wires: list[tuple[int, int]] | None,
     declarations: dict[Clbit, int] | None,
     phase_names: Callable[[], Mapping[Parameter, str]],
+    phase_upgrades: _VerifiedPhaseUpgrades | None = None,
 ) -> dict[Parameter, str]:
     """Check that a manifest entry names the gate, parameters and bits it runs.
 
@@ -7722,18 +7948,22 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
         )
-    if (
-        digest is not None
-        and digest != _portable_gate_definition_digest(source.operation)
-        and (
-            (state := _generated_two_wire_phase_state(op.name)) is None
-            or digest
-            != _generated_two_wire_phase_digest(source.operation, state, phase_names)
-        )
+    if digest is not None and digest != _portable_gate_definition_digest(
+        source.operation
     ):
-        raise ValueError(
-            f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
-        )
+        state = _generated_two_wire_phase_state(op.name)
+        if state is None or digest != _generated_two_wire_phase_digest(
+            source.operation, state, phase_names
+        ):
+            raise ValueError(
+                f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
+            )
+        if (
+            phase_upgrades is not None
+            and (upgrade := _restore_generated_phase_precision(source.operation, state))
+            is not None
+        ):
+            phase_upgrades[()] = upgrade
     # A root operation tag identifies records that name the structure of
     # every control node. Older records only named selectors and typed loops.
     include_structure = isinstance(op.control, Mapping) and "operation" in op.control
@@ -7930,6 +8160,7 @@ def _check_manifest_describes(
             phase_aware=phase_aware,
             record_body_gates=record_body_gates,
             phase_names=phase_names,
+            phase_upgrades=phase_upgrades,
             written_control=(
                 declared_control if isinstance(declared_control, Mapping) else None
             ),
@@ -7950,6 +8181,8 @@ def _check_manifest_describes(
         ):
             # The exporter adds trailing zero-duration references to keep an
             # idle formal qubit in the scope after OpenQASM import.
+            if phase_upgrades is not None:
+                phase_upgrades.clear()
             unpadded = _control_record(
                 source.operation,
                 positions,
@@ -7961,6 +8194,7 @@ def _check_manifest_describes(
                 phase_aware=phase_aware,
                 record_body_gates=record_body_gates,
                 phase_names=phase_names,
+                phase_upgrades=phase_upgrades,
                 written_control=declared_control,
                 trim_padding=True,
             )

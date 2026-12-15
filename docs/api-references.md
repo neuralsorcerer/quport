@@ -605,10 +605,19 @@ Field meanings:
   represented.
 - `definition_sha256` verifies a portable, fully bound custom gate definition
   or a supported generated two-wire phase. For a generated phase, the digest
-  covers the selected control state and the scoped phase expression.
+  covers the selected control state and a scoped angle with verifiable
+  evaluation order.
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
   in the JSON record and the OpenQASM call.
+  Older digests of compound affine angles can omit evaluation order. A
+  generated wrapper needs a supported angle shape to use its renamed gate
+  during replay.
+  On Qiskit versions that lose a scale when binding a tiny input, reassembly
+  defers a verified single literal product until the input is bound. This
+  preserves the legacy binary64 multiplication. Bind those inputs before
+  compiling the reassembled circuit when the target basis needs the numeric
+  angle.
 - `qasm_input_aliases` records the source and exported input names for a remote
   gate whose symbolic arguments use renamed inputs. Reassembly checks the
   names before comparing the complete parameter expressions. A validated

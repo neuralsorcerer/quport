@@ -295,6 +295,49 @@ def test_layout_hints_use_an_architectures_custom_communication_positions() -> N
     assert tuple(hints.initial_layout) in interconnect.get_edges()
 
 
+def test_custom_layout_returns_builtin_physical_indices() -> None:
+    import json
+
+    import numpy as np
+
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            block = super().block_of_qpu(qpu_id)
+            return QPUBlock(
+                compute=list(map(np.int64, block.compute)),
+                comm=list(map(np.uint64, block.comm)),
+            )
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    qc = QuantumCircuit(2)
+    qc.cx(0, 1)
+    assignments = [0, 1]
+
+    hints = compute_layout_hints(qc, arch, assignments)
+    initial = build_initial_layout(arch, 2, assignments, {1})
+    assert json.loads(json.dumps(hints.initial_layout)) == [1, 3]
+    assert json.loads(json.dumps(initial)) == [0, 3]
+
+
+@pytest.mark.parametrize("owner", [False, 0.0])
+def test_custom_layout_rejects_nonintegral_qpu_owners(owner: object) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            return super().block_of_qpu(qpu_id)
+
+        def qpu_of_phys(self, p: int) -> int:
+            return cast(Any, owner)
+
+    arch = CustomArchitecture(MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1))
+
+    with pytest.raises(ValueError, match=r"qpu_of_phys\(0\) must be an integer"):
+        build_initial_layout(arch, 1, [0], set())
+    with pytest.raises(ValueError, match=r"qpu_of_phys\(1\) must be an integer"):
+        compute_layout_hints(QuantumCircuit(1), arch, [0])
+
+
 @pytest.mark.parametrize("mode", ["topk", "diverse"])
 @pytest.mark.parametrize("first_qpu_ports", [0, 1])
 def test_layout_hints_use_each_custom_blocks_actual_port_count(

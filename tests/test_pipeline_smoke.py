@@ -5516,8 +5516,11 @@ def test_symbolic_phase_with_many_controls_keeps_its_parameter() -> None:
         ("crz", ("p", "cx"), 16),
         ("crz", ("u", "rz", "cx"), 2),
         ("crz", ("rz", "sx", "x", "cx"), 16),
+        ("crx", ("rx", "cz"), 16),
+        ("crx", ("u", "cz", "cx"), 16),
         ("cry", ("u", "cx"), 16),
         ("cry", ("ry", "rz", "cx"), 16),
+        ("cry", ("ry", "cz"), 16),
     ],
 )
 @pytest.mark.parametrize("state", [0, 1])

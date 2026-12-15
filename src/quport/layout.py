@@ -301,13 +301,19 @@ def _build_layout(
         for logical, physical in zip(comp_l, available_phys, strict=False):
             layout[logical] = physical
 
+    if custom_blocks is not None:
+        if not all(_is_integral_index(physical) for physical in layout):
+            raise ValueError("physical qubit index must be an integer")
+        layout = [int(physical) for physical in layout]
     if any(x < 0 for x in layout):
         raise RuntimeError("Initial layout incomplete")
     if custom_blocks is not None:
         if len(set(layout)) != len(layout):
             raise ValueError("initial layout reuses a physical qubit")
         for physical, expected_qpu in zip(layout, assignments, strict=True):
-            owner = arch.qpu_of_phys(physical)
+            owner = _validate_nonnegative_int(
+                arch.qpu_of_phys(physical), label=f"qpu_of_phys({physical})"
+            )
             if owner != expected_qpu:
                 raise ValueError(
                     f"physical qubit {physical} belongs to QPU {owner}, "

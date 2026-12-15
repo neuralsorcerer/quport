@@ -847,7 +847,7 @@ def _needs_parameterized_rotation(operation: Any) -> bool:
 
 
 def _subnormal_rotation_angle(operation: Any) -> float | None:
-    if type(operation) not in (*_PHASE_ROTATIONS, RZGate, CRYGate, CRZGate):
+    if type(operation) not in (*_PHASE_ROTATIONS, RZGate, CRXGate, CRYGate, CRZGate):
         return None
     angle = finite_phase_angle(operation.params[0])
     return angle if angle is not None and 0 < abs(angle) < float_info.min else None
@@ -883,15 +883,21 @@ def _subnormal_rotation_definition(
         if not phase_basis:
             return None
         body = _two_control_phase_parity(angle, 2 | operation.ctrl_state)
-    elif kind is CRYGate:
-        if not {"ry", "u", "u3"}.intersection(basis_gates):
+    elif kind in (CRXGate, CRYGate):
+        about_x = kind is CRXGate
+        use_cz = "cz" in basis_gates and 4 * (angle / 4) == angle
+        axis = "rx" if about_x else "ry"
+        if (about_x and not use_cz) or not {axis, "u", "u3"}.intersection(basis_gates):
             return None
         half = angle / 2
         body = QuantumCircuit(2)
-        body.ry(half, 1)
-        body.cx(0, 1)
-        body.ry(-half if operation.ctrl_state else half, 1)
-        body.cx(0, 1)
+        # Z reverses either rotation's angle, while X reverses RY only.
+        rotation = body.rx if about_x else body.ry
+        toggle = body.cz if use_cz else body.cx
+        rotation(half, 1)
+        toggle(0, 1)
+        rotation(-half if operation.ctrl_state else half, 1)
+        toggle(0, 1)
     elif phase_basis:
         half = angle / 2
         body = QuantumCircuit(2)

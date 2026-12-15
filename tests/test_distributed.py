@@ -4125,6 +4125,7 @@ def test_persisted_generated_two_wire_phases_verify_alias_and_body(
     tmp_path: Path, form: str
 ) -> None:
     import json
+    import re
     from dataclasses import replace
 
     import numpy as np
@@ -4142,11 +4143,12 @@ def test_persisted_generated_two_wire_phases_verify_alias_and_body(
 
     arch = _wide_gate_arch(2, 1)
     physical = [arch.block_of_qpu(1).compute[0], 0]
-    theta = Parameter("theta")
+    theta = Parameter("gain-2" if form == "unbound" else "theta")
     value = 0.125
+    scales = (-11, 3, -5, 7)
     conditioned = form == "conditioned"
     source = QuantumCircuit(arch.n_phys, int(conditioned))
-    for state, scale in enumerate((3, 5, 7), start=1):
+    for state, scale in enumerate(scales):
         body = QuantumCircuit(name=f"circuit-{100 + state}", global_phase=scale * theta)
         gate = body.to_gate().control(2, ctrl_state=state, annotated=False)
         if conditioned:
@@ -4165,7 +4167,7 @@ def test_persisted_generated_two_wire_phases_verify_alias_and_body(
         if conditioned
         else records
     )
-    assert len({proof["definition_sha256"] for proof in proofs}) == 3
+    assert len({proof["definition_sha256"] for proof in proofs}) == 4
     manifest = [
         replace(
             operation,
@@ -4183,32 +4185,50 @@ def test_persisted_generated_two_wire_phases_verify_alias_and_body(
     path.write_text(original, encoding="utf-8")
     loaded = _load_qasm_circuit(path)
     merged = reassemble_distributed_program(loaded, local, manifest, arch)
+    candidates = [merged]
     if merged.parameters:
-        merged = merged.assign_parameters({"theta": value})
-
-    expected_phases = np.exp(1j * value * np.array([0, 3, 5, 7]))
-    if conditioned:
-        for state, instruction in enumerate(merged.data, start=1):
-            wires = [merged.find_bit(qubit).index for qubit in instruction.qubits]
-            masks = tuple(1 << wires.index(phys) for phys in physical)
-            active = sum(mask for slot, mask in enumerate(masks) if state >> slot & 1)
-            expected = np.eye(4, dtype=complex)
-            expected[active, active] = expected_phases[state]
-            np.testing.assert_allclose(
-                Operator(instruction.operation.blocks[0]).data,
-                expected,
-                rtol=0,
-                atol=1e-14,
+        assert set(merged.parameters) == set(loaded.parameters)
+        path.write_text(qasm3_text(merged), encoding="utf-8")
+        candidates.append(_load_qasm_circuit(path))
+    angles = (value, 1e-16, 5e-309, float(2**53 + 2)) if merged.parameters else (value,)
+    for circuit in candidates:
+        for angle in angles:
+            bound = (
+                circuit.assign_parameters({circuit.parameters[0]: angle})
+                if circuit.parameters
+                else circuit
             )
-    else:
-        expected = np.diag(
-            [
-                expected_phases[(index >> physical[0] & 1) | (index & 1) << 1]
-                for index in range(1 << merged.num_qubits)
-            ]
-        )
-        np.testing.assert_allclose(Operator(merged).data, expected, rtol=0, atol=1e-14)
+            expected_phases = [np.exp(1j * (angle * scale)) for scale in scales]
+            tolerance = angle * 1e-12 if angle <= 1e-16 else 1e-14
+            if conditioned:
+                for state, instruction in enumerate(bound.data):
+                    wires = [
+                        bound.find_bit(qubit).index for qubit in instruction.qubits
+                    ]
+                    masks = tuple(1 << wires.index(phys) for phys in physical)
+                    active = sum(
+                        mask for slot, mask in enumerate(masks) if state >> slot & 1
+                    )
+                    expected = np.eye(4, dtype=complex)
+                    expected[active, active] = expected_phases[state]
+                    np.testing.assert_allclose(
+                        Operator(instruction.operation.blocks[0]).data,
+                        expected,
+                        rtol=0,
+                        atol=tolerance,
+                    )
+            else:
+                expected = np.diag(
+                    [
+                        expected_phases[(index >> physical[0] & 1) | (index & 1) << 1]
+                        for index in range(1 << bound.num_qubits)
+                    ]
+                )
+                np.testing.assert_allclose(
+                    Operator(bound).data, expected, rtol=0, atol=tolerance
+                )
 
+    if not conditioned:
         # Existing manifests still describe the original names. An alias
         # needs the saved definition proof before it can be accepted.
         legacy = [replace(operation, definition_sha256=None) for operation in manifest]
@@ -4224,11 +4244,20 @@ def test_persisted_generated_two_wire_phases_verify_alias_and_body(
         if form == "bound"
         else original.replace("mcphase(3*", "mcphase(8*", 1)
     )
-    changes = (
+    changes = [
         changed_angle,
         original.replace("  x _gate_q_1;", "  x _gate_q_0;", 2),
         original.replace("_cccircuit_101_o1(", "_unrelated_controlled_gate("),
-    )
+    ]
+    if form != "bound":
+        changes.append(
+            re.sub(
+                r"mcphase\(3\*(\w+)\)",
+                r"mcphase(3*(\1 + 1e16) - 3e16)",
+                original,
+                count=1,
+            )
+        )
     message = (
         "different classical control"
         if conditioned
