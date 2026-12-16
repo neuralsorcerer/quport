@@ -117,6 +117,7 @@ from quport.distributed import (
     _hold_measurement_order,
     _inline_definition,
     _loop_control_target,
+    _packed_operand_view,
     _release_order_barriers,
     _route_keeping_order,
     _transpile_preserving_residual_phases,
@@ -498,7 +499,9 @@ def _translate_to_basis(
         )
 
     with _legacy_mcx_synthesis():
-        circuit = _normalize_basis_input(qc, basis_gates=basis_gates)
+        circuit = _normalize_basis_input(
+            _packed_operand_view(qc), basis_gates=basis_gates
+        )
         target = _loop_control_target(circuit, basis_gates)
         return _transpile_preserving_residual_phases(
             circuit,
@@ -683,6 +686,7 @@ def _needs_operation_expansion(
         return (
             in_control_flow
             or _parameterized_rotation_parts(operation) is not None
+            or _parameterized_composite_parts(operation) is not None
             or (uses_base_matrix and _reads_custom_matrix(base, bare=True))
             or _structured_gate_power_parts(operation) is not None
             or _integer_rotation_power(operation) is not None
@@ -882,7 +886,9 @@ def _subnormal_rotation_definition(
     elif kind in (CPhaseGate, CU1Gate):
         if not phase_basis:
             return None
-        body = _two_control_phase_parity(angle, 2 | operation.ctrl_state)
+        body = _two_control_phase_parity(
+            angle / 2, 2 | operation.ctrl_state, scalar_phases=(angle,)
+        )
     elif kind in (CRXGate, CRYGate):
         about_x = kind is CRXGate
         use_cz = "cz" in basis_gates and 4 * (angle / 4) == angle
@@ -1007,6 +1013,26 @@ def _parameter_binary_attenuation(
     return parameter, divisor
 
 
+def _parameterized_two_control_phase_parity(
+    angle: float | ParameterExpression, state: int, *, inverse: bool
+) -> QuantumCircuit | None:
+    if isinstance(angle, Parameter) or not isinstance(angle, ParameterExpression):
+        half = angle / 2
+    else:
+        attenuation = _parameter_binary_attenuation(angle)
+        if attenuation is None:
+            return None
+        parameter, denominator = attenuation
+        if abs(denominator) > 1 << 61:
+            return None
+        # When the selected phase has a representable half, dividing
+        # the original input once gives that same component angle.
+        half = parameter / (2 * denominator)
+    if inverse:
+        angle, half = -angle, -half
+    return _two_control_phase_parity(half, state, scalar_phases=(angle,))
+
+
 def _parameterized_rotation_definition(
     operation: Gate,
     basis_gates: Sequence[str],
@@ -1020,7 +1046,7 @@ def _parameterized_rotation_definition(
     use_ry = use_rz and "ry" in basis_gates
     use_u = "u" in basis_gates or "u3" in basis_gates
     controlled = bool(controls)
-    if not (use_rz or use_u) or (
+    if (
         not controlled
         and not inverse
         and operation.name in basis_gates
@@ -1028,6 +1054,25 @@ def _parameterized_rotation_definition(
     ):
         return None
     native_kind = type(operation)
+    kind = _PARAMETERIZED_CONTROLLED_ROTATIONS.get(native_kind, native_kind)
+    if kind is not native_kind:
+        intrinsic_control = ControlModifier(
+            operation.num_ctrl_qubits, operation.ctrl_state
+        )
+        controls = (intrinsic_control, *controls)
+    target, ctrl_state = _control_pattern(controls)
+    if (
+        target == 1
+        and kind in (PhaseGate, U1Gate)
+        and {"p", "cx"}.issubset(basis_gates)
+    ):
+        parity = _parameterized_two_control_phase_parity(
+            operation.params[0], 2 | ctrl_state, inverse=inverse
+        )
+        if parity is not None:
+            return parity
+    if not (use_rz or use_u):
+        return None
     if native_kind in _PARAMETERIZED_PAIR_ROTATIONS:
         # The native pair definition uses separate one-qubit rotations, which
         # can be lowered without introducing offsets into unbound angles.
@@ -1039,13 +1084,6 @@ def _parameterized_rotation_definition(
         return _normalize_basis_input(
             definition, basis_gates=basis_gates, in_control_flow=in_control_flow
         )
-    kind = _PARAMETERIZED_CONTROLLED_ROTATIONS.get(native_kind, native_kind)
-    if kind is not native_kind:
-        intrinsic_control = ControlModifier(
-            operation.num_ctrl_qubits, operation.ctrl_state
-        )
-        controls = (intrinsic_control, *controls)
-    target, ctrl_state = _control_pattern(controls)
     controlled = target > 0
 
     body = QuantumCircuit(target + 1)
@@ -1242,15 +1280,10 @@ def _symbolic_rotation_modifiers(
     return base, controls, bool(len(powers) % 2)
 
 
-def _parameterized_composite_definition(
+def _parameterized_composite_parts(
     operation: AnnotatedOperation,
-    basis_gates: Sequence[str],
-    *,
-    in_control_flow: bool,
-) -> QuantumCircuit | None:
-    """Apply the modifiers to each gate before translating a symbolic definition."""
-    if not {"rz", "u", "u3"}.intersection(basis_gates):
-        return None
+) -> tuple[QuantumCircuit, list[ControlModifier], bool] | None:
+    """Find an authored symbolic definition that can be lowered gate by gate."""
     parts = _symbolic_rotation_modifiers(operation)
     if parts is None:
         return None
@@ -1262,7 +1295,7 @@ def _parameterized_composite_definition(
         definition is None
         or definition.num_qubits != base.num_qubits
         or definition.num_clbits
-        or not _definition_has_parameterized_rotation(definition)
+        or not _definition_has_symbolic_rotation_or_phase(definition)
     ):
         return None
     if any(
@@ -1278,15 +1311,34 @@ def _parameterized_composite_definition(
         for item in definition.data
     ):
         return None
+    return definition, controls, inverse
 
+
+def _parameterized_composite_definition(
+    operation: AnnotatedOperation,
+    basis_gates: Sequence[str],
+    *,
+    in_control_flow: bool,
+) -> QuantumCircuit | None:
+    """Apply the modifiers to each gate before translating a symbolic definition."""
+    parts = _parameterized_composite_parts(operation)
+    if parts is None:
+        return None
+    definition, controls, inverse = parts
+    if not {"rz", "u", "u3"}.intersection(basis_gates) and (
+        "p" not in basis_gates
+        or sum(control.num_ctrl_qubits for control in controls) != 1
+        or any(type(item.operation) is not GlobalPhaseGate for item in definition.data)
+    ):
+        return None
     body = _apply_symbolic_modifiers(definition, controls, inverse)
     return _normalize_basis_input(
         body, basis_gates=basis_gates, in_control_flow=in_control_flow
     )
 
 
-def _definition_has_parameterized_rotation(definition: QuantumCircuit) -> bool:
-    """Find a supported symbolic rotation in an authored definition tree."""
+def _definition_has_symbolic_rotation_or_phase(definition: QuantumCircuit) -> bool:
+    """Find an unbound rotation or explicit scalar phase in a definition tree."""
     pending = [definition]
     seen = set()
     while pending:
@@ -1296,11 +1348,24 @@ def _definition_has_parameterized_rotation(definition: QuantumCircuit) -> bool:
         seen.add(id(body))
         for item in body.data:
             gate = item.operation
-            if _needs_parameterized_rotation(gate):
+            if _needs_parameterized_rotation(gate) or (
+                type(gate) is GlobalPhaseGate and gate.is_parameterized()
+            ):
                 return True
             if type(gate) is Gate and gate.definition is not None:
                 pending.append(gate.definition)
     return False
+
+
+def _append_single_control_phase(
+    circuit: QuantumCircuit, angle: float | ParameterExpression, state: int
+) -> None:
+    if state == 0:
+        # Complement the phase with an explicit scalar. Synthesizing X
+        # gates to open the control can swamp an otherwise tiny phase.
+        circuit.append(GlobalPhaseGate(angle), [])
+        angle = -angle
+    circuit.p(angle, 0)
 
 
 def _apply_symbolic_modifiers(
@@ -1320,15 +1385,14 @@ def _apply_symbolic_modifiers(
             angle = -angle
         if control_count == 0:
             body.append(GlobalPhaseGate(angle), [])
-            return
-        for wire in open_controls:
-            body.x(wire)
-        if control_count == 1:
-            body.p(angle, 0)
+        elif control_count == 1:
+            _append_single_control_phase(body, angle, state)
         else:
+            for wire in open_controls:
+                body.x(wire)
             body.mcp(angle, control_wires[:-1], control_wires[-1])
-        for wire in open_controls:
-            body.x(wire)
+            for wire in open_controls:
+                body.x(wire)
 
     phase = definition.global_phase
     if isinstance(phase, ParameterExpression) or phase:
@@ -1353,8 +1417,28 @@ def _deferred_controlled_phase_definition(
     """Lower native phase primitives while retaining their scalar terms."""
     if operation.is_parameterized():
         native = operation._symbolic_repetition_definition()
+        attenuation = operation._symbolic_attenuation() if native is None else None
+        if operation.num_qubits == 2 and {"p", "cx"}.issubset(basis_gates):
+            if native is not None:
+                repetitions = abs(operation.scale)
+                angle = operation.params[0]
+                if operation.scale < 0:
+                    angle = -angle
+                # For a doubled phase, use the original angle on the parity
+                # gates instead of taking halves that can underflow.
+                half = angle if repetitions == 2 else angle / 2
+                return _two_control_phase_parity(
+                    half, operation.ctrl_state, scalar_phases=(angle,) * repetitions
+                )
+            if attenuation is not None:
+                angle, divisor = attenuation
+                if divisor <= 1 << 61:
+                    return _two_control_phase_parity(
+                        angle / (2 * divisor),
+                        operation.ctrl_state,
+                        scalar_phases=(angle / divisor,),
+                    )
         if native is None:
-            attenuation = operation._symbolic_attenuation()
             if attenuation is None:
                 return _definition_to_expand(operation)
             angle, divisor = attenuation
@@ -1367,7 +1451,10 @@ def _deferred_controlled_phase_definition(
         native = QuantumCircuit(2)
         for term in operation._phase_terms():
             native.compose(
-                _two_control_phase_parity(term, operation.ctrl_state), inplace=True
+                _two_control_phase_parity(
+                    term / 2, operation.ctrl_state, scalar_phases=(term,)
+                ),
+                inplace=True,
             )
     else:
         native = _definition_to_expand(operation)
@@ -1480,7 +1567,9 @@ def _append_expanded(
                 powered = GlobalPhaseGate(atan2(phase.imag, phase.real))
             operation = AnnotatedOperation(powered, controls) if controls else powered
         if isinstance(operation, AnnotatedOperation):
-            definition = _scalar_control_definition(operation)
+            definition = _scalar_control_definition(
+                operation, basis_gates, in_control_flow=in_control_flow
+            )
         if definition is None and in_control_flow:
             # Older Qiskit leaves unsupported instructions inside control-flow
             # blocks unless synthesis knows which definitions it must unroll.
@@ -4248,7 +4337,12 @@ def _scale_scalar_annotation(
     return AnnotatedOperation(powered, controls) if controls else powered
 
 
-def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit | None:
+def _scalar_control_definition(
+    operation: AnnotatedOperation,
+    basis_gates: Sequence[str],
+    *,
+    in_control_flow: bool,
+) -> QuantumCircuit | None:
     if (
         type(operation) is not AnnotatedOperation
         or type(operation.base_op) is not GlobalPhaseGate
@@ -4265,11 +4359,10 @@ def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit 
     if width == 1:
         (control,) = controls
         definition = QuantumCircuit(1)
-        if control.ctrl_state == 0:
-            definition.append(GlobalPhaseGate(angle), [])
-            angle = -angle
-        definition.p(angle, 0)
-        return definition
+        _append_single_control_phase(definition, angle, control.ctrl_state)
+        return _normalize_basis_input(
+            definition, basis_gates=basis_gates, in_control_flow=in_control_flow
+        )
     finite = finite_phase_angle(angle)
     if finite is None:
         return None
@@ -4284,7 +4377,7 @@ def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit 
     if abs(finite) < 2 * float_info.min:
         # Binding a symbolic `angle / 2` in the CP definition can misround
         # subnormal angles. Supply its parity phases as numerics instead.
-        return _two_control_phase_parity(finite, state)
+        return _two_control_phase_parity(finite / 2, state, scalar_phases=(finite,))
     definition = QuantumCircuit(2)
     # Expand the two bit tests as a constant, linear phases and their product.
     # This avoids adding X gates, whose basis translation can introduce a phase
@@ -4301,12 +4394,17 @@ def _scalar_control_definition(operation: AnnotatedOperation) -> QuantumCircuit 
     return definition
 
 
-def _two_control_phase_parity(angle: float, state: int) -> QuantumCircuit:
+def _two_control_phase_parity(
+    half: float | ParameterExpression,
+    state: int,
+    *,
+    scalar_phases: Sequence[float | ParameterExpression],
+) -> QuantumCircuit:
     """Apply a phase to a two-bit control state using one-qubit phases and CX."""
     definition = QuantumCircuit(2)
     if state == 0:
-        definition.append(GlobalPhaseGate(angle), [])
-    half = angle / 2
+        for angle in scalar_phases:
+            definition.append(GlobalPhaseGate(angle), [])
     definition.p(half if state & 1 else -half, 0)
     definition.p(half if state & 2 else -half, 1)
     definition.cx(0, 1)

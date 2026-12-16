@@ -566,12 +566,12 @@ def _load_qasm_circuit(
                 and isinstance(exc, CircuitError)
                 and exc.message == "Register bits must not be duplicated."
             )
-            # The SDK can bind a scalar phase before the gate's formals and
-            # the caller's same-named inputs have been separated.
-            phase_binding_conflict = (
+            # Symbolic gate calls can collide with same-named formals in
+            # the SDK's sequential parameter binding.
+            gate_binding_conflict = (
                 isinstance(exc, CircuitError)
-                and "gphase" in source
                 and "name conflict" in str(exc).lower()
+                and ("gphase" in source or re.search(r"\bgate\b", source) is not None)
             )
             # New and legacy parameter backends fail differently when an
             # integer phase coefficient is too wide for symbolic multiplication.
@@ -597,7 +597,7 @@ def _load_qasm_circuit(
                 or range_index_error
                 or range_size_error
                 or repeated_bit_error
-                or phase_binding_conflict
+                or gate_binding_conflict
                 or phase_integer_scale
                 or phase_literal_division
             ):

@@ -431,16 +431,13 @@ class _OpenBlock:
 def _validate_ports(
     ports_per_qpu: int | Sequence[int] | None,
     *,
-    n_qpus: int,
-    default: int,
+    arch: MultiQPUArchitecture,
 ) -> list[int]:
     """Normalize the per-QPU comm-port budget to one non-negative int per QPU."""
     if ports_per_qpu is None:
-        value = default
-        if not _is_integral_index(value) or int(value) < 0:
-            raise ValueError("comm_qubits_per_qpu must be a non-negative integer")
-        return [int(value)] * n_qpus
+        return arch._communication_port_counts()
 
+    n_qpus = arch.cfg.n_qpus
     if _is_integral_index(ports_per_qpu):
         value = int(ports_per_qpu)
         if value < 0:
@@ -493,8 +490,8 @@ def aggregate_remote_operations(
         The multi-QPU architecture that defines the physical-to-QPU mapping.
     ports_per_qpu:
         Comm ports available to host cat copies, either one budget for every QPU
-        or one per QPU. Defaults to ``arch.cfg.comm_qubits_per_qpu``. Pass a
-        large value to measure the port-unconstrained e-bit lower bound.
+        or one per QPU. Defaults to each QPU's available communication ports.
+        Pass a large value to measure the port-unconstrained e-bit lower bound.
     max_block_gates:
         Optional cap on how many gates one block may serve. Useful for studying
         the trade-off between e-bit savings and how long a port stays pinned.
@@ -517,9 +514,7 @@ def aggregate_remote_operations(
         raise ValueError("arch must be a MultiQPUArchitecture")
 
     n_qpus = arch.cfg.n_qpus
-    ports = _validate_ports(
-        ports_per_qpu, n_qpus=n_qpus, default=arch.cfg.comm_qubits_per_qpu
-    )
+    ports = _validate_ports(ports_per_qpu, arch=arch)
     gate_cap = _validate_max_block_gates(max_block_gates)
 
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}

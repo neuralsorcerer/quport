@@ -295,6 +295,32 @@ def test_layout_hints_use_an_architectures_custom_communication_positions() -> N
     assert tuple(hints.initial_layout) in interconnect.get_edges()
 
 
+@pytest.mark.parametrize("capacity", [3, 2**70 + 3])
+@pytest.mark.parametrize("mode", ["topk", "diverse"])
+def test_layout_hints_preserve_custom_sparse_block_ranges(
+    capacity: int, mode: str
+) -> None:
+    class CustomRangeArchitecture(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, comm = super()._block_ranges(qpu_id)
+            split = comm.stop if qpu_id == 0 else comm.stop - 2
+            return range(compute.start, split), range(split, comm.stop)
+
+    arch = CustomRangeArchitecture(
+        MultiQPUConfig(
+            n_qpus=2, compute_qubits_per_qpu=capacity - 1, comm_qubits_per_qpu=1
+        )
+    )
+    mapped = QuantumCircuit(5)
+    assignments = [0, 0, 1, 1, 1]
+    hints = compute_layout_hints(mapped, arch, assignments, comm_mode=mode)
+    expected = [0, 1, 2 * capacity - 2, 2 * capacity - 1, capacity]
+
+    assert hints.comm_logicals == {2, 3}
+    assert hints.initial_layout == expected
+    assert build_initial_layout(arch, 5, assignments, {2, 3}) == expected
+
+
 def test_custom_layout_returns_builtin_physical_indices() -> None:
     import json
 
@@ -324,9 +350,6 @@ def test_custom_layout_returns_builtin_physical_indices() -> None:
 @pytest.mark.parametrize("owner", [False, 0.0])
 def test_custom_layout_rejects_nonintegral_qpu_owners(owner: object) -> None:
     class CustomArchitecture(MultiQPUArchitecture):
-        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
-            return super().block_of_qpu(qpu_id)
-
         def qpu_of_phys(self, p: int) -> int:
             return cast(Any, owner)
 
@@ -398,6 +421,27 @@ def test_custom_layout_rejects_invalid_physical_wires(
         build_initial_layout(arch, 2, [0, 0], set())
     with pytest.raises(ValueError, match=message):
         compute_layout_hints(QuantumCircuit(2), arch, [0, 0])
+
+
+@pytest.mark.parametrize("physical", [-1, 4])
+def test_custom_layout_checks_physical_range_separately_from_owner(
+    physical: int,
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            return QPUBlock(compute=[physical], comm=[])
+
+        def qpu_of_phys(self, p: int) -> int:
+            return 0
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+
+    with pytest.raises(ValueError, match="physical qubit index out of range"):
+        build_initial_layout(arch, 1, [0], set())
+    with pytest.raises(ValueError, match="physical qubit index out of range"):
+        compute_layout_hints(QuantumCircuit(1), arch, [0])
 
 
 def test_initial_layout_uses_spare_ports_from_a_sparse_communication_range() -> None:

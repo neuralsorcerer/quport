@@ -524,6 +524,39 @@ def test_per_qpu_port_budget_is_honoured() -> None:
     assert plan.epr_pairs == 4
 
 
+def test_default_port_budget_follows_custom_communication_ranges() -> None:
+    from quport.protocol import build_telegate_circuit
+
+    class AsymmetricPorts(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, comm = super()._block_ranges(qpu_id)
+            if qpu_id == 0:
+                return range(compute.start, compute.stop + 1), range(
+                    comm.start + 1, comm.stop
+                )
+            return compute, comm
+
+    arch = AsymmetricPorts(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    )
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(arch.block, 0)
+    circuit.cx(2 * arch.block, 1)
+    circuit.cx(arch.block, 0)
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.peak_cat_copies == (1, 0, 0)
+    assert plan.epr_pairs == build_telegate_circuit(circuit, arch).epr_pairs == 3
+
+    virtual = aggregate_remote_operations(circuit, arch, ports_per_qpu=2)
+    assert virtual.peak_cat_copies == (2, 0, 0)
+    with pytest.raises(ValueError, match="exceeds the protocol's comm-port budget"):
+        build_telegate_circuit(circuit, arch, virtual)
+    assert (
+        build_telegate_circuit(circuit, arch, virtual, ports_per_qpu=2).epr_pairs == 2
+    )
+
+
 @pytest.mark.parametrize(
     ("ports", "message"),
     [

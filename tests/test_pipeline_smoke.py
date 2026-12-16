@@ -1588,6 +1588,72 @@ def test_basis_translation_keeps_a_tiny_controlled_scalar(
     )
 
 
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+@pytest.mark.parametrize(
+    ("wrapped", "basis"),
+    [(False, ("rz", "sx", "x", "cx")), (True, ("u", "cx")), (True, ("p", "cx"))],
+)
+def test_conditional_scalar_keeps_representable_late_bound_phases(
+    ctrl_state: int, wrapped: bool, basis: tuple[str, ...]
+) -> None:
+    from cmath import exp
+    from math import ulp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    theta = Parameter("theta")
+    scalar = GlobalPhaseGate(theta / 4)
+    if wrapped:
+        definition = QuantumCircuit(1)
+        definition.append(scalar, [])
+        scalar = definition.to_gate()
+    operation = AnnotatedOperation(scalar, ControlModifier(1, ctrl_state))
+    source = QuantumCircuit(operation.num_qubits, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(operation, source.qubits)
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=source.num_qubits,
+        comm_qubits_per_qpu=0,
+        basis_gates=basis,
+        optimization_level=3,
+    )
+
+    compiled = compile_distributed(source, cfg, seed=0)
+    minimum = (8 if "rz" in basis else 4) * ulp(0.0)
+    for output in (
+        compiled.basis_circuit,
+        compiled.local_routed[0],
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        assert set(output.parameters) == {theta}
+        for value in (-minimum, minimum, -8e-17, 8e-17):
+            bound = output.assign_parameters({theta: value})
+            (conditional,) = bound.data
+            (branch,) = conditional.operation.blocks
+            executed = bound.copy_empty_like()
+            executed.compose(
+                branch,
+                qubits=conditional.qubits,
+                clbits=conditional.clbits,
+                inplace=True,
+            )
+            expected = np.eye(1 << source.num_qubits, dtype=complex)
+            indices = range(ctrl_state, len(expected), 2)
+            expected[indices, indices] = exp(1j * (value / 4))
+            np.testing.assert_array_equal(
+                Operator.from_circuit(executed).data, expected
+            )
+
+
 def test_distributed_bundle_keeps_a_raw_phase_beside_a_controlled_symbolic_phase(
     tmp_path: Path,
 ) -> None:
@@ -5485,6 +5551,62 @@ def test_public_compilers_keep_late_bound_tiny_rotations(
             )
 
 
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+@pytest.mark.parametrize("annotated", [False, True])
+def test_phase_and_cx_basis_keeps_representable_late_bound_controlled_phase(
+    ctrl_state: int, annotated: bool
+) -> None:
+    from cmath import exp
+    from math import ulp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlModifier,
+        InverseModifier,
+        Parameter,
+    )
+    from qiskit.circuit.library import CPhaseGate, PhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    theta = Parameter("theta")
+    source = QuantumCircuit(2)
+    if annotated:
+        operation = AnnotatedOperation(
+            PhaseGate(theta / 4), [ControlModifier(1, ctrl_state), InverseModifier()]
+        )
+    else:
+        operation = CPhaseGate(theta / 4, ctrl_state=ctrl_state)
+    source.append(operation, [0, 1])
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("p", "cx"),
+        optimization_level=3,
+    )
+    distributed = compile_distributed(source, cfg, seed=0)
+    for output in (
+        distributed.basis_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        assert set(output.count_ops()) <= {"p", "cx"}
+        assert set(output.parameters) == {theta}
+        for value in (-8 * ulp(0.0), 8 * ulp(0.0), -1e-16, 1e-16):
+            selected = 2 | ctrl_state
+            expected = np.eye(4, dtype=complex)
+            angle = -value if annotated else value
+            expected[selected, selected] = exp(1j * (angle / 4))
+            bound = output.assign_parameters({theta: value})
+            np.testing.assert_array_equal(Operator.from_circuit(bound).data, expected)
+
+
 def test_symbolic_phase_with_many_controls_keeps_its_parameter() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import Parameter
@@ -5949,6 +6071,153 @@ def test_late_bound_nested_definition_preserves_operand_order_and_phases(
     np.testing.assert_allclose(
         Operator(bound).data, Operator(expected).data, rtol=0, atol=1e-13
     )
+
+
+@pytest.mark.parametrize("ctrl_state", [0, 1])
+def test_late_binding_shared_conditional_gate_keeps_explicit_scalar_phases(
+    ctrl_state: int,
+) -> None:
+    from cmath import exp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import AnnotatedOperation, ControlModifier, IfElseOp, Parameter
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    first, second = Parameter("first"), Parameter("second")
+    offset = 0.125
+    phased = QuantumCircuit(1, name="phased")
+    for angle in (first, offset, second):
+        phased.append(GlobalPhaseGate(angle), [])
+    phased.x(0)
+    nested = QuantumCircuit(1, name="nested")
+    nested.append(phased.to_gate(), [0])
+    controlled = AnnotatedOperation(nested.to_gate(), ControlModifier(1, ctrl_state))
+    shared_branch = QuantumCircuit(2, 1)
+    shared_branch.append(controlled, [0, 1], copy=False)
+    source = QuantumCircuit(2, 1)
+    source.append(
+        IfElseOp((source.clbits[0], True), shared_branch, shared_branch),
+        source.qubits,
+        source.clbits,
+        copy=False,
+    )
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "x", "cx"),
+        optimization_level=3,
+    )
+
+    expected = np.eye(4, dtype=complex)
+    active = [ctrl_state, ctrl_state + 2]
+    expected[np.ix_(active, active)] = exp(1j * offset) * np.array([[0, 1], [1, 0]])
+    distributed = compile_distributed(source, cfg, seed=0)
+    for compiled in (
+        distributed.basis_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        first_binding = compiled.assign_parameters({first: 1e16})
+        second_binding = compiled.assign_parameters({first: -1e16})
+        for partial, value in ((first_binding, -1e16), (second_binding, 1e16)):
+            bound = partial.assign_parameters({second: value})
+            for branch in bound.data[0].operation.blocks:
+                np.testing.assert_allclose(
+                    Operator(branch).data, expected, rtol=0, atol=1e-14
+                )
+        assert set(compiled.parameters) == {first, second}
+    assert source.data[0].operation.blocks == (shared_branch, shared_branch)
+    original = shared_branch.data[0].operation.base_op.definition.data[0].operation
+    assert [item.operation.params[0] for item in original.definition.data[:3]] == [
+        first,
+        offset,
+        second,
+    ]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_public_compilers_use_the_packed_angle_of_a_shared_branch(
+    deferred: bool,
+) -> None:
+    from cmath import exp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.circuit.library import CPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport._phase import _DeferredControlledPhaseGate
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    theta = Parameter("theta")
+    operation = (
+        _DeferredControlledPhaseGate(theta, (1,), 2, 2)
+        if deferred
+        else CPhaseGate(theta, ctrl_state=0)
+    )
+    source = QuantumCircuit(2, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(operation, [0, 1])
+    first = source.assign_parameters({theta: 0.25})
+    second = source.assign_parameters({theta: 0.75})
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+
+    for input_circuit, angle in ((source, 0.5), (first, 0.25), (second, 0.75)):
+        distributed = compile_distributed(input_circuit, cfg, seed=0)
+        expected = np.eye(4, dtype=complex)
+        expected[2, 2] = exp(1j * angle)
+        for output in (
+            distributed.basis_circuit,
+            distributed.local_routed[0],
+            map_and_transpile(input_circuit, cfg, seed=0).mapped_circuit,
+            transpile_baseline(input_circuit, cfg, seed=0).mapped_circuit,
+        ):
+            assert set(output.parameters) == set(input_circuit.parameters)
+            bound = (
+                output.assign_parameters({theta: angle})
+                if output.parameters
+                else output
+            )
+            (branch,) = bound.data[0].operation.blocks
+            np.testing.assert_allclose(
+                Operator(branch).data, expected, rtol=0, atol=1e-14
+            )
+
+
+def test_compiler_reports_inconsistent_packed_angles_for_an_opaque_gate() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+
+    from quport.pipeline import transpile_baseline
+
+    theta = Parameter("theta")
+    definition = QuantumCircuit(2, name="authored")
+    definition.cp(3 * theta, 0, 1)
+    source = QuantumCircuit(2, 1)
+    with source.if_test((source.clbits[0], True)):
+        source.append(definition.to_gate(), [0, 1])
+    source.assign_parameters({theta: 0.125})
+    leaf = source.data[0].operation.blocks[0].data[0]
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    if leaf.params != leaf.operation.params:
+        with pytest.raises(ValueError, match="inconsistent stored and exposed"):
+            transpile_baseline(source, cfg, seed=0)
+    else:
+        compiled = transpile_baseline(source, cfg, seed=0).mapped_circuit
+        assert set(compiled.parameters) == {theta}
 
 
 @pytest.mark.parametrize(
@@ -6440,6 +6709,65 @@ def test_public_compilers_keep_late_bound_repeated_deferred_phases(
         np.testing.assert_allclose(
             Operator.from_circuit(bound).data, expected, rtol=0, atol=tolerance
         )
+
+
+@pytest.mark.parametrize(
+    ("scale", "multiplier", "state", "units"),
+    [
+        (1, None, 0, 2),
+        (-1, None, 2, 2),
+        (2, None, 0, 1),
+        (-2, None, 1, 1),
+        (2, None, 3, 1),
+        (1, 0.25, 1, 8),
+        (-1, 0.25, 2, 8),
+    ],
+)
+def test_phase_and_cx_basis_keeps_representable_deferred_pair_phases(
+    scale: int, multiplier: float | None, state: int, units: int
+) -> None:
+    from math import ulp
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    from quport._phase import _DeferredControlledPhaseGate, _DeferredPhaseProduct
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    theta = Parameter("theta")
+    source = QuantumCircuit(2)
+    multiplication = None if multiplier is None else _DeferredPhaseProduct(multiplier)
+    source.append(
+        _DeferredControlledPhaseGate(
+            theta, (scale,), 2, state, multiplication=multiplication
+        ),
+        [0, 1],
+    )
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("p", "cx"),
+        optimization_level=3,
+    )
+    distributed = compile_distributed(source, cfg, seed=0)
+    value = units * ulp(0.0)
+    expected = np.zeros((4, 4))
+    expected[state, state] = (
+        value if multiplier is None else value * multiplier
+    ) * scale
+    for output in (
+        distributed.basis_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        assert set(output.count_ops()) <= {"p", "cx", "global_phase"}
+        bound = output.assign_parameters({theta: value})
+        np.testing.assert_array_equal(Operator.from_circuit(bound).data.imag, expected)
 
 
 @pytest.mark.parametrize("basis", [("u", "cx"), ("rz", "sx", "x", "cx"), ("p", "cx")])

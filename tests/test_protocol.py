@@ -2048,6 +2048,20 @@ def test_both_verifiers_refuse_a_tolerance_that_decides_the_answer(
         verify_distributed_program(mapped, {}, [], arch, atol=atol)  # type: ignore[arg-type]
 
 
+def test_both_verifiers_require_a_real_unitless_tolerance() -> None:
+    import numpy as np
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    circuit = QuantumCircuit(1)
+    for atol in (np.complex128(0.5 + 1j), np.array([0.5]), np.timedelta64(1, "ns")):
+        with pytest.raises(ValueError, match="atol must be numeric"):
+            verify_telegate_equivalence(circuit, arch, atol=atol)
+        with pytest.raises(ValueError, match="atol must be numeric"):
+            verify_distributed_program(circuit, {}, [], arch, atol=atol)
+
+
 def test_a_numeric_tolerance_below_one_is_accepted() -> None:
     import numpy as np
 
@@ -2219,6 +2233,24 @@ def test_verifiers_refuse_a_tolerance_below_the_rounding_floor(atol: float) -> N
     with pytest.raises(ValueError, match="rounding"):
         verify_distributed_program(empty, {}, [], arch, atol=atol)
     assert verify_telegate_equivalence(empty, arch, atol=MIN_VERIFICATION_ATOL)
+
+
+def test_verifiers_check_the_supplied_tolerance_at_the_rounding_floor() -> None:
+    from fractions import Fraction
+
+    from quport.protocol import MIN_VERIFICATION_ATOL, verify_distributed_program
+
+    arch = _arch(compute=2)
+    empty = QuantumCircuit(arch.n_phys)
+    minimum = Fraction(MIN_VERIFICATION_ATOL)
+    below_minimum = minimum - Fraction(1, 2**100)
+    assert float(below_minimum) == MIN_VERIFICATION_ATOL
+
+    with pytest.raises(ValueError, match="rounding"):
+        verify_telegate_equivalence(empty, arch, atol=below_minimum)
+    with pytest.raises(ValueError, match="rounding"):
+        verify_distributed_program(empty, {}, [], arch, atol=below_minimum)
+    assert verify_telegate_equivalence(empty, arch, atol=minimum)
 
 
 def test_a_cross_qpu_gate_the_plan_never_serves_counts_as_unschedulable() -> None:

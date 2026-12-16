@@ -98,6 +98,10 @@ previously disconnected pair.
 
 `QPUBlock` has `compute` and `comm` lists. Those lists contain physical qubit indices,
 not logical qubit indices.
+For custom blocks, the QPU adjacency and physical coupling map include links
+only where the topology's required communication ports exist at both endpoints.
+Scheduling and aggregation use each custom block's available communication
+ports by default.
 
 ### `topology_metrics`
 
@@ -345,12 +349,20 @@ substitutes a custom gate's arguments together in supported symbolic phases
 to preserve grouping, including bases raised to supported real literal powers
 and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
+When Qiskit shares gate objects across bindings in a control-flow block,
+QuPort uses the instruction's stored operands for supported phase and
+controlled rotation gates. This preserves the angles of the symbolic circuit
+and of each bound copy during export, compilation, splitting, and reassembly.
+An inconsistent authored gate definition can require a fresh copy of the
+circuit from before binding.
 Supported symbolic quotients and powers retain their grouping. Quotients
 also preserve supported denominator constraints.
 OpenQASM export keeps the sign of literal power bases, including signed zero.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
-Gate calls bind arguments in declaration order.
+Gate calls bind arguments in declaration order. A formal parameter can share
+its name with an input or an enclosing gate's parameter because they occupy
+separate scopes.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
 functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
@@ -376,6 +388,9 @@ non-unit integer scales. A direct product with a fractional literal or a
 quotient with a nonzero literal is evaluated in binary64 after binding the
 input and before applying exact integer powers. Export preserves chains of
 products and quotients that round each operation in its authored order.
+If Qiskit rejects such a quotient while resolving a symbolic expression, the
+loader can recover the quotient and keep top-level numeric offsets as separate
+phases. Integer powers apply to the quotient and to each offset.
 The compiler can apply an unscaled or doubled input phase or a signed
 power-of-two attenuation before binding. With three to six controls, it can
 use parity rotations to avoid fixed-angle gates when lowering a bare symbolic
@@ -386,7 +401,7 @@ One real input attenuated by a literal power of two can also defer its scale,
 either directly or through one of these functions. This includes signed
 power-of-two divisors and reciprocals. For a square root, binding rounds the
 attenuation before taking the root. It can also preserve a square-root quotient
-with an exactly representable finite literal divisor of magnitude at least one.
+with an exactly representable finite nonzero literal divisor.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. OpenQASM controls apply the deferred scalar phases from a plain
@@ -604,9 +619,9 @@ Field meanings:
   phase. Reassembly uses it when OpenQASM import changes how those phases are
   represented.
 - `definition_sha256` verifies a portable, fully bound custom gate definition
-  or a supported generated two-wire phase. For a generated phase, the digest
-  covers the selected control state and a scoped angle with verifiable
-  evaluation order.
+  or a supported two-wire phase, including a native `cp` with an open control.
+  For those phases, the digest covers the selected control state and a scoped
+  angle with verifiable evaluation order.
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
   in the JSON record and the OpenQASM call.
@@ -672,7 +687,7 @@ Field meanings:
   Supported fully bound custom gates add a `definition_sha256` digest of
   their portable definitions, including bound angles and internal operand order.
   The digest includes any bound deferred controlled phase in those definitions.
-  Supported generated two-wire phases also record the digest of their selected
+  Supported two-wire phases also record the digest of their selected
   control state and scoped angle.
   `phase_segments` records numeric phases and the presence of symbolic
   phases for each body, with separate terms after a possible loop exit.
@@ -811,7 +826,8 @@ estimate_parallel_makespan_layered(mapped, arch, model) -> ScheduleSummary
 
 DAG-layer estimator with communication-port-limited remote rounds. It approximates
 parallel local execution within each DAG layer and groups remote operations into
-rounds according to available QPU communication ports.
+rounds according to available QPU communication ports. A remote gate incurs the
+unschedulable penalty if any participating QPU has no communication port.
 
 ### `estimate_parallel_makespan_topology`
 

@@ -418,8 +418,7 @@ class _DeferredControlledPhaseGate(_DeferredPhaseGate):
                 elif self.num_qubits == 2:
                     definition.cp(term, 0, 1)
                 elif (
-                    self.num_qubits > 3
-                    and isinstance(term, float)
+                    isinstance(term, float)
                     and abs(term) < 8 * ulp(1.0)
                     and math.ldexp(math.ldexp(term, -halvings), halvings) == term
                 ):

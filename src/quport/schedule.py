@@ -11,7 +11,7 @@ import math
 import operator
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import chain, groupby
@@ -542,13 +542,14 @@ def _dag_layer_work(
     arch: MultiQPUArchitecture,
     lat: _ValidatedLatencyValues,
     *,
+    port_count: Callable[[int], int],
     shortest_paths: QpuShortestPaths | None = None,
 ) -> Iterator[tuple[float, list[QpuEdge]]]:
     """Yield local duration and one representative pair per remote operation.
 
-    With a topology, a gate spanning disconnected QPUs names the host and
-    the first unreachable operand so its penalty round records the failed
-    route. Reachable gates keep their first remote pair.
+    A gate with a portless or unreachable remote operand names that operand
+    and its host so the pair records the resource preventing execution. Other
+    gates keep their first remote pair.
     """
     from qiskit.converters import circuit_to_dag
 
@@ -602,16 +603,28 @@ def _dag_layer_work(
             partner = _first_remote_partner(qpus)
             if partner is not None:
                 host = qpus[0]
-                if shortest_paths is not None and len(qpus) > 2:
-                    distances = shortest_paths.dist[host]
-                    partner = next(
-                        (
-                            qpu
-                            for qpu in qpus[1:]
-                            if distances[qpu] >= UNREACHABLE_DISTANCE
-                        ),
-                        partner,
-                    )
+                if len(qpus) > 2:
+                    blocked = None
+                    if shortest_paths is not None:
+                        distances = shortest_paths.dist[host]
+                        blocked = next(
+                            (
+                                qpu
+                                for qpu in qpus[1:]
+                                if distances[qpu] >= UNREACHABLE_DISTANCE
+                            ),
+                            None,
+                        )
+                    if blocked is None:
+                        blocked = next(
+                            (
+                                qpu
+                                for qpu in qpus[1:]
+                                if qpu != host and not port_count(qpu)
+                            ),
+                            partner,
+                        )
+                    partner = blocked
                 remote_pairs.append((min(host, partner), max(host, partner)))
                 continue
             if len(qpus) == 1:
@@ -861,55 +874,66 @@ def estimate_parallel_makespan_layered(
     - Within a layer, local ops on different QPUs are assumed to proceed in parallel.
     - Remote ops in the same layer are executed in parallel **up to comm port capacity**.
 
-    Remote ops are charged in "rounds", each QPU taking part in at most
-    `arch.cfg.comm_qubits_per_qpu` remote ops per round. The round count is the
-    per-QPU lower bound ``ceil(max remote ops on one QPU / comm ports)``, not
-    the result of packing the ops: three QPUs exchanging pairwise with one port
+    Remote ops are charged in "rounds", each QPU taking part in at most as many
+    remote ops per round as it has communication ports. The round count is the
+    largest per-QPU lower bound ``ceil(remote ops / comm ports)``, not the
+    result of packing the ops: three QPUs exchanging pairwise with one port
     each need three rounds and are charged two. That optimism is of a piece with
     the best-case model below; :func:`estimate_parallel_makespan_topology`
     packs the rounds explicitly.
 
     The per-layer duration is computed as:
-        max(local_layer_duration, remote_rounds * remote_cost)
+        max(local_layer_duration, remote_rounds * remote_cost + penalties)
+
+    Each remote operation with a portless participant adds one penalty.
 
     This corresponds to a best-case overlap model where remote communication can be pipelined
     alongside local compute when it uses distinct comm resources.
     """
     lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
 
-    n_qpus = arch.cfg.n_qpus
-    comm_ports = _validated_nonnegative_int(
+    _validated_nonnegative_int(
         arch.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
     )
+    ports: list[int] | None = None
+
+    def port_count(qpu: int) -> int:
+        nonlocal ports
+        if ports is None:
+            ports = arch._communication_port_counts()
+        return ports[qpu]
 
     total = 0
     remote_cost = lat.remote_ticks()
     total_remote = 0
     steps = 0
 
-    for layer_local, remote_pairs in _dag_layer_work(mapped, arch, lat):
+    for layer_local, remote_pairs in _dag_layer_work(
+        mapped, arch, lat, port_count=port_count
+    ):
         steps += 1
         local_ticks = _time_ticks(layer_local)
 
-        # Compute number of remote rounds needed given comm port capacity.
-        if not remote_pairs:
-            layer_time = local_ticks
-        else:
+        remote_time = 0
+        if remote_pairs:
             total_remote += len(remote_pairs)
-            if comm_ports <= 0:
-                # Remote ops infeasible: penalize each unschedulable remote op.
-                layer_time = max(local_ticks, _PENALTY_TICKS * len(remote_pairs))
-            else:
-                # Lower bound via per-QPU degree/port
-                deg = [0] * n_qpus
-                for a, b in remote_pairs:
-                    deg[a] += 1
-                    deg[b] += 1
-                max_deg = max(deg, default=0)
-                rounds = (max_deg + comm_ports - 1) // comm_ports
-                layer_time = max(local_ticks, rounds * remote_cost)
+            degrees: Counter[int] = Counter()
+            for a, b in remote_pairs:
+                if port_count(a) and port_count(b):
+                    degrees[a] += 1
+                    degrees[b] += 1
+                else:
+                    remote_time += _PENALTY_TICKS
+            rounds = max(
+                (
+                    (degree + port_count(qpu) - 1) // port_count(qpu)
+                    for qpu, degree in degrees.items()
+                ),
+                default=0,
+            )
+            remote_time += rounds * remote_cost
 
-        total += layer_time
+        total += max(local_ticks, remote_time)
 
     makespan = _float_time(total)
     return ScheduleSummary(makespan=makespan, steps=steps, remote_ops=total_remote)
@@ -1225,14 +1249,13 @@ def _topology_schedule_plan(
 
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
-    ports = _validated_nonnegative_int(
-        cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
-    )
+    ports = arch._communication_port_counts()
     limits = _network_limits(cfg)
     link_cap = limits.link_capacity
     is_switch_like = limits.switch_like
     sw_pairs_cap = limits.switch_parallel_links
     sw_reconf = limits.switch_reconfig_delay
+    no_link_or_ports = link_cap == 0 or not any(ports)
 
     sp = arch.qpu_shortest_paths()
     classical_ticks, scale = _effective_classical_rtt_tick_ratio(cfg, lat)
@@ -1339,7 +1362,7 @@ def _topology_schedule_plan(
         )
 
     for layer_local, remote_pairs in _dag_layer_work(
-        mapped, arch, lat, shortest_paths=sp
+        mapped, arch, lat, port_count=ports.__getitem__, shortest_paths=sp
     ):
         layer_start_ticks = total_ticks
         local_ticks = _time_ticks(layer_local) * scale
@@ -1359,7 +1382,7 @@ def _topology_schedule_plan(
         total_remote += len(remote_pairs)
         round_traces: list[RemoteRoundTrace] = []
 
-        if ports <= 0 or link_cap == 0:
+        if no_link_or_ports:
             # Remote ops impossible: either no comm ports or zero link capacity.
             unschedulable_ops = len(remote_pairs)
             rounds_ticks = 0
@@ -1384,17 +1407,13 @@ def _topology_schedule_plan(
             continue
 
         reachable_pairs: list[tuple[int, int]] = []
-        unreachable_pairs = 0
+        rounds_ticks = 0
+        rounds_here = 0
         for a, b in remote_pairs:
-            if is_reachable(a, b):
+            if ports[a] and ports[b] and is_reachable(a, b):
                 reachable_pairs.append((a, b))
             else:
-                unreachable_pairs += 1
-
-        rounds_ticks = 0
-        rounds_here = unreachable_pairs
-        for a, b in remote_pairs:
-            if not is_reachable(a, b):
+                rounds_here += 1
                 rounds_ticks = append_unschedulable_round_trace(
                     a,
                     b,
@@ -1437,7 +1456,7 @@ def _topology_schedule_plan(
 
             next_remaining: list[tuple[int, int]] = []
             for a, b in remaining:
-                if used_ports[a] >= ports or used_ports[b] >= ports:
+                if used_ports[a] >= ports[a] or used_ports[b] >= ports[b]:
                     next_remaining.append((a, b))
                     continue
 
@@ -1477,9 +1496,8 @@ def _topology_schedule_plan(
 
             if not placed_any:
                 # Termination guard, not a costing path. Every round starts with
-                # empty port/link/pair usage, so the three deferral tests above
-                # reduce to ports <= 0, link_capacity == 0 and switch_parallel_links
-                # == 0 -- each already diverted by a fast path before this loop.
+                # empty port/link/pair usage. Zero endpoint, link or switch
+                # capacity has already been handled before this loop.
                 # A round that places nothing would leave `remaining` unchanged and
                 # spin forever, so charge one penalty round and defer the rest.
                 skipped = remaining[0]
@@ -1718,9 +1736,10 @@ def audit_topology_schedule_plan(
       The layer's operations also need distinct physical operands across all
       of its communication rounds;
     - each round's ``qpu_ports_used`` and ``link_utilization`` are exactly what
-      routing its ``qpu_pairs`` over shortest paths consumes, and neither exceeds
-      ``comm_qubits_per_qpu`` or ``link_capacity``; on a switch-like fabric a
-      round also holds at most ``switch_parallel_links`` distinct pairs;
+      routing its ``qpu_pairs`` over shortest paths consumes, within each QPU's
+      communication port budget and each link's ``link_capacity``. On a
+      switch-like fabric a round holds at most ``switch_parallel_links`` distinct
+      pairs;
     - each round lasts as long as its slowest placed operation;
     - a penalty round stands for exactly one operation, which no port, link,
       or route could serve, and consumes no port or link;
@@ -1752,9 +1771,7 @@ def audit_topology_schedule_plan(
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
     sp = arch.qpu_shortest_paths()
-    ports = _validated_nonnegative_int(
-        cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
-    )
+    ports = arch._communication_port_counts()
     limits = _network_limits(cfg)
     link_cap = limits.link_capacity
     reconfig = limits.switch_reconfig_delay
@@ -1771,7 +1788,7 @@ def audit_topology_schedule_plan(
     # The estimator places a remote operation unless one of these holds; only
     # then does it charge a penalty round instead.
     nothing_serves = (
-        ports <= 0
+        not any(ports)
         or link_cap == 0
         or (limits.switch_like and limits.switch_parallel_links == 0)
     )
@@ -1902,9 +1919,9 @@ def audit_topology_schedule_plan(
                     f"for {n_qpus} QPUs"
                 )
             for qpu, used in enumerate(rnd.qpu_ports_used):
-                if used > ports:
+                if qpu < n_qpus and used > ports[qpu]:
                     problems.append(
-                        f"{spot}: QPU {qpu} holds {used} ports, budget is {ports}"
+                        f"{spot}: QPU {qpu} holds {used} ports, budget is {ports[qpu]}"
                     )
                 peak_ports = max(peak_ports, used)
             reported_link: list[tuple[QpuEdge, int]] = []
@@ -1961,7 +1978,8 @@ def audit_topology_schedule_plan(
                         "penalty round stands for exactly one"
                     )
                 elif not nothing_serves and all(
-                    sp.dist[a][b] < UNREACHABLE_DISTANCE for a, b in rnd.qpu_pairs
+                    ports[a] and ports[b] and sp.dist[a][b] < UNREACHABLE_DISTANCE
+                    for a, b in rnd.qpu_pairs
                 ):
                     problems.append(
                         f"{spot}: is a penalty round for {list(rnd.qpu_pairs)}, which "
@@ -2129,7 +2147,11 @@ def audit_topology_schedule_plan(
         )
 
     if mapped is not None:
-        circuit_layers = list(_dag_layer_work(mapped, arch, lat, shortest_paths=sp))
+        circuit_layers = list(
+            _dag_layer_work(
+                mapped, arch, lat, port_count=ports.__getitem__, shortest_paths=sp
+            )
+        )
         actual = sum(len(pairs) for _local, pairs in circuit_layers)
         if summary.remote_ops != actual:
             problems.append(
@@ -2427,7 +2449,7 @@ def estimate_entanglement_schedule(
     - one timeline per physical qubit, so independent QPUs drift apart freely;
     - one per classical bit, so feedforward waits for the measurement it reads
       even when that measurement ran on another QPU;
-    - a pool of ``comm_qubits_per_qpu`` ports per QPU. The host holds a port
+    - a pool of communication ports sized for each QPU. The host holds a port
       for the full block, while the root QPU needs one for establishment and
       for the return distribution of a teleport;
     - ``link_capacity`` channels on every inter-QPU link along the routed path;
@@ -4786,11 +4808,7 @@ def _normalized_port_budget(
     """Resolve the comm-port budget to one non-negative integer per QPU."""
     n_qpus = arch.cfg.n_qpus
     if ports_per_qpu is None:
-        return [
-            _validated_nonnegative_int(
-                arch.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
-            )
-        ] * n_qpus
+        return arch._communication_port_counts()
     if _is_integral_index(ports_per_qpu):
         return [
             _validated_nonnegative_int(ports_per_qpu, label="ports_per_qpu")

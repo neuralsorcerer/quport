@@ -71,7 +71,7 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
-from quport._qiskit_compat import _legacy_mcx_synthesis
+from quport._qiskit_compat import _assign_parameters_copy, _legacy_mcx_synthesis
 from quport.distributed import _QASM_GATE_MATH_COMMENT
 
 if TYPE_CHECKING:
@@ -151,6 +151,19 @@ def _signed_phase_literal(expression: ast.Expression) -> int | float | None:
     return None
 
 
+def _is_literal_phase_arithmetic(expression: ast.Expression) -> bool:
+    if _signed_phase_literal(expression) is not None:
+        return True
+    if isinstance(expression, ast.UnaryExpression) and expression.op.name == "-":
+        return _is_literal_phase_arithmetic(expression.expression)
+    return (
+        isinstance(expression, ast.BinaryExpression)
+        and expression.op.name in {"+", "-", "*", "/"}
+        and _is_literal_phase_arithmetic(expression.lhs)
+        and _is_literal_phase_arithmetic(expression.rhs)
+    )
+
+
 def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | None:
     """Recognize exact attenuation by a signed literal power of two."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name not in {"/", "*"}:
@@ -177,19 +190,14 @@ def _phase_binary_divisor(node: ast.Expression) -> tuple[ast.Expression, int] | 
 
 
 def _literal_phase_quotient(
-    node: ast.Expression, *, allow_small: bool = False
+    node: ast.Expression,
 ) -> tuple[ast.Expression, int | float] | None:
-    """Read a literal attenuation evaluated as binary64 after binding."""
+    """Read a literal divisor evaluated as binary64 after binding."""
     if not isinstance(node, ast.BinaryExpression) or node.op.name != "/":
         return None
     literal = _signed_phase_literal(node.rhs)
     value = finite_phase_angle(literal)
-    if (
-        value is None
-        or not value
-        or (abs(value) < 1 and not allow_small)
-        or value != literal
-    ):
+    if value is None or not value or value != literal:
         return None
     divisor = int(value) if abs(value) < 1 << 63 and value.is_integer() else value
     return node.lhs, divisor
@@ -211,7 +219,7 @@ def _literal_phase_product(
 def _literal_phase_operation(
     node: ast.Expression,
 ) -> tuple[ast.Expression, _DeferredPhaseOperation] | None:
-    if (quotient := _literal_phase_quotient(node, allow_small=True)) is not None:
+    if (quotient := _literal_phase_quotient(node)) is not None:
         operand, divisor = quotient
         return operand, _DeferredPhaseDivision(divisor)
     if (product := _literal_phase_product(node)) is not None:
@@ -220,40 +228,20 @@ def _literal_phase_operation(
     return None
 
 
-def _deferred_sqrt_input(
-    node: ast.Expression,
-) -> tuple[ast.Expression, int | float] | None:
-    """Identify the explicit sqrt spelling used for ordered evaluation."""
-    if (
-        isinstance(node, ast.FunctionCall)
-        and node.name.name == "sqrt"
-        and len(node.arguments) == 1
-    ):
-        argument = node.arguments[0]
-        if (
-            isinstance(argument, ast.BinaryExpression)
-            and argument.op.name == "/"
-            and isinstance(argument.rhs, (ast.IntegerLiteral, ast.FloatLiteral))
-        ):
-            return _literal_phase_quotient(argument)
-    return None
-
-
 def _deferred_phase_quotient(
-    node: ast.Expression,
+    node: ast.Expression, *, allow_sqrt: bool = False
 ) -> tuple[ast.Expression, _DeferredPhaseDivision] | None:
     function = None
     if isinstance(node, ast.FunctionCall):
         function = _PHASE_FUNCTION_ALIASES.get(node.name.name, node.name.name)
-        # Square roots have their own spelling under the older directive.
         if (
-            function == "sqrt"
+            (function == "sqrt" and not allow_sqrt)
             or function not in _ORDERED_PHASE_FUNCTIONS
             or len(node.arguments) != 1
         ):
             return None
         node = node.arguments[0]
-    quotient = _literal_phase_quotient(node, allow_small=function is None)
+    quotient = _literal_phase_quotient(node)
     if quotient is None:
         return None
     operand, divisor = quotient
@@ -264,9 +252,14 @@ def _deferred_binding_input(
     argument: ast.Expression, marker: _PhaseMarker | None
 ) -> tuple[ast.Expression, tuple[_DeferredPhaseOperation, ...]]:
     binding = marker.binding if marker is not None else None
-    if binding == "deferred" and (root := _deferred_sqrt_input(argument)) is not None:
-        operand, divisor = root
-        return operand, (_DeferredPhaseDivision(divisor, "sqrt"),)
+    if (
+        binding == "deferred"
+        and isinstance(argument, ast.FunctionCall)
+        and argument.name.name == "sqrt"
+        and (root := _deferred_phase_quotient(argument, allow_sqrt=True)) is not None
+    ):
+        operand, division = root
+        return operand, (division,)
     if binding == "deferred-quotient":
         quotient = _deferred_phase_quotient(argument)
         if quotient is None:
@@ -291,7 +284,11 @@ def _deferred_binding_input(
             )
         operations: list[_DeferredPhaseOperation] = []
         for _ in range(marker.operation_count):
-            link = _literal_phase_operation(argument)
+            link = (
+                _deferred_phase_quotient(argument, allow_sqrt=True)
+                if isinstance(argument, ast.FunctionCall)
+                else _literal_phase_operation(argument)
+            )
             if link is None:
                 raise QASM3ImporterError(
                     "a deferred phase chain link requires a finite literal operand"
@@ -544,6 +541,20 @@ def _principal_scalar_phase(
         wrapped = angle % Fraction(tau)
         return wrapped - Fraction(tau) if wrapped > pi else wrapped
     return _principal_raw_phase(angle, amplification)
+
+
+def _represent_exact_phase(angle: Fraction, *, has_turn: bool) -> tuple[float, ...]:
+    try:
+        float(angle)
+    except OverflowError:
+        # Larger products still define a scalar unitary. Reduce before
+        # rounding, since an authored angle need not use a named turn.
+        angle = _principal_scalar_phase(angle, has_turn=has_turn)
+    # A high-precision principal angle can be nondyadic. Round only amounts
+    # below the smallest representable binary64 correction.
+    quantum = Fraction(ulp(0.0))
+    representable = round(angle / quantum) * quantum
+    return split_raw_phase(representable) or (0.0,)
 
 
 def _phase_positions(
@@ -1510,7 +1521,8 @@ class _CompatibilityConverter(ConvertVisitor):
         ] = {}
         self._exact_numeric = exact_numeric
         self._last_gate_statement: ast.Statement | None = None
-        self._scalar_phase_gates: set[str] = set()
+        self._phase_gates: set[str] = set()
+        self._boxed_gates: set[str] = set()
         self._separated_scalar_control: _SeparatedScalarControl | None = None
         self._legacy_phase_gates: set[str] = set()
         self._phase_divisor_sources: dict[str, tuple[_QasmPhaseDivisorSource, ...]] = {}
@@ -1521,6 +1533,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self.register_view_repaired = False
         self.duration_expression_repaired = False
         self.gate_order_repaired = False
+        self.gate_binding_repaired = False
         self.gate_power_repaired = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
@@ -1581,6 +1594,20 @@ class _CompatibilityConverter(ConvertVisitor):
             return expr.lift(Duration.dt(duration)), "expr"
         return duration, unit
 
+    def _contains_authored_phase(self, statements: Iterable[ast.Statement]) -> bool:
+        return any(
+            isinstance(statement, ast.QuantumPhase)
+            or (
+                isinstance(statement, ast.QuantumGate)
+                and statement.name.name in self._phase_gates
+            )
+            or (
+                isinstance(statement, ast.Box)
+                and self._contains_authored_phase(statement.body)
+            )
+            for statement in statements
+        )
+
     def _define_gate(
         self,
         name: str,
@@ -1590,32 +1617,40 @@ class _CompatibilityConverter(ConvertVisitor):
         definer: ast.QASMNode,
         context: State,
     ) -> State:
-        has_scalar_phase = False
+        has_phase = False
+        copy_control_flow = False
         if isinstance(definition, GateBuilder) and isinstance(
             definer, ast.QuantumGateDefinition
         ):
+            template = definition._definition
             by_name = {parameter.name: parameter for parameter in definition._order}
             formals = tuple(argument.name for argument in definer.arguments)
             if formals != tuple(by_name) and set(formals) == by_name.keys():
                 definition = GateBuilder(
                     name,
-                    definition._definition,
+                    template,
                     tuple(by_name[formal] for formal in formals),
                 )
                 self.gate_order_repaired = True
-            has_scalar_phase = any(
+            has_phase = self._contains_authored_phase(definer.body)
+            if has_phase:
+                self._phase_gates.add(name)
+            copy_control_flow = bool(formals) and any(
                 (
-                    isinstance(statement, ast.QuantumPhase)
-                    and _is_scalar_phase(statement)
+                    isinstance(operation, ControlFlowOp)
+                    and (
+                        has_phase or any(block.parameters for block in operation.blocks)
+                    )
                 )
                 or (
-                    isinstance(statement, ast.QuantumGate)
-                    and statement.name.name in self._scalar_phase_gates
+                    type(operation) is Gate
+                    and operation.name in self._boxed_gates
+                    and operation.is_parameterized()
                 )
-                for statement in definer.body
+                for operation in (item.operation for item in template.data)
             )
-            if has_scalar_phase:
-                self._scalar_phase_gates.add(name)
+            if copy_control_flow:
+                self._boxed_gates.add(name)
         if self._exact_numeric and isinstance(definition, GateBuilder):
             phases = (
                 _LegacyGatePhases.collect(
@@ -1627,14 +1662,17 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
                 else None
             )
-            if phases is not None or has_scalar_phase:
+            if (
+                phases is not None
+                or has_phase
+                or copy_control_flow
+                or len(definition._order) > 1
+            ):
                 stock_builder = definition
 
                 def instantiate(*arguments: float | ParameterExpression) -> Gate:
-                    gate: Gate = (
-                        self._bind_scalar_phase_gate(stock_builder, arguments)
-                        if has_scalar_phase
-                        else stock_builder(*arguments)
+                    gate = self._bind_gate_arguments(
+                        stock_builder, arguments, copy_control_flow=copy_control_flow
                     )
                     if phases is not None:
                         # Legacy CircuitData binds each formal individually.
@@ -1656,37 +1694,62 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         return converted
 
-    def _bind_scalar_phase_gate(
-        self, builder: GateBuilder, arguments: tuple[float | ParameterExpression, ...]
+    def _bind_gate_arguments(
+        self,
+        builder: GateBuilder,
+        arguments: tuple[float | ParameterExpression, ...],
+        *,
+        copy_control_flow: bool,
     ) -> Gate:
         formals = builder._order
-        if len(formals) <= 1 or len(formals) != len(arguments):
+        if not formals or len(formals) != len(arguments):
             return builder(*arguments)
 
-        formal_names = {parameter.name: parameter for parameter in formals}
-        actual_names = {
-            parameter.name: parameter
-            for argument in arguments
-            if isinstance(argument, ParameterExpression)
-            for parameter in argument.parameters
-        }
-        if all(
-            formal_names[name] == actual_names[name]
-            for name in formal_names.keys() & actual_names.keys()
-        ):
-            return builder(*arguments)
+        template = builder._definition
+        if len(formals) > 1:
+            formal_names = {parameter.name: parameter for parameter in formals}
+            actual_names = {
+                parameter.name: parameter
+                for argument in arguments
+                if isinstance(argument, ParameterExpression)
+                for parameter in argument.parameters
+            }
+            if any(
+                formal_names[name] != actual_names[name]
+                for name in formal_names.keys() & actual_names.keys()
+            ):
+                # The SDK can substitute one formal at a time into an expression.
+                # OpenQASM gate formals and call arguments occupy separate scopes.
+                taken = formal_names.keys() | actual_names.keys()
+                prefix = "_quport_formal_"
+                while any(name.startswith(prefix) for name in taken):
+                    prefix = "_" + prefix
+                aliases = tuple(
+                    Parameter(f"{prefix}{index}") for index in range(len(formals))
+                )
+                template = _assign_parameters_copy(
+                    template,
+                    dict(zip(formals, aliases, strict=True)),
+                    copy_gate_definitions=copy_control_flow,
+                )
+                formals = aliases
+                self.gate_binding_repaired = True
 
-        # The SDK substitutes variables in a phase one formal at a time.
-        # OpenQASM gate formals and call arguments occupy separate scopes.
-        taken = formal_names.keys() | actual_names.keys()
-        prefix = "_quport_formal_"
-        while any(name.startswith(prefix) for name in taken):
-            prefix = "_" + prefix
-        aliases = tuple(Parameter(f"{prefix}{index}") for index in range(len(formals)))
-        template = builder._definition.assign_parameters(dict(zip(formals, aliases)))
-        gate: Gate = GateBuilder(builder._name, template, aliases)(*arguments)
-        self.phase_repaired = True
-        return gate
+        if copy_control_flow:
+            # A stock GateBuilder can share Python gates between control blocks
+            # when it binds the template separately for each authored call.
+            gate = Gate(builder._name, template.num_qubits, list(arguments))
+            gate.definition = _assign_parameters_copy(
+                template,
+                dict(zip(formals, arguments, strict=True)),
+                copy_gate_definitions=True,
+            )
+            self.gate_binding_repaired = True
+            return gate
+        if template is not builder._definition:
+            builder = GateBuilder(builder._name, template, formals)
+        bound: Gate = builder(*arguments)
+        return bound
 
     @classmethod
     def _separate_gate_phases(
@@ -1932,10 +1995,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 node.argument
             )
         except ZeroDivisionError:
-            deferred = self._recover_literal_phase_quotient(node, context)
-            if deferred is None:
+            recovered = self._recover_literal_phase_quotient(node, context)
+            if recovered is None:
                 raise
-            return (deferred,)
+            deferred, offsets = recovered
+            return deferred, *offsets
         addends: tuple[float | ParameterExpression, ...]
         if isinstance(angle, ParameterExpression):
             # Bind the symbolic term separately from its numeric offsets.
@@ -2076,6 +2140,7 @@ class _CompatibilityConverter(ConvertVisitor):
             set() if self._exact_numeric and has_turn else None
         )
         deferred = None
+        recovered_offsets: tuple[float, ...] = ()
         try:
             angle = self._resolve_scalar_phase_angle(
                 argument, context, ignored_turn_nodes=ignored_turn_nodes
@@ -2083,9 +2148,10 @@ class _CompatibilityConverter(ConvertVisitor):
         except ZeroDivisionError:
             if not self._exact_numeric or binding is not None:
                 raise
-            deferred = self._recover_literal_phase_quotient(node, context)
-            if deferred is None:
+            recovered = self._recover_literal_phase_quotient(node, context)
+            if recovered is None:
                 raise
+            deferred, recovered_offsets = recovered
             angle = deferred.params[0]
         except TypeError:
             if not self._exact_numeric or binding is not None or node.modifiers:
@@ -2172,6 +2238,8 @@ class _CompatibilityConverter(ConvertVisitor):
         addends: tuple[float | ParameterExpression, ...]
         if deferred is not None:
             context.circuit.append(deferred, [])
+            for offset in recovered_offsets:
+                context.circuit.append(GlobalPhaseGate(offset), [])
             self.phase_repaired = True
             addends = ()
         else:
@@ -2649,10 +2717,58 @@ class _CompatibilityConverter(ConvertVisitor):
 
     def _recover_literal_phase_quotient(
         self, node: ast.QuantumPhase, context: State
-    ) -> _DeferredScalarPhaseGate | None:
-        """Keep a nonzero literal that the SDK treats as a symbolic zero."""
+    ) -> tuple[_DeferredScalarPhaseGate, tuple[float, ...]] | None:
+        """Recover a literal quotient and independent offsets rejected by the SDK."""
+
+        def numeric_offset(expression: ast.Expression) -> int | float | None:
+            # Only evaluate constant arithmetic. Checking the symbolic
+            # quotient again would reintroduce the SDK's division error.
+            if not _is_literal_phase_arithmetic(expression):
+                return None
+            try:
+                value = self._resolve_scalar_phase_angle(expression, context)
+            except (ArithmeticError, ConversionError):
+                return None
+            if (
+                isinstance(value, (int, float))
+                and finite_phase_angle(value) is not None
+            ):
+                return value
+            return None
+
+        argument = node.argument
+        leading: list[int | float] = []
+        trailing: list[int | float] = []
+        sign = 1
+        while True:
+            if isinstance(argument, ast.UnaryExpression) and argument.op.name == "-":
+                sign, argument = -sign, argument.expression
+                continue
+            if not isinstance(
+                argument, ast.BinaryExpression
+            ) or argument.op.name not in {
+                "+",
+                "-",
+            }:
+                break
+            subtract = argument.op.name == "-"
+            right = numeric_offset(argument.rhs)
+            if right is not None:
+                trailing.append((-sign if subtract else sign) * right)
+                argument = argument.lhs
+            elif (left := numeric_offset(argument.lhs)) is not None:
+                leading.append(sign * left)
+                if subtract:
+                    sign = -sign
+                argument = argument.rhs
+            else:
+                return None
+        offsets = [*leading, *reversed(trailing)]
+        if not offsets:
+            # Keep the established form of signed quotients without offsets.
+            argument, sign = node.argument, 1
         direct = self._direct_phase_operations(
-            node.argument, context, skip_additive_offsets=False
+            argument, context, skip_additive_offsets=False
         )
         if direct is None:
             return None
@@ -2666,7 +2782,21 @@ class _CompatibilityConverter(ConvertVisitor):
         ):
             return None
         factors = tuple(int(exponent) for _, exponent in powers) or (1,)
-        return _DeferredScalarPhaseGate(base, factors, operations=operations)
+        scale = math.prod(factors)
+        symbolic_factors = (-1, *factors) if sign < 0 else factors
+        deferred = _DeferredScalarPhaseGate(
+            base, symbolic_factors, operations=operations
+        )
+        # On earlier SDKs these top-level offsets are separate phases. Apply
+        # the same exact power to each term without re-evaluating the quotient.
+        corrections = tuple(
+            correction
+            for offset in offsets
+            for correction in _represent_exact_phase(
+                Fraction(offset) * scale, has_turn=False
+            )
+        )
+        return deferred, corrections
 
     def _portable_deferred_phase_base(
         self,
@@ -2985,17 +3115,7 @@ class _CompatibilityConverter(ConvertVisitor):
         )
         for term in terms:
             if isinstance(term, Fraction):
-                try:
-                    float(term)
-                except OverflowError:
-                    # Keep unwrapped angles with a finite leading binary64
-                    # term. Larger products still define a scalar unitary.
-                    term = _principal_scalar_phase(term, has_turn=has_turn)
-                # Reducing by a high-precision turn can leave a nondyadic
-                # fraction. Round only the part below binary64's finest unit.
-                quantum = Fraction(ulp(0.0))
-                representable = round(term / quantum) * quantum
-                result.extend(split_raw_phase(representable) or (0.0,))
+                result.extend(_represent_exact_phase(term, has_turn=has_turn))
             else:
                 result.append(term)
         return tuple(result)
@@ -3904,10 +4024,13 @@ def load_compatible_qasm3(
     elif unused:
         unused_legacy_indices = unused
     has_phases = "gphase" in source
-    has_reordered_gate = any(
+    has_gate_binding_candidate = any(
         isinstance(statement, ast.QuantumGateDefinition)
-        and (formals := [argument.name for argument in statement.arguments])
-        != sorted(formals)
+        and statement.arguments
+        and (
+            len(statement.arguments) > 1
+            or any(isinstance(item, ast.Box) for item in statement.body)
+        )
         for statement in program.statements
     )
     preserve_phases = has_phases and _loses_small_symbolic_phases()
@@ -3918,7 +4041,7 @@ def load_compatible_qasm3(
         not selected
         and not unused_legacy_indices
         and not has_phases
-        and not has_reordered_gate
+        and not has_gate_binding_candidate
         and not compound_conditions
         and not switches.selectors
         and not collector.register_view_operands
@@ -3985,6 +4108,7 @@ def load_compatible_qasm3(
         or converter.compound_condition_repaired
         or converter.register_view_repaired
         or converter.gate_order_repaired
+        or converter.gate_binding_repaired
         or converter.gate_power_repaired
         or switches.selectors
         or collector.duration_repaired

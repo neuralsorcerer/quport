@@ -7,6 +7,7 @@
 # mypy: disable-error-code="arg-type,list-item,dict-item,var-annotated"
 # These tests intentionally pass malformed runtime values to verify validation errors.
 from collections import OrderedDict
+from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
 from math import nextafter, ulp
@@ -890,7 +891,13 @@ def test_tpccap_sa_partition_rejects_non_positive_temperatures() -> None:
         )
 
 
-def test_tpccap_sa_partition_rejects_invalid_swap_probability() -> None:
+@pytest.mark.parametrize(
+    "probability",
+    [1.1, Decimal("1.00000000000000001"), Decimal("-1e-1000")],
+)
+def test_tpccap_sa_partition_rejects_invalid_swap_probability(
+    probability: float | Decimal,
+) -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     with pytest.raises(ValueError, match="within \\[0, 1\\]"):
         tpccap_sa_partition(
@@ -900,7 +907,7 @@ def test_tpccap_sa_partition_rejects_invalid_swap_probability() -> None:
             capacity=1,
             comm_ports_per_qpu=1,
             sp=sp,
-            p_swap=1.1,
+            p_swap=probability,
         )
 
 
@@ -930,7 +937,10 @@ def test_tpccap_sa_partition_rejects_invalid_annealing_parameter_types(
         )
 
 
-def test_tpccap_sa_partition_normalizes_numeric_annealing_parameters() -> None:
+@pytest.mark.parametrize("probability", ["0.0", Decimal("-0"), Decimal("1")])
+def test_tpccap_sa_partition_normalizes_numeric_annealing_parameters(
+    probability: str | Decimal,
+) -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
 
     res, _diag, anneal = tpccap_sa_partition(
@@ -944,7 +954,7 @@ def test_tpccap_sa_partition_normalizes_numeric_annealing_parameters() -> None:
         steps=3,
         temp0="1.0",
         temp_end="0.1",
-        p_swap="0.0",
+        p_swap=probability,
     )
 
     assert sorted(res.loads) == [1, 1]
@@ -1224,22 +1234,24 @@ def test_partitioners_reject_numpy_durations_as_integer_controls(unit: str) -> N
         tpccap_partition(2, {(0, 1): 1.0}, 2, 1, 1, paths)
 
 
-def test_balanced_greedy_partition_rejects_invalid_alpha_balance() -> None:
-    with pytest.raises(ValueError, match="alpha_balance must be non-negative"):
+@pytest.mark.parametrize(
+    ("balance", "message"),
+    [
+        (-0.1, "alpha_balance must be non-negative"),
+        (Decimal("-1e-1000"), "alpha_balance must be non-negative"),
+        (float("nan"), "alpha_balance must be finite"),
+    ],
+)
+def test_balanced_greedy_partition_rejects_invalid_alpha_balance(
+    balance: float | Decimal, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
         balanced_greedy_partition(
             n=2,
             weights={(0, 1): 1.0},
             n_qpus=1,
             capacity=2,
-            alpha_balance=-0.1,
-        )
-    with pytest.raises(ValueError, match="alpha_balance must be finite"):
-        balanced_greedy_partition(
-            n=2,
-            weights={(0, 1): 1.0},
-            n_qpus=1,
-            capacity=2,
-            alpha_balance=float("nan"),
+            alpha_balance=balance,
         )
 
 
@@ -2907,11 +2919,11 @@ def test_annealing_congestion_weight_is_a_parameter_with_a_default_preserving_va
     assert score(default, 0.05) > score(seed_part, 0.05)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("w_dist", -1.0), ("w_port", -1.0), ("w_cong", -1.0), ("anneal_w_cong", -1.0)],
-)
-def test_tpccap_sa_rejects_negative_objective_weights(field: str, value: float) -> None:
+@pytest.mark.parametrize("field", ["w_dist", "w_port", "w_cong", "anneal_w_cong"])
+@pytest.mark.parametrize("value", [-1.0, Decimal("-1e-1000")])
+def test_tpccap_sa_rejects_negative_objective_weights(
+    field: str, value: float | Decimal
+) -> None:
     """New parameters are validated like every other public input."""
     sp = all_pairs_shortest_paths([[1], [0]])
 

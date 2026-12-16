@@ -23,6 +23,8 @@ from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 from quport._validation import (
     _coerce_binary_weight,
     _is_integral_index,
+    _is_negative_number,
+    _precise_unit_endpoint,
     _sum_finite_weights,
     is_boolean,
 )
@@ -161,7 +163,7 @@ def _validate_positive_float(value: object, *, label: str) -> float:
 def _validate_nonnegative_coefficient(value: object, *, label: str) -> int | float:
     """Return a finite nonnegative coefficient with exact integer precision."""
     out = _coerce_finite_number(value, label=label)
-    if out < 0.0:
+    if _is_negative_number(value, out):
         raise ValueError(f"{label} must be non-negative")
     return out
 
@@ -169,7 +171,7 @@ def _validate_nonnegative_coefficient(value: object, *, label: str) -> int | flo
 def _validate_probability(value: object, *, label: str) -> float:
     """Return a finite probability in the closed interval [0, 1]."""
     out = float(_coerce_finite_number(value, label=label))
-    if out < 0.0 or out > 1.0:
+    if _is_negative_number(value, out) or _precise_unit_endpoint(value, out) > 1:
         raise ValueError(f"{label} must be within [0, 1]")
     return out
 

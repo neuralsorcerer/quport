@@ -550,6 +550,56 @@ def test_interconnect_edges_are_unique_and_match_the_qpu_graph(
     assert len(global_edges) == len(set(global_edges))
 
 
+@pytest.mark.parametrize(
+    ("topology", "nominal_ports", "expected"),
+    [
+        ("switch", 2, {(1, 2), (1, 3), (2, 3)}),
+        ("mesh", 2, {(1, 2), (1, 3), (2, 3)}),
+        ("ring", 2, {(1, 2), (2, 3)}),
+        ("degree_d", 2, {(1, 2), (2, 3)}),
+        ("fat_tree", 2, {(2, 3)}),
+        ("clos", 1, {(1, 2), (2, 3)}),
+        ("clos", 2, {(2, 3)}),
+    ],
+)
+def test_custom_port_ranges_define_realizable_interconnect_links(
+    topology: str, nominal_ports: int, expected: set[tuple[int, int]]
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.config import LatencyModel
+    from quport.schedule import (
+        audit_topology_schedule_plan,
+        estimate_topology_schedule_plan,
+    )
+
+    class CustomPortArchitecture(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, comm = super()._block_ranges(qpu_id)
+            split = comm.stop - (0, 1, 2, 2)[qpu_id]
+            return range(compute.start, split), range(split, comm.stop)
+
+    arch = CustomPortArchitecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=2,
+            comm_qubits_per_qpu=nominal_ports,
+            inter_topology=topology,
+            inter_degree=2,
+        )
+    )
+    assert _qpu_comm_edge_pairs(arch) == _expected_qpu_pairs(arch) == expected
+
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2 * arch.block)
+    model = LatencyModel()
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    (layer,) = plan.layers
+    (round_trace,) = layer.remote_rounds
+    assert round_trace.unschedulable_ops == 1
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+
 @pytest.mark.parametrize("intra_topology", ["clique", "line", "ring", "grid2d"])
 @pytest.mark.parametrize("inter_topology", ["switch", "ring", "degree_d", "fat_tree"])
 def test_intra_coupling_map_contains_only_its_own_qpu_block(

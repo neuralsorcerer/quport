@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import get_args
 
@@ -19,6 +19,13 @@ from quport.network import QpuShortestPaths, all_pairs_shortest_paths, build_qpu
 
 _SUPPORTED_INTRA_TOPOLOGIES = frozenset(get_args(IntraTopology))
 _SUPPORTED_INTER_TOPOLOGIES = frozenset(get_args(InterTopology))
+
+
+def _physical_count(wires: Sequence[int]) -> int:
+    """Count positions without limiting a range to a machine-sized integer."""
+    if isinstance(wires, range):
+        return max(0, -((wires.start - wires.stop) // wires.step))
+    return len(wires)
 
 
 def _coerce_integral(value: object, *, label: str) -> int:
@@ -236,43 +243,53 @@ class MultiQPUArchitecture:
 
         return edges
 
-    def _inter_edges(self) -> list[tuple[int, int]]:
-        edges: list[tuple[int, int]] = []
-        if self.cfg.comm_qubits_per_qpu <= 0:
-            return edges
+    def _uses_default_blocks(self) -> bool:
+        return (
+            getattr(self.block_of_qpu, "__func__", None)
+            is MultiQPUArchitecture.block_of_qpu
+            and getattr(self._block_ranges, "__func__", None)
+            is MultiQPUArchitecture._block_ranges
+        )
 
-        comms = [self.block_of_qpu(q).comm for q in range(self.cfg.n_qpus)]
+    def _communication_positions(self) -> list[Sequence[int]]:
+        """Read communication positions without allocating compute ranges."""
+        if (
+            getattr(self.block_of_qpu, "__func__", None)
+            is MultiQPUArchitecture.block_of_qpu
+        ):
+            return [self._block_ranges(qpu)[1] for qpu in range(self.cfg.n_qpus)]
+        return [self.block_of_qpu(qpu).comm for qpu in range(self.cfg.n_qpus)]
 
+    def _communication_port_counts(self) -> list[int]:
+        """Return usable defaults for resources with a per-QPU port budget."""
+        nominal = _validate_nonnegative_int(
+            self.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
+        )
+        if nominal == 0 or self._uses_default_blocks():
+            return [nominal] * self.cfg.n_qpus
+        return [_physical_count(wires) for wires in self._communication_positions()]
+
+    def _interconnect_links(self) -> Iterator[tuple[int, int, int | None]]:
+        """Yield candidate QPU links with an ordinal for dedicated ports."""
         topo = self.cfg.inter_topology
         if topo in ("switch", "mesh"):
             # all-to-all among comm qubits
             for a in range(self.cfg.n_qpus):
                 for b in range(a + 1, self.cfg.n_qpus):
-                    for qa in comms[a]:
-                        for qb in comms[b]:
-                            _add_bidir(edges, qa, qb)
+                    yield a, b, None
 
         elif topo == "ring":
             for a, b in _ring_qpu_pairs(self.cfg.n_qpus):
-                for qa in comms[a]:
-                    for qb in comms[b]:
-                        _add_bidir(edges, qa, qb)
+                yield a, b, None
 
         elif topo in ("degree_d", "fat_tree"):
             qg = build_qpu_graph(self.cfg)
-            use_first_comm_only = topo == "fat_tree"
+            # Fat tree uses one representative port. Degree-d can use all.
+            port = 0 if topo == "fat_tree" else None
             for a, neighbors in enumerate(qg):
                 for b in neighbors:
-                    if a >= b:
-                        continue
-                    if use_first_comm_only:
-                        # fat-tree model: one representative inter-QPU link per adjacency.
-                        _add_bidir(edges, comms[a][0], comms[b][0])
-                    else:
-                        # degree_d model: all comm ports can connect across each QPU edge.
-                        for qa in comms[a]:
-                            for qb in comms[b]:
-                                _add_bidir(edges, qa, qb)
+                    if a < b:
+                        yield a, b, port
 
         elif topo == "clos":
             # 2-level approximation using two comm ports per QPU:
@@ -281,7 +298,7 @@ class MultiQPUArchitecture:
             if self.cfg.comm_qubits_per_qpu < 2:
                 # fallback to degree-2 ring if not enough ports
                 for a, b in _ring_qpu_pairs(self.cfg.n_qpus):
-                    _add_bidir(edges, comms[a][0], comms[b][0])
+                    yield a, b, 0
             else:
                 pod_size = max(2, math.ceil(math.sqrt(self.cfg.n_qpus)))
                 pods: list[list[int]] = []
@@ -294,15 +311,36 @@ class MultiQPUArchitecture:
                     for i in range(len(pod)):
                         for j in range(i + 1, len(pod)):
                             a, b = pod[i], pod[j]
-                            _add_bidir(edges, comms[a][0], comms[b][0])
+                            yield a, b, 0
 
                 # across pods using port1 (spine): full mesh across all QPUs' port1
                 for a in range(self.cfg.n_qpus):
                     for b in range(a + 1, self.cfg.n_qpus):
-                        _add_bidir(edges, comms[a][1], comms[b][1])
+                        yield a, b, 1
         else:
             raise ValueError(f"Unknown inter_topology: {topo}")
 
+    def _available_interconnect_links(
+        self, comms: Sequence[Sequence[int]]
+    ) -> Iterator[tuple[int, int, int | None]]:
+        """Keep links with the required communication positions at both ends."""
+        for a, b, port in self._interconnect_links():
+            index = 0 if port is None else port
+            if comms[a][index : index + 1] and comms[b][index : index + 1]:
+                yield a, b, port
+
+    def _inter_edges(self) -> list[tuple[int, int]]:
+        edges: list[tuple[int, int]] = []
+        if self.cfg.comm_qubits_per_qpu <= 0:
+            return edges
+        comms = self._communication_positions()
+        for a, b, port in self._available_interconnect_links(comms):
+            if port is None:
+                for qa in comms[a]:
+                    for qb in comms[b]:
+                        _add_bidir(edges, qa, qb)
+            else:
+                _add_bidir(edges, comms[a][port], comms[b][port])
         return edges
 
     def build_coupling_map(self) -> CouplingMap:
@@ -323,7 +361,15 @@ class MultiQPUArchitecture:
 
     def qpu_graph(self) -> list[list[int]]:
         """Return the inter-QPU adjacency list (undirected)."""
-        return build_qpu_graph(self.cfg)
+        if self.cfg.comm_qubits_per_qpu <= 0 or self._uses_default_blocks():
+            return build_qpu_graph(self.cfg)
+        neighbors: list[set[int]] = [set() for _ in range(self.cfg.n_qpus)]
+        for a, b, _ in self._available_interconnect_links(
+            self._communication_positions()
+        ):
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+        return [sorted(adjacent) for adjacent in neighbors]
 
     def build_intra_coupling_map(self, qpu_id: int) -> CouplingMap:
         """Coupling map that contains **only intra-QPU edges** for a single QPU.

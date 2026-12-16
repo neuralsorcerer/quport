@@ -63,7 +63,7 @@ import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, SupportsFloat, SupportsIndex, cast
+from typing import Any, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
 from qiskit.circuit import (
@@ -99,7 +99,9 @@ from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
 from quport._qiskit_compat import _legacy_mcx_synthesis
 from quport._validation import (
+    _coerce_unitless_float,
     _is_integral_index,
+    _ordered_scalar,
     is_boolean,
     validate_nonnegative_integral,
 )
@@ -345,11 +347,7 @@ def _build_telegate_circuit(
 
     blocks = _routable_blocks(resolved.blocks, arch)
     if plan is not None:
-        ports = _validate_ports(
-            ports_per_qpu,
-            n_qpus=arch.cfg.n_qpus,
-            default=arch.cfg.comm_qubits_per_qpu,
-        )
+        ports = _validate_ports(ports_per_qpu, arch=arch)
         if shortfall := _plan_port_shortfall(blocks, ports):
             raise ValueError(
                 f"aggregation plan exceeds the protocol's comm-port budget ({shortfall})"
@@ -1378,10 +1376,11 @@ def _validated_atol(atol: object) -> float:
     if is_boolean(atol):
         raise ValueError("atol must be numeric, not boolean")
     try:
-        value = float(cast(SupportsFloat | SupportsIndex | str, atol))
+        value = _coerce_unitless_float(atol)
     except (TypeError, ValueError, OverflowError):
         raise ValueError("atol must be numeric") from None
-    if not math.isfinite(value) or not MIN_VERIFICATION_ATOL <= value < 1.0:
+    original = _ordered_scalar(atol, value) if value == MIN_VERIFICATION_ATOL else value
+    if not (MIN_VERIFICATION_ATOL <= original and value < 1.0):
         raise ValueError(
             f"atol must be a finite tolerance in [{MIN_VERIFICATION_ATOL:g}, 1): "
             "below that, rounding in the simulation fails correct programs"

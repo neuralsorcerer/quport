@@ -22,7 +22,9 @@ from quport.schedule import (
     RemoteRoundTrace,
     TopologySchedulePlan,
     TopologyScheduleSummary,
+    audit_entanglement_schedule,
     audit_topology_schedule_plan,
+    estimate_entanglement_schedule,
     estimate_parallel_makespan,
     estimate_parallel_makespan_layered,
     estimate_parallel_makespan_topology,
@@ -223,6 +225,107 @@ def test_topology_estimator_counts_parallel_remote_rounds_with_port_limits() -> 
     assert summary.remote_rounds == 2
     assert summary.peak_qpu_ports_used == 1
     assert summary.makespan > 0.0
+
+
+def _architecture_with_reduced_first_port_count(
+    cfg: MultiQPUConfig, first_ports: int
+) -> MultiQPUArchitecture:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, comm = super()._block_ranges(qpu_id)
+            if qpu_id == 0:
+                split = comm.stop - first_ports
+                return range(compute.start, split), range(split, comm.stop)
+            return compute, comm
+
+    return CustomArchitecture(cfg)
+
+
+def test_schedule_and_audits_use_the_actual_per_qpu_port_capacity() -> None:
+    cfg = MultiQPUConfig(
+        n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, link_capacity=2
+    )
+    arch = _architecture_with_reduced_first_port_count(cfg, first_ports=1)
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 4)
+    qc.cx(1, 8)
+    model = LatencyModel(epr_gen=10.0, classical_rtt=4.0, remote_gate_overhead=2.0)
+
+    assert estimate_parallel_makespan_layered(qc, arch, model).makespan == 32.0
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    assert plan.summary.makespan == 28.0
+    assert [rnd.qpu_ports_used for rnd in plan.layers[0].remote_rounds] == [
+        (1, 1, 0),
+        (1, 0, 1),
+    ]
+    assert audit_topology_schedule_plan(plan, arch, model, qc) == ()
+
+    uniform_plan = estimate_topology_schedule_plan(qc, MultiQPUArchitecture(cfg), model)
+    assert audit_topology_schedule_plan(uniform_plan, arch, model, qc) == (
+        "layer 0 round 0: QPU 0 holds 2 ports, budget is 1",
+    )
+
+    summary = estimate_entanglement_schedule(qc, arch, model)
+    assert summary.peak_ports_in_use == (1, 1, 1)
+    assert audit_entanglement_schedule(summary, qc, arch, model) == ()
+
+    override = estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=2)
+    assert override.peak_ports_in_use == (2, 1, 1)
+    assert audit_entanglement_schedule(override, qc, arch, model, ports_per_qpu=2) == ()
+    assert (
+        "QPU 0 holds 2 cat copies at once, budget is 1"
+        in audit_entanglement_schedule(override, qc, arch, model)
+    )
+
+
+def test_portless_custom_qpu_does_not_prevent_other_communication() -> None:
+    cfg = MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    arch = _architecture_with_reduced_first_port_count(cfg, first_ports=0)
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 3)
+    qc.cx(4, 6)
+    model = LatencyModel(epr_gen=10.0, classical_rtt=4.0, remote_gate_overhead=2.0)
+
+    assert (
+        estimate_parallel_makespan_layered(qc, arch, model).makespan
+        == UNSCHEDULABLE_PENALTY + 16.0
+    )
+    plan = estimate_topology_schedule_plan(qc, arch, model)
+    assert plan.summary.makespan == UNSCHEDULABLE_PENALTY + 14.0
+    penalty, served = plan.layers[0].remote_rounds
+    assert penalty.qpu_pairs == ((0, 1),)
+    assert penalty.unschedulable_ops == 1
+    assert served.qpu_pairs == ((1, 2),)
+    assert served.qpu_ports_used == (0, 1, 1)
+    assert audit_topology_schedule_plan(plan, arch, model, qc) == ()
+
+
+@pytest.mark.parametrize("remote_wires", [(6, 0), (0, 6)])
+def test_layered_wide_gate_penalizes_any_portless_participant(
+    remote_wires: tuple[int, int],
+) -> None:
+    cfg = MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    arch = _architecture_with_reduced_first_port_count(cfg, first_ports=0)
+    qc = QuantumCircuit(arch.n_phys)
+    qc.ccx(3, *remote_wires)
+
+    summary = estimate_parallel_makespan_layered(qc, arch, LatencyModel())
+
+    assert summary.makespan == UNSCHEDULABLE_PENALTY
+    assert summary.remote_ops == 1
+
+
+def test_local_layer_does_not_allocate_unused_qpu_port_budgets() -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2**70, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    qc = QuantumCircuit(1)
+    qc.x(0)
+
+    summary = estimate_parallel_makespan_layered(qc, arch, LatencyModel(oneq=3.0))
+
+    assert summary.makespan == 3.0
+    assert summary.remote_ops == 0
 
 
 def test_topology_estimator_handles_disconnected_qpus_with_penalty_not_crash() -> None:

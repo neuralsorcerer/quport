@@ -15,11 +15,12 @@ from itertools import chain
 from qiskit import QuantumCircuit
 
 from quport._validation import _is_integral_index
-from quport.architecture import MultiQPUArchitecture, QPUBlock
+from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.interaction import _iter_validated_weights, extract_twoq_weights
 from quport.partition import _validate_nonnegative_coefficient
 
 _DEFAULT_DIVERSITY_PENALTY = 0.6
+type _PhysicalBlock = tuple[Sequence[int], Sequence[int]]
 
 
 def _validate_nonnegative_int(value: object, *, label: str) -> int:
@@ -220,14 +221,24 @@ def _select_comm_logicals(
 
 def _custom_blocks(
     arch: MultiQPUArchitecture, assignments: list[int]
-) -> dict[int, QPUBlock] | None:
+) -> dict[int, _PhysicalBlock] | None:
     """Read the custom blocks used by the placement once."""
     if (
         getattr(arch.block_of_qpu, "__func__", None)
         is MultiQPUArchitecture.block_of_qpu
     ):
-        return None
-    return {qpu: arch.block_of_qpu(qpu) for qpu in dict.fromkeys(assignments)}
+        if (
+            getattr(arch._block_ranges, "__func__", None)
+            is MultiQPUArchitecture._block_ranges
+        ):
+            return None
+        # A custom range layout still need not allocate every physical wire.
+        return {qpu: arch._block_ranges(qpu) for qpu in dict.fromkeys(assignments)}
+    blocks: dict[int, _PhysicalBlock] = {}
+    for qpu in dict.fromkeys(assignments):
+        block = arch.block_of_qpu(qpu)
+        blocks[qpu] = block.compute, block.comm
+    return blocks
 
 
 def build_initial_layout(
@@ -253,7 +264,7 @@ def _build_layout(
     arch: MultiQPUArchitecture,
     assignments: list[int],
     comm_logicals: set[int],
-    custom_blocks: Mapping[int, QPUBlock] | None,
+    custom_blocks: Mapping[int, _PhysicalBlock] | None,
 ) -> list[int]:
     layout = [-1] * len(assignments)
     per_qpu: dict[int, list[int]] = defaultdict(list)
@@ -268,10 +279,9 @@ def _build_layout(
             capacity = arch.block
             comm_slots = arch.cfg.comm_qubits_per_qpu
         else:
-            block = custom_blocks[qpu_id]
-            comp_phys, comm_phys = block.compute, block.comm
-            comm_slots = len(comm_phys)
-            capacity = len(comp_phys) + comm_slots
+            comp_phys, comm_phys = custom_blocks[qpu_id]
+            comm_slots = _physical_count(comm_phys)
+            capacity = _physical_count(comp_phys) + comm_slots
 
         if len(logicals) > capacity:
             raise RuntimeError(
@@ -305,12 +315,19 @@ def _build_layout(
         if not all(_is_integral_index(physical) for physical in layout):
             raise ValueError("physical qubit index must be an integer")
         layout = [int(physical) for physical in layout]
-    if any(x < 0 for x in layout):
-        raise RuntimeError("Initial layout incomplete")
-    if custom_blocks is not None:
         if len(set(layout)) != len(layout):
             raise ValueError("initial layout reuses a physical qubit")
+    elif any(x < 0 for x in layout):
+        raise RuntimeError("Initial layout incomplete")
+
+    if (
+        custom_blocks is not None
+        or getattr(arch.qpu_of_phys, "__func__", None)
+        is not MultiQPUArchitecture.qpu_of_phys
+    ):
         for physical, expected_qpu in zip(layout, assignments, strict=True):
+            if not 0 <= physical < arch.n_phys:
+                raise ValueError(f"physical qubit index out of range: {physical}")
             owner = _validate_nonnegative_int(
                 arch.qpu_of_phys(physical), label=f"qpu_of_phys({physical})"
             )
@@ -362,7 +379,7 @@ def compute_layout_hints(
         )
         ports = dict.fromkeys(assignments, slots)
     else:
-        ports = {qpu: len(block.comm) for qpu, block in blocks.items()}
+        ports = {qpu: _physical_count(comm) for qpu, (_, comm) in blocks.items()}
     penalty = Fraction(_DEFAULT_DIVERSITY_PENALTY) if comm_mode == "diverse" else None
     weights = extract_twoq_weights(qc, block_operands=block_operands)
     comm = _select_comm_logicals(assignments, weights, ports, penalty)
