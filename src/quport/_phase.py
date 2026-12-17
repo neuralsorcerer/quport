@@ -131,6 +131,28 @@ class _DeferredPhaseProduct:
 _DeferredPhaseOperation: TypeAlias = _DeferredPhaseDivision | _DeferredPhaseProduct
 
 
+def _symbolic_binary_divisor(step: _DeferredPhaseOperation) -> int | None:
+    """Recognize a signed power-of-two divisor accepted by Qiskit."""
+    if isinstance(step, _DeferredPhaseDivision):
+        if step.function is not None or (
+            isinstance(step.divisor, float) and not isfinite(step.divisor)
+        ):
+            return None
+        divisor = Fraction(step.divisor)
+    elif step.multiplier and isfinite(step.multiplier):
+        divisor = 1 / Fraction(step.multiplier)
+    else:
+        return None
+    magnitude = abs(divisor.numerator)
+    if (
+        divisor.denominator != 1
+        or not 0 < magnitude < 1 << 63
+        or magnitude & (magnitude - 1)
+    ):
+        return None
+    return divisor.numerator
+
+
 class _DeferredPhaseGate(Gate):
     """Apply an exact integer scale after Qiskit binds an angle."""
 
@@ -194,24 +216,67 @@ class _DeferredPhaseGate(Gate):
     def _symbolic_attenuation(self) -> tuple[ParameterExpression, int] | None:
         """Return an input and an SDK-safe binary denominator for synthesis."""
         angle = self.params[0]
-        if not isinstance(angle, Parameter) or abs(self.scale) != 1:
-            return None
-        if self.division is not None and self.division.function is None:
-            divisor = Fraction(self.division.divisor)
-        elif self.multiplication is not None and self.multiplication.multiplier:
-            divisor = 1 / Fraction(self.multiplication.multiplier)
-        else:
-            return None
-        magnitude = abs(divisor.numerator)
         if (
-            divisor.denominator != 1
-            or not 0 < magnitude < 1 << 63
-            or magnitude & (magnitude - 1)
+            not isinstance(angle, Parameter)
+            or abs(self.scale) != 1
+            or len(self.operations) != 1
         ):
+            return None
+        divisor = _symbolic_binary_divisor(self.operations[0])
+        if divisor is None:
             return None
         if self.scale * divisor < 0:
             angle = -angle
-        return angle, magnitude
+        return angle, abs(divisor)
+
+    def _symbolic_doubled_attenuation(self) -> ParameterExpression | None:
+        """Return the rounded first stage of a phase that applies it twice."""
+        angle = self.params[0]
+        if not isinstance(angle, Parameter):
+            return None
+        scale = self.scale
+        if len(self.operations) == 2 and abs(scale) == 1:
+            step = self.operations[1]
+            if isinstance(step, _DeferredPhaseProduct) and abs(step.multiplier) == 2:
+                scale *= 2 if step.multiplier > 0 else -2
+            elif (
+                isinstance(step, _DeferredPhaseDivision)
+                and step.function is None
+                and abs(step.divisor) == 0.5
+            ):
+                scale *= 2 if step.divisor > 0 else -2
+            else:
+                return None
+        elif len(self.operations) != 1 or abs(scale) != 2:
+            return None
+        divisor = _symbolic_binary_divisor(self.operations[0])
+        # Dividing by at least two guarantees that the later doubling is
+        # finite and exact. Keep the rounding of the first division visible.
+        if divisor is None or abs(divisor) < 2:
+            return None
+        if scale * divisor < 0:
+            angle = -angle
+        return angle / abs(divisor)
+
+    def _symbolic_two_halvings(self) -> ParameterExpression | None:
+        """Combine two signed halvings when binary64 rounding permits it."""
+        angle = self.params[0]
+        if (
+            not isinstance(angle, Parameter)
+            or len(self.operations) != 2
+            or abs(self.scale) != 1
+        ):
+            return None
+        first, second = map(_symbolic_binary_divisor, self.operations)
+        if first is None or second is None or abs(first) != 2 or abs(second) != 2:
+            return None
+        # An inexact first halving rounds a subnormal midpoint to an even
+        # quantum. The second halving then lands exactly on a quantum, at
+        # most one quarter quantum from the exact quotient of the input.
+        signed: ParameterExpression = (
+            -angle if self.scale * first * second < 0 else angle
+        )
+        return signed / 4
 
     def _phase_terms(self) -> tuple[float, ...]:
         angle = finite_phase_angle(self.params[0])

@@ -553,6 +553,8 @@ def refine_local_moves(
     Each listed arc contributes to the cut when its endpoints lie on different
     QPUs. Its weight affects moves of either endpoint. Self-loops contribute
     no affinity. The starting placement must fit and agree with its QPU loads.
+    When both arguments refer to the same list, that list holds the refined
+    placement and the returned QPU loads use a separate list.
     """
     rng = _seeded_rng(seed)
     capacity = _partition_integer(capacity, label="capacity")
@@ -582,6 +584,8 @@ def refine_local_moves(
                 weighted_edges.append((vertex, other, _coerce_binary_weight(weight)))
     _, edges = _distance_weight_units(weighted_edges)
     exact_nbrs = _build_weighted_adjacency(n, edges)
+    if part is loads:
+        loads = initial_counts
     return _refine_local_moves_with_units(
         part, loads, exact_nbrs, capacity, max_passes, rng
     )
@@ -605,17 +609,19 @@ def _refine_local_moves_with_units(
         rng.shuffle(order)
 
         for v in order:
-            old_q = part[v]
+            # The public entry point accepts integral labels and counters.
+            # Score moves using the integer values validated at that boundary.
+            old_q = int(part[v])
             best_q = old_q
             # The cut improves by the increase in internal weight for v.
             # Compare in common integer units so a small edge can distinguish
             # two large gains before a move fills the stronger destination.
             affinity = [0] * n_qpus
             for u, unit in exact_nbrs[v]:
-                affinity[part[u]] += unit
+                affinity[int(part[u])] += unit
 
             for q, load in enumerate(loads):
-                if load < capacity and affinity[q] > affinity[best_q]:
+                if int(load) < capacity and affinity[q] > affinity[best_q]:
                     best_q = q
 
             if best_q != old_q:

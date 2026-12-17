@@ -53,18 +53,22 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
     n_2q = 0
     remote_2q = 0
     qpu_at: dict[int, int] = {}
-    check_physical_indices = qc.num_qubits > arch.n_phys
+    check_active_owners = (
+        qc.num_qubits > arch.n_phys
+        or getattr(arch.qpu_of_phys, "__func__", None)
+        is not MultiQPUArchitecture.qpu_of_phys
+    )
 
     def qpu_of(position: int) -> int:
         if position not in qpu_at:
-            qpu_at[position] = arch.qpu_of_phys(position)
+            qpu_at[position] = arch._validated_qpu_of_phys(position)
         return qpu_at[position]
 
     for operation, qubits, _ in _mapped_operations(qc, skip_directives=True):
         # A loop's break or continue spans the loop's qubits but is no gate.
         if isinstance(operation, (BreakLoopOp, ContinueLoopOp, ControlFlowOp)):
             continue
-        if check_physical_indices:
+        if check_active_owners:
             for position in qubits:
                 qpu_of(position)
         if _is_native_swap(operation):

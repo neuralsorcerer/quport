@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 
 pytest.importorskip("qiskit")
@@ -99,6 +101,64 @@ def test_compute_metrics_accepts_idle_nonphysical_operands_in_a_box() -> None:
 
     assert metrics.n_1q == 1
     assert metrics.n_2q == metrics.remote_2q == 0
+
+
+def test_compute_metrics_normalizes_custom_integer_qpu_owners() -> None:
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+
+    class ScopedQPU(int):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, ScopedQPU) and int(self) == int(other)
+
+        def __ne__(self, other: object) -> bool:
+            return not self == other
+
+        __hash__ = int.__hash__
+
+    class CustomArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            if physical == 1:
+                return ScopedQPU(0)
+            return super().qpu_of_phys(physical)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(1, 2)
+
+    metrics = compute_metrics(circuit, arch)
+
+    assert (metrics.n_2q, metrics.remote_2q) == (2, 1)
+    model = LatencyModel(epr_gen=2.0, classical_rtt=3.0, remote_gate_overhead=5.0)
+    assert estimate_cost(metrics, model).remote == 10.0
+
+
+@pytest.mark.parametrize(
+    ("owner", "message"),
+    [(False, "must return an integer"), (2, "out-of-range QPU 2")],
+)
+@pytest.mark.parametrize("two_qubit", [False, True])
+def test_compute_metrics_checks_active_custom_qpu_owners(
+    owner: object, message: str, two_qubit: bool
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return cast(int, owner) if physical == 1 else super().qpu_of_phys(physical)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    circuit = QuantumCircuit(2)
+    if two_qubit:
+        circuit.cx(0, 1)
+    else:
+        circuit.x(1)
+
+    with pytest.raises(ValueError, match=message):
+        compute_metrics(circuit, arch)
 
 
 def test_deeply_nested_boxes_preserve_counts_and_physical_operands() -> None:
@@ -274,7 +334,10 @@ def test_custom_gates_named_swap_do_not_add_swap_cost() -> None:
     assert estimate_cost(metrics, model).local == 9.0
 
 
-def test_swap_subclass_with_a_custom_matrix_uses_two_qubit_cost() -> None:
+@pytest.mark.parametrize("matrix_hook", ["array", "to_matrix"])
+def test_swap_subclass_with_a_custom_matrix_uses_two_qubit_cost(
+    matrix_hook: str,
+) -> None:
     import numpy as np
     from qiskit.circuit.library import CXGate, SwapGate
     from qiskit.quantum_info import Operator
@@ -282,18 +345,31 @@ def test_swap_subclass_with_a_custom_matrix_uses_two_qubit_cost() -> None:
     from quport.config import LatencyModel
     from quport.cost import estimate_cost
 
-    class AuthoredSwap(SwapGate):
+    class AuthoredArray(SwapGate):
         def __array__(self, dtype=None, copy=None):
             return CXGate().__array__(dtype=dtype, copy=copy)
 
-    gate = AuthoredSwap().to_mutable()
+    class AuthoredMatrix(SwapGate):
+        def to_matrix(self) -> np.ndarray:
+            return CXGate().to_matrix()
+
+    gate_type = AuthoredArray if matrix_hook == "array" else AuthoredMatrix
+    gate = gate_type().to_mutable()
     gate.name = "authored_swap"
     gate.label = "authored label"
     arch = _two_qpu_arch()
     circuit = QuantumCircuit(arch.n_phys, metadata={"source": "authored"})
     circuit.append(gate, [0, 1])
     operation = circuit.data[0].operation
-    np.testing.assert_array_equal(Operator(operation).data, np.eye(4)[:, [0, 3, 2, 1]])
+    cx_matrix = np.eye(4)[:, [0, 3, 2, 1]]
+    np.testing.assert_array_equal(operation.to_matrix(), cx_matrix)
+    if matrix_hook == "array":
+        np.testing.assert_array_equal(Operator(operation).data, cx_matrix)
+    else:
+        # The bare Operator lookup still reads the inherited native array.
+        np.testing.assert_array_equal(
+            Operator(operation).data, np.eye(4)[:, [0, 2, 1, 3]]
+        )
 
     metrics = compute_metrics(circuit, arch)
 
@@ -301,6 +377,42 @@ def test_swap_subclass_with_a_custom_matrix_uses_two_qubit_cost() -> None:
     assert estimate_cost(metrics, LatencyModel(twoq=2.0, swap=4.0)).local == 2.0
     assert (operation.name, operation.label) == ("authored_swap", "authored label")
     assert circuit.metadata == {"source": "authored"}
+
+
+@pytest.mark.parametrize(("matrix_available", "swaps"), [(True, 1), (False, 0)])
+def test_swap_subclass_requires_matching_available_matrices(
+    matrix_available: bool, swaps: int
+) -> None:
+    import numpy as np
+    from qiskit.circuit.library import SwapGate
+    from qiskit.quantum_info import Operator
+
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+
+    class MatrixAdapter(SwapGate):
+        def __array__(self, dtype=None, copy=None):
+            if not matrix_available:
+                raise NotImplementedError("no matrix available")
+            return super().__array__(dtype=dtype, copy=copy)
+
+    gate = MatrixAdapter().to_mutable()
+    gate.name = "adapted_swap"
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.append(gate, [0, 1])
+    if matrix_available:
+        operation = circuit.data[0].operation
+        np.testing.assert_array_equal(
+            Operator(operation).data, np.eye(4)[:, [0, 2, 1, 3]]
+        )
+
+    metrics = compute_metrics(circuit, arch)
+
+    assert (metrics.swaps, metrics.n_2q) == (swaps, 1)
+    assert estimate_cost(metrics, LatencyModel(twoq=2.0, swap=4.0)).local == (
+        2.0 + swaps * 4.0
+    )
 
 
 def test_metrics_count_the_gates_inside_control_flow() -> None:

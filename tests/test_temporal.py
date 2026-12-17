@@ -657,10 +657,35 @@ def test_static_partition_copies_placements_and_windows_in_one_pass() -> None:
     assert partition == TemporalPartition(windows, ((0, 1), (0, 1)))
 
 
-@pytest.mark.parametrize("part", ["", b"\x00\x01", bytearray((0, 1))])
-def test_static_partition_rejects_string_like_placements(part: object) -> None:
+@pytest.mark.parametrize(
+    "part", ["", b"\x00\x01", bytearray((0, 1)), {0: 0, 1: 0, 2: 1}, {0, 1}, None]
+)
+def test_static_partition_rejects_unordered_placement_inputs(part: object) -> None:
     with pytest.raises(ValueError, match="part must be a sequence of integer QPU"):
         static_temporal_partition(cast(Any, part), (TemporalWindow(0, 1),))
+
+
+def test_optimizer_does_not_price_dictionary_keys_as_qpu_assignments() -> None:
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    windows = split_windows(packets, 1)
+    by_qubit = {0: 0, 1: 0, 2: 1}
+
+    held = optimize_temporal_partition(
+        packets, list(by_qubit.values()), 3, 2, windows, max_passes=0
+    )
+    assert held.cost.total == 0
+    with pytest.raises(ValueError, match="part must be a sequence of integer QPU"):
+        optimize_temporal_partition(packets, cast(Any, by_qubit), 3, 2, windows)
+
+
+@pytest.mark.parametrize(
+    "windows", [{TemporalWindow(0, 1): 0}, {TemporalWindow(0, 1)}, None]
+)
+def test_static_partition_requires_ordered_windows(windows: object) -> None:
+    with pytest.raises(ValueError, match="windows must be a sequence"):
+        static_temporal_partition([0, 1], cast(Any, windows))
 
 
 def test_temporal_partition_copies_mutable_window_and_assignment_inputs() -> None:

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("qiskit")
@@ -1858,8 +1860,10 @@ def test_telegate_registers_do_not_collide_with_the_circuits_own(
         qasm3.dumps(program.circuit)
 
 
-def test_telegate_refuses_classical_variables_with_a_value_error() -> None:
+def test_telegate_preserves_a_variable_initialized_from_measurement() -> None:
+    from qiskit.circuit import IfElseOp, Measure, Store
     from qiskit.circuit.classical import expr
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
 
     arch = _arch(compute=2)
     mapped = QuantumCircuit(arch.n_phys, 1)
@@ -1870,8 +1874,21 @@ def test_telegate_refuses_classical_variables_with_a_value_error() -> None:
     with mapped.if_test(flag):
         mapped.x(4)
 
-    with pytest.raises(ValueError, match="classical variables"):
-        build_telegate_circuit(mapped, arch)
+    program = build_telegate_circuit(mapped, arch)
+    assert tuple(program.circuit.iter_declared_vars()) == (flag,)
+    reordered = dag_to_circuit(circuit_to_dag(program.circuit))
+    measure, store, condition = (
+        item
+        for item in reordered.data
+        if isinstance(item.operation, (Measure, Store, IfElseOp))
+    )
+    assert isinstance(measure.operation, Measure)
+    assert isinstance(store.operation, Store)
+    assert isinstance(condition.operation, IfElseOp)
+    assert store.operation.lvalue == flag
+    assert store.operation.rvalue == expr.lift(measure.clbits[0])
+    assert condition.operation.condition == flag
+    assert reordered.find_bit(condition.qubits[0]).index == 4
 
 
 def test_a_wide_gate_acting_diagonally_on_a_root_keeps_its_cat_copy() -> None:
@@ -2335,6 +2352,318 @@ def test_protocol_requires_a_network_route_for_each_remote_gate(
             assert program.circuit == mapped
             with pytest.raises(ValueError, match="unschedulable gates"):
                 verify_telegate_equivalence(mapped, arch, supplied)
+
+
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+def test_protocol_releases_a_cat_copy_before_leaving_a_loop(exit_name: str) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp
+    from qiskit.quantum_info import Statevector
+
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+
+    arch = _arch(compute=1)
+    exit_type = BreakLoopOp if exit_name == "break_loop" else ContinueLoopOp
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+    mapped.append(exit_type(mapped.num_qubits, 0), mapped.qubits)
+    mapped.cx(0, arch.block)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert [block.gate_indices for block in plan.blocks] == [(0,), (2,)]
+    packets = build_distributable_packets(mapped)
+    owners = [arch.qpu_of_phys(i) for i in range(arch.n_phys)]
+    assert ebit_cost(packets, owners, arch.cfg.n_qpus) == plan.epr_pairs == 2
+    program = build_telegate_circuit(mapped, arch, plan)
+    assert program.unschedulable_gates == 0
+
+    prefix = program.circuit.copy_empty_like()
+    prefix.h(0)
+    for item in program.circuit.data:
+        if isinstance(item.operation, exit_type):
+            assert item.qubits == tuple(program.circuit.qubits)
+            break
+        prefix.append(item)
+    else:
+        pytest.fail("protocol dropped the loop exit")
+
+    expected = prefix.copy_empty_like()
+    expected.h(0)
+    expected.cx(0, arch.block)
+    np.testing.assert_allclose(
+        Statevector(prefix).data, Statevector(expected).data, rtol=0, atol=1e-15
+    )
+
+    spanning = replace(
+        plan, blocks=(replace(plan.blocks[0], gate_indices=(0, 2)),), epr_pairs=1
+    )
+    with pytest.raises(ValueError, match="possible loop exit"):
+        build_telegate_circuit(mapped, arch, spanning)
+
+
+@pytest.mark.parametrize(
+    ("branch_width", "nested"), [(0, False), (1, False), (1, True)]
+)
+@pytest.mark.parametrize("remote", [False, True])
+def test_protocol_conditional_exit_orders_gates_after_compilation(
+    branch_width: int, nested: bool, remote: bool
+) -> None:
+    import numpy as np
+    from qiskit.circuit import BreakLoopOp, ForLoopOp, IfElseOp
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
+    from qiskit.quantum_info import Statevector
+
+    from quport.pipeline import transpile_baseline
+
+    arch = _arch(compute=1) if remote else _arch(n_qpus=1, compute=3, comm=0)
+    target = 2
+    assert (arch.qpu_of_phys(target) != arch.qpu_of_phys(0)) == remote
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.cx(0, target)
+    branch = QuantumCircuit(branch_width, 1)
+    branch.append(BreakLoopOp(branch_width, 1), branch.qubits, branch.clbits)
+    if nested:
+        outer_branch = branch.copy_empty_like()
+        outer_branch.append(
+            IfElseOp((outer_branch.clbits[0], True), branch),
+            outer_branch.qubits,
+            outer_branch.clbits,
+        )
+        branch = outer_branch
+    mapped.append(
+        IfElseOp((mapped.clbits[0], True), branch),
+        [1] if branch_width else [],
+        mapped.clbits,
+    )
+    mapped.cx(0, target)
+    program = build_telegate_circuit(mapped, arch)
+    assert bool(program.n_ancillas) == remote
+    reordered = dag_to_circuit(circuit_to_dag(program.circuit))
+    wrapped = program.circuit.copy_empty_like()
+    wrapped.append(
+        ForLoopOp(range(2), None, program.circuit), wrapped.qubits, wrapped.clbits
+    )
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=wrapped.num_qubits,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=3,
+    )
+    compiled = transpile_baseline(wrapped, config, seed=0).mapped_circuit
+
+    for body in (reordered, compiled.data[0].operation.blocks[0]):
+        prefix = body.copy_empty_like()
+        prefix.h(0)
+        for item in body.data:
+            if isinstance(item.operation, IfElseOp):
+                break
+            prefix.append(item)
+        else:
+            pytest.fail("protocol dropped the conditional loop exit")
+
+        expected = prefix.copy_empty_like()
+        expected.h(0)
+        expected.cx(0, target)
+        np.testing.assert_allclose(
+            Statevector(prefix).data, Statevector(expected).data, rtol=0, atol=1e-15
+        )
+
+
+def test_protocol_conditional_exit_orders_classical_stores() -> None:
+    from qiskit.circuit import BreakLoopOp, IfElseOp
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    mapped.cx(0, arch.block)
+    mapped.store(mapped.clbits[1], True)
+    branch = QuantumCircuit(1, 1)
+    branch.append(BreakLoopOp(1, 1), branch.qubits, branch.clbits)
+    mapped.append(IfElseOp((mapped.clbits[0], True), branch), [1], mapped.clbits[:1])
+    mapped.store(mapped.clbits[2], True)
+    mapped.cx(0, arch.block)
+
+    program = build_telegate_circuit(mapped, arch)
+    reordered = dag_to_circuit(circuit_to_dag(program.circuit))
+
+    def stores_and_exit(circuit: QuantumCircuit) -> list[object]:
+        return [
+            item.operation.lvalue if item.operation.name == "store" else "if_else"
+            for item in circuit.data
+            if item.operation.name in {"store", "if_else"}
+        ]
+
+    assert stores_and_exit(reordered) == stores_and_exit(mapped)
+
+
+@pytest.mark.parametrize("coherent", [True, False])
+@pytest.mark.parametrize("captures", [True, False])
+def test_protocol_preserves_identifiers_and_their_dependencies(
+    coherent: bool, captures: bool
+) -> None:
+    from qiskit.circuit import BreakLoopOp, Delay, IfElseOp, Store
+    from qiskit.circuit.classical import expr, types
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
+
+    arch = _arch(compute=1)
+    flag = expr.Var.new("flag", types.Bool())
+    target = expr.Var.new("cat_c", types.Bool())
+    pause = expr.Stretch.new("cat")
+    if captures:
+        mapped = QuantumCircuit(arch.n_phys, captures=[flag, pause])
+    else:
+        mapped = QuantumCircuit(arch.n_phys, inputs=[flag])
+        mapped.add_stretch(pause)
+    mapped.add_var(target, False)
+    mapped.cx(0, arch.block)
+    mapped.delay(pause, 0)
+    mapped.cx(0, arch.block)
+    mapped.store(target, True)
+    branch = QuantumCircuit(1, captures=[flag])
+    branch.append(BreakLoopOp(1, 0), branch.qubits)
+    mapped.append(IfElseOp(flag, branch), [1])
+    mapped.store(target, False)
+    mapped.cx(0, arch.block)
+
+    program = build_telegate_circuit(mapped, arch, coherent=coherent)
+    emitted = program.circuit
+    assert (program.blocks, program.epr_pairs, program.unschedulable_gates) == (2, 2, 0)
+    assert tuple(emitted.iter_input_vars()) == tuple(mapped.iter_input_vars())
+    assert tuple(emitted.iter_captures()) == tuple(mapped.iter_captures())
+    assert tuple(emitted.iter_declared_vars()) == (target,)
+    assert tuple(emitted.iter_declared_stretches()) == tuple(
+        mapped.iter_declared_stretches()
+    )
+    assert {register.name for register in (*emitted.qregs, *emitted.cregs)}.isdisjoint(
+        {target.name, pause.name}
+    )
+
+    (delay,) = (
+        index
+        for index, item in enumerate(emitted.data)
+        if isinstance(item.operation, Delay)
+    )
+    assert emitted.data[delay].operation.duration == pause
+    before_delay, after_delay = emitted.data[delay - 1], emitted.data[delay + 1]
+    assert before_delay.operation.name == after_delay.operation.name == "barrier"
+    assert before_delay.qubits == after_delay.qubits
+    assert len(before_delay.qubits) == 2
+
+    reordered = dag_to_circuit(circuit_to_dag(emitted))
+    (leave,) = (
+        index
+        for index, item in enumerate(reordered.data)
+        if isinstance(item.operation, IfElseOp) and item.operation.condition == flag
+    )
+    stores_before, stores_after = (
+        [
+            item.operation.rvalue.value
+            for item in items
+            if isinstance(item.operation, Store)
+        ]
+        for items in (reordered.data[:leave], reordered.data[leave + 1 :])
+    )
+    assert (stores_before, stores_after) == ([False, True], [False])
+
+
+def test_measured_protocol_qasm_round_trip_orders_stores_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import BreakLoopOp, ForLoopOp, IfElseOp, Reset, Store
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    mapped.cx(0, arch.block)
+    mapped.store(mapped.clbits[1], True)
+    branch = QuantumCircuit(1, 1)
+    branch.append(BreakLoopOp(1, 1), branch.qubits, branch.clbits)
+    mapped.append(IfElseOp((mapped.clbits[0], True), branch), [1], mapped.clbits[:1])
+    mapped.store(mapped.clbits[2], True)
+    mapped.cx(0, arch.block)
+
+    body = build_telegate_circuit(mapped, arch, coherent=False).circuit
+    wrapped = body.copy_empty_like()
+    wrapped.append(ForLoopOp(range(2), None, body), wrapped.qubits, wrapped.clbits)
+    source = tmp_path / "measured.qasm"
+    source.write_text(qasm3_text(wrapped), encoding="utf-8")
+    loaded = _load_qasm_circuit(source)
+    loop = loaded.data[0]
+    restored = loop.operation.blocks[0]
+    reordered = dag_to_circuit(circuit_to_dag(restored))
+    register = next(reg for reg in loaded.cregs if reg.name == "c")
+    before, after = (reordered.clbits[loop.clbits.index(register[i])] for i in (1, 2))
+
+    operations = [item.operation for item in reordered.data]
+    (leave,) = (
+        index
+        for index, op in enumerate(operations)
+        if isinstance(op, IfElseOp)
+        and any(isinstance(item.operation, BreakLoopOp) for item in op.blocks[0].data)
+    )
+    assert [op.lvalue.var for op in operations[:leave] if isinstance(op, Store)] == [
+        before
+    ]
+    assert [op.lvalue.var for op in operations[leave:] if isinstance(op, Store)] == [
+        after
+    ]
+    assert sum(isinstance(op, Reset) for op in operations[:leave]) == 2
+    assert sum(isinstance(op, Reset) for op in operations[leave:]) == 2
+
+
+def test_protocol_does_not_teleport_an_operation_that_can_exit_the_loop() -> None:
+    from qiskit.circuit import BreakLoopOp, IfElseOp
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    branch = QuantumCircuit(2, 1)
+    branch.append(BreakLoopOp(2, 1), branch.qubits, branch.clbits)
+    mapped.append(
+        IfElseOp((mapped.clbits[0], True), branch), [0, arch.block], mapped.clbits
+    )
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert plan.remote_gates == plan.unschedulable_gates == 1
+    assert plan.blocks == ()
+    program = build_telegate_circuit(mapped, arch, plan)
+    assert program.unschedulable_gates == 1
+    assert program.n_ancillas == 0
+    assert isinstance(program.circuit.data[0].operation, IfElseOp)
+
+    swap = mapped.copy_empty_like()
+    swap.swap(0, arch.block)
+    supplied = aggregate_remote_operations(swap, arch)
+    assert len(supplied.blocks) == 1
+    with pytest.raises(ValueError, match="may exit the loop before cleanup"):
+        build_telegate_circuit(mapped, arch, supplied)
+
+
+@pytest.mark.parametrize(
+    ("graph", "error"),
+    [
+        ([[2], [2], [0, 1]], "3 rows for 2 configured QPUs"),
+        ([[1], []], "symmetric for undirected graphs"),
+        ([[-1], []], "contains invalid indices"),
+    ],
+)
+def test_protocol_rejects_invalid_custom_interconnect(
+    graph: list[list[int]], error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arch = _arch(compute=1)
+    monkeypatch.setattr(arch, "qpu_graph", lambda: graph)
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, arch.block)
+
+    for check in (build_telegate_circuit, verify_telegate_equivalence):
+        with pytest.raises(ValueError, match=error):
+            check(mapped, arch)
 
 
 def test_unreachable_operand_drops_all_blocks_for_only_that_gate() -> None:
@@ -4223,7 +4552,10 @@ def test_distributed_verifier_checks_both_circuit_global_phases(measured: bool) 
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_verifiers_reject_nonunitary_native_matrices_that_cancel(nested: bool) -> None:
+@pytest.mark.parametrize("scales", [(0.5, 2.0), (1e308, 1e-308)])
+def test_verifiers_reject_nonunitary_native_matrices_that_cancel(
+    nested: bool, scales: tuple[float, float]
+) -> None:
     import numpy as np
     from qiskit.circuit.library import UnitaryGate
 
@@ -4232,7 +4564,7 @@ def test_verifiers_reject_nonunitary_native_matrices_that_cancel(nested: bool) -
     arch = _arch(n_qpus=1, compute=1, comm=0)
     identity = QuantumCircuit(1)
     operations = QuantumCircuit(1)
-    for scale in (0.5, 2.0):
+    for scale in scales:
         operations.append(UnitaryGate(scale * np.eye(2), check_input=False), [0])
     if nested:
         actual = identity.copy()
@@ -4244,6 +4576,30 @@ def test_verifiers_reject_nonunitary_native_matrices_that_cancel(nested: bool) -
         verify_telegate_equivalence(actual, arch)
     with pytest.raises(ValueError, match="stored matrix is not unitary"):
         verify_distributed_program(identity, {0: actual}, (), arch)
+
+
+def test_compiler_and_verifiers_reject_an_overflowing_custom_matrix() -> None:
+    import numpy as np
+    from qiskit.circuit import Gate
+
+    from quport.compiler import compile_distributed
+    from quport.protocol import verify_distributed_program
+
+    class ScaledIdentity(Gate):
+        def to_matrix(self):
+            return 1e308 * np.eye(2)
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    reference = QuantumCircuit(1)
+    actual = QuantumCircuit(1)
+    actual.append(ScaledIdentity("scaled_identity", 1, []), [0])
+
+    with pytest.raises(ValueError, match="matrix is not unitary"):
+        compile_distributed(actual, arch.cfg)
+    with pytest.raises(ValueError, match="matrix is not unitary"):
+        verify_telegate_equivalence(actual, arch)
+    with pytest.raises(ValueError, match="matrix is not unitary"):
+        verify_distributed_program(reference, {0: actual}, (), arch)
 
 
 @pytest.mark.parametrize("nested", [False, True])

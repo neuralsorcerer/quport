@@ -39,6 +39,20 @@ class BadFloat:
         raise ValueError("boom")
 
 
+class DualProtocolWeight:
+    def __init__(self, floating: float, index: int | None) -> None:
+        self.floating = floating
+        self.index = index
+
+    def __float__(self) -> float:
+        return self.floating
+
+    def __index__(self) -> int:
+        if self.index is None:
+            raise TypeError("this value has no integer representation")
+        return self.index
+
+
 @pytest.mark.parametrize("value", [np.timedelta64(2, "ns"), np.datetime64(2, "ns")])
 def test_cut_weight_rejects_numpy_time_values(value: object) -> None:
     with pytest.raises(ValueError, match="weights must be numeric"):
@@ -129,6 +143,33 @@ def test_cut_and_degree_round_integral_weights_after_summing(
 
     assert degree(weights, 3) == [float(large + 2), float(large), 1.0]
     assert cut_weight(weights, [0, 1, 1]) == float(large + 2)
+
+
+def test_exact_integer_protocol_preserves_weight_and_partition_optimum() -> None:
+    from quport.exact import optimal_partition, partition_gap
+
+    largest_exact = 2**53
+    heavier = DualProtocolWeight(float(largest_exact + 1), largest_exact + 1)
+    two_edges = {(0, 1): heavier, (0, 2): 1}
+    assert cut_weight(two_edges, [0, 1, 1]) == float(largest_exact + 2)
+
+    triangle = {(0, 1): largest_exact, (0, 2): heavier, (1, 2): largest_exact}
+    result = optimal_partition(3, 2, 2, weights=triangle)
+
+    assert result.proved_optimal
+    assert result.part[0] == result.part[2]
+    assert partition_gap([0, 0, 1], 2, 2, weights=triangle).absolute == 1.0
+
+
+@pytest.mark.parametrize("index", [None, 2**54, 10**400])
+def test_weight_preserves_float_when_its_index_is_unavailable_or_inconsistent(
+    index: int | None,
+) -> None:
+    floating = float(2**53 + 4)
+
+    weight = DualProtocolWeight(floating, index)
+
+    assert cut_weight({(0, 1): weight}, [0, 1]) == floating
 
 
 @pytest.mark.parametrize(

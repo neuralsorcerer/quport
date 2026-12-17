@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("qiskit")
 
 from quport.architecture import MultiQPUArchitecture, QPUBlock
-from quport.config import MultiQPUConfig
+from quport.config import InterTopology, MultiQPUConfig
 
 
 def test_bidirectional_edges_in_switch() -> None:
@@ -598,6 +598,49 @@ def test_custom_port_ranges_define_realizable_interconnect_links(
     (round_trace,) = layer.remote_rounds
     assert round_trace.unschedulable_ops == 1
     assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+
+@pytest.mark.parametrize(
+    ("topology", "links"),
+    [
+        ("switch", {(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)}),
+        ("mesh", {(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)}),
+        ("ring", {(0, 1), (0, 3), (1, 2), (2, 3)}),
+        ("degree_d", {(0, 1), (0, 3), (1, 2), (2, 3)}),
+        ("clos", {(0, 1), (0, 3), (1, 2), (2, 3)}),
+        ("fat_tree", {(0, 1), (0, 2), (2, 3)}),
+    ],
+)
+@pytest.mark.parametrize("portless_first_qpu", [False, True])
+def test_custom_port_ranges_enable_links_with_zero_nominal_ports(
+    topology: InterTopology,
+    links: set[tuple[int, int]],
+    portless_first_qpu: bool,
+) -> None:
+    class CustomPorts(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, comm = super()._block_ranges(qpu_id)
+            if not qpu_id and portless_first_qpu:
+                return compute, comm
+            split = compute.stop - 1
+            return range(compute.start, split), range(split, compute.stop)
+
+    cfg = MultiQPUConfig(
+        n_qpus=4,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        inter_topology=topology,
+        inter_degree=2,
+    )
+    arch = CustomPorts(cfg)
+    expected = {pair for pair in links if not portless_first_qpu or 0 not in pair}
+    ports = [0 if portless_first_qpu else 1, 1, 1, 1]
+    physical_links = {(2 * a + 1, 2 * b + 1) for a, b in expected}
+
+    assert arch._communication_port_counts() == ports
+    assert _expected_qpu_pairs(arch) == expected
+    assert _undirected_comm_phys_edges(arch) == physical_links
+    assert MultiQPUArchitecture(cfg).qpu_graph() == [[], [], [], []]
 
 
 @pytest.mark.parametrize(

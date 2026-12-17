@@ -353,7 +353,7 @@ def test_topology_estimator_handles_disconnected_qpus_with_penalty_not_crash() -
     [
         (
             QpuShortestPaths([[0, 1], [1, 0]], [[0, -1], [-1, 1]]),
-            "before reaching a connected QPU",
+            "not a neighbour one step closer",
         ),
         (
             QpuShortestPaths(
@@ -361,6 +361,21 @@ def test_topology_estimator_handles_disconnected_qpus_with_penalty_not_crash() -
                 [[0, 2, 2], [2, 1, 2], [0, 1, 2]],
             ),
             "distance table must be square for 2 configured QPUs",
+        ),
+        (
+            QpuShortestPaths(
+                [[0, UNREACHABLE_DISTANCE], [UNREACHABLE_DISTANCE, 0]],
+                [[0, 1], [0, 1]],
+                [[1], [0]],
+            ),
+            "does not match the graph's distance",
+        ),
+        (
+            QpuShortestPaths(
+                [[0, UNREACHABLE_DISTANCE], [UNREACHABLE_DISTANCE, 0]],
+                [[0, 1], [0, 1]],
+            ),
+            "which the graph does not connect",
         ),
     ],
 )
@@ -4138,8 +4153,9 @@ def test_indexed_control_maps_body_bits_by_operand_position() -> None:
     ("read", "expected", "expected_layered"),
     [("none", 6.0, 6.0), ("ready", 6.0, 7.0), ("delayed", 12.0, 12.0)],
 )
+@pytest.mark.parametrize("capture_stretch", [False, True])
 def test_box_waits_only_for_captured_variables_it_uses(
-    read: str, expected: float, expected_layered: float
+    read: str, expected: float, expected_layered: float, capture_stretch: bool
 ) -> None:
     from qiskit.circuit import BoxOp
 
@@ -4160,12 +4176,15 @@ def test_box_waits_only_for_captured_variables_it_uses(
     circuit.measure(0, 0)
     circuit.store(delayed, circuit.clbits[0])
 
-    body = QuantumCircuit(1, captures=[ready, delayed])
+    stretches = [circuit.add_stretch("duration")] if capture_stretch else []
+    body = QuantumCircuit(1, captures=[ready, delayed, *stretches])
     if read == "none":
         body.x(0)
     else:
         with body.if_test(ready if read == "ready" else delayed):
             body.x(0)
+    for stretch in stretches:
+        body.delay(stretch, 0)
     circuit.append(BoxOp(body), [arch.block])
     assert set(body.iter_captured_vars()) == {ready, delayed}
     for _ in range(5):
@@ -4183,13 +4202,20 @@ def test_box_waits_only_for_captured_variables_it_uses(
     assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
 
 
-def test_indexed_store_does_not_wait_for_an_unrelated_register_bit() -> None:
+@pytest.mark.parametrize("custom_store", [False, True])
+def test_indexed_store_does_not_wait_for_an_unrelated_register_bit(
+    custom_store: bool,
+) -> None:
+    from qiskit.circuit import Store
     from qiskit.circuit.classical import expr
 
     from quport.schedule import (
         audit_entanglement_schedule,
         estimate_entanglement_schedule,
     )
+
+    class UnchangedStore(Store):
+        __slots__ = ()
 
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
@@ -4201,7 +4227,11 @@ def test_indexed_store_does_not_wait_for_an_unrelated_register_bit() -> None:
     for _ in range(5):
         qc.x(0)
     qc.measure(0, bits[1])
-    qc.store(expr.index(bits, 0), True)
+    target_bit = expr.index(bits, 0)
+    if custom_store:
+        qc.append(UnchangedStore(target_bit, expr.lift(True)), [], [])
+    else:
+        qc.store(target_bit, True)
     qc.store(bits[2], expr.index(bits, 0))
     with qc.if_test((bits[2], 1)):
         qc.x(target)

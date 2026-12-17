@@ -98,6 +98,10 @@ _VALUE_BINARIES = {
     "*": expr.mul,
     "/": expr.div,
 }
+_BIT_COMPOUND_ASSIGNMENTS = {
+    ast.AssignmentOperator[operator + "="]: operator
+    for operator in ("&", "|", "^", "<<", ">>")
+}
 _DURATION_BINARIES = _VALUE_BINARIES | _COMPARISONS | _LOGICAL_BINARIES
 _DURATION_UNITS = {
     "dt": Duration.dt,
@@ -110,6 +114,7 @@ _TICK_LITERAL = re.compile(
     r"((?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)"
     r"(?:[Ee][+-]?[0-9][0-9_]*)?)[ \t]*dt"
 )
+_LOCAL_BINDING_PREFIX = "quport_local"
 _PREDICATE_BINARY_OPERATORS = (
     _COMPARISONS.keys() | _LOGICAL_BINARIES.keys() | _VALUE_BINARIES.keys()
 )
@@ -679,6 +684,14 @@ def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
     return None
 
 
+def _single_index_target(node: ast.IndexedIdentifier) -> ast.IndexExpression | None:
+    if len(node.indices) == 1:
+        access = ast.IndexExpression(node.name, node.indices[0])
+        if _single_index_operand(access) is not None:
+            return access
+    return None
+
+
 def _is_range_index(index: ast.IndexElement) -> bool:
     return (
         isinstance(index, list)
@@ -687,13 +700,13 @@ def _is_range_index(index: ast.IndexElement) -> bool:
     )
 
 
-def _uses_typed_wire_index(node: ast.Expression | ast.RangeDefinition | None) -> bool:
+def _has_explicit_cast(node: ast.Expression | ast.RangeDefinition | None) -> bool:
     if isinstance(node, ast.Cast):
         return True
     if isinstance(node, ast.UnaryExpression):
-        return _uses_typed_wire_index(node.expression)
+        return _has_explicit_cast(node.expression)
     if isinstance(node, ast.BinaryExpression):
-        return _uses_typed_wire_index(node.lhs) or _uses_typed_wire_index(node.rhs)
+        return _has_explicit_cast(node.lhs) or _has_explicit_cast(node.rhs)
     return False
 
 
@@ -711,8 +724,8 @@ def _sized_signed_cast(node: ast.Expression) -> ast.Cast | None:
     return None
 
 
-def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
-    """Find loop names inside the predicate syntax the converter can resolve."""
+def _classical_identifiers(node: ast.Expression) -> Iterator[str]:
+    """Find loop names in classical expressions the converter can resolve."""
     if isinstance(node, ast.Identifier):
         yield node.name
     elif isinstance(node, ast.Cast) and (
@@ -722,20 +735,20 @@ def _predicate_identifiers(node: ast.Expression) -> Iterator[str]:
             and node.type.size is not None
         )
     ):
-        yield from _predicate_identifiers(node.argument)
+        yield from _classical_identifiers(node.argument)
     elif isinstance(node, ast.UnaryExpression) and node.op.name in ("!", "~"):
-        yield from _predicate_identifiers(node.expression)
+        yield from _classical_identifiers(node.expression)
     elif isinstance(node, ast.BinaryExpression) and (
         node.op.name in _PREDICATE_BINARY_OPERATORS
     ):
-        yield from _predicate_identifiers(node.lhs)
-        yield from _predicate_identifiers(node.rhs)
+        yield from _classical_identifiers(node.lhs)
+        yield from _classical_identifiers(node.rhs)
     elif isinstance(node, ast.IndexExpression):
         if (index := _single_index_operand(node)) is not None:
-            yield from _predicate_identifiers(node.collection)
-            yield from _predicate_identifiers(index)
+            yield from _classical_identifiers(node.collection)
+            yield from _classical_identifiers(index)
         elif _is_bit_view(node):
-            yield from _predicate_identifiers(node.collection)
+            yield from _classical_identifiers(node.collection)
 
 
 def _contains_condition_extension(node: ast.Expression) -> bool:
@@ -777,7 +790,7 @@ class _ControlFlowUsage(QASMVisitor):
     ) -> None:
         self.explicit_uint: set[int] = set()
         self.referenced: set[int] = set()
-        self.conditional: set[int] = set()
+        self.typed_loop_uses: set[int] = set()
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
@@ -789,20 +802,22 @@ class _ControlFlowUsage(QASMVisitor):
         self.exact_box_durations: set[int] = set()
         self.gate_math_arguments: set[int] = set()
         self.gate_powers = False
+        self.typed_gate_modifiers = False
+        self.classical_storage = False
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
         self._loops: list[ast.ForInLoop] = []
-        self._alias_shadows: list[dict[str, ast.ForInLoop]] = []
+        self._loop_shadows: list[dict[str, ast.ForInLoop]] = []
 
     def _visit_local(self, statements: Iterable[ast.Statement]) -> None:
         shadowed: dict[str, ast.ForInLoop] = {}
-        self._alias_shadows.append(shadowed)
+        self._loop_shadows.append(shadowed)
         try:
             for statement in statements:
                 self.visit(statement)
         finally:
-            self._alias_shadows.pop()
+            self._loop_shadows.pop()
             self._binders.update(shadowed)
 
     def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
@@ -835,9 +850,11 @@ class _ControlFlowUsage(QASMVisitor):
         ):
             self.register_view_operands.add(id(node.value))
         self.visit(node.value)
-        name = node.target.name
+        self._shadow_loop_binding(node.target.name)
+
+    def _shadow_loop_binding(self, name: str) -> None:
         if (binder := self._binders.get(name)) is not None:
-            self._alias_shadows[-1][name] = binder
+            self._loop_shadows[-1][name] = binder
             self._binders[name] = None
 
     def visit_Identifier(self, node: ast.Identifier) -> None:
@@ -848,7 +865,7 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_IndexedIdentifier(self, node: ast.IndexedIdentifier) -> None:
         for index in node.indices:
             operands = index.values if isinstance(index, ast.DiscreteSet) else index
-            if _is_range_index(index) or any(map(_uses_typed_wire_index, operands)):
+            if _is_range_index(index) or any(map(_has_explicit_cast, operands)):
                 self.register_view_operands.add(id(node))
                 break
         self.generic_visit(node)
@@ -860,9 +877,36 @@ class _ControlFlowUsage(QASMVisitor):
             self.register_view_operands.add(id(node.target))
         self.generic_visit(node)
 
+    def visit_ClassicalDeclaration(self, node: ast.ClassicalDeclaration) -> None:
+        if isinstance(node.type, (ast.BoolType, ast.StretchType)) or (
+            isinstance(node.type, ast.UintType) and node.type.size is not None
+        ):
+            self.classical_storage = True
+            if isinstance(node.init_expression, ast.Expression):
+                self._select_loop_bindings(node.init_expression)
+        self.generic_visit(node)
+        self._shadow_loop_binding(node.identifier.name)
+
+    def visit_ClassicalAssignment(self, node: ast.ClassicalAssignment) -> None:
+        if (
+            node.op is ast.AssignmentOperator["="]
+            or node.op in _BIT_COMPOUND_ASSIGNMENTS
+        ):
+            self.classical_storage = True
+            self._select_loop_bindings(node.rvalue)
+            if (
+                isinstance(node.lvalue, ast.IndexedIdentifier)
+                and (target := _single_index_target(node.lvalue)) is not None
+            ):
+                self._select_loop_bindings(target)
+        self.generic_visit(node)
+
     def visit_QuantumGate(self, node: ast.QuantumGate) -> None:
         self.gate_powers |= any(
             modifier.modifier is ast.GateModifierName.pow for modifier in node.modifiers
+        )
+        self.typed_gate_modifiers |= any(
+            _has_explicit_cast(modifier.argument) for modifier in node.modifiers
         )
         span = node.span
         if (
@@ -982,16 +1026,24 @@ class _ControlFlowUsage(QASMVisitor):
             condition
         ):
             self.compound_conditions.add(id(condition))
-        for name in _predicate_identifiers(condition):
+        if self._select_loop_bindings(condition):
+            self.conditions.add(id(condition))
+
+    def _select_loop_bindings(self, expression: ast.Expression) -> bool:
+        found = False
+        for name in _classical_identifiers(expression):
             binder = self._binders.get(name)
             if binder is None:
                 continue
-            self.conditions.add(id(condition))
-            self.conditional.add(id(binder))
+            found = True
+            identity = id(binder)
+            self.typed_loop_uses.add(identity)
+            self.referenced.add(identity)
             for loop in reversed(self._loops):
                 if loop is binder:
                     break
                 self.capturing.add(id(loop))
+        return found
 
 
 @dataclass(frozen=True)
@@ -1381,7 +1433,7 @@ class _RegisterViewResolver(ValueResolver):
         # Fold typed selectors as a whole to preserve the width of each
         # intermediate arithmetic result.
         self._typed_indices.update(
-            id(operand) for operand in operands if _uses_typed_wire_index(operand)
+            id(operand) for operand in operands if _has_explicit_cast(operand)
         )
         if (
             isinstance(
@@ -1431,8 +1483,13 @@ class _SeparatedScalarControl:
     state: int
 
 
-def _compound_duration_node(node: ast.Expression) -> expr.Expr | None:
+def _compound_duration_node(
+    node: ast.Expression,
+    resolve_stretch: Callable[[ast.Identifier], expr.Stretch | None],
+) -> expr.Expr | None:
     """Recover the expression tree of a constant timing operand."""
+    if isinstance(node, ast.Identifier):
+        return resolve_stretch(node)
     if isinstance(node, ast.DurationLiteral):
         magnitude = node.value
         if not math.isfinite(magnitude):
@@ -1456,16 +1513,16 @@ def _compound_duration_node(node: ast.Expression) -> expr.Expr | None:
         left = (
             node.lhs.value
             if isinstance(node.lhs, ast.IntegerLiteral)
-            else _compound_duration_node(node.lhs)
+            else _compound_duration_node(node.lhs, resolve_stretch)
         )
         right = (
             node.rhs.value
             if isinstance(node.rhs, ast.IntegerLiteral)
-            else _compound_duration_node(node.rhs)
+            else _compound_duration_node(node.rhs, resolve_stretch)
         )
         return None if left is None or right is None else operator(left, right)
     if isinstance(node, ast.UnaryExpression):
-        operand = _compound_duration_node(node.expression)
+        operand = _compound_duration_node(node.expression, resolve_stretch)
         if operand is None:
             return None
         match node.op.name:
@@ -1484,7 +1541,7 @@ def _compound_duration_node(node: ast.Expression) -> expr.Expr | None:
                 return None if negate is None else negate(operand)
         return None
     if isinstance(node, ast.Cast):
-        operand = _compound_duration_node(node.argument)
+        operand = _compound_duration_node(node.argument, resolve_stretch)
         if operand is None:
             return None
         target = node.type
@@ -1530,6 +1587,7 @@ class _CompatibilityConverter(ConvertVisitor):
         phase_bindings: dict[int, _PhaseMarker],
         exact_box_durations: set[int],
         gate_math_arguments: set[int],
+        reserved_local_names: frozenset[str],
         exact_numeric: bool = True,
     ) -> None:
         super().__init__()
@@ -1547,6 +1605,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._phase_bindings = phase_bindings
         self._exact_box_durations = exact_box_durations
         self._gate_math_arguments = gate_math_arguments
+        self._reserved_local_names = reserved_local_names
         self._symbolic_phase_headers: set[State] = set()
         self._pending_phases: dict[
             int,
@@ -1575,6 +1634,9 @@ class _CompatibilityConverter(ConvertVisitor):
         self.gate_order_repaired = False
         self.gate_binding_repaired = False
         self.gate_power_repaired = False
+        self.typed_modifier_repaired = False
+        self.classical_storage_repaired = False
+        self.declared_standalone_variables = False
 
     def visit(self, node: ast.QASMNode, context: State | None = None) -> State:
         converted: State = super().visit(node, context)
@@ -1609,8 +1671,17 @@ class _CompatibilityConverter(ConvertVisitor):
         try:
             duration, unit = super()._resolve_constant_duration(node, context)
         except ConversionError as error:
-            if isinstance(node, ast.BinaryExpression | ast.UnaryExpression):
-                compound = _compound_duration_node(node)
+            if isinstance(
+                node, ast.BinaryExpression | ast.UnaryExpression | ast.Identifier
+            ):
+
+                def resolve_stretch(identifier: ast.Identifier) -> expr.Stretch | None:
+                    symbol = context.symbol_table.get(identifier.name, identifier)
+                    if symbol is not None and isinstance(symbol.data, expr.Stretch):
+                        return symbol.data
+                    return None
+
+                compound = _compound_duration_node(node, resolve_stretch)
                 if compound is not None and compound.type.kind is types.Duration:
                     from quport.schedule import _constant_duration_value
 
@@ -1827,10 +1898,73 @@ class _CompatibilityConverter(ConvertVisitor):
         residual_body.data = instructions
         return phases, residual_body.to_gate(label=gate.label)
 
+    @staticmethod
+    def _control_gate_with_wired_phases(
+        gate: Gate,
+        controls: int,
+        state: int,
+    ) -> Gate | None:
+        """Control a plain gate without unrolling its deferred wired phases."""
+        cache: dict[int, tuple[Gate, Gate | None]] = {}
+
+        def control(operation: Gate) -> Gate | None:
+            if isinstance(operation, _DeferredControlledPhaseGate):
+                return _DeferredControlledPhaseGate(
+                    operation.params[0],
+                    operation.factors,
+                    controls + operation.num_qubits,
+                    state | (operation.ctrl_state << controls),
+                    operations=operation.operations,
+                )
+            if type(operation) is not Gate or operation.definition is None:
+                return None
+            previous = cache.get(id(operation))
+            if previous is not None:
+                return previous[1]
+
+            definition = operation.definition
+            instructions = list(definition.data)
+            if any(not isinstance(item.operation, Gate) for item in instructions):
+                return None
+            children = [control(item.operation) for item in instructions]
+            if all(child is None for child in children):
+                cache[id(operation)] = operation, None
+                return None
+
+            body = QuantumCircuit(
+                controls + definition.num_qubits, name=f"c{operation.name}"
+            )
+            control_wires = list(range(controls))
+            phase = definition.global_phase
+            if isinstance(phase, ParameterExpression) or phase:
+                header = QuantumCircuit(global_phase=phase).to_gate()
+                body.append(
+                    header.control(controls, ctrl_state=state, annotated=False),
+                    control_wires,
+                )
+            for item, child in zip(instructions, children, strict=True):
+                if child is None:
+                    child = item.operation.control(
+                        controls, ctrl_state=state, annotated=False
+                    )
+                wires = [
+                    controls + definition.find_bit(qubit).index for qubit in item.qubits
+                ]
+                body.append(child, [*control_wires, *wires])
+            result = body.to_gate(label=operation.label)
+            cache[id(operation)] = operation, result
+            return result
+
+        return control(gate)
+
     def _apply_gate_modifier(
         self, modifier: ast.QuantumGateModifier, gate: Gate, context: State
     ) -> Gate:
         kind = modifier.modifier
+        argument = modifier.argument
+        if argument is not None and _has_explicit_cast(argument):
+            constant = self._resolve_modifier_integer(modifier, context)
+            modifier = replace(modifier, argument=ast.IntegerLiteral(constant))
         if (
             self._exact_numeric
             and kind is ast.GateModifierName.pow
@@ -1873,8 +2007,6 @@ class _CompatibilityConverter(ConvertVisitor):
             if previous is None
             else (previous.phases, previous.residual)
         )
-        if not phases:
-            return super()._apply_gate_modifier(modifier, gate, context)
         controls = (
             1
             if modifier.argument is None
@@ -1884,6 +2016,14 @@ class _CompatibilityConverter(ConvertVisitor):
             return super()._apply_gate_modifier(modifier, gate, context)
         width = gate.num_qubits + controls
         state = (1 << controls) - 1 if kind is ast.GateModifierName.ctrl else 0
+        if not phases:
+            controlled_gate = self._control_gate_with_wired_phases(
+                gate, controls, state
+            )
+            if controlled_gate is None:
+                return super()._apply_gate_modifier(modifier, gate, context)
+            self.phase_repaired = True
+            return controlled_gate
         if previous is not None:
             # The next modifier prepends its control wires to the existing
             # ones, which therefore move to the higher bits of the state.
@@ -1926,7 +2066,11 @@ class _CompatibilityConverter(ConvertVisitor):
                     control_wires,
                 )
         if residual is not None:
-            controlled_residual = residual.control(controls)
+            controlled_residual = self._control_gate_with_wired_phases(
+                residual, controls, (1 << controls) - 1
+            )
+            if controlled_residual is None:
+                controlled_residual = residual.control(controls)
             definition = getattr(controlled_residual, "definition", None)
             if (
                 controls > 1
@@ -2138,7 +2282,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 count = (
                     1
                     if modifier.argument is None
-                    else self._resolve_constant_int(modifier.argument, context)
+                    else self._resolve_modifier_integer(modifier, context)
                 )
                 if count < 0:
                     if marker is not None:
@@ -2913,12 +3057,25 @@ class _CompatibilityConverter(ConvertVisitor):
             integer_scale = self._scalar_phase_integer_factors(
                 argument, integer_scale_resolver
             )
-            if integer_scale is None or not any(
+            if integer_scale is not None and any(
                 abs(factor) > 2**53 for factor in integer_scale[1]
             ):
-                return None
-            parameter, input_factors = integer_scale
-            direct = parameter, ()
+                parameter, input_factors = integer_scale
+                direct = parameter, ()
+            else:
+                # Even an integer that fits exactly in binary64 can exceed
+                # the SDK's symbolic integer range. Keep it at its authored
+                # position in a chain with a rounded multiplication or divide.
+                direct = self._direct_phase_operations(
+                    argument, context, skip_additive_offsets=False
+                )
+                if direct is None or not any(
+                    isinstance(step, _DeferredPhaseProduct)
+                    and step.multiplier.is_integer()
+                    and abs(step.multiplier) > 2**53
+                    for step in direct[1]
+                ):
+                    return None
         elif function is not None:
             operand, division = function
             if function_recovery == "nonfinite-reciprocal" and isfinite(
@@ -3048,7 +3205,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 controls = (
                     1
                     if modifier.argument is None
-                    else self._resolve_constant_int(modifier.argument, context)
+                    else self._resolve_modifier_integer(modifier, context)
                 )
                 if controls != 0:
                     raise QASM3ImporterError(
@@ -3057,7 +3214,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 continue
             if modifier.argument is None:
                 raise_from_node(modifier, "'pow' requires exactly one argument")
-            exponent = self._resolve_angle(modifier.argument, context)
+            exponent = (
+                self._resolve_modifier_integer(modifier, context)
+                if _has_explicit_cast(modifier.argument)
+                else self._resolve_angle(modifier.argument, context)
+            )
             if isinstance(exponent, ParameterExpression) and not exponent.parameters:
                 exponent = float(exponent)
             if isinstance(exponent, (int, float)) and not isfinite(exponent):
@@ -3396,13 +3557,32 @@ class _CompatibilityConverter(ConvertVisitor):
         return _RegisterViewResolver(
             context,
             strict,
-            integer_constant=partial(self._resolve_wire_index, context=context),
+            integer_constant=partial(
+                self._resolve_constant_integer_expression, context=context
+            ),
         )
 
-    def _resolve_wire_index(
+    def _resolve_modifier_integer(
+        self, modifier: ast.QuantumGateModifier, context: State
+    ) -> int:
+        node = modifier.argument
+        assert node is not None
+        if not _has_explicit_cast(node):
+            native_value: int = self._resolve_constant_int(node, context)
+            return native_value
+        value, _ = self._resolve_constant_integer_expression(node, context)
+        if value <= 0 and modifier.modifier in (
+            ast.GateModifierName.ctrl,
+            ast.GateModifierName.negctrl,
+        ):
+            raise_from_node(node, "a control count must be positive")
+        self.typed_modifier_repaired = True
+        return value
+
+    def _resolve_constant_integer_expression(
         self, node: ast.Expression, context: State
     ) -> tuple[int, import_types.Int | import_types.Uint]:
-        if not _uses_typed_wire_index(node):
+        if not _has_explicit_cast(node):
             return self._resolve_integer_constant(node, context)
         if isinstance(node, ast.Cast):
             try:
@@ -3414,7 +3594,7 @@ class _CompatibilityConverter(ConvertVisitor):
             constant = _constant_index_value(value, 0)
             if constant is not None:
                 return constant, import_types.Uint(const=True, size=value.type.width)
-        raise ConversionError("a wire index must be a constant integer", node)
+        raise ConversionError("required a constant integer", node)
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -3428,7 +3608,7 @@ class _CompatibilityConverter(ConvertVisitor):
             resolver = self._register_view_resolver(context, strict=True)
             collection, value_type = resolver.resolve(reference.collection)
             if isinstance(value_type, (import_types.BitArray, import_types.QubitArray)):
-                position, _ = self._resolve_wire_index(index, context)
+                position, _ = self._resolve_constant_integer_expression(index, context)
                 if not -len(collection) <= position < len(collection):
                     raise_from_node(index, "an alias index is outside its bit array")
                 value = collection[position]
@@ -3503,7 +3683,7 @@ class _CompatibilityConverter(ConvertVisitor):
         if not _supports_uint_loop_variables():
             raise QASM3ImporterError(
                 "This Qiskit version cannot represent unsigned loop variables "
-                "in classical conditions or switch selectors."
+                "in classical conditions, switch selectors, or assignments."
             )
 
         variable = expr.Var.new(name, types.Uint(width))
@@ -3614,21 +3794,158 @@ class _CompatibilityConverter(ConvertVisitor):
                     return bit.var, bool(literal.value) == equal
             return condition
 
+    def _standalone_binding_name(
+        self, name: str, context: State, initializer: object = None
+    ) -> str:
+        if context.scope is not Scope.LOCAL:
+            return name
+        if any(item.name == name for item in context.circuit.iter_captures()) or (
+            isinstance(initializer, expr.Expr)
+            and any(item.name == name for item in expr.iter_identifiers(initializer))
+        ):
+            # Qiskit stores all captures and declarations together. Keep the
+            # earlier capture and give only the new local a distinct SDK name.
+            fresh: str = context.unique_name(_LOCAL_BINDING_PREFIX)
+            while fresh in self._reserved_local_names:
+                fresh = context.unique_name(_LOCAL_BINDING_PREFIX)
+            return fresh
+        return name
+
     def visit_ClassicalDeclaration(
         self, node: ast.ClassicalDeclaration, context: State
     ) -> State:
         if id(node) in self._switches.ignored:
             return context
-        converted: State = super().visit_ClassicalDeclaration(node, context)
-        return converted
+        kind: types.Bool | types.Uint | None
+        source_kind: import_types.Bool | import_types.Uint | import_types.Duration
+        if isinstance(node.type, ast.BoolType):
+            kind, source_kind = types.Bool(), import_types.Bool(const=False)
+        elif isinstance(node.type, ast.UintType) and node.type.size is not None:
+            width = self._resolve_constant_int(node.type.size, context)
+            if width <= 0:
+                raise_from_node(
+                    node.type, "an unsigned variable width must be positive"
+                )
+            kind, source_kind = types.Uint(width), import_types.Uint(size=width)
+        elif isinstance(node.type, ast.StretchType):
+            kind, source_kind = None, import_types.Duration(const=False)
+        else:
+            converted: State = super().visit_ClassicalDeclaration(node, context)
+            return converted
+        if context.scope not in (Scope.GLOBAL, Scope.LOCAL) or node.annotations:
+            raise_from_node(node, "unsupported classical variable declaration")
+        name = node.identifier.name
+        storage: expr.Var | expr.Stretch
+        if kind is None:
+            if node.init_expression is not None:
+                raise_from_node(node, "stretch initializers are unsupported")
+            storage = context.circuit.add_stretch(
+                self._standalone_binding_name(name, context)
+            )
+        else:
+            variable = expr.Var.new(name, kind)
+            value = None
+            if isinstance(node.init_expression, ast.Expression):
+                value = self._resolve_store_value(
+                    node.init_expression, context, variable
+                )
+            elif node.init_expression is not None:
+                raise_from_node(
+                    node, "a classical variable needs a compatible initializer"
+                )
+            binding_name = self._standalone_binding_name(name, context, value)
+            if binding_name != name:
+                variable = expr.Var.new(binding_name, kind)
+            if value is not None:
+                context.circuit.add_var(variable, value)
+            elif context.scope is Scope.LOCAL:
+                # The public insertion method only accepts the root circuit.
+                # Use the same scoped declaration step as QuantumCircuit.add_var
+                # so the authored initializer can remain a separate instruction.
+                context.circuit._current_scope().add_uninitialized_var(variable)
+            else:
+                context.circuit.add_uninitialized_var(variable)
+            storage = variable
+            self.declared_standalone_variables = True
+        context.symbol_table.insert(
+            Symbol(name, storage, source_kind, context.scope, node)
+        )
+        self.classical_storage_repaired = True
+        return context
 
     def visit_ClassicalAssignment(
         self, node: ast.ClassicalAssignment, context: State
     ) -> State:
         if id(node) in self._switches.ignored:
             return context
-        converted: State = self.generic_visit(node, context)
-        return converted
+        operator = _BIT_COMPOUND_ASSIGNMENTS.get(node.op)
+        if operator is None and node.op is not ast.AssignmentOperator["="]:
+            raise_from_node(node, "only direct and bitwise assignments are supported")
+        target: ast.Expression
+        if isinstance(node.lvalue, ast.Identifier):
+            target = node.lvalue
+        elif (indexed := _single_index_target(node.lvalue)) is not None:
+            target = indexed
+        else:
+            raise_from_node(node.lvalue, "an assignment index must select one bit")
+        storage = self._resolve_operand(target, context)
+        if not isinstance(storage, (Clbit, ClassicalRegister, expr.Var, expr.Index)):
+            raise_from_node(
+                node.lvalue, "an assignment needs writable classical storage"
+            )
+        lvalue = expr.lift(storage)
+        base = lvalue.target if isinstance(lvalue, expr.Index) else lvalue
+        if not expr.is_lvalue(lvalue) or (
+            isinstance(base, expr.Var) and base in self._active
+        ):
+            raise_from_node(
+                node.lvalue, "an assignment needs writable classical storage"
+            )
+        self._record_loop_index_uses(expr.iter_vars(lvalue))
+        value = self._resolve_store_value(node.rvalue, context, lvalue, operator)
+        context.circuit.store(lvalue, value)
+        self.classical_storage_repaired = True
+        return context
+
+    def _resolve_store_value(
+        self,
+        node: ast.Expression,
+        context: State,
+        lvalue: expr.Expr,
+        operator: str | None = None,
+    ) -> Clbit | ClassicalRegister | expr.Expr | bool | int:
+        value = self._resolve_operand(node, context)
+        is_bit = lvalue.type.kind is types.Bool
+        shift = operator in ("<<", ">>")
+        if is_bit and not shift and type(value) is int and value in (0, 1):
+            value = bool(value)
+        if operator is not None:
+            # Both sides of the update address the same original storage.
+            if is_bit and shift:
+                shifted = _VALUE_BINARIES[operator](
+                    expr.cast(lvalue, types.Uint(1)), value
+                )
+                value = expr.cast(shifted, lvalue.type)
+            else:
+                value = _VALUE_BINARIES[operator](lvalue, value)
+        if (
+            isinstance(lvalue, expr.Var)
+            and lvalue.standalone
+            and isinstance(lvalue.type, types.Uint)
+            and isinstance(value, expr.Expr)
+            and isinstance(value.type, types.Uint)
+            and value.type.width < lvalue.type.width
+        ):
+            value = expr.cast(value, lvalue.type)
+        if isinstance(value, (Clbit, ClassicalRegister, expr.Expr, bool)) or (
+            type(value) is int
+            and isinstance(lvalue.type, types.Uint)
+            and _fits_uint(value, lvalue.type.width)
+        ):
+            if isinstance(value, expr.Expr):
+                self._record_loop_index_uses(expr.iter_vars(value))
+            return value
+        raise ConversionError("an assignment needs a compatible classical value", node)
 
     def _resolve_integer_constant(
         self, node: ast.Expression, context: State
@@ -4186,7 +4503,7 @@ def load_compatible_qasm3(
     collector.visit(program)
     if required_comparisons:
         switches.selectors.update(collector.direct_switches)
-    selected = set(collector.conditional) if required_comparisons else set()
+    selected = set(collector.typed_loop_uses) if required_comparisons else set()
     conditions = collector.conditions if required_comparisons else set()
     compound_conditions = (
         collector.compound_conditions if required_comparisons else set()
@@ -4227,6 +4544,8 @@ def load_compatible_qasm3(
         and not collector.compound_durations
         and not collector.gate_math_arguments
         and not collector.gate_powers
+        and not collector.typed_gate_modifiers
+        and not collector.classical_storage
     ):
         return None
     conversion_errors = (
@@ -4253,6 +4572,9 @@ def load_compatible_qasm3(
         phase_bindings=phase_bindings,
         exact_box_durations=collector.exact_box_durations,
         gate_math_arguments=collector.gate_math_arguments,
+        reserved_local_names=frozenset(
+            re.findall(rf"{_LOCAL_BINDING_PREFIX}\w*", source)
+        ),
     )
     try:
         converter = make_converter()
@@ -4261,6 +4583,12 @@ def load_compatible_qasm3(
     except conversion_errors:
         # Keep the ordinary importer diagnostic for unsupported input.
         return None
+    if converter.declared_standalone_variables:
+        from quport.pipeline import _preserve_loop_exit_operands
+
+        state.circuit = _preserve_loop_exit_operands(
+            state.circuit, standalone_only=True
+        )
     has_divisor_sources = converter.remember_phase_divisor_sources(state.circuit)
     has_unused_uint_declarations = converter.remember_unused_uint_declarations(
         state.circuit
@@ -4287,6 +4615,8 @@ def load_compatible_qasm3(
         or converter.gate_order_repaired
         or converter.gate_binding_repaired
         or converter.gate_power_repaired
+        or converter.typed_modifier_repaired
+        or converter.classical_storage_repaired
         or switches.selectors
         or collector.duration_repaired
         or converter.duration_expression_repaired

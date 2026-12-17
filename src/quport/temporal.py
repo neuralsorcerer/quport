@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import random
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 
 from quport._validation import _is_integral_index
@@ -486,6 +486,16 @@ def temporal_ebit_cost(
     return _cost(decomposition, partition.assignments, starts, last_stop, migration)
 
 
+def _ordered_placement_entries[T](values: Sequence[T], error: str) -> Iterator[T]:
+    """Read placements in order, including callers that provide an iterator."""
+    if not isinstance(values, str | bytes | bytearray | Mapping | Set):
+        try:
+            return iter(values)
+        except TypeError:
+            pass
+    raise ValueError(error)
+
+
 def static_temporal_partition(
     part: Sequence[int], windows: Sequence[TemporalWindow]
 ) -> TemporalPartition:
@@ -496,15 +506,18 @@ def static_temporal_partition(
     and ``True`` into QPU 1, and the cost would then describe a placement the
     caller never gave.
     """
-    if isinstance(part, str | bytes | bytearray):
-        raise ValueError("part must be a sequence of integer QPU indices")
     labels = []
-    for index, qpu in enumerate(part):
+    entries = _ordered_placement_entries(
+        part, "part must be a sequence of integer QPU indices"
+    )
+    for index, qpu in enumerate(entries):
         if not _is_integral_index(qpu):
             raise ValueError(f"part[{index}] must be an integer QPU index")
         labels.append(int(qpu))
     assignment = tuple(labels)
-    window_list = tuple(windows)
+    window_list = tuple(
+        _ordered_placement_entries(windows, "windows must be a sequence")
+    )
     if not window_list:
         raise ValueError("windows must not be empty")
     return TemporalPartition(

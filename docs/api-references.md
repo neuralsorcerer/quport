@@ -101,7 +101,7 @@ not logical qubit indices.
 For custom blocks, the QPU adjacency and physical coupling map include links
 only where the topology's required communication ports exist at both endpoints.
 Scheduling and aggregation use each custom block's available communication
-ports by default.
+ports by default, even when the nominal configuration has zero ports.
 
 ### `topology_metrics`
 
@@ -226,8 +226,19 @@ weights; smaller values emphasize earlier two-qubit interactions more strongly.
 
 Global and per-QPU routing support `break_loop` and `continue_loop`. Any
 routing swaps within a loop body restore the wire order before an early exit can
-skip the rest of the body. OpenQASM import still depends on the syntax supported
-by the installed Qiskit parser.
+skip the rest of the body. Compilation orders each exit against the operations
+and classical writes in its nearest loop. It gives a shadowing branch-local
+variable a fresh name when the exit needs to capture the outer variable.
+If the local variable also serves as a nested typed loop index, the loop keeps
+its original binding. Optimized routing keeps the typed loop's input binding
+intact when some of the loop's qubits are idle.
+Compilation preserves delays on their routed wires, including durations that
+refer to declared stretches. It also preserves integer-tick expressions and
+positive subnormal durations that the SDK's unit conversion would round.
+Without a calibrated clock, an unbound SI delay retains its authored unit for
+later parameter binding.
+OpenQASM import still depends on the syntax supported by the installed Qiskit
+parser.
 
 Classical registers retain their source names through layout and routing.
 When a classical register is named `q`, QuPort gives the physical quantum
@@ -243,6 +254,16 @@ the verified width in the OpenQASM text and bundle manifest. Reassembly checks
 the recorded width and iteration values against the imported declaration.
 The loader accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
+Direct assignments to declared bits, bit registers, and writable indexed bits
+retain their value types and control-flow scopes on export and reload.
+The loader treats `0` and `1` as scalar bit values in assignments and lowers
+compound bitwise and shift assignments to a single typed store.
+The loader also preserves standalone `bool` and explicitly sized `uint` declarations
+and their assignments in the declaring scope. Declared stretches can be used in
+supported delay and box duration expressions.
+If a declaration shadows a name already captured by the current block, the
+loader gives the new declaration a fresh internal name and preserves the
+binding of each earlier reference.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,
 including nested expressions. Value expressions retain implicit conversions
@@ -395,11 +416,19 @@ non-unit integer scales. A direct product with a fractional literal or a
 quotient with a nonzero literal is evaluated in binary64 after binding the
 input and before applying exact integer powers. Export preserves chains of
 products and quotients that round each operation in its authored order.
+Supported chains can include an oversized integer multiplier when binary64
+represents that integer exactly.
 If Qiskit rejects such a quotient while resolving a symbolic expression, the
 loader can recover the quotient and keep top-level numeric offsets as separate
 phases. Integer powers apply to the quotient and to each offset.
 The compiler can apply an unscaled or doubled input phase or a signed
-power-of-two attenuation before binding. With three to six controls, it can
+power-of-two attenuation before binding. It can also double a rounded
+power-of-two attenuation by emitting that angle twice. This lowering uses
+`p`, `u`, or `u3` for one or two controls and also requires `cx` for two.
+Two successive signed halvings can compile before binding as a single division
+by four. This works for scalar phases, one control in `p`, `u`, or `u3`, and
+two closed controls with native `cp`.
+With three to six controls, the compiler can
 use parity rotations to avoid fixed-angle gates when lowering a bare symbolic
 phase. Small bound phases in this width range can also use parity rotations
 when the target basis can represent all their component angles exactly.
@@ -414,7 +443,9 @@ with an exactly representable finite nonzero literal divisor.
 An overflowing scale on a compound symbolic expression produces an import
 diagnostic. Finite scales on other compound expressions use Qiskit's symbolic
 evaluation. OpenQASM controls apply the deferred scalar phases from a plain
-custom gate only on the selected control state.
+custom gate only on the selected control state. For a plain gate that already
+contains deferred wired phases, outer controls combine with the existing
+control states in operand order.
 A fractional power of an unbound phase requires its value before import can
 determine the principal phase.
 When Qiskit would round away those offsets, QuPort keeps them as separate
@@ -608,7 +639,7 @@ registers only.
 RemoteOp(name, q0_phys, q1_phys, qpu0, qpu1, params, clbits, index,
          qpu0_marker=None, qpu1_marker=None, operands=(), markers=(),
          control=None, source_operands=(), index_without_phases=None,
-         definition_sha256=None, qasm_input_aliases=None)
+         definition_sha256=None, qasm_input_aliases=None, unitary_body_sha256=None)
 ```
 
 Represents one remote operation placeholder. `to_dict()` validates fields and
@@ -646,6 +677,10 @@ Field meanings:
   preserves the legacy binary64 multiplication. Bind those inputs before
   compiling the reassembled circuit when the target basis needs the numeric
   angle.
+- `unitary_body_sha256` records the portable gate body digest for a verified
+  native two-qubit unitary. Together with `definition_sha256`, it lets replay
+  verify the exact stored matrix across Qiskit versions. Replay from OpenQASM
+  also verifies the imported gate body independently.
 - `qasm_input_aliases` records the source and exported input names for a remote
   gate whose symbolic arguments use renamed inputs. Reassembly checks the
   names before comparing the complete parameter expressions. A validated
@@ -696,6 +731,8 @@ Field meanings:
   position, including inside nested control blocks. Each record gives the gate
   name and its `angles`. It records finite numeric values and portable affine
   expressions with exact coefficients, scoped loop variables, and named inputs.
+  For a verified product of one input and a literal multiplier, the record
+  also verifies the product's evaluation shape.
   Other arguments use `null`.
   Supported fully bound custom gates add a `definition_sha256` digest of
   their portable definitions, including bound angles and internal operand order.
@@ -777,10 +814,14 @@ On failure, rollback preserves independent changes to artifacts it recorded as
 installed, including removal. It retains their backups in staging when available
 and restores the other recoverable entries.
 
-A local program without a routing layout must store loose qubits first, then
-registered qubits in register declaration order. Qiskit emits qubit declarations
-in that order. The writer checks that the declarations preserve the physical
-qubit indices used by the manifest. `split_into_qpus` produces that order.
+For a local program without a routing layout, the writer declares loose qubits
+and disjoint contiguous registers in physical index order. Interleaved or
+overlapping registers cannot be declared in the order required by the manifest,
+so the writer rejects them before publication.
+Classical declarations follow circuit bit order when their registers are
+disjoint and contiguous and can keep their relative register order. Manifests
+continue to number loose classical bits before registered bits for compatibility
+with existing bundles.
 
 The writer preserves `for` loop iteration values, including descending ranges
 and empty index sets. It gives loop indices distinct names whenever their
@@ -799,6 +840,7 @@ the scheduler's zero classification. The loader reconstructs supported
 constant duration expressions that need to retain their arithmetic, including
 exact integer literals in device cycles. Export spells out implicit scalar
 casts in timing expressions so reloading keeps their widths and rounding.
+Bind numeric delay parameters before exporting the circuit.
 Picosecond values whose nanosecond spelling would lose precision use an
 equivalent duration quotient, including positive values below the smallest
 representable nanosecond literal.
@@ -996,7 +1038,8 @@ satisfy whatever the timing:
   same gate must coexist when they occupy a common interval. A timed local or
   remote operation also overlaps holds that span its physical host wires. A
   hold spanning several wires still occupies one port. Holds spanning a
-  serial chain of local operations set a lower bound on total port-busy time.
+  serial chain of gates, classical feedforward, and teleport returns set a
+  lower bound on total port-busy time.
   Source reservations on one physical qubit cannot overlap. Host reservations
   for a root must account for the order in which it releases its copies.
   Barriers also bound overlap
@@ -1211,6 +1254,16 @@ across the programs, and the order of their accesses across QPUs is taken from
 `mapped`. An instruction that reads or writes a classical bit waits for every
 earlier access to that bit, including accesses through control-flow conditions
 and switch targets. Statically empty loop bodies contribute no runtime accesses.
+Top-level stores to existing classical bits or registers and control blocks
+without quantum operands run once in QPU 0's program. Stores in a control block
+with quantum operands stay with its local program or remote manifest event.
+Reassembly checks the stores' targets, values, and ordering. An instruction that
+accesses existing classical bits can contain initialized `bool` and `uint`
+declarations scoped to its control-flow blocks. Reassembly identifies those
+variables by lexical scope, declaration order, and type. A descendant block can
+read or write an ancestor variable in the same operation once a preceding
+whole-variable store has initialized it. The split format rejects standalone
+declarations at program scope and stretches.
 When a local static `for` loop is unrolled and its only classical effects are
 measurements, each emitted measurement counts as a separate write to its bit.
 This includes nested loops, boxes, and custom definitions whose classical
@@ -1250,16 +1303,18 @@ QuPort loader retains this information so reassembly against a live mapped
 circuit can match surviving aliases after local optimization removes inputs.
 For a file loaded without that information, supply the saved mapped OpenQASM
 as the reference if the live input names are ambiguous.
-OpenQASM omits the routing permutation. After reloading the per-QPU programs,
-pass `routing_permutation=layout["routing_permutation"]` to reassembly or
+Standard OpenQASM omits routing metadata. The library bundle writer records
+both the initial and final positions in a comment when a local circuit has a
+nonidentity initial layout. Reassembly uses the saved or live initial layout
+before running that QPU's program.
+For per-QPU files with a final permutation sidecar, pass
+`routing_permutation=layout["routing_permutation"]` to reassembly or
 verification, where `layout` is the decoded `layout.json`. Entry `i` gives the
 final physical position of physical qubit `i`, including unused ancillas.
-Reassembly validates that the permutation stays within each QPU and agrees with
-any available live circuit layout. Older sidecars record only input qubit
-positions and can leave the ancilla permutation ambiguous. Pass
+Reassembly checks that the layouts stay within each QPU and that the sidecar
+agrees with any saved or live final layout. Older sidecars record only input
+qubit positions and can leave the ancilla permutation ambiguous. Pass
 `restore_layout=False` to retain routed positions during reassembly.
-With live QPU circuits, reassembly also applies their initial layouts before
-running the local programs. Each initial layout must stay within its QPU.
 
 ### Protocol emission and verification
 
@@ -1274,10 +1329,17 @@ verify_telegate_equivalence(mapped, arch, plan=None, *, seed=0, atol=1e-9,
 performs it. `coherent=True` (default) emits unitary protocol gadgets using
 deferred measurement. `coherent=False` emits protocol measurements with `if`
 feedforward and `reset`, suitable for OpenQASM 3 export. Both forms preserve
-operations from the mapped circuit. Ancillas are recycled between blocks, so
-the emitted width follows the number of concurrently live blocks.
+operations, classical declarations, and captures from the mapped circuit.
+Ancillas are recycled between blocks, so the emitted width follows the number
+of concurrently live blocks.
 A delay on a root with live cat copies synchronizes the root and its copies
 before and after the delay, unless the duration is provably zero.
+Cat copies end before a possible `break` or `continue` in the body being
+expanded. A conditional exit spans the protocol circuit's qubits and classical
+bits to preserve the order of cleanup, gates, and stores during compilation.
+This ordering also applies to local circuits that need no protocol ancillas. A
+cross-QPU operation that can exit that loop counts as unschedulable because it
+can skip the return trip for teleported operands.
 
 `TelegateProgram(circuit, n_data, ancillas, blocks, epr_pairs,
 unschedulable_gates, measured)` — the first `n_data` qubits of `circuit` are the
@@ -1401,6 +1463,8 @@ block itself; `depth` and `size` are Qiskit's. `count_ops` likewise tallies
 the instructions inside control-flow bodies as well as the blocks.
 
 `swaps` counts standard SWAP instructions, which makes it basis-dependent.
+Adapters derived from `SwapGate` retain this classification when their matrix
+interfaces preserve the exact SWAP permutation.
 The default `basis_gates` of `("rz", "sx", "x", "cx")` has no `swap`, so Qiskit
 rewrites routing SWAPs into CX gates and `swaps` is `0` for every run, with the
 routing overhead appearing in `n_2q` instead. Include `"swap"` in `basis_gates` to

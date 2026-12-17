@@ -48,6 +48,7 @@ from quport.config import (
 from quport.distributed import (
     _QASM_GATE_MATH_COMMENT,
     _attach_coordinated_qasm_inputs,
+    _attach_qasm_routing_layout,
     _local_routing_permutation,
     _preflight_bundle_output,
     _render_remote_ops_json,
@@ -503,7 +504,11 @@ def _load_qasm_circuit(
                 and not may_have_wire_ranges
                 and not may_have_discrete_view
                 and not may_have_gate_power
-                and re.search(r"\b(?:box|delay|gate|let|for|int)\b", source) is None
+                and (not required_comparisons or "=" not in source)
+                and re.search(
+                    r"\b(?:bool|box|delay|gate|let|for|int|stretch)\b", source
+                )
+                is None
             ):
                 return None
             try:
@@ -624,7 +629,8 @@ def _load_qasm_circuit(
     if version == 3:
         try:
             circuit = _validate_qasm_numbers(parse_qasm3())
-            return _attach_coordinated_qasm_inputs(circuit, source)
+            circuit = _attach_coordinated_qasm_inputs(circuit, source)
+            return _attach_qasm_routing_layout(circuit, source)
         except MissingOptionalLibraryError as exc:
             raise typer.BadParameter(
                 "OpenQASM 3 input requires Qiskit's optional importer. "

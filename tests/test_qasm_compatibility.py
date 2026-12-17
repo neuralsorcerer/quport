@@ -16,9 +16,10 @@ import typer
 
 pytest.importorskip("qiskit_qasm3_import")
 
-from qiskit import QuantumCircuit
-from qiskit.circuit import Parameter
-from qiskit.circuit.classical import expr
+from qiskit import ClassicalRegister, QuantumCircuit
+from qiskit.circuit import Duration, Parameter
+from qiskit.circuit.classical import expr, types
+from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.quantum_info import Operator
 
 from quport._phase import (
@@ -28,8 +29,451 @@ from quport._phase import (
     _DeferredPhaseProduct,
     _DeferredScalarPhaseGate,
 )
+from quport._qasm_import import _supports_uint_loop_variables
 from quport.cli import _load_qasm_circuit
 from quport.distributed import qasm3_text
+
+
+def test_standalone_variables_keep_declarations_and_initializer_order(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "classical_declarations.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; '
+        "bool armed; h q; uint[5] count = 7; armed = count[2]; "
+        "if (armed) { x q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        armed, count = circuit.iter_declared_vars()
+        assert armed.name == "armed" and armed.type == types.Bool()
+        assert count.name == "count" and count.type == types.Uint(5)
+        assert [item.operation.name for item in circuit.data] == [
+            "h",
+            "store",
+            "store",
+            "if_else",
+        ]
+        initializer = circuit.data[1].operation
+        assert initializer.lvalue == count
+        assert initializer.rvalue == expr.lift(7, types.Uint(5))
+        assert circuit.data[2].operation.rvalue == expr.index(count, 2)
+        assert circuit.data[3].operation.condition == armed
+
+
+def test_unused_boolean_declaration_can_load_on_its_own(tmp_path: Path) -> None:
+    path = tmp_path / "unused_bool.qasm"
+    path.write_text("OPENQASM 3.0; bool spare;", encoding="utf-8")
+    circuit = _load_qasm_circuit(path)
+
+    (variable,) = circuit.iter_declared_vars()
+    assert variable.name == "spare" and variable.type == types.Bool()
+    assert not circuit.data
+
+
+def test_unused_stretch_declaration_can_load_on_its_own(tmp_path: Path) -> None:
+    path = tmp_path / "unused_stretch.qasm"
+    path.write_text("OPENQASM 3.0; stretch pad;", encoding="utf-8")
+    circuit = _load_qasm_circuit(path)
+
+    (stretch,) = circuit.iter_declared_stretches()
+    assert stretch.name == "pad"
+    assert not circuit.data
+
+
+def test_unsigned_variable_initializers_and_assignments_can_widen(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "widening_assignments.qasm"
+    path.write_text(
+        "OPENQASM 3.0; uint[3] low = 1; uint[5] high = low; high = uint[4](3);",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        low, high = circuit.iter_declared_vars()
+        initializer, assignment = (item.operation for item in circuit.data[1:])
+        assert initializer.lvalue == assignment.lvalue == high
+        assert initializer.rvalue == expr.cast(low, types.Uint(5))
+        assert assignment.rvalue == expr.cast(
+            expr.cast(3, types.Uint(4)), types.Uint(5)
+        )
+
+
+def test_declared_classical_variables_round_trip_with_nested_captures(
+    tmp_path: Path,
+) -> None:
+    circuit = QuantumCircuit(1, 3)
+    trigger, output, status = circuit.clbits
+    count = circuit.add_var(expr.Var.new("count", types.Uint(4)), 3)
+    with circuit.if_test((trigger, True)):
+        flag = circuit.add_var("flag", expr.index(count, 2))
+        circuit.store(output, flag)
+        with circuit.if_test(flag):
+            circuit.x(0)
+            circuit.store(flag, expr.logic_not(output))
+            circuit.store(status, flag)
+    source = qasm3_text(circuit)
+    path = tmp_path / "captured_variables.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    loaded = _load_qasm_circuit(path)
+    (count,) = loaded.iter_declared_vars()
+    (branch,) = loaded.data[1].operation.blocks
+    (flag,) = branch.iter_declared_vars()
+    assert tuple(branch.iter_captured_vars()) == (count,)
+    assert branch.data[0].operation.rvalue == expr.index(count, 2)
+    inner_if = branch.data[2].operation
+    assert inner_if.condition == flag
+    (inner,) = inner_if.blocks
+    assert tuple(inner.iter_captured_vars()) == (flag,)
+    assert inner.data[1].operation.lvalue == flag
+    assert qasm3_text(loaded) == source
+
+
+@pytest.mark.parametrize("unsigned", [False, True])
+def test_declaration_can_shadow_an_earlier_variable_capture(
+    tmp_path: Path, unsigned: bool
+) -> None:
+    declaration = (
+        "uint[5] flag = uint[2](3);" if unsigned else "bool flag; flag = true;"
+    )
+    read = "flag[1]" if unsigned else "flag"
+    path = tmp_path / "variable_shadow.qasm"
+    path.write_text(
+        "OPENQASM 3.0; bit[4] out; bool flag = false; "
+        f"if (out[0]) {{ out[1] = flag; {declaration} out[2] = {read}; }} "
+        "else { bool flag = true; out[2] = flag; } "
+        "out[3] = flag; bool quport_local_0;",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    source = qasm3_text(original)
+    path.write_text(source, encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        outer, reserved = circuit.iter_declared_vars()
+        branch, alternate = circuit.data[1].operation.blocks
+        (local,) = branch.iter_declared_vars()
+        (uncaptured_shadow,) = alternate.iter_declared_vars()
+        assert tuple(branch.iter_captured_vars()) == (outer,)
+        assert local.name not in {outer.name, reserved.name}
+        assert uncaptured_shadow.name == outer.name
+        first, initializer, last = (item.operation for item in branch.data)
+        assert first.rvalue == outer
+        assert initializer.lvalue == local
+        assert last.rvalue == (expr.index(local, 1) if unsigned else local)
+        assert circuit.data[2].operation.rvalue == outer
+        assert qasm3_text(circuit) == source
+
+
+def test_stretch_declaration_can_shadow_an_earlier_timing_capture(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "stretch_shadow.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit[1] q; stretch gap; '
+        "box { delay[gap] q[0]; stretch gap; delay[gap + 3dt] q[0]; "
+        "box[gap] { x q[0]; } } delay[gap] q[0];",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    source = qasm3_text(original)
+    path.write_text(source, encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        (outer,) = circuit.iter_declared_stretches()
+        (body,) = circuit.data[0].operation.blocks
+        (local,) = body.iter_declared_stretches()
+        assert tuple(body.iter_captured_stretches()) == (outer,)
+        assert local.name != outer.name
+        first, last, nested = (item.operation for item in body.data)
+        assert first.duration == outer
+        assert last.duration == expr.add(local, Duration.dt(3))
+        assert nested.duration == local
+        assert circuit.data[1].operation.duration == outer
+        assert qasm3_text(circuit) == source
+
+
+def test_delay_and_box_durations_round_trip_with_lexical_stretches(
+    tmp_path: Path,
+) -> None:
+    circuit = QuantumCircuit(1)
+    gap = circuit.add_stretch("gap")
+    circuit.delay(gap, 0)
+    with circuit.box():
+        spacing = circuit.add_stretch("spacing")
+        circuit.delay(expr.add(Duration.ns(2), expr.mul(gap, 2)), 0)
+        with circuit.box(duration=expr.add(spacing, Duration.dt(7)), unit="expr"):
+            circuit.x(0)
+    source = qasm3_text(circuit)
+    path = tmp_path / "scoped_timing.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    loaded = _load_qasm_circuit(path)
+    (gap,) = loaded.iter_declared_stretches()
+    delay, outer_box = (item.operation for item in loaded.data)
+    assert delay.unit == "expr" and delay.duration == gap
+    (body,) = outer_box.blocks
+    (spacing,) = body.iter_declared_stretches()
+    assert tuple(body.iter_captured_stretches()) == (gap,)
+    compound_delay, inner_box = (item.operation for item in body.data)
+    assert compound_delay.duration == expr.add(Duration.ns(2), expr.mul(gap, 2))
+    assert inner_box.unit == "expr"
+    assert inner_box.duration == expr.add(spacing, Duration.dt(7))
+    assert qasm3_text(loaded) == source
+
+
+def test_bit_and_register_assignments_round_trip_without_typed_syntax(
+    tmp_path: Path,
+) -> None:
+    flags = ClassicalRegister(4, "flags")
+    other = ClassicalRegister(4, "other")
+    circuit = QuantumCircuit(flags, other)
+    circuit.store(flags[1], True)
+    circuit.store(flags[2], expr.logic_not(flags[1]))
+    circuit.store(other, 9)
+    circuit.store(flags, expr.add(other, 2))
+    source = qasm3_text(circuit)
+    path = tmp_path / "assignments.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    assert "flags[1] = true;" in source
+    assert "flags = other + 2;" in source
+    loaded = _load_qasm_circuit(path)
+    assert loaded == circuit
+    assert qasm3_text(loaded) == source
+
+
+def test_bit_assignments_accept_binary_integer_literals(tmp_path: Path) -> None:
+    path = tmp_path / "numeric_bit_assignments.qasm"
+    path.write_text(
+        "OPENQASM 3.0; bit flag; bit[2] r; flag = 0; r[1] = 1;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        scalar, indexed = (item.operation for item in circuit.data)
+        assert circuit.find_bit(scalar.lvalue.var).index == 0
+        assert circuit.find_bit(indexed.lvalue.var).index == 2
+        assert scalar.rvalue == expr.lift(False)
+        assert indexed.rvalue == expr.lift(True)
+
+
+def test_bitwise_compound_assignments_update_the_original_typed_storage(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "compound_assignments.qasm"
+    path.write_text(
+        "OPENQASM 3.1;\n"
+        "bit[4] a; bit[4] b;\n"
+        "a ^= b; a |= 2; a <<= 1; a >>= 30;\n"
+        "let flag = a[1];\n"
+        "flag &= b[2];\n"
+        "flag <<= uint[2](1);\n"
+        "if (b[0]) { a[uint[1](b[0])] ^= b[2]; }\n",
+        encoding="utf-8",
+    )
+    a, b = ClassicalRegister(4, "a"), ClassicalRegister(4, "b")
+    expected = QuantumCircuit(a, b)
+    expected.store(a, expr.bit_xor(a, b))
+    expected.store(a, expr.bit_or(a, 2))
+    expected.store(a, expr.shift_left(a, 1))
+    expected.store(a, expr.shift_right(a, 30))
+    expected.store(a[1], expr.bit_and(a[1], b[2]))
+    shifted = expr.shift_left(
+        expr.cast(a[1], types.Uint(1)), expr.cast(1, types.Uint(2))
+    )
+    expected.store(a[1], expr.cast(shifted, types.Bool()))
+    with expected.if_test((b[0], True)):
+        target = expr.index(a, expr.cast(b[0], types.Uint(1)))
+        expected.store(target, expr.bit_xor(target, b[2]))
+
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    assert loaded == expected
+    assert _load_qasm_circuit(path) == expected
+
+
+@pytest.mark.parametrize("statement", ["a |= b;", "a >>= -1;"])
+def test_compound_assignments_require_compatible_operands(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "invalid_compound_assignment.qasm"
+    path.write_text(f"OPENQASM 3.0; bit[2] a; bit[3] b; {statement}", encoding="utf-8")
+
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+def test_typed_assignment_values_keep_width_and_indexed_targets(tmp_path: Path) -> None:
+    flags = ClassicalRegister(4, "flags")
+    other = ClassicalRegister(4, "other")
+    circuit = QuantumCircuit(flags, other)
+    widened = expr.cast(flags, types.Uint(5))
+    offset = expr.cast(other[1], types.Uint(1))
+    with circuit.if_test((other[0], True)):
+        circuit.store(expr.index(flags, offset), expr.index(widened, 4))
+        circuit.store(other, expr.cast(expr.add(widened, 17), types.Uint(4)))
+    source = qasm3_text(circuit)
+    path = tmp_path / "typed_assignments.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    assert "flags[uint[1](other[1])] = uint[5](flags)[4];" in source
+    assert "other = uint[4](uint[5](flags) + 17);" in source
+    loaded = _load_qasm_circuit(path)
+    assert loaded == circuit
+    assert qasm3_text(loaded) == source
+
+
+@pytest.mark.parametrize(
+    ("statement", "dynamic_target"), [("r = i;", False), ("r[i] = true;", True)]
+)
+def test_typed_loop_indices_remain_bound_in_assignment_operands(
+    tmp_path: Path, statement: str, dynamic_target: bool
+) -> None:
+    source = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nbit[2] r;\n'
+        f"for uint[2] i in [0:1] {{\n  {statement}\n}}\n"
+    )
+    path = tmp_path / "typed_loop_assignment.qasm"
+    path.write_text(source, encoding="utf-8")
+    if not _supports_uint_loop_variables():
+        with pytest.raises(
+            typer.BadParameter,
+            match="cannot represent unsigned loop variables.*assignments",
+        ):
+            _load_qasm_circuit(path)
+        return
+
+    loaded = _load_qasm_circuit(path)
+    _, index, body = loaded.data[0].operation.params
+    assert index.type == types.Uint(2)
+    (assignment,) = body.data
+    if dynamic_target:
+        assert isinstance(assignment.operation.lvalue, expr.Index)
+        assert assignment.operation.lvalue.index == index
+    else:
+        assert assignment.operation.rvalue == index
+    assert qasm3_text(loaded) == source
+
+
+def test_assignments_keep_execution_order_around_a_conditional_break(
+    tmp_path: Path,
+) -> None:
+    circuit = QuantumCircuit(1, 2)
+    done, stop = circuit.clbits
+    with circuit.while_loop((done, False)):
+        circuit.store(stop, expr.logic_not(done))
+        with circuit.if_test((stop, True)):
+            circuit.store(done, True)
+            circuit.x(0)
+            circuit.break_loop()
+        circuit.h(0)
+    source = qasm3_text(circuit)
+    path = tmp_path / "assignments_before_exit.qasm"
+    path.write_text(source, encoding="utf-8")
+
+    loaded = _load_qasm_circuit(path)
+    (body,) = loaded.data[0].operation.blocks
+    (branch,) = body.data[1].operation.blocks
+    assert [instruction.operation.name for instruction in body.data] == [
+        "store",
+        "if_else",
+        "h",
+    ]
+    assert [instruction.operation.name for instruction in branch.data] == [
+        "store",
+        "x",
+        "break_loop",
+    ]
+    assert qasm3_text(loaded) == source
+
+
+@pytest.mark.parametrize("exit_statement", ["break", "continue"])
+def test_standalone_writes_keep_order_around_a_loop_exit_after_dag_round_trip(
+    tmp_path: Path, exit_statement: str
+) -> None:
+    path = tmp_path / "standalone_writes_around_exit.qasm"
+    path.write_text(
+        "OPENQASM 3.0; bit leave; "
+        "for int i in [0:1] { bool flag; flag = false; flag = true; "
+        f"if (leave) {{ {exit_statement}; }} flag = false; }}",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        (body,) = circuit.data[0].operation.blocks
+        (flag,) = body.iter_declared_vars()
+        replayed = dag_to_circuit(circuit_to_dag(body))
+        first, second, jump, last = (item.operation for item in replayed.data)
+        assert (first.name, second.name, jump.name, last.name) == (
+            "store",
+            "store",
+            "if_else",
+            "store",
+        )
+        assert tuple(jump.iter_captured_vars()) == (flag,)
+        assert [item.rvalue.value for item in (first, second, last)] == [
+            False,
+            True,
+            False,
+        ]
+
+
+def test_branch_local_writes_keep_order_around_a_nested_loop_exit(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "branch_local_writes_around_exit.qasm"
+    path.write_text(
+        "OPENQASM 3.0; bit enable; bit leave; bit result; "
+        "for int i in [0:1] { if (enable) { bool flag; flag = false; "
+        "flag = true; if (leave) { break; } flag = false; result = flag; } }",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+
+    (body,) = circuit.data[0].operation.blocks
+    (branch,) = body.data[0].operation.blocks
+    (flag,) = branch.iter_declared_vars()
+    replayed = dag_to_circuit(circuit_to_dag(branch))
+    first, second, jump, last, result = (item.operation for item in replayed.data)
+    assert [item.rvalue.value for item in (first, second, last)] == [False, True, False]
+    assert jump.name == "if_else" and tuple(jump.iter_captured_vars()) == (flag,)
+    assert result.rvalue == flag
+
+
+@pytest.mark.parametrize(
+    ("unit", "written_duration", "written_unit"),
+    [("ns", 1000, "ns"), ("ps", 1, "ns"), ("dt", 1000, "dt")],
+)
+def test_qasm_duration_parameters_require_binding_before_export(
+    tmp_path: Path, unit: str, written_duration: int, written_unit: str
+) -> None:
+    delay = Parameter("wait")
+    circuit = QuantumCircuit(1)
+    circuit.delay(2 * delay, 0, unit=unit)
+
+    with pytest.raises(ValueError, match="Bind the duration parameters before export"):
+        qasm3_text(circuit)
+
+    path = tmp_path / "bound_duration.qasm"
+    path.write_text(
+        qasm3_text(circuit.assign_parameters({delay: 500})), encoding="utf-8"
+    )
+    operation = _load_qasm_circuit(path).data[0].operation
+    assert operation.params == [written_duration]
+    assert operation.unit == written_unit
 
 
 @pytest.mark.parametrize(
@@ -78,6 +522,79 @@ def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
         assert [
             circuit.find_bit(bit).index for item in circuit.data for bit in item.clbits
         ] == clbits
+
+
+@pytest.mark.parametrize("modifier", ["ctrl", "negctrl"])
+def test_typed_control_counts_wrap_before_selecting_operand_roles(
+    tmp_path: Path, modifier: str
+) -> None:
+    path = tmp_path / "typed_control_count.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[3] q; '
+        f"{modifier}(uint[2](3) + uint[2](2)) @ x q[2], q[0];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.zeros((8, 8))
+    for basis in range(8):
+        active = bool(basis & 4) == (modifier == "ctrl")
+        expected[basis ^ int(active), basis] = 1
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        np.testing.assert_allclose(Operator(circuit).data, expected, atol=1e-15)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "ctrl(uint[2](3) + uint[2](1)) @ x q[0];",
+        "negctrl(uint[2](c)) @ x q[0], q[1];",
+    ],
+)
+def test_typed_control_counts_require_a_positive_compile_time_integer(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "invalid_typed_control_count.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[2] q; bit[2] c; ' + statement,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("statement", "diagonal"),
+    [
+        ("pow(int[2](uint[2](3))) @ s q[0];", [1, -1j, 1, -1j]),
+        (
+            "pow(uint[2](3) + uint[2](3)) @ gphase(0.125);",
+            [exp(0.25j)] * 4,
+        ),
+        (
+            "negctrl(uint[2](3) + uint[2](2)) @ ctrl(int[3](1)) @ "
+            "pow(uint[2](3) + uint[2](3)) @ gphase(0.125) q[1], q[0];",
+            [1, exp(0.25j), 1, 1],
+        ),
+    ],
+)
+def test_typed_gate_powers_round_trip_with_authored_signedness(
+    tmp_path: Path, statement: str, diagonal: list[complex]
+) -> None:
+    path = tmp_path / "typed_gate_power.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[2] q; ' + statement,
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        np.testing.assert_allclose(
+            Operator(circuit).data, np.diag(diagonal), rtol=1e-15, atol=1e-15
+        )
 
 
 @pytest.mark.parametrize(
@@ -739,6 +1256,59 @@ def test_literal_phase_chain_rounds_each_link_before_any_power(
         assert Operator(bound).data == pytest.approx(matrix, rel=0, abs=4e-29)
 
 
+@pytest.mark.parametrize("division_first", [False, True])
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("factor", [10**20, 10**20 + 16384])
+def test_oversized_literal_product_keeps_its_place_in_a_phase_chain(
+    tmp_path: Path, division_first: bool, wired: bool, factor: int
+) -> None:
+    from fractions import Fraction
+
+    theta = float.fromhex("0x0.0000000000003p-1022")
+    product = _DeferredPhaseProduct(float(factor))
+    division = _DeferredPhaseDivision(2)
+    if division_first:
+        expression = f"(theta / 2) * {factor}"
+        rounded = (theta / 2) * float(factor)
+        operations = (division, product)
+    else:
+        expression = f"(theta * {factor}) / 2"
+        rounded = (theta * float(factor)) / 2
+        operations = (product, division)
+    control, operand = ("negctrl @ ", " q") if wired else ("", "")
+    path = tmp_path / "oversized_phase_chain.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        f"pow(1e300) @ {control}gphase({expression}){operand};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    scalar = exp(1j * float(Fraction(rounded) * int(1e300)))
+    expected = np.diag([scalar, 1 if wired else scalar])
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        (instruction,) = circuit.data
+        assert instruction.operation.operations == operations
+        bound = circuit.assign_parameters({"theta": theta})
+        assert Operator(bound).data == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+@pytest.mark.parametrize("factor", [10**20 - 1, 10**20 + 1])
+def test_oversized_phase_chain_does_not_round_an_inexact_integer_literal(
+    tmp_path: Path, factor: int
+) -> None:
+    path = tmp_path / "inexact_phase_chain.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit q; "
+        f"ctrl @ gphase((theta / 2) * {factor}) q;",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(typer.BadParameter):
+        _load_qasm_circuit(path)
+
+
 def test_marked_phase_chain_keeps_compound_input_outside_recorded_steps(
     tmp_path: Path,
 ) -> None:
@@ -1133,6 +1703,130 @@ def test_phase_quotient_recovery_rejects_a_zero_divisor_with_offset(
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
         _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    ("inner", "outer", "argument", "theta", "selected", "angle"),
+    [
+        ("ctrl", "ctrl", "a * 0.1", 0.5, 3, 0.05),
+        ("negctrl", "negctrl", "a / 3", 0.5, 0, 0.5 / 3),
+        ("ctrl", "ctrl", "a * 1e20", 5e-21, 3, 0.5),
+    ],
+)
+def test_outer_control_preserves_a_deferred_wired_phase_inside_a_gate(
+    tmp_path: Path,
+    inner: str,
+    outer: str,
+    argument: str,
+    theta: float,
+    selected: int,
+    angle: float,
+) -> None:
+    path = tmp_path / "nested_controlled_phase.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit[2] q; "
+        f"gate g(a) t {{ {inner} @ gphase({argument}) t; }} "
+        f"{outer} @ g(theta) q[0], q[1];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.eye(4, dtype=complex)
+    expected[selected, selected] = exp(1j * angle)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": theta})
+        assert Operator(bound).data == pytest.approx(expected, rel=0, abs=5e-16)
+
+
+@pytest.mark.parametrize(
+    ("width", "outer", "inner", "expression", "value", "selected", "angle"),
+    [
+        (4, "ctrl(3)", "ctrl", "a * 0.5", "2e-16", 15, 1e-16),
+        (4, "negctrl(3)", "ctrl", "a * 0.5", "-2e-16", 8, -1e-16),
+        (5, "ctrl(2) @ negctrl(2)", "negctrl", "a / 2", "2e-16", 3, 1e-16),
+        (6, "ctrl(5)", "ctrl", "a * 0.5", "2e-16", 63, 1e-16),
+        (6, "negctrl(5)", "negctrl", "a * 0.5", "2e-16", 0, 1e-16),
+    ],
+)
+def test_outer_controls_preserve_a_bound_tiny_phase_inside_a_gate(
+    tmp_path: Path,
+    width: int,
+    outer: str,
+    inner: str,
+    expression: str,
+    value: str,
+    selected: int,
+    angle: float,
+) -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    operands = ", ".join(f"q[{wire}]" for wire in range(width))
+    path = tmp_path / "bound_nested_control.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[{width}] q; "
+        f"gate g(a) t {{ {inner} @ gphase({expression}) t; }} "
+        f"{outer} @ g({value}) {operands};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.eye(1 << width, dtype=complex)
+    expected[selected, selected] = exp(1j * angle)
+    config = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=width, comm_qubits_per_qpu=0
+    )
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        compiled = compile_distributed(circuit, config, seed=0).physical_circuit
+        for candidate in (circuit, compiled):
+            np.testing.assert_allclose(
+                Operator(candidate).data, expected, atol=2e-30, rtol=0
+            )
+
+
+def test_nested_controlled_phase_uses_authored_operand_order(tmp_path: Path) -> None:
+    path = tmp_path / "permuted_nested_controls.qasm"
+    path.write_text(
+        "OPENQASM 3.1; input float[64] theta; qubit[4] q; "
+        "gate inner(a) x,y { negctrl @ ctrl @ gphase(a * 0.1) y,x; } "
+        "gate g(a) x,y { inner(a) x,y; } "
+        "ctrl @ negctrl @ g(theta) q[3],q[1],q[0],q[2];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.eye(16, dtype=complex)
+    # The closed controls are q[3] and q[0]. Both other bits must be zero.
+    expected[9, 9] = exp(0.05j)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 0.5})
+        assert Operator(bound).data == pytest.approx(expected, rel=0, abs=3e-15)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_controlled_composite_keeps_the_order_of_a_wired_phase_and_x(
+    tmp_path: Path, inverse: bool
+) -> None:
+    path = tmp_path / "control_phase_and_x.qasm"
+    modifier = "inv @ " if inverse else ""
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; input float[64] theta; qubit[2] q; '
+        "gate g(a) t { ctrl @ gphase(a * 0.1) t; x t; } "
+        f"ctrl @ {modifier}g(theta) q[0], q[1];",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    expected = np.diag([1, 0, 1, 0]).astype(complex)
+    expected[3, 1] = exp(-0.05j) if inverse else 1
+    expected[1, 3] = 1 if inverse else exp(0.05j)
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": 0.5})
+        assert Operator(bound).data == pytest.approx(expected, rel=0, abs=5e-16)
 
 
 def test_inverse_power_between_mixed_controls_keeps_independent_phases(

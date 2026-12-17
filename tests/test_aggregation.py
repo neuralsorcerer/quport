@@ -38,6 +38,25 @@ def _arch(
     )
 
 
+@pytest.mark.parametrize(
+    ("owner", "error"),
+    [(-1, "out-of-range QPU"), (2, "out-of-range QPU"), (True, "integer QPU index")],
+)
+def test_aggregation_rejects_an_invalid_custom_qpu_owner(
+    owner: int, error: str
+) -> None:
+    class CustomOwner(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return owner if physical == 0 else super().qpu_of_phys(physical)
+
+    arch = CustomOwner(_arch(compute=1).cfg)
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2)
+
+    with pytest.raises(ValueError, match=error):
+        aggregate_remote_operations(circuit, arch, ports_per_qpu=1)
+
+
 @pytest.mark.parametrize("terminator", [BreakLoopOp, ContinueLoopOp])
 def test_loop_body_terminator_needs_no_entanglement(
     terminator: type[BreakLoopOp] | type[ContinueLoopOp],

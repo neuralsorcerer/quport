@@ -263,6 +263,23 @@ def test_build_initial_layout_places_comm_logicals_on_comm_ports() -> None:
     assert layout == [0, 1, 2, 3]
 
 
+def test_initial_layout_normalizes_selected_integer_logical_indices() -> None:
+    class ScopedLogical(int):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, ScopedLogical) and int(self) == int(other)
+
+        __hash__ = int.__hash__
+
+    arch = _arch(n_qpus=2, compute=2, comm=1)
+    selected: set[int] = {ScopedLogical(1), ScopedLogical(2)}
+
+    layout = build_initial_layout(arch, 4, [0, 0, 1, 1], selected)
+
+    assert layout == [0, 2, 5, 3]
+    assert layout[1] in arch.block_of_qpu(0).comm
+    assert layout[2] in arch.block_of_qpu(1).comm
+
+
 def test_layout_hints_only_materialize_used_positions_in_sparse_blocks() -> None:
     compute = 10**100
     arch = _arch(n_qpus=5, compute=compute, comm=1)

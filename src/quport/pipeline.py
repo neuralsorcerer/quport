@@ -34,6 +34,8 @@ from qiskit.circuit import (
     ControlFlowOp,
     ControlledGate,
     ControlModifier,
+    Delay,
+    ForLoopOp,
     Gate,
     Instruction,
     InverseModifier,
@@ -41,6 +43,7 @@ from qiskit.circuit import (
     ParameterExpression,
     PowerModifier,
     Store,
+    WhileLoopOp,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
@@ -108,13 +111,20 @@ from quport._phase import (
     finite_phase_angle,
     split_numeric_phase,
 )
-from quport._qiskit_compat import _legacy_mcx_synthesis
+from quport._qiskit_compat import (
+    _legacy_mcx_synthesis,
+    _may_exit_control_scope,
+    _transpile_preserving_delay_precision,
+    _widen_control_scope_exit,
+    _written_scope_vars,
+)
 from quport._validation import validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
 from quport.cost import CostBreakdown, estimate_cost
 from quport.distributed import (
     _TINY_ROTATION_ANGLE_LIMIT,
+    _carry_unused_uint_loop_declaration,
     _fresh_register_name,
     _hold_measurement_order,
     _inline_definition,
@@ -269,6 +279,13 @@ _PARAMETERIZED_CONTROLLED_ROTATIONS = {
     CUGate: UGate,
     CU3Gate: U3Gate,
     MCPhaseGate: PhaseGate,
+}
+_AXIS_EULER_ROTATIONS: dict[type[Gate], tuple[str, type[Gate]]] = {
+    RGate: ("r", RXGate),
+    UGate: ("u", RYGate),
+    U3Gate: ("u3", RYGate),
+    CUGate: ("cu", CRYGate),
+    CU3Gate: ("cu3", CRYGate),
 }
 _FULL_TURN = Fraction(tau)
 _UNCONDITIONAL_DEFINITIONS = (Gate, Instruction)
@@ -487,12 +504,17 @@ def _translate_to_basis(
     """
     basis = list(basis_gates)
     box_basis = set(basis) | {"global_phase"}
-    translate = partial(
+    native = partial(
         transpile,
         optimization_level=0,
         seed_transpiler=_transpiler_seed(seed),
         qubits_initially_zero=False,
     )
+
+    def translate(circuit: QuantumCircuit, **options: Any) -> QuantumCircuit:
+        return _transpile_preserving_delay_precision(
+            circuit, partial(native, **options)
+        )
 
     def translate_box(box: QuantumCircuit) -> QuantumCircuit:
         if all(item.operation.name in box_basis for item in box.data):
@@ -505,6 +527,7 @@ def _translate_to_basis(
         circuit = _normalize_basis_input(
             _packed_operand_view(qc), basis_gates=basis_gates
         )
+        circuit = _preserve_loop_exit_operands(circuit)
         target = _loop_control_target(circuit, basis_gates)
         return _transpile_preserving_residual_phases(
             circuit,
@@ -515,6 +538,73 @@ def _translate_to_basis(
             ),
             translate_box=translate_box,
         )
+
+
+def _preserve_loop_exit_operands(
+    circuit: QuantumCircuit, *, loop_body: bool = False, standalone_only: bool = False
+) -> QuantumCircuit:
+    """Order a jump against the operations it can skip in the nearest loop."""
+    variables = _written_scope_vars(circuit) if loop_body else ()
+    repair_scope = loop_body and (
+        not standalone_only
+        or bool(variables)
+        or bool(_written_scope_vars(circuit, include_open_locals=True))
+    )
+    instructions = []
+    changed = False
+    for index, instruction in enumerate(circuit.data):
+        item = instruction
+        operation = item.operation
+        if isinstance(operation, ControlFlowOp):
+            blocks = operation.blocks
+            updated = tuple(
+                _preserve_loop_exit_operands(
+                    block,
+                    loop_body=isinstance(operation, ForLoopOp | WhileLoopOp),
+                    standalone_only=standalone_only,
+                )
+                for block in blocks
+            )
+            if any(old is not new for old, new in zip(blocks, updated, strict=True)):
+                rebound = operation.replace_blocks(updated)
+                rebound.label = operation.label
+                if isinstance(operation, ForLoopOp):
+                    _carry_unused_uint_loop_declaration(operation, rebound)
+                operation = rebound
+                item = item.replace(operation=operation)
+        if (
+            repair_scope
+            and isinstance(operation, ControlFlowOp | BreakLoopOp | ContinueLoopOp)
+            and _may_exit_control_scope(operation)
+        ):
+            used_qubits = set(item.qubits)
+            used_clbits = set(item.clbits)
+            item = item.replace(
+                operation=_widen_control_scope_exit(
+                    operation,
+                    circuit.num_qubits,
+                    circuit.num_clbits,
+                    variables=variables,
+                ),
+                qubits=(
+                    *item.qubits,
+                    *(q for q in circuit.qubits if q not in used_qubits),
+                ),
+                clbits=(
+                    *item.clbits,
+                    *(c for c in circuit.clbits if c not in used_clbits),
+                ),
+            )
+        instructions.append(item)
+        changed |= item is not instruction
+        if repair_scope and isinstance(operation, BreakLoopOp | ContinueLoopOp):
+            changed |= index + 1 < len(circuit.data)
+            break
+    if not changed:
+        return circuit
+    out = circuit.copy_empty_like()
+    out.data = instructions
+    return out
 
 
 def _normalize_basis_input(
@@ -675,6 +765,7 @@ def _needs_operation_expansion(
     if not matrix_base and (
         _needs_parameterized_rotation(operation)
         or _is_diagonal_euler_rotation(operation)
+        or _axis_euler_kind(operation) is not None
         or _rotation_angle_to_lower(operation) is not None
     ):
         return True
@@ -977,6 +1068,42 @@ def _is_diagonal_euler_rotation(operation: Any) -> bool:
     )
 
 
+def _axis_euler_kind(operation: Any) -> type[Gate] | None:
+    """Recognize native Euler gates with every phase fixed at zero."""
+    candidate = _AXIS_EULER_ROTATIONS.get(type(operation))
+    if candidate is None:
+        return None
+    name, axis = candidate
+    if isinstance(operation, ControlledGate) and not operation.ctrl_state:
+        name += "_o0"
+    if (
+        operation.name != name
+        or any(finite_phase_angle(angle) != 0.0 for angle in operation.params[1:])
+        or not _has_native_rotation_definition(operation)
+    ):
+        return None
+    return axis
+
+
+def _axis_euler_definition(
+    operation: Gate, axis: type[Gate], basis_gates: Sequence[str]
+) -> QuantumCircuit | None:
+    """Replace the Euler gate with a selected axis gate at the original angle."""
+    if operation.name in basis_gates:
+        return None
+    rotation = axis(operation.params[0], label=operation.label)
+    open_control = isinstance(operation, ControlledGate) and not operation.ctrl_state
+    if rotation.name not in basis_gates or (open_control and "x" not in basis_gates):
+        return None
+    body = QuantumCircuit(operation.num_qubits)
+    if open_control:
+        body.x(0)
+    body.append(rotation, body.qubits)
+    if open_control:
+        body.x(0)
+    return body
+
+
 def _numeric_diagonal_euler_phases(operation: Gate) -> tuple[float, float] | None:
     """Read the native binary64 sums before reducing or splitting phases."""
     phi, lam = map(finite_phase_angle, operation.params[1:3])
@@ -1262,6 +1389,28 @@ def _direct_ryy_definition(
     return body
 
 
+def _direct_rzx_with_cx(
+    angle: float | ParameterExpression, basis_gates: Sequence[str]
+) -> QuantumCircuit | None:
+    """Rotate about ZX by conjugating a target RY with CX and phase gates."""
+    if "cx" not in basis_gates:
+        return None
+    shift = _quarter_z_rotation(basis_gates)
+    rotation = _native_xy_rotation(angle, basis_gates, about_x=False)
+    # RZ's two nontrivial diagonal coefficients can round a subnormal
+    # amplitude at each multiplication. Use a native phase quarter-turn.
+    if shift is None or shift.name == "rz" or rotation is None:
+        return None
+    body = QuantumCircuit(2)
+    body.append(shift, [1])
+    # CX conjugates target Y to Z⊗Y, and S† Y S = X.
+    body.cx(0, 1)
+    body.append(rotation, [1])
+    body.cx(0, 1)
+    body.append(shift.inverse(), [1])
+    return body
+
+
 def _has_native_rotation_definition(operation: Gate) -> bool:
     """Keep authored replacements with phases or gates the native body lacks."""
     cached = operation._definition
@@ -1282,6 +1431,9 @@ def _direct_pauli_pair_definition(
     kind = type(operation)
     if kind not in (RXXGate, RYYGate, RZXGate, RZZGate):
         return None
+    if not _has_native_rotation_definition(operation):
+        return None
+    angle = operation.params[0]
     entangler = "cz" if kind is RZXGate else "cx"
     axis = "rz" if kind is RZZGate else "rx"
     rotation_basis = {axis, "u", "u3"}
@@ -1290,11 +1442,10 @@ def _direct_pauli_pair_definition(
     elif kind is RYYGate:
         rotation_basis.add("ry")
     if entangler not in basis_gates or rotation_basis.isdisjoint(basis_gates):
-        return None
-    if not _has_native_rotation_definition(operation):
+        if kind is RZXGate:
+            return _direct_rzx_with_cx(angle, basis_gates)
         return None
 
-    angle = operation.params[0]
     if kind is RYYGate:
         return _direct_ryy_definition(angle, basis_gates)
     body = QuantumCircuit(2)
@@ -1742,6 +1893,28 @@ def _deferred_controlled_phase_definition(
 ) -> QuantumCircuit:
     """Lower native phase primitives while retaining their scalar terms."""
     if operation.is_parameterized():
+        phase_basis = [gate for gate in ("p", "u", "u3") if gate in basis_gates]
+        width = operation.num_qubits
+        halved = operation._symbolic_two_halvings()
+        if halved is not None:
+            if width == 1 and phase_basis:
+                return _translate_phase_primitives(
+                    operation._control_definition((halved,)), phase_basis
+                )
+            if width == 2 and operation.ctrl_state == 3 and "cp" in basis_gates:
+                return operation._control_definition((halved,))
+        if phase_basis and (width == 1 or (width == 2 and "cx" in basis_gates)):
+            half = operation._symbolic_doubled_attenuation()
+            if half is not None:
+                if width == 1:
+                    native = operation._control_definition((half, half))
+                else:
+                    native = _two_control_phase_parity(
+                        half, operation.ctrl_state, scalar_phases=(half, half)
+                    )
+                # Keep the first-stage angle in P or U. Rewriting these
+                # primitives as RZ would require an additional halving.
+                return _translate_phase_primitives(native, phase_basis)
         native = operation._symbolic_repetition_definition()
         attenuation = operation._symbolic_attenuation() if native is None else None
         if operation.num_qubits == 2 and {"p", "cx"}.issubset(basis_gates):
@@ -1824,6 +1997,7 @@ def _append_expanded(
     if isinstance(operation, Barrier) and not qubits and out.num_qubits:
         out.barrier(*out.qubits, label=operation.label)
         return
+    axis = _axis_euler_kind(operation)
     keeps_native_euler_sum = (
         _is_diagonal_euler_rotation(operation)
         and (
@@ -1844,12 +2018,14 @@ def _append_expanded(
         stored = _custom_gate_unitary(operation, bare=False)
         if stored is not None:
             operation = stored
+        elif axis is not None:
+            definition = _axis_euler_definition(operation, axis, basis_gates)
         elif numeric_angle is not None:
             definition = _numeric_rotation_definition(
                 operation, numeric_angle, basis_gates
             )
     rotation = _parameterized_rotation_parts(operation)
-    if rotation is not None:
+    if definition is None and rotation is not None:
         base_gate, rotation_controls, inverse = rotation
         definition = _parameterized_rotation_definition(
             base_gate,
@@ -1941,6 +2117,7 @@ def _append_expanded(
     elif (
         definition is None
         and rotation is None
+        and axis is None
         and numeric_angle is None
         and _needs_operation_expansion(
             operation,
@@ -1999,11 +2176,19 @@ def _definition_to_expand(operation: Any) -> QuantumCircuit:
         raise ValueError("bind the deferred controlled phase angle before compilation")
     if type(operation) is _DeferredScalarPhaseGate and operation.is_parameterized():
         attenuation = operation._symbolic_attenuation()
-        if attenuation is None:
+        terms: tuple[ParameterExpression, ...]
+        if attenuation is not None:
+            angle, divisor = attenuation
+            terms = (angle / divisor,)
+        elif (halved := operation._symbolic_two_halvings()) is not None:
+            terms = (halved,)
+        elif (half := operation._symbolic_doubled_attenuation()) is not None:
+            terms = (half, half)
+        else:
             raise ValueError("bind the deferred scalar phase angle before compilation")
-        angle, divisor = attenuation
         definition = QuantumCircuit()
-        definition.append(GlobalPhaseGate(angle / divisor), [])
+        for term in terms:
+            definition.append(GlobalPhaseGate(term), [])
         return definition
     if isinstance(operation, PauliEvolutionGate):
         if _is_identity_native_evolution(operation):
@@ -4412,6 +4597,9 @@ def _uses_sdk_annotation_matrix(operation: object, *, bare: bool = False) -> boo
 
 def _reads_custom_matrix(operation: Any, *, bare: bool) -> bool:
     """Identify Python operations whose matrix can supersede their definition."""
+    if not bare and type(operation) is Delay:
+        # The identity matrix only describes what simulation can observe.
+        return False
     if isinstance(operation, AnnotatedOperation):
         method = getattr(type(operation), "to_matrix", None)
         return not operation.num_clbits and (
@@ -4437,8 +4625,15 @@ def _custom_gate_unitary(operation: Any, *, bare: bool) -> Gate | None:
             return None
     if matrix is None:
         return None
+    from numpy import errstate
+
     label = getattr(operation, "label", None)
-    unitary = UnitaryGate(matrix, label=label)
+    try:
+        # The SDK checks unitarity by multiplying the candidate matrix.
+        with errstate(over="raise", invalid="raise"):
+            unitary = UnitaryGate(matrix, label=label)
+    except FloatingPointError as exc:
+        raise ValueError(f"{operation.name!r} matrix is not unitary") from exc
     if unitary.num_qubits != operation.num_qubits:
         raise ValueError(
             f"{operation.name!r} matrix does not match the instruction width"

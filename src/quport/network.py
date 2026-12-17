@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from fractions import Fraction
 from sys import float_info
@@ -193,14 +193,23 @@ def build_qpu_graph(cfg: MultiQPUConfig) -> list[list[int]]:
     return [sorted(neighbors) for neighbors in adj_sets]
 
 
-def _normalize_partition_assignments(
-    part: list[int], n_qpus: int
+def _normalize_partition_inputs(
+    weights: Mapping[tuple[int, int], float], part: list[int], n_qpus: int
 ) -> tuple[list[int], int]:
     n_qpus = _coerce_int(n_qpus, label="n_qpus")
     if n_qpus <= 0:
         raise ValueError("n_qpus must be positive")
+    if not isinstance(weights, Mapping):
+        raise ValueError("weights must be a mapping of 2-tuples to numeric values")
+    invalid_part = "part must be a sequence of integer QPU indices"
+    if isinstance(part, str | bytes | bytearray | Mapping | Set):
+        raise ValueError(invalid_part)
+    try:
+        labels = iter(part)
+    except TypeError:
+        raise ValueError(invalid_part) from None
     assignments: list[int] = []
-    for idx, qpu in enumerate(part):
+    for idx, qpu in enumerate(labels):
         if not _is_integral_index(qpu):
             raise ValueError(
                 f"partition assignment must be an integer at logical qubit {idx}: {qpu}"
@@ -492,7 +501,7 @@ def compute_traffic_matrix(
     traffic[a][b] is the total 2Q interaction weight between logical qubits
     assigned to QPU a and those assigned to QPU b (a != b). Diagonal is 0.
     """
-    part, n_qpus = _normalize_partition_assignments(part, n_qpus)
+    part, n_qpus = _normalize_partition_inputs(weights, part, n_qpus)
     traffic = [[0.0] * n_qpus for _ in range(n_qpus)]
     if not weights:
         return traffic
@@ -579,7 +588,7 @@ def compute_boundary_counts(
     A logical qubit is a boundary qubit for its QPU if it has at least one
     interaction edge to a qubit in another QPU.
     """
-    part, n_qpus = _normalize_partition_assignments(part, n_qpus)
+    part, n_qpus = _normalize_partition_inputs(weights, part, n_qpus)
     if not weights:
         return [0] * n_qpus
 
@@ -911,6 +920,18 @@ def _require_shortest_next_hops(
                     f"shortest-path next_hop from QPU {src} towards {dst} is {hop}, "
                     "not a neighbour one step closer"
                 )
+
+
+def _require_consistent_qpu_route_tables(sp: QpuShortestPaths, n: int) -> None:
+    """Check distances and next hops when a consumer uses both tables."""
+    prepared = prepare_routing_tables(sp, n)
+    if sp.adj is None:
+        distances = _validate_distance_matrix(sp.dist, n=n)
+        _require_shortest_next_hops(
+            prepared.next_hop,
+            _neighbors_from_distance_matrix(distances),
+            distances,
+        )
 
 
 def route_prepared_link_loads(

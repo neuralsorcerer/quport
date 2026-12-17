@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import get_args
 
 from qiskit.transpiler import CouplingMap
@@ -18,6 +18,7 @@ from quport.config import InterTopology, IntraTopology, MultiQPUConfig
 from quport.network import (
     QpuShortestPaths,
     _as_nonstring_sequence,
+    _require_consistent_qpu_route_tables,
     _validate_square_rows,
     all_pairs_shortest_paths,
     build_qpu_graph,
@@ -356,7 +357,7 @@ class MultiQPUArchitecture:
         nominal = _validate_nonnegative_int(
             self.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
         )
-        if nominal == 0 or self._uses_default_mapping():
+        if self._uses_default_mapping():
             return [nominal] * self.cfg.n_qpus
         return [_physical_count(wires) for wires in self._communication_positions()]
 
@@ -374,7 +375,12 @@ class MultiQPUArchitecture:
                 yield a, b, None
 
         elif topo in ("degree_d", "fat_tree"):
-            qg = build_qpu_graph(self.cfg)
+            cfg = self.cfg
+            if cfg.comm_qubits_per_qpu == 0:
+                # Custom blocks can supply ports even when the stock graph
+                # for this config would disable all links.
+                cfg = replace(cfg, comm_qubits_per_qpu=1)
+            qg = build_qpu_graph(cfg)
             # Fat tree uses one representative port. Degree-d can use all.
             port = 0 if topo == "fat_tree" else None
             for a, neighbors in enumerate(qg):
@@ -415,6 +421,11 @@ class MultiQPUArchitecture:
         self, comms: Sequence[Sequence[int]]
     ) -> Iterator[tuple[int, int, int | None]]:
         """Keep links with the required communication positions at both ends."""
+        if (
+            self.cfg.comm_qubits_per_qpu == 0
+            and sum(bool(wires) for wires in comms) < 2
+        ):
+            return
         for a, b, port in self._interconnect_links():
             index = 0 if port is None else port
             if comms[a][index : index + 1] and comms[b][index : index + 1]:
@@ -422,7 +433,7 @@ class MultiQPUArchitecture:
 
     def _inter_edges(self) -> list[tuple[int, int]]:
         edges: list[tuple[int, int]] = []
-        if self.cfg.comm_qubits_per_qpu <= 0:
+        if self.cfg.comm_qubits_per_qpu <= 0 and self._uses_default_mapping():
             return edges
         comms = self._communication_positions(validate_all_owners=True)
         for a, b, port in self._available_interconnect_links(comms):
@@ -452,7 +463,7 @@ class MultiQPUArchitecture:
 
     def qpu_graph(self) -> list[list[int]]:
         """Return the inter-QPU adjacency list (undirected)."""
-        if self.cfg.comm_qubits_per_qpu <= 0 or self._uses_default_mapping():
+        if self._uses_default_mapping():
             return build_qpu_graph(self.cfg)
         neighbors: list[set[int]] = [set() for _ in range(self.cfg.n_qpus)]
         comms = self._communication_positions()
@@ -519,7 +530,13 @@ class MultiQPUArchitecture:
 
     def _validated_qpu_shortest_paths(self) -> QpuShortestPaths:
         """Resolve routing tables, including custom methods, for this device."""
-        paths = self.qpu_shortest_paths()
+        resolve = self.qpu_shortest_paths
+        paths = resolve()
+        if (
+            getattr(resolve, "__func__", None)
+            is MultiQPUArchitecture.qpu_shortest_paths
+        ):
+            return paths
         n_qpus = self.cfg.n_qpus
         for label, table in (("distance", paths.dist), ("next_hop", paths.next_hop)):
             _validate_square_rows(
@@ -532,4 +549,5 @@ class MultiQPUArchitecture:
             )
         if paths.adj is not None:
             self._require_qpu_graph_size(paths.adj)
+        _require_consistent_qpu_route_tables(paths, n_qpus)
         return paths

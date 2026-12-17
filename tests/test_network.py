@@ -235,6 +235,40 @@ def test_partition_validation_rejects_out_of_range_assignment() -> None:
         compute_traffic_matrix(weights, part, n_qpus=2)
 
 
+@pytest.mark.parametrize("report", [compute_traffic_matrix, compute_boundary_counts])
+@pytest.mark.parametrize(
+    "part", [{0: 0, 1: 0, 2: 1}, {0, 1, 2}, b"\x00\x00\x01", None, np.array(0)]
+)
+def test_network_diagnostics_require_ordered_partition_labels(
+    report: Callable[..., object], part: object
+) -> None:
+    with pytest.raises(
+        ValueError, match="part must be a sequence of integer QPU indices"
+    ):
+        report({(0, 1): 4.0}, part, 3)
+
+
+@pytest.mark.parametrize("report", [compute_traffic_matrix, compute_boundary_counts])
+@pytest.mark.parametrize("weights", [[], [(0, 1)], None])
+def test_network_diagnostics_require_weight_mappings(
+    report: Callable[..., object], weights: object
+) -> None:
+    with pytest.raises(ValueError, match="weights must be a mapping"):
+        report(weights, [0, 1], 2)
+
+
+def test_network_diagnostics_use_integer_array_labels_in_order() -> None:
+    weights = {(0, 1): 4.0, (1, 2): 1.0}
+    part = np.array([0, 0, 1], dtype=np.int8)
+
+    assert compute_traffic_matrix(weights, part, 3) == [
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ]
+    assert compute_boundary_counts(weights, part, 3) == [1, 1, 0]
+
+
 def test_partition_validation_rejects_too_short_partition() -> None:
     weights = {(0, 2): 1.0}
     part = [0, 1]

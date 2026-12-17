@@ -188,11 +188,30 @@ def is_standard_gate(operation: Any, name: str | None = None) -> bool:
 
 
 def _is_native_swap(operation: Any) -> bool:
-    """Identify an unmodified Qiskit SWAP even if renamed."""
-    return bool(
-        getattr(operation, "_standard_gate", None) == _standard_gates_by_name()["swap"]
-        and not _standard_gate_array_overridden(operation)
-    )
+    """Identify Qiskit SWAPs, including renames and matrix-preserving adapters."""
+    mark = _standard_gates_by_name()["swap"]
+    if getattr(operation, "_standard_gate", None) != mark:
+        return False
+    native = _standard_gates_by_mark()[mark]
+    if not isinstance(operation, native.base_class) or operation.num_qubits != 2:
+        return False
+    matrix = operation.to_matrix
+    uses_gate_matrix = getattr(matrix, "__func__", None) is Gate.to_matrix
+    if uses_gate_matrix and not _standard_gate_array_overridden(operation):
+        return True
+    if operation.is_parameterized():
+        return False
+
+    # Bare gates and circuit instructions may use different matrix hooks.
+    # Require both forms to agree with the native permutation.
+    expected = np.asarray(native, dtype=complex)
+    try:
+        return bool(
+            np.array_equal(np.asarray(operation, dtype=complex), expected)
+            and np.array_equal(matrix(), expected)
+        )
+    except Exception:  # noqa: BLE001 - an unavailable matrix cannot prove a SWAP
+        return False
 
 
 @cache

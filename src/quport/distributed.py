@@ -113,7 +113,12 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
-from quport._qiskit_compat import _assign_parameters_copy, _detach_parameterized_blocks
+from quport._qiskit_compat import (
+    _assign_parameters_copy,
+    _detach_parameterized_blocks,
+    _may_exit_control_scope,
+    _transpile_preserving_delay_precision,
+)
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_gate, is_standard_namesake
@@ -379,6 +384,8 @@ class RemoteOp:
     definition_sha256: str | None = None
     # Source and emitted input names used in a symbolically parameterized gate.
     qasm_input_aliases: dict[str, str] | None = None
+    # Portable body component of a native two-wire unitary definition digest.
+    unitary_body_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable, JSON-safe representation of this remote operation."""
@@ -486,19 +493,44 @@ class RemoteOp:
             payload["index_without_phases"] = index_without_phases
         if digest is not None:
             payload["definition_sha256"] = digest
+        if self.unitary_body_sha256 is not None:
+            unitary_body = _manifest_unitary_body_digest(
+                self, digest, _manifest_unitary_matrix(self.params)
+            )
+            payload["unitary_body_sha256"] = unitary_body
         if aliases := _manifest_qasm_input_aliases(self.qasm_input_aliases):
             payload["qasm_input_aliases"] = aliases
         return payload
 
 
-def _manifest_definition_digest(value: object) -> str | None:
+def _manifest_definition_digest(
+    value: object, *, field: str = "definition_sha256"
+) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-        raise ValueError(
-            "remote operation definition_sha256 must be a SHA-256 hex digest"
-        )
+        raise ValueError(f"remote operation {field} must be a SHA-256 hex digest")
     return value
+
+
+def _manifest_unitary_body_digest(
+    operation: RemoteOp, definition: str | None, matrix: np.ndarray | None
+) -> str | None:
+    body = _manifest_definition_digest(
+        operation.unitary_body_sha256, field="unitary_body_sha256"
+    )
+    if body is not None and (
+        operation.name != "unitary"
+        or definition is None
+        or matrix is None
+        or len(_validate_manifest_sequence(operation.operands, label="operands"))
+        not in (0, 2)
+    ):
+        raise ValueError(
+            "remote operation unitary_body_sha256 requires a two-wire unitary "
+            "matrix and definition_sha256"
+        )
+    return body
 
 
 def _closed_gate_parameter(value: object) -> object:
@@ -631,6 +663,8 @@ _QASM3_UNESCAPED_KEYWORDS = frozenset(
 _QASM3_GATE_PARAMETER_PREFIX = "quport_gate_arg_"
 _QASM_COORDINATED_INPUTS = "// quport coordinated-inputs"
 _QASM_COORDINATED_INPUTS_KEY = "quport_coordinated_inputs"
+_QASM_ROUTING_LAYOUT = "// quport local-routing-layout"
+_QASM_ROUTING_LAYOUT_KEY = "quport_local_routing_layout"
 _QASM_GATE_MATH_COMMENT = "// quport gate-argument-math"
 _QASM_GATE_MATH_SYNTAX = re.compile(r"\*\*|\w\s*\(")
 
@@ -650,6 +684,45 @@ def _scope_qasm3_wires(circuit: QuantumCircuit) -> QuantumCircuit:
     """Preserve nested barrier and control-flow wire scopes when exporting."""
     scoped, _ = _scope_qasm3_block(circuit, nested=False)
     return scoped
+
+
+class _QasmQubitOrderError(ValueError):
+    """The circuit's qubit positions cannot be expressed by its declarations."""
+
+
+def _qasm_declaration_positions(
+    circuit: QuantumCircuit, *, classical: bool = False
+) -> dict[Qubit | Clbit | QuantumRegister | ClassicalRegister, int] | None:
+    """Find declaration starts when circuit order can be represented directly."""
+    bits = circuit.clbits if classical else circuit.qubits
+    registers = circuit.cregs if classical else circuit.qregs
+    positions: dict[Qubit | Clbit | QuantumRegister | ClassicalRegister, int] = {}
+    for index, bit in enumerate(bits):
+        owners = circuit.find_bit(bit).registers
+        if len(owners) > 1:
+            return None
+        if not owners:
+            positions[bit] = index
+    previous_register = -1
+    for register in registers:
+        if not len(register):
+            if classical:
+                return None
+            positions[register] = len(bits)
+            continue
+        first = circuit.find_bit(register[0]).index
+        if classical and first < previous_register:
+            # Classical manifests and renamed-register fallback depend on the
+            # relative order of the registers, independent of loose bits.
+            return None
+        if any(
+            circuit.find_bit(bit).index != first + index
+            for index, bit in enumerate(register)
+        ):
+            return None
+        positions[register] = first
+        previous_register = first
+    return positions
 
 
 def _scope_qasm3_block(
@@ -1204,6 +1277,9 @@ def qasm3_text(
     another declaration.
 
     List each nested barrier's qubits explicitly to keep it inside its scope.
+    Write loose qubits and disjoint contiguous registers in circuit order.
+    Refuse interleaved registers whose declarations would reorder qubits.
+    Preserve classical bit positions when existing register order permits it.
     Use portable names for declarations and emit phases in the program,
     control-flow blocks, and exported gate definitions. Preserve symbolic
     phase powers for reload by QuPort and write numeric gate angles with their
@@ -2258,6 +2334,7 @@ def _qasm3_dumps_with_phase(
     unitary_gates: dict[int, tuple[UnitaryGate, np.ndarray, Gate]] = {}
     mcphase_identifiers: dict[tuple[str, int, int], ast.Identifier] = {}
     active_definitions: set[int] = set()
+    switch_assignments: set[int] = set()
 
     @contextmanager
     def visiting_definition(gate: Gate) -> Iterator[None]:
@@ -2492,6 +2569,9 @@ def _qasm3_dumps_with_phase(
     class ClassicalExprBuilder(_ExprBuilder):
         def visit_value(self, node: expr.Value, /) -> ast.Expression:
             _require_finite_qasm_number(node.value, label="a classical literal")
+            if isinstance(node.type, types.Uint) and isinstance(node.value, bool):
+                # Legacy register conditions can lift a Python bool as Uint.
+                return ast.IntegerLiteral(int(node.value))
             rendered: ast.Expression = super().visit_value(node)
             return rendered
 
@@ -2657,6 +2737,40 @@ def _qasm3_dumps_with_phase(
             return super().visit_cast(node)
 
     class PhaseBuilder(QASM3Builder):
+        def _ordered_bit_declarations(
+            self,
+            declarations: list[Any],
+            positions: Mapping[
+                Qubit | Clbit | QuantumRegister | ClassicalRegister, int
+            ],
+        ) -> list[Any]:
+            ranks = {
+                self.symbols.get_variable(resource).string: index
+                for resource, index in positions.items()
+            }
+            return sorted(declarations, key=lambda node: ranks[node.identifier.string])
+
+        def build_quantum_declarations(self) -> list[Any]:
+            declarations: list[Any] = super().build_quantum_declarations()
+            if not declarations:
+                return declarations
+            positions = _qasm_declaration_positions(self.scope.circuit)
+            if positions is None:
+                raise _QasmQubitOrderError(
+                    "OpenQASM declarations would change the physical qubit indices"
+                )
+            return self._ordered_bit_declarations(declarations, positions)
+
+        def hoist_classical_register_declarations(self) -> None:
+            declarations = self._global_classical_forward_declarations
+            start = len(declarations)
+            super().hoist_classical_register_declarations()
+            positions = _qasm_declaration_positions(self.scope.circuit, classical=True)
+            if positions is not None:
+                declarations[start:] = self._ordered_bit_declarations(
+                    declarations[start:], positions
+                )
+
         def build_expression(self, node: expr.Expr) -> ast.Expression:
             rendered: ast.Expression = node.accept(
                 ClassicalExprBuilder(self._lookup_variable_for_expression)
@@ -2810,17 +2924,13 @@ def _qasm3_dumps_with_phase(
                 if isinstance(item.operation, Store)
             ]
             if stores:
-                # Switch temporaries are also assignments. Only the Store
-                # statements use writable circuit expressions as their targets.
-                switch_temporaries = {
-                    id(declaration.identifier)
-                    for declaration in self._global_classical_forward_declarations
-                }
+                # Filter by statement identity: an authored store can target a
+                # register that is also declared at the start of the program.
                 assignments = [
                     statement
                     for statement in statements
                     if isinstance(statement, ast.AssignmentStatement)
-                    and id(statement.lvalue) not in switch_temporaries
+                    and id(statement) not in switch_assignments
                 ]
                 if len(stores) != len(assignments):
                     raise QASM3ExporterError(
@@ -2869,6 +2979,11 @@ def _qasm3_dumps_with_phase(
             return loop
 
         def build_duration(self, duration: Any, unit: str) -> ast.Expression | None:
+            if isinstance(duration, ParameterExpression) and duration.parameters:
+                raise ValueError(
+                    "OpenQASM 3 durations must resolve at compile time. "
+                    "Bind the duration parameters before export."
+                )
             duration, unit = _qasm_duration_parts(duration, unit)
             _require_finite_qasm_number(duration, label="a duration")
             if unit == "expr" and isinstance(duration, expr.Expr):
@@ -2897,12 +3012,11 @@ def _qasm3_dumps_with_phase(
             first = len(declarations)
             statements = list(super().build_switch_statement(instruction))
             target = operation.target
-            if (
-                isinstance(target, expr.Expr)
-                and statements
-                and isinstance(statements[0], ast.AssignmentStatement)
-            ):
-                statements[0].rvalue = self._build_value(target)
+            if statements and isinstance(statements[0], ast.AssignmentStatement):
+                assignment = statements[0]
+                switch_assignments.add(id(assignment))
+                if isinstance(target, expr.Expr):
+                    assignment.rvalue = self._build_value(target)
             target_type = expr.lift(target).type
             if not isinstance(target_type, types.Uint) or (
                 target_type.width < 32 and not isinstance(target, expr.Value)
@@ -3131,20 +3245,11 @@ def write_distributed_program(
     # new programs beside a stale manifest that no longer matches them.
     rendered: dict[str, str] = {}
     for qpu_id, circuit in sorted(entries.items()):
-        text = qasm3_text(circuit, _input_names=program.qasm_input_names)
-        if circuit.layout is None:
-            # Qiskit declares loose qubits first, then registers. A circuit
-            # whose bit order differs would assign the manifest's physical
-            # indices to different qubits when the program is read back.
-            declared = [
-                bit for bit in circuit.qubits if not circuit.find_bit(bit).registers
-            ]
-            declared.extend(bit for register in circuit.qregs for bit in register)
-            if declared != circuit.qubits:
-                raise ValueError(
-                    f"OpenQASM declarations would change the physical qubit "
-                    f"indices in the program for QPU {qpu_id}"
-                )
+        try:
+            text = qasm3_text(circuit, _input_names=program.qasm_input_names)
+        except _QasmQubitOrderError as exc:
+            raise ValueError(f"{exc} in the program for QPU {qpu_id}") from exc
+        text = _with_qasm_routing_layout(text, circuit, qpu_id)
         rendered[f"qpu_{qpu_id}"] = _encodable(
             text, label=f"the program for QPU {qpu_id}"
         )
@@ -4040,6 +4145,7 @@ def reassemble_distributed_program(
     phases: list[float | ParameterExpression] = []
     scalar_phases: list[float] = []
     local_measurements: Counter[tuple[int, int]] = Counter()
+    local_stores: set[tuple[int, int]] = set()
 
     def carried_clbits(instruction: Any) -> list[Any]:
         """Map an instruction's classical arguments onto the merged circuit."""
@@ -4060,7 +4166,6 @@ def reassemble_distributed_program(
                     inputs,
                     allow_bound=True,
                 )
-        # Routing can unroll a custom instruction into a store of its own.
         reject_classical_storage(circuit, what="reassemble_distributed_program")
         _reject_unscoped_loop_exits(circuit)
         if any(bit not in clbit_at for bit in circuit.clbits):
@@ -4125,6 +4230,8 @@ def reassemble_distributed_program(
             ]
             if isinstance(operation, Measure):
                 local_measurements[qpu, clbit_indices[0]] += 1
+            elif _has_store(operation, executed_only=True):
+                local_stores.add((qpu, index))
             classical_at[qpu].append(clbit_indices)
             for clbit in clbit_indices:
                 per_clbit.setdefault(clbit, deque()).append(index)
@@ -4159,6 +4266,11 @@ def reassemble_distributed_program(
     measurement_accesses: dict[int, dict[int, int | None]] = {}
     verified_loop_accesses: set[tuple[int, int]] = set()
     other_source_accesses: set[tuple[int, int]] = set()
+    register_layouts = (
+        {tuple(clbit_at[bit] for bit in register) for register in mapped.cregs}
+        if local_stores
+        else set()
+    )
     for position, instruction in enumerate(mapped.data):
         accesses = [clbit_at[bit] for bit in _executed_classical_accesses(instruction)]
         if not accesses:
@@ -4181,6 +4293,25 @@ def reassemble_distributed_program(
                 primitive = {}
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
+            if _has_store(operation, executed_only=True):
+                head = pending_local.get(accesses[0])
+                if (
+                    not head
+                    or (qpu, head[0]) not in local_stores
+                    or any(
+                        not (queue := pending_local.get(bit)) or queue[0] != head[0]
+                        for bit in accesses
+                    )
+                    or _local_classical_effects(instruction, clbit_at, register_layouts)
+                    != _local_classical_effects(
+                        routed[head[0]], clbit_at, register_layouts
+                    )
+                ):
+                    raise ValueError(
+                        f"program for QPU {qpu} changed the classical effects "
+                        f"of instruction {position} containing a classical store"
+                    )
+                local_stores.remove((qpu, head[0]))
             replayed = _routed_structured_accesses(
                 instruction, clbit_at, routed, pending_local
             )
@@ -4202,6 +4333,9 @@ def reassemble_distributed_program(
             owner = ("remote", ordinal)
         for bit in accesses:
             clbit_owners[bit].append(owner)
+    if local_stores:
+        qpu, _ = min(local_stores)
+        raise ValueError(f"program for QPU {qpu} has an unexpected classical store")
     clbit_cursor = [0] * len(clbit_owners)
 
     # When a QPU has a single run of accesses, it can keep the bit until its
@@ -4316,7 +4450,12 @@ def reassemble_distributed_program(
         condition whose body routing emptied of qubits still carries its body --
         so it is merged like any other, ordered by its classical bits alone.
         """
-        return bool(instruction.qubits) or not is_directive(instruction.operation)
+        operation = instruction.operation
+        return (
+            bool(instruction.qubits)
+            or isinstance(operation, Store)
+            or not is_directive(operation)
+        )
 
     final = None
     if restore_layout:
@@ -4351,7 +4490,7 @@ def reassemble_distributed_program(
                     and (angle := finite_phase_angle(operation.params[0])) is not None
                 ):
                     scalar_phases.append(angle)
-                elif not is_directive(operation):
+                elif isinstance(operation, Store) or not is_directive(operation):
                     out.append(
                         operation,
                         [out.qubits[index_of[qpu][q]] for q in instruction.qubits],
@@ -4450,9 +4589,19 @@ def _classical_accesses(
     include_idle: bool = True,
     skip_empty_loops: bool = False,
 ) -> tuple[Clbit, ...]:
-    """Include control reads even when they are absent from explicit operands."""
+    """Include classical reads and writes absent from explicit operands."""
     clbits: tuple[Clbit, ...] = instruction.clbits
     operation = instruction.operation
+    if isinstance(operation, Store):
+        return tuple(
+            dict.fromkeys(
+                (
+                    *clbits,
+                    *_expression_classical_bits(operation.lvalue),
+                    *_expression_classical_bits(operation.rvalue),
+                )
+            )
+        )
     if (
         skip_empty_loops
         and isinstance(operation, ForLoopOp)
@@ -4695,7 +4844,10 @@ def _scoped_gate_argument(
 
 
 def _classical_expression_record(
-    node: expr.Expr, positions: Mapping[Clbit, int], indices: tuple[expr.Var, ...]
+    node: expr.Expr,
+    positions: Mapping[Clbit, int],
+    indices: tuple[expr.Var, ...],
+    local_scopes: tuple[tuple[expr.Var, ...], ...] = (),
 ) -> dict[str, Any]:
     """Describe a classical expression using its wire positions and bindings."""
     record: dict[str, Any] = {"type": type(node.type).__name__}
@@ -4719,6 +4871,13 @@ def _classical_expression_record(
         for depth, index in enumerate(reversed(indices)):
             if node == index:
                 return _loop_index_record(index) | {"depth": depth}
+        for depth, variables in enumerate(reversed(local_scopes)):
+            for slot, local in enumerate(variables):
+                if node == local:
+                    record.update(kind="local-var", slot=slot)
+                    if depth:
+                        record["depth"] = depth
+                    return record
     elif isinstance(node, expr.Value):
         value = node.value
         if isinstance(value, Duration):
@@ -4727,31 +4886,45 @@ def _classical_expression_record(
             isinstance(node.type, types.Bool) and type(value) is int and value in (0, 1)
         ):
             value = bool(value)
+        elif isinstance(node.type, types.Uint) and isinstance(value, bool):
+            value = int(value)
         return record | {"kind": "value", "value": value}
     elif isinstance(node, expr.Cast):
         return record | {
             "kind": "cast",
             "implicit": node.implicit,
-            "operand": _classical_expression_record(node.operand, positions, indices),
+            "operand": _classical_expression_record(
+                node.operand, positions, indices, local_scopes
+            ),
         }
     elif isinstance(node, expr.Unary):
         return record | {
             "kind": "unary",
             "operator": node.op.name,
-            "operand": _classical_expression_record(node.operand, positions, indices),
+            "operand": _classical_expression_record(
+                node.operand, positions, indices, local_scopes
+            ),
         }
     elif isinstance(node, expr.Binary):
         return record | {
             "kind": "binary",
             "operator": node.op.name,
-            "left": _classical_expression_record(node.left, positions, indices),
-            "right": _classical_expression_record(node.right, positions, indices),
+            "left": _classical_expression_record(
+                node.left, positions, indices, local_scopes
+            ),
+            "right": _classical_expression_record(
+                node.right, positions, indices, local_scopes
+            ),
         }
     elif isinstance(node, expr.Index):
         return record | {
             "kind": "index",
-            "target": _classical_expression_record(node.target, positions, indices),
-            "index": _classical_expression_record(node.index, positions, indices),
+            "target": _classical_expression_record(
+                node.target, positions, indices, local_scopes
+            ),
+            "index": _classical_expression_record(
+                node.index, positions, indices, local_scopes
+            ),
         }
     raise ValueError(f"unsupported expression in remote control: {type(node).__name__}")
 
@@ -4896,6 +5069,16 @@ def _canonical_selector_record(
         if node["type"] == "Bool" and type(value) is int and value in (0, 1):
             # Older bundles can contain the SDK's integer representation of Bool.
             return dict(node) | {"value": bool(value)}
+    if (
+        kind == "value"
+        and node.keys() == {"kind", "type", "width", "value"}
+        and node["type"] == "Uint"
+        and type(node["width"]) is int
+        and node["width"] > 0
+        and type(node["value"]) is bool
+    ):
+        # Older Qiskit could store a bool value in a legacy register condition.
+        return dict(node) | {"value": int(node["value"])}
     if kind == "register" and node.keys() == {"kind", "type", "width", "indices"}:
         bits, width = node["indices"], node["width"]
         if (
@@ -5132,6 +5315,11 @@ def _canonical_control_record(
             result[selector] = _canonical_selector_record(
                 result[selector], register_layouts, indexed_register_bits
             )
+    for operand in ("lvalue", "rvalue"):
+        if operand in result:
+            result[operand] = _canonical_selector_record(
+                result[operand], register_layouts, set()
+            )
     if "cases" in result and "target" in result:
         result["cases"] = _canonical_switch_cases(result["cases"], result["target"])
     nested = result.get("nested")
@@ -5259,22 +5447,33 @@ def _control_body_gate(
     angles: list[float | dict[str, Any] | None] = []
     for position, argument in enumerate(operation.params):
         angle: float | dict[str, Any] | None = _control_gate_angle(argument)
+        written_angle = (
+            written_angles[position]
+            if isinstance(written_angles, (list, tuple))
+            and position < len(written_angles)
+            else None
+        )
         if (
             angle is None
             and isinstance(argument, ParameterExpression)
             and phase_names is not None
-            and (
-                written_gate is None
-                or (
-                    isinstance(written_angles, (list, tuple))
-                    and position < len(written_angles)
-                    and isinstance(written_angles[position], Mapping)
-                )
-            )
+            and (written_gate is None or isinstance(written_angle, Mapping))
         ):
             angle = _control_affine_angle(
                 argument, phase_names, indices, portable=written_gate is None
             )
+            if (
+                angle is not None
+                and (
+                    written_gate is None
+                    or isinstance(written_angle, Mapping)
+                    and "literal_scale" in written_angle
+                )
+                and _has_literal_gate_scale(argument)
+            ):
+                # Matching affine coefficients cannot establish the rounding
+                # of intermediate operations in a more complicated expression.
+                angle["literal_scale"] = True
         angles.append(angle)
     return {"gate": operation.name, "angles": angles}
 
@@ -5555,6 +5754,17 @@ def _generated_phase_multiplier(
     return multiplier if multiplier is not None and multiplier == coefficient else None
 
 
+def _has_literal_gate_scale(argument: ParameterExpression) -> bool:
+    parameters = argument.parameters
+    if len(parameters) != 1:
+        return False
+    (parameter,) = parameters
+    expression = _generated_phase_expression(argument)
+    return expression is not None and _generated_phase_multiplier(
+        expression, parameter
+    ) not in (None, 0, 1)
+
+
 def _portable_generated_phase_expression(
     argument: ParameterExpression, *, live_wrapper: bool
 ) -> bool:
@@ -5718,26 +5928,31 @@ def _two_wire_phase_source_state(operation: Any) -> int | None:
     return None
 
 
-def _remote_gate_definition_digest(
+def _remote_gate_definition_proof(
     instruction: CircuitInstruction,
     phase_names: Callable[[], Mapping[Parameter, str]],
-) -> str | None:
+) -> tuple[str | None, str | None]:
     operation = instruction.operation
     if (state := _two_wire_phase_source_state(operation)) is not None:
-        return _two_wire_phase_digest(operation, state, phase_names)
+        return _two_wire_phase_digest(operation, state, phase_names), None
     if (
         type(operation) is UnitaryGate
         and operation.num_qubits == 2
         and (matrix := _packed_unitary_matrix(instruction, operation)) is not None
     ):
-        return _two_wire_unitary_proof(instruction, matrix)
-    return _portable_gate_definition_digest(operation)
+        if (body := _two_wire_unitary_body_digest(instruction, matrix)) is not None:
+            return _two_wire_unitary_definition_digest(body, matrix), body
+        return None, None
+    return _portable_gate_definition_digest(operation), None
 
 
-def _two_wire_unitary_proof(
-    instruction: CircuitInstruction, matrix: np.ndarray
+def _two_wire_unitary_body_digest(
+    instruction: CircuitInstruction,
+    matrix: np.ndarray,
+    *,
+    declared_body: str | None = None,
 ) -> str | None:
-    """Attest a native matrix and its portable OpenQASM gate body together."""
+    """Verify a native matrix or portable body's relation to that matrix."""
     from qiskit.exceptions import QiskitError
     from qiskit.quantum_info import Operator
 
@@ -5759,13 +5974,17 @@ def _two_wire_unitary_proof(
         stored = _packed_unitary_matrix(instruction, operation)
         if stored is None or not _arrays_equal(stored, matrix):
             return None
+        # The packed matrix is executable directly. A new record provides its
+        # producer's body hash so validation need not synthesize it locally.
+        if declared_body is not None:
+            return declared_body
         # Use the same stock synthesis as the native matrix exporter.
         operation = Gate("unitary", 2, [])
         operation.definition = native.definition
     elif type(operation) is not Gate or operation.params:
         return None
     body = _portable_gate_definition_digest(operation)
-    if body is None:
+    if body is None or (declared_body is not None and body != declared_body):
         return None
     # A reloaded circuit can be checked directly against the matrix from the
     # manifest. Its originating SDK's synthesis need not be recreated.
@@ -5774,6 +5993,11 @@ def _two_wire_unitary_proof(
             return None
     except QiskitError:
         return None
+    return body
+
+
+def _two_wire_unitary_definition_digest(body: str, matrix: np.ndarray) -> str:
+    """Bind the portable body digest to the exact recorded matrix."""
     payload = ["unitary", body, _json_safe_value(matrix.tolist())]
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
@@ -5906,11 +6130,13 @@ def _control_record(
     positions: Mapping[Clbit, int],
     indices: tuple[expr.Var, ...] = (),
     *,
+    local_scopes: tuple[tuple[expr.Var, ...], ...] = (),
     include_structure: bool = True,
     wires: list[tuple[int, int]] | None = None,
     classical_args: list[int] | None = None,
     classical_slots: Mapping[int, int] | None = None,
     classical_accesses_only: bool = False,
+    classical_effects_only: bool = False,
     phase_aware: bool = True,
     record_body_gates: bool = True,
     written_control: Mapping[str, Any] | None = None,
@@ -5931,6 +6157,29 @@ def _control_record(
             exit_record["qubits"] = sorted(wires)
         return exit_record
     if not isinstance(operation, ControlFlowOp):
+        if isinstance(operation, Store):
+            return {
+                "operation": "store",
+                "lvalue": _classical_expression_record(
+                    operation.lvalue, positions, indices, local_scopes
+                ),
+                "rvalue": _classical_expression_record(
+                    operation.rvalue, positions, indices, local_scopes
+                ),
+            }
+        if classical_effects_only:
+            return (
+                {
+                    "operation": (
+                        "measure"
+                        if isinstance(operation, Measure)
+                        else getattr(operation, "name", type(operation).__name__)
+                    ),
+                    "clbits": classical_args,
+                }
+                if classical_args
+                else None
+            )
         leaf: dict[str, Any] = {}
         if wires:
             leaf["qubits"] = wires
@@ -5987,7 +6236,7 @@ def _control_record(
             # Keep the original root binding independently of whether the
             # importer still includes an idle operand in its formal arguments.
             control["clbits"] = sorted(classical_slots.items())
-    elif classical_args:
+    elif classical_args and not classical_effects_only:
         control["clbits"] = (
             sorted((bit, classical_slots[bit]) for bit in classical_args)
             if classical_slots is not None
@@ -5998,11 +6247,11 @@ def _control_record(
         if not isinstance(condition, expr.Expr):
             condition = expr.lift_legacy_condition(condition)
         control["condition"] = _classical_expression_record(
-            condition, positions, indices
+            condition, positions, indices, local_scopes
         )
     elif isinstance(operation, SwitchCaseOp):
         control["target"] = _classical_expression_record(
-            expr.lift(operation.target), positions, indices
+            expr.lift(operation.target), positions, indices, local_scopes
         )
         control["cases"] = [
             [None if value is CASE_DEFAULT else int(value) for value in labels]
@@ -6011,6 +6260,7 @@ def _control_record(
     elif (
         isinstance(operation, BoxOp)
         and include_structure
+        and not classical_effects_only
         and (written_control is None or "box_duration" in written_control)
     ):
         timing = _control_duration(
@@ -6088,6 +6338,10 @@ def _control_record(
         (offset for block, offset in written_children if block == 0), default=-1
     )
     for block_index, block in enumerate(blocks):
+        block_vars = (
+            tuple(block.iter_declared_vars()) if block.num_declared_vars else ()
+        )
+        block_scopes = (*local_scopes, block_vars) if local_scopes or block_vars else ()
         classical_positions = (
             range(block.num_clbits) if classical_args is None else classical_args
         )
@@ -6182,10 +6436,12 @@ def _control_record(
                 instruction.operation,
                 block_positions,
                 indices,
+                local_scopes=block_scopes,
                 include_structure=include_structure,
                 written_control=written_child,
                 trim_padding=trim_padding,
                 classical_accesses_only=classical_accesses_only,
+                classical_effects_only=classical_effects_only,
                 phase_aware=phase_aware,
                 record_body_gates=record_body_gates,
                 phase_names=phase_names,
@@ -6207,6 +6463,8 @@ def _control_record(
                 nested.append(
                     {"block": block_index, "instruction": offset, "control": child}
                 )
+            elif classical_effects_only:
+                continue
             if record_body_gates:
                 written_gate = (
                     None
@@ -6321,6 +6579,12 @@ def _control_record(
                     block,
                 )
             phase_segments.append(segment)
+    if (
+        classical_effects_only
+        and not nested
+        and isinstance(operation, (BoxOp, ForLoopOp))
+    ):
+        return None
     if nested:
         control["nested"] = nested
     if record_body_gates:
@@ -7455,21 +7719,6 @@ def _sum_control_phase(
     return phase if isinstance(phase, str) else (phase + wrapped) % math.tau
 
 
-def _may_exit_control_scope(operation: object) -> bool:
-    """Whether an instruction can exit the current body before its next item."""
-    if isinstance(operation, BreakLoopOp | ContinueLoopOp):
-        return True
-    return (
-        isinstance(operation, ControlFlowOp)
-        and not isinstance(operation, ForLoopOp | WhileLoopOp)
-        and any(
-            _may_exit_control_scope(instruction.operation)
-            for block in operation.blocks
-            for instruction in block.data
-        )
-    )
-
-
 def _reject_unscoped_loop_exits(circuit: QuantumCircuit) -> None:
     """Require a loop around every break or continue in an executable circuit."""
     pending = [circuit]
@@ -7495,8 +7744,21 @@ def _has_typed_loop(operation: object) -> bool:
     )
 
 
+def _has_store(operation: object, *, executed_only: bool = False) -> bool:
+    if isinstance(operation, ForLoopOp) and executed_only and not operation.params[0]:
+        return False
+    return isinstance(operation, Store) or (
+        isinstance(operation, ControlFlowOp)
+        and any(
+            _has_store(instruction.operation, executed_only=executed_only)
+            for block in operation.blocks
+            for instruction in block.data
+        )
+    )
+
+
 def _qasm_clbit_declarations(circuit: QuantumCircuit) -> dict[Clbit, int] | None:
-    """Number loose bits then registered bits in OpenQASM declaration order."""
+    """Number loose bits then registered bits in the manifest's canonical order."""
     registered = [bit for register in circuit.cregs for bit in register]
     registered_set = set(registered)
     if len(registered) != len(registered_set):
@@ -7531,9 +7793,8 @@ def _rebind_qasm_clbits(
             "a per-QPU program uses classical bits the mapped circuit does not have"
         )
 
-    # The exporter declares the loose bits in their circuit order, separate
-    # from registers. Registers keep their order even if their names collide
-    # with an OpenQASM keyword or standard gate and have to be changed.
+    # Loose bits keep their relative order. Registers keep their own order
+    # even if an OpenQASM keyword or standard gate forces them to be renamed.
     targets = dict(zip(local_loose, mapped_loose))
     if local_registered != mapped_registered:
         local_sizes = tuple(map(len, circuit.cregs))
@@ -8401,6 +8662,12 @@ def _check_manifest_describes(
     """
     source = mapped.data[index]
     digest = _manifest_definition_digest(op.definition_sha256)
+    matrix = (
+        _manifest_unitary_matrix(op.params)
+        if digest is not None and op.name == "unitary"
+        else None
+    )
+    unitary_body = _manifest_unitary_body_digest(op, digest, matrix)
     if op.name != source.operation.name and not (
         digest is not None and _qasm3_renamed_gate(op.name, source.operation.name)
     ):
@@ -8409,10 +8676,10 @@ def _check_manifest_describes(
             f"is {source.operation.name!r}"
         )
     verified_unitary = None
-    if digest is not None and digest != _portable_gate_definition_digest(
-        source.operation
+    if digest is not None and (
+        unitary_body is not None
+        or digest != _portable_gate_definition_digest(source.operation)
     ):
-        matrix = _manifest_unitary_matrix(op.params) if op.name == "unitary" else None
         if matrix is not None:
             stored = _packed_unitary_matrix(source, source.operation)
             if stored is not None and not _arrays_equal(matrix, stored):
@@ -8420,7 +8687,16 @@ def _check_manifest_describes(
                     f"remote_ops[{entry}] gives parameters {_manifest_parameter_text((matrix,))}, "
                     f"but instruction {index} takes {_manifest_parameter_text((stored,))}"
                 )
-        if matrix is not None and digest == _two_wire_unitary_proof(source, matrix):
+        if (
+            matrix is not None
+            and (
+                actual_body := _two_wire_unitary_body_digest(
+                    source, matrix, declared_body=unitary_body
+                )
+            )
+            is not None
+            and digest == _two_wire_unitary_definition_digest(actual_body, matrix)
+        ):
             verified_unitary = matrix
         else:
             state = _two_wire_phase_state(op.name)
@@ -8552,6 +8828,7 @@ def _check_manifest_describes(
         op.control is not None
         or isinstance(source.operation, _DeferredControlledPhaseGate)
         or _has_typed_loop(source.operation)
+        or _has_store(source.operation)
     )
     if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
         if declarations is None or not isinstance(source.operation, ControlFlowOp):
@@ -9210,6 +9487,23 @@ def _has_classical_branch_work(operation: IfElseOp) -> bool:
     )
 
 
+def _local_classical_effects(
+    instruction: CircuitInstruction,
+    positions: Mapping[Clbit, int],
+    register_layouts: set[tuple[int, ...]],
+) -> object:
+    """Describe the ordered classical effects of a retained store-owning scope."""
+    record = _control_record(
+        instruction.operation,
+        positions,
+        classical_args=[positions[bit] for bit in instruction.clbits],
+        classical_effects_only=True,
+        phase_aware=False,
+        record_body_gates=False,
+    )
+    return _canonical_control_record(record, register_layouts, set())
+
+
 def _ordered_local_accesses(
     instruction: CircuitInstruction, positions: Mapping[Clbit, int]
 ) -> dict[int, _OrderedClassicalEvent] | None:
@@ -9543,6 +9837,101 @@ def _local_routing_permutation(
     return _local_routing_positions(local_routed, arch, declared=declared)[1]
 
 
+def _checked_qasm_routing_layout(
+    value: object, width: int
+) -> tuple[list[int], list[int]]:
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError("invalid OpenQASM local routing layout")
+    initial, final = value
+    if (
+        not isinstance(initial, list)
+        or not isinstance(final, list)
+        or len(initial) != len(final)
+        or len(initial) < width
+        or any(type(position) is not int for position in (*initial, *final))
+        or set(initial) != set(range(len(initial)))
+        or set(final) != set(initial)
+    ):
+        raise ValueError("invalid OpenQASM local routing layout")
+    return initial, final
+
+
+def _attach_qasm_routing_layout(circuit: QuantumCircuit, source: str) -> QuantumCircuit:
+    """Recover an explicit placement note carried by an exported QPU program."""
+    header, _, rest = source.partition("\n")
+    if header.rstrip("\r") != "OPENQASM 3.0;":
+        return circuit
+    comment, _, rest = rest.partition("\n")
+    if comment.startswith(_QASM_COORDINATED_INPUTS):
+        comment, _, rest = rest.partition("\n")
+    if not comment.startswith(_QASM_ROUTING_LAYOUT):
+        return circuit
+    payload = comment.removeprefix(_QASM_ROUTING_LAYOUT)
+    if not payload.startswith(" ") or rest.startswith(_QASM_ROUTING_LAYOUT):
+        raise ValueError("invalid OpenQASM local routing layout")
+    try:
+        value = json.loads(payload)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid OpenQASM local routing layout") from exc
+    _checked_qasm_routing_layout(value, circuit.num_qubits)
+    circuit.metadata[_QASM_ROUTING_LAYOUT_KEY] = value
+    return circuit
+
+
+def _with_qasm_routing_layout(text: str, circuit: QuantumCircuit, qpu: int) -> str:
+    """Keep a nontrivial initial placement that cannot be inferred on reload."""
+    layout = _local_program_routing_positions(circuit, qpu)
+    if layout is None or layout[0] == list(range(len(layout[0]))):
+        return text
+    initial, final = layout
+    _checked_qasm_routing_layout([initial, final], circuit.num_qubits)
+    header, _, body = text.partition("\n")
+    inputs, _, rest = body.partition("\n")
+    if inputs.startswith(_QASM_COORDINATED_INPUTS):
+        header, body = f"{header}\n{inputs}", rest
+    payload = json.dumps(layout, separators=(",", ":"))
+    return f"{header}\n{_QASM_ROUTING_LAYOUT} {payload}\n{body}"
+
+
+def _local_program_routing_positions(
+    circuit: QuantumCircuit, qpu: int
+) -> tuple[list[int], list[int]] | None:
+    recorded = (
+        _checked_qasm_routing_layout(
+            circuit.metadata[_QASM_ROUTING_LAYOUT_KEY], circuit.num_qubits
+        )
+        if _QASM_ROUTING_LAYOUT_KEY in circuit.metadata
+        else None
+    )
+    layout = circuit.layout
+    if layout is None:
+        return recorded
+    try:
+        origins = layout.initial_index_layout(filter_ancillas=False)
+        if (
+            getattr(layout, "_output_qubit_list", None) is None
+            and getattr(layout, "_input_qubit_count", None) is None
+            and getattr(layout, "final_layout", None) is None
+            and origins == list(range(circuit.num_qubits))
+        ):
+            # The importer supplies an identity layout only to mark physical wires.
+            return recorded
+        positions = layout.final_index_layout(filter_ancillas=False)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"routing layout for QPU {qpu} must describe every program wire"
+        ) from exc
+    if len(origins) != circuit.num_qubits or len(positions) != circuit.num_qubits:
+        raise ValueError(
+            f"routing layout for QPU {qpu} must describe every program wire"
+        )
+    if recorded is not None and recorded != (origins, positions):
+        raise ValueError(
+            f"recorded routing layout disagrees with the live layout for QPU {qpu}"
+        )
+    return origins, positions
+
+
 def _local_routing_positions(
     local_routed: Mapping[int, QuantumCircuit],
     arch: MultiQPUArchitecture,
@@ -9570,29 +9959,10 @@ def _local_routing_positions(
                 )
 
     for qpu, routed in local_routed.items():
-        layout = getattr(routed, "layout", None)
+        layout = _local_program_routing_positions(routed, qpu)
         if layout is None:
             continue
-        try:
-            origins = layout.initial_index_layout(filter_ancillas=False)
-            if (
-                getattr(layout, "_output_qubit_list", None) is None
-                and getattr(layout, "_input_qubit_count", None) is None
-                and getattr(layout, "final_layout", None) is None
-                and origins == list(range(routed.num_qubits))
-            ):
-                # The OpenQASM importer creates a layout for loose physical
-                # qubits without recording any placement or routing changes.
-                continue
-            positions = layout.final_index_layout(filter_ancillas=False)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-            raise ValueError(
-                f"routing layout for QPU {qpu} must describe every program wire"
-            ) from exc
-        if len(origins) != routed.num_qubits or len(positions) != routed.num_qubits:
-            raise ValueError(
-                f"routing layout for QPU {qpu} must describe every program wire"
-            )
+        origins, positions = layout
         block = arch.block_of_qpu(qpu)
         physical_qubits = block.compute + block.comm
         starting_qubits = [
@@ -9614,8 +9984,9 @@ def _local_routing_positions(
             for before, after in zip(physical_qubits, routed_qubits, strict=True):
                 final[before] = after
         elif routed_qubits != [final[phys] for phys in physical_qubits]:
+            kind = "recorded" if _QASM_ROUTING_LAYOUT_KEY in routed.metadata else "live"
             raise ValueError(
-                f"routing_permutation disagrees with the live layout for QPU {qpu}"
+                f"routing_permutation disagrees with the {kind} layout for QPU {qpu}"
             )
     return initial, final
 
@@ -9672,43 +10043,152 @@ def _fresh_register_name(preferred: str, taken: Iterable[str]) -> str:
     return f"{preferred}_{suffix}"
 
 
-def reject_classical_storage(circuit: QuantumCircuit, *, what: str) -> None:
-    """Refuse classical variables, stretches, and ``store`` anywhere.
+def _captured_variable_uses(
+    circuit: QuantumCircuit, variables: set[expr.Var]
+) -> set[expr.Var] | None:
+    """Find captures read or written by classical effects that replay records."""
+    used: set[expr.Var] = set()
+    pending = [circuit]
+    while pending:
+        for item in pending.pop().data:
+            operation = item.operation
+            references = (
+                *getattr(operation, "params", ()),
+                getattr(operation, "condition", None),
+                getattr(operation, "target", None),
+                getattr(operation, "duration", None),
+            )
+            references_captures = {
+                variable
+                for reference in references
+                if isinstance(reference, expr.Expr)
+                for variable in expr.iter_vars(reference)
+                if variable in variables
+            }
+            if references_captures and not isinstance(
+                operation, (Store, IfElseOp, WhileLoopOp, SwitchCaseOp)
+            ):
+                return None
+            used.update(references_captures)
+            if isinstance(operation, ControlFlowOp):
+                pending.extend(operation.blocks)
+            elif isinstance(
+                definition := getattr(operation, "_definition", None), QuantumCircuit
+            ):
+                # An opaque definition can use a capture even when its call
+                # has no explicit expression operand.
+                if not variables.isdisjoint(definition.iter_captured_vars()):
+                    return None
+    return used
 
-    Each per-QPU program would need its own declaration of a variable, and a
-    store touches no qubit -- no QPU owns it, and nothing records the order it
-    takes against the other accesses to its target -- so neither can be split
-    and merged back faithfully. A typed for-loop index belongs to its owning
-    loop and is available to control scopes nested inside it. A store is
-    recognised by class: a gate merely named ``store`` is a gate.
-    """
+
+def reject_classical_storage(circuit: QuantumCircuit, *, what: str) -> None:
+    """Validate classical storage and the scope of owned runtime variables."""
 
     def visit(
-        scope: QuantumCircuit, bound: tuple[expr.Var, ...], index: expr.Var | None
+        scope: QuantumCircuit,
+        bound: tuple[expr.Var, ...],
+        index: expr.Var | None,
+        owner: CircuitInstruction | None,
+        ancestor_vars: tuple[expr.Var, ...],
+        initialized: set[expr.Var],
+        *,
+        exit_operands: bool = False,
     ) -> None:
         inputs = () if index is None else (index,)
+        local_vars = (
+            tuple(scope.iter_declared_vars()) if scope.num_declared_vars else ()
+        )
+        captures = {var for var in scope.iter_captured_vars() if var not in bound}
         if (
-            scope.num_declared_vars
-            or getattr(scope, "num_stretches", 0)
+            (bool(local_vars) and owner is None)
+            or scope.num_stretches
             or tuple(scope.iter_input_vars()) != inputs
-            or any(var not in bound for var in scope.iter_captured_vars())
+            or not captures.issubset(ancestor_vars)
         ):
             raise ValueError(
                 f"{what} does not support circuits with classical variables or stretches"
             )
+        if captures:
+            used = _captured_variable_uses(scope, captures)
+            if used is None or (captures - used and not exit_operands):
+                raise ValueError(
+                    f"{what} cannot match the effects of captured classical variables"
+                )
+            if not used.issubset(initialized):
+                raise ValueError(
+                    f"{what} requires captured classical variables to be initialized "
+                    "before entering their descendant scope"
+                )
+        if local_vars and owner is not None:
+            if any(
+                not isinstance(var.type, (types.Bool, types.Uint)) for var in local_vars
+            ):
+                raise ValueError(
+                    f"{what} supports only Boolean and unsigned local classical variables"
+                )
+            if not _executed_classical_accesses(owner) or not _has_store(
+                owner.operation, executed_only=True
+            ):
+                raise ValueError(
+                    f"{what} requires local classical variables to belong to a control "
+                    "instruction with a store and an external classical bit access"
+                )
+        visible_locals = (*ancestor_vars, *local_vars)
+        initialized_here = initialized.copy()
         for instruction in scope.data:
             operation = instruction.operation
             if isinstance(operation, Store):
-                raise ValueError(
-                    f"{what} does not support classical store instructions"
-                )
+                target = operation.lvalue
+                if isinstance(target, expr.Index):
+                    target = target.target
+                if not (
+                    isinstance(target, expr.Var)
+                    and (
+                        isinstance(target.var, (Clbit, ClassicalRegister))
+                        or target in local_vars
+                        or target in captures
+                    )
+                ):
+                    raise ValueError(
+                        f"{what} requires a classical store to target existing bits "
+                        "or variables owned by the same control event"
+                    )
+                if target in visible_locals:
+                    dependencies = set(expr.iter_vars(operation.rvalue))
+                    if isinstance(operation.lvalue, expr.Index):
+                        dependencies.update(expr.iter_vars(operation.lvalue.index))
+                    if dependencies.intersection(visible_locals) - initialized_here:
+                        if target in captures:
+                            raise ValueError(
+                                f"{what} requires a store to a captured classical "
+                                "variable to read initialized variables"
+                            )
+                        initialized_here.discard(target)
+                    elif isinstance(operation.lvalue, expr.Var):
+                        initialized_here.add(target)
             if isinstance(operation, ControlFlowOp):
                 owned = _typed_loop_index(operation)
                 visible = bound if owned is None else (*bound, owned)
+                # Loop exit repair captures a local variable solely to carry
+                # its ordering dependency into the jump's containing blocks.
+                carries_exit_operands = (
+                    bool(visible_locals)
+                    and any(block.num_captured_vars for block in operation.blocks)
+                    and _may_exit_control_scope(operation)
+                )
                 for block in operation.blocks:
-                    visit(block, visible, owned)
+                    visit(
+                        block,
+                        visible,
+                        owned,
+                        instruction if owner is None else owner,
+                        visible_locals,
+                        initialized_here,
+                        exit_operands=carries_exit_operands,
+                    )
 
-    visit(circuit, (), None)
+    visit(circuit, (), None, None, (), set())
 
 
 def _new_local_circuit(mapped: QuantumCircuit, n_phys: int) -> QuantumCircuit:
@@ -9919,6 +10399,9 @@ def split_into_qpus(
                     _local_cargs_for_qpu(local, qpu0, cargs_idx),
                 )
             else:
+                definition, unitary_body = _remote_gate_definition_proof(
+                    inst, phase_names
+                )
                 remote_ops.append(
                     RemoteOp(
                         name=op.name,
@@ -9939,10 +10422,9 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
-                        definition_sha256=_remote_gate_definition_digest(
-                            inst, phase_names
-                        ),
+                        definition_sha256=definition,
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
+                        unitary_body_sha256=unitary_body,
                     )
                 )
                 # Barriers mark the synchronization points.  They carry a
@@ -9981,6 +10463,7 @@ def split_into_qpus(
                 q1_phys = qs[remote_idx]
                 qpu1 = op_qpus[remote_idx]
 
+                definition, _ = _remote_gate_definition_proof(inst, phase_names)
                 remote_ops.append(
                     RemoteOp(
                         name=op.name,
@@ -10000,9 +10483,7 @@ def split_into_qpus(
                         control=describe_control(inst, wires),
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
-                        definition_sha256=_remote_gate_definition_digest(
-                            inst, phase_names
-                        ),
+                        definition_sha256=definition,
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
                 )
@@ -10994,6 +11475,17 @@ def _route_keeping_order(
         and basis_gates is not None
         and {"rz", "sx", "cx"}.issubset(basis_gates)
     )
+    idle_wire_contraction: tuple[type[Any], ...] = ()
+    if options.get("optimization_level") != 0 and any(
+        _has_typed_loop(item.operation) for item in circuit.data
+    ):
+        from qiskit.transpiler import passes
+
+        contraction = getattr(passes, "ContractIdleWiresInControlFlow", None)
+        if contraction is not None:
+            # The SDK contraction rebuilds loop bodies without their input
+            # variables. Earlier passes can leave new idle wires in a body.
+            idle_wire_contraction = (contraction,)
     target = options.get("target")
     native_basis = set(basis_gates or (target.operation_names if target else ()))
 
@@ -11002,9 +11494,17 @@ def _route_keeping_order(
     ) -> QuantumCircuit:
         if native_basis and options.get("optimization_level") in (1, 2, 3):
             run = partial(_transpile_with_tiny_angles, run=run, basis=native_basis)
+        if (
+            options.get("scheduling_method") is None
+            and options.get("backend") is None
+            and options.get("dt") is None
+            and getattr(options.get("instruction_durations"), "dt", None) is None
+            and getattr(target, "dt", None) is None
+        ):
+            run = partial(_transpile_preserving_delay_precision, run=run)
         return _transpile_with_classical_q(circuit, run)
 
-    if not (holds_order or preserve_legacy_phase):
+    if not (holds_order or preserve_legacy_phase or idle_wire_contraction):
         return run_with_phases(partial(transpile, **options))
 
     from qiskit.transpiler import PassManager
@@ -11012,33 +11512,42 @@ def _route_keeping_order(
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
     manager = generate_preset_pass_manager(**options)
-    if preserve_legacy_phase and manager.optimization is not None:
-        from qiskit.passmanager import DoWhileController
+    skip_optimization = idle_wire_contraction
+    if preserve_legacy_phase:
         from qiskit.transpiler.passes import ConsolidateBlocks, UnitarySynthesis
 
         # Qiskit 2.0's optimization-stage resynthesis can change the exact
         # phase of consolidated RZ/SX/CX blocks. Keep translation, routing and
         # the other optimization passes of the requested preset.
-        resynthesis = (ConsolidateBlocks, UnitarySynthesis)
+        skip_optimization += (ConsolidateBlocks, UnitarySynthesis)
+    if skip_optimization and manager.optimization is not None:
+        from qiskit.passmanager import DoWhileController
+
         tasks = []
         for task in manager.optimization.to_flow_controller().tasks:
-            if isinstance(task, resynthesis):
+            if isinstance(task, skip_optimization):
                 continue
             if isinstance(task, DoWhileController):
                 task = DoWhileController(
-                    [item for item in task.tasks if not isinstance(item, resynthesis)],
+                    [
+                        item
+                        for item in task.tasks
+                        if not isinstance(item, skip_optimization)
+                    ],
                     do_while=task.do_while,
                 )
             tasks.append(task)
         manager.optimization = PassManager(tasks)
-    if holds_order and manager.init is not None:
+    if (holds_order or idle_wire_contraction) and manager.init is not None:
         tasks = []
         for task in manager.init.to_flow_controller().tasks:
-            if isinstance(task, ElidePermutations):
+            if isinstance(task, idle_wire_contraction) or (
+                holds_order and isinstance(task, ElidePermutations)
+            ):
                 continue
-            if isinstance(task, Split2QUnitaries):
+            if holds_order and isinstance(task, Split2QUnitaries):
                 task.split_swap = False
-            elif hasattr(task, "tasks"):
+            elif holds_order and hasattr(task, "tasks"):
                 # Qiskit's init stage is a flat list of passes; a nested one
                 # could hide a permutation this does not reach.
                 raise RuntimeError(

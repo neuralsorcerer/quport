@@ -1775,6 +1775,64 @@ def test_refinement_preserves_capacity_with_narrow_load_counters(
     assert loads == [refined.count(0), refined.count(1)] == [capacity, 1]
 
 
+def test_refinement_uses_the_validated_integer_load_for_capacity() -> None:
+    from quport.partition import refine_local_moves
+
+    class InclusiveCount(int):
+        def __lt__(self, other: int) -> bool:
+            return int(self) <= int(other)
+
+    part = [0, 0, 1]
+    loads: list[int] = [InclusiveCount(2), 1]
+    neighbors = [[(1, 100.0), (2, 1.0)], [], []]
+
+    refined, counts = refine_local_moves(part, loads, neighbors, 2, seed=0)
+
+    assert refined is part
+    assert counts is loads
+    assert refined == [0, 0, 1]
+    assert list(map(int, counts)) == [2, 1]
+
+
+def test_refinement_compares_the_validated_integer_qpu_labels() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    class ScopedQPU(int):
+        def __ne__(self, other: object) -> bool:
+            return isinstance(other, ScopedQPU) and int(self) != int(other)
+
+    part: list[int] = [ScopedQPU(0), 1, 1]
+    neighbors = [[(1, 1.0)], [(2, 100.0)], []]
+    weights = {(0, 1): 1.0, (1, 2): 100.0}
+    assert cut_weight(weights, part) == 1.0
+
+    refined, counts = refine_local_moves(part, [1, 2], neighbors, 3, seed=0)
+
+    assert refined == [1, 1, 1]
+    assert counts == [0, 3]
+    assert cut_weight(weights, refined) == 0.0
+
+
+def test_refinement_detaches_loads_when_they_share_the_placement_list() -> None:
+    from quport.interaction import cut_weight
+    from quport.partition import refine_local_moves
+
+    shared = [1, 2, 1, 0]
+    assert [shared.count(qpu) for qpu in range(4)] == shared
+    neighbors = [[], [(3, 1.0)], [], []]
+
+    part, loads = refine_local_moves(
+        shared, shared, neighbors, capacity=2, max_passes=1, seed=0
+    )
+
+    assert part is shared
+    assert part == [1, 0, 1, 0]
+    assert loads == [part.count(qpu) for qpu in range(4)] == [2, 2, 0, 0]
+    assert loads is not shared
+    assert cut_weight({(1, 3): 1.0}, part) == 0.0
+
+
 @pytest.mark.parametrize(
     ("part", "loads", "neighbors", "message"),
     [

@@ -45,7 +45,6 @@ def _validate_layout_inputs(
     n_logical: int,
     qpu_of_logical: list[int],
     n_qpus: int,
-    comm_logicals: set[int] | None = None,
 ) -> list[int]:
     """Validate and normalize logical-to-QPU assignments for layout construction."""
     n_logical_value = _validate_nonnegative_int(n_logical, label="n_logical")
@@ -67,16 +66,6 @@ def _validate_layout_inputs(
                 f"qpu_of_logical[{logical_index}] is outside the valid QPU range"
             )
         assignments.append(qpu)
-
-    if comm_logicals is not None:
-        if not isinstance(comm_logicals, set):
-            raise ValueError("comm_logicals must be a set of logical indices")
-        for raw_logical in comm_logicals:
-            if not _is_integral_index(raw_logical):
-                raise ValueError("comm_logicals must contain integer logical indices")
-            logical_index = int(raw_logical)
-            if logical_index < 0 or logical_index >= n_logical_value:
-                raise ValueError("comm_logicals contains an out-of-range logical index")
 
     return assignments
 
@@ -248,16 +237,18 @@ def build_initial_layout(
     comm_logicals: set[int],
 ) -> list[int]:
     """Map logical qubits to physical qubits given partition + comm selections."""
-    # The shared validator reads ``None`` as "no comm selection"; here one is
-    # required.
     if not isinstance(comm_logicals, set):
         raise ValueError("comm_logicals must be a set of logical indices")
-    assignments = _validate_layout_inputs(
-        n_logical, qpu_of_logical, arch.cfg.n_qpus, comm_logicals=comm_logicals
-    )
-    return _build_layout(
-        arch, assignments, comm_logicals, _custom_blocks(arch, assignments)
-    )
+    assignments = _validate_layout_inputs(n_logical, qpu_of_logical, arch.cfg.n_qpus)
+    selected: set[int] = set()
+    for raw_logical in comm_logicals:
+        if not _is_integral_index(raw_logical):
+            raise ValueError("comm_logicals must contain integer logical indices")
+        logical = int(raw_logical)
+        if not 0 <= logical < len(assignments):
+            raise ValueError("comm_logicals contains an out-of-range logical index")
+        selected.add(logical)
+    return _build_layout(arch, assignments, selected, _custom_blocks(arch, assignments))
 
 
 def _build_layout(

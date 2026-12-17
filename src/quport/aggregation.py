@@ -62,6 +62,7 @@ from typing import Any, Literal
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
+from quport._qiskit_compat import _may_exit_control_scope
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.entanglement import (
@@ -263,7 +264,7 @@ def _require_plan_for(
     width = len(mapped.qubits)
     n_qpus = arch.cfg.n_qpus
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
-    phys_to_qpu = [arch.qpu_of_phys(index) for index in range(width)]
+    phys_to_qpu = [arch._validated_qpu_of_phys(index) for index in range(width)]
     placements: dict[int, dict[int, int]] = {}
     epr_pairs = 0
     for ordinal, block in enumerate(plan.blocks):
@@ -303,6 +304,10 @@ def _require_plan_for(
             raise ValueError(f"{where} names an invalid remote QPU")
         for index in indices:
             instruction = mapped.data[index]
+            if _may_exit_control_scope(instruction.operation):
+                raise ValueError(
+                    f"{where} serves instruction {index}, which may exit the loop before cleanup"
+                )
             operands = [qindex[qubit] for qubit in instruction.qubits]
             if (
                 not _uses_quantum_operands(instruction.operation)
@@ -351,6 +356,10 @@ def _require_cat_copy_semantics(plan: AggregationPlan, mapped: QuantumCircuit) -
     for index, instruction in enumerate(mapped.data):
         live.update(starts.get(index, ()))
         operation = instruction.operation
+        if live and _may_exit_control_scope(operation):
+            raise ValueError(
+                f"plan keeps a cat copy live across a possible loop exit at instruction {index}"
+            )
         if live and _uses_quantum_operands(operation):
             roots = {
                 position: qindex[qubit]
@@ -518,7 +527,9 @@ def aggregate_remote_operations(
     gate_cap = _validate_max_block_gates(max_block_gates)
 
     qindex = {qubit: index for index, qubit in enumerate(mapped.qubits)}
-    phys_to_qpu = [arch.qpu_of_phys(phys) for phys in range(len(mapped.qubits))]
+    phys_to_qpu = [
+        arch._validated_qpu_of_phys(phys) for phys in range(len(mapped.qubits))
+    ]
 
     finished: list[RemoteBlock] = []
     open_blocks: dict[tuple[int, int], _OpenBlock] = {}
@@ -631,12 +642,23 @@ def aggregate_remote_operations(
 
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
+        exits_scope = _may_exit_control_scope(operation)
+        if exits_scope:
+            # Disentangle before the exit can skip the last gate in a block.
+            for key in sorted(open_blocks):
+                close(key)
         if not _uses_quantum_operands(operation):
             continue
 
         qubits = [qindex[qubit] for qubit in instruction.qubits]
         arity = len(qubits)
         if arity == 0:
+            continue
+        if exits_scope:
+            if len({phys_to_qpu[qubit] for qubit in qubits}) > 1:
+                # A loop exit could skip the return trip for a remote operand.
+                remote_gates += 1
+                unschedulable += 1
             continue
 
         diagonal = diagonal_positions(operation)

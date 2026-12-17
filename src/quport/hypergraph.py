@@ -61,6 +61,7 @@ from typing import Literal
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
+from quport._qiskit_compat import _may_exit_control_scope
 from quport._validation import (
     _is_integral_index,
     float_count,
@@ -363,6 +364,9 @@ def build_distributable_packets(
 
     for index, instruction in enumerate(qc.data):
         operation = instruction.operation
+        if _may_exit_control_scope(operation):
+            for root in sorted(open_packets):
+                close(root)
         if is_directive(operation) or isinstance(
             operation, BreakLoopOp | ContinueLoopOp
         ):

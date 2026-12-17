@@ -64,6 +64,7 @@ import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import chain
 from typing import Any, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
@@ -101,6 +102,9 @@ from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 from quport._qiskit_compat import (
     _detach_parameterized_blocks,
     _legacy_mcx_synthesis,
+    _may_exit_control_scope,
+    _widen_control_scope_exit,
+    _written_scope_vars,
 )
 from quport._validation import (
     _coerce_unitless_float,
@@ -116,6 +120,7 @@ from quport.aggregation import (
     _plan_port_shortfall,
     _require_cat_copy_semantics,
     _require_plan_for,
+    _uses_quantum_operands,
     _validate_ports,
     aggregate_remote_operations,
 )
@@ -131,9 +136,9 @@ from quport.entanglement import (
     _has_custom_matrix,
     _standard_gate_array_overridden,
     _uses_stored_unitary,
-    is_directive,
     is_standard_gate,
 )
+from quport.network import _normalize_undirected_adjacency
 from quport.pipeline import _uses_sdk_annotation_matrix
 from quport.schedule import _is_zero_delay
 
@@ -244,15 +249,24 @@ def _routable_blocks(
         arch.cfg.link_capacity, label="link_capacity"
     ):
         return ()
+    graph_for_device = arch.qpu_graph
+    built_in_graph = (
+        getattr(graph_for_device, "__func__", None) is MultiQPUArchitecture.qpu_graph
+    )
     if (
         type(arch) is MultiQPUArchitecture
+        and built_in_graph
+        and arch._uses_default_mapping()
         and arch.cfg.comm_qubits_per_qpu
         and arch.cfg.inter_topology in ("switch", "mesh")
     ):
         # These built-in fabrics connect every QPU pair. Skip their dense graph.
         return blocks
 
-    graph = arch.qpu_graph()
+    graph: Sequence[Sequence[int]] = graph_for_device()
+    if not built_in_graph:
+        arch._require_qpu_graph_size(graph)
+        graph = _normalize_undirected_adjacency(graph)
     components: dict[int, int] = {}
 
     def can_route(source: int, host: int) -> bool:
@@ -336,11 +350,6 @@ def _build_telegate_circuit(
         raise ValueError("arch must be a MultiQPUArchitecture")
     if not isinstance(coherent, bool):
         raise ValueError("coherent must be a boolean")
-    if mapped.num_vars or getattr(mapped, "num_stretches", 0):
-        raise ValueError(
-            "build_telegate_circuit does not support circuits with classical "
-            "variables or stretches"
-        )
 
     mapped = _packed_operand_view(mapped)
     if mapped.parameters:
@@ -384,9 +393,14 @@ def _build_telegate_circuit(
             max_ancillas = max(max_ancillas, live + (blocks[ordinal].protocol == "cat"))
         live -= len(ends.get(index, ()))
 
-    # The mapped circuit's classical registers keep their names, so the
-    # registers added here take names none of them uses.
+    # Keep the names of the authored classical resources. Generated protocol
+    # registers share their OpenQASM namespace.
     taken = {creg.name for creg in mapped.cregs}
+    taken.update(
+        identifier.name
+        for identifier in chain(mapped.iter_vars(), mapped.iter_stretches())
+        if identifier.name is not None
+    )
     work = QuantumRegister(n_data, _fresh_register_name("q", taken))
     taken.add(work.name)
     circuit = QuantumCircuit(work, global_phase=mapped.global_phase)
@@ -398,6 +412,14 @@ def _build_telegate_circuit(
         circuit.add_bits(mapped.clbits)
     for creg in mapped.cregs:
         circuit.add_register(creg)
+    for var in mapped.iter_input_vars():
+        circuit.add_input(var)
+    for identifier in mapped.iter_captures():
+        circuit.add_capture(identifier)
+    for var in mapped.iter_declared_vars():
+        circuit.add_uninitialized_var(var)
+    for stretch in mapped.iter_declared_stretches():
+        circuit.add_stretch(stretch)
     protocol_register: ClassicalRegister | None = None
     if protocol_bits:
         protocol_register = ClassicalRegister(
@@ -408,6 +430,7 @@ def _build_telegate_circuit(
     pool = _AncillaPool(n_data)
     copy_of: dict[int, int] = {}
     next_protocol_bit = 0
+    exit_variables = _written_scope_vars(mapped) if mapped.num_vars else ()
 
     def with_live_copies(qubits: list[int]) -> list[int]:
         roots = set(qubits)
@@ -492,7 +515,16 @@ def _build_telegate_circuit(
                 circuit.append(operation, qubits, clbits)
                 circuit.barrier(*operands)
                 continue
-        if is_directive(operation) or not qubits:
+        if isinstance(operation, BreakLoopOp | ContinueLoopOp):
+            circuit.append(
+                _widen_control_scope_exit(
+                    operation, circuit.num_qubits, circuit.num_clbits
+                ),
+                circuit.qubits,
+                circuit.clbits,
+            )
+            continue
+        if not _uses_quantum_operands(operation):
             circuit.append(operation, [circuit.qubits[q] for q in qubits], clbits)
             continue
 
@@ -505,12 +537,33 @@ def _build_telegate_circuit(
         }
         operands = [substitution.get(qubit, qubit) for qubit in qubits]
         # With no serving blocks, a cross-QPU gate is emitted verbatim.
-        if (
+        unserved_gate = (
             not serving
             and len(qubits) > 1
-            and len({arch.qpu_of_phys(qubit) for qubit in qubits}) > 1
-        ):
+            and len({arch._validated_qpu_of_phys(qubit) for qubit in qubits}) > 1
+        )
+        if unserved_gate:
             unserved += 1
+
+        if (
+            isinstance(operation, ControlFlowOp)
+            and _may_exit_control_scope(operation)
+            and (max_ancillas or not unserved_gate)
+        ):
+            # An exit orders both the completed protocol and the operations
+            # it might skip. Keep the original operand slots in each branch.
+            used = set(operands)
+            operands.extend(
+                wire for wire in range(circuit.num_qubits) if wire not in used
+            )
+            used_clbits = set(clbits)
+            clbits.extend(bit for bit in circuit.clbits if bit not in used_clbits)
+            operation = _widen_control_scope_exit(
+                operation,
+                circuit.num_qubits,
+                circuit.num_clbits,
+                variables=exit_variables or None,
+            )
 
         circuit.append(operation, [circuit.qubits[q] for q in operands], clbits)
 
@@ -773,21 +826,27 @@ def _unsupported_simulation_work(
     if (bare and type(operation) is UnitaryGate) or (
         not bare and _uses_stored_unitary(operation)
     ):
-        from qiskit.quantum_info.operators.predicates import is_unitary_matrix
-
         matrix = operation.params[0]
         width = 1 << operation.num_qubits
         if getattr(matrix, "shape", None) != (width, width):
             raise ValueError(
                 f"cannot verify {operation.name}: its stored matrix does not match the instruction width"
             )
-        if (
-            operation.num_qubits <= _MAX_DENSE_SIMULATION_QUBITS
-            and not is_unitary_matrix(matrix)
-        ):
-            raise ValueError(
-                f"cannot verify {operation.name}: its stored matrix is not unitary"
-            )
+        if operation.num_qubits <= _MAX_DENSE_SIMULATION_QUBITS:
+            import numpy as np
+            from qiskit.quantum_info.operators.predicates import is_unitary_matrix
+
+            # A unitary's entries have magnitude at most one. Screen large
+            # unchecked components before the SDK multiplies the matrix.
+            if (
+                not np.isfinite(matrix).all()
+                or np.any(np.abs(matrix.real) > 2)
+                or np.any(np.abs(matrix.imag) > 2)
+                or not is_unitary_matrix(matrix)
+            ):
+                raise ValueError(
+                    f"cannot verify {operation.name}: its stored matrix is not unitary"
+                )
         return None
 
     # Reading Hamiltonian definitions would synthesize decompositions the

@@ -157,6 +157,15 @@ def _coerce_binary_weight(value: object, *, allow_text: bool = True) -> int | fl
     else:
         rounded = _coerce_unitless_float(scalar)
         if math.isfinite(rounded) and abs(rounded) >= 2**53:
+            if isinstance(scalar, SupportsIndex):
+                # A wrapper can supply both a rounded float and an exact index.
+                # Keep the index when both describe the same floating value.
+                try:
+                    indexed = index(scalar)
+                    if indexed != rounded and float(indexed) == rounded:
+                        return indexed
+                except (TypeError, ValueError, OverflowError):
+                    pass
             original = _ordered_scalar(scalar, rounded)
             if isinstance(original, Decimal | Fraction | np.floating):
                 numerator, denominator = original.as_integer_ratio()

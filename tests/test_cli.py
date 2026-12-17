@@ -5196,7 +5196,7 @@ def test_qasm_loader_rejects_mismatched_direct_measurement_ranges(
 @pytest.mark.parametrize(
     ("prefix", "value", "diagnostic"),
     [
-        ("uint[8] unrelated;", 1, "declarations of type 'uint' are not supported"),
+        ("int[8] unrelated;", 1, "declarations of type 'int' are not supported"),
         ("", 256, "conditions must be"),
     ],
 )
