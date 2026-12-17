@@ -5,8 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    import numpy as np
 
 pytest.importorskip("qiskit")
 
@@ -5768,6 +5772,24 @@ def test_bound_zero_theta_euler_keeps_native_addition_order(
         )
 
 
+def _assert_tiny_rz_conjugated_matrix(
+    actual: "np.ndarray", expected: "np.ndarray", *, amplitude_atol: float = 0.0
+) -> None:
+    from math import ulp
+
+    import numpy as np
+
+    # Matrix kernels multiply rounded quarter-turn coefficients differently.
+    # Allow roundoff on the unit diagonal at the scale of its entries.
+    diagonal = np.eye(expected.shape[0], dtype=bool)
+    np.testing.assert_allclose(
+        actual[diagonal], expected[diagonal], rtol=0, atol=2 * ulp(1.0)
+    )
+    np.testing.assert_allclose(
+        actual[~diagonal], expected[~diagonal], rtol=0, atol=amplitude_atol
+    )
+
+
 @pytest.mark.parametrize(
     ("kind", "basis"),
     [
@@ -5832,7 +5854,10 @@ def test_public_compilers_keep_pauli_pair_rotation_angles(
             circuit = output.assign_parameters({theta: value}) if late_bind else output
             actual = Operator.from_circuit(circuit).data
             if abs(value) <= abs(small):
-                np.testing.assert_array_equal(actual, expected)
+                if kind == "ryy" and basis == ("ry", "rz", "cx"):
+                    _assert_tiny_rz_conjugated_matrix(actual, expected)
+                else:
+                    np.testing.assert_array_equal(actual, expected)
             else:
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-15)
 
@@ -5961,7 +5986,11 @@ def test_bound_native_rotations_keep_representable_subnormal_angles(
         map_and_transpile(source, cfg, seed=0).mapped_circuit,
         transpile_baseline(source, cfg, seed=0).mapped_circuit,
     ):
-        np.testing.assert_array_equal(Operator.from_circuit(circuit).data, reference)
+        actual = Operator.from_circuit(circuit).data
+        if name == "crx" and basis == ("ry", "rz", "cx"):
+            _assert_tiny_rz_conjugated_matrix(actual, reference)
+        else:
+            np.testing.assert_array_equal(actual, reference)
 
 
 @pytest.mark.parametrize(
@@ -6017,12 +6046,16 @@ def test_bound_native_tiny_normal_angles_keep_their_matrices(
             transpile_baseline(source, cfg, seed=0).mapped_circuit,
         ):
             assert set(output.count_ops()) <= {*basis, "global_phase"}
-            np.testing.assert_allclose(
-                Operator.from_circuit(output).data,
-                reference,
-                rtol=0,
-                atol=8 * ulp(magnitude),
-            )
+            actual = Operator.from_circuit(output).data
+            amplitude_atol = 8 * ulp(magnitude)
+            if name == "crx" and basis == ("ry", "rz", "cx"):
+                _assert_tiny_rz_conjugated_matrix(
+                    actual, reference, amplitude_atol=amplitude_atol
+                )
+            else:
+                np.testing.assert_allclose(
+                    actual, reference, rtol=0, atol=amplitude_atol
+                )
 
 
 @pytest.mark.parametrize("subnormal", [False, True])
