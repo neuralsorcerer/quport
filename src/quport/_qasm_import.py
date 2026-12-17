@@ -22,7 +22,7 @@ from functools import cache, partial
 from itertools import accumulate, pairwise
 from math import isfinite, pi, remainder, tau, ulp
 from sys import float_info
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 import openqasm3
@@ -1356,11 +1356,11 @@ class _RegisterViewResolver(ValueResolver):
 
     def bit_indices(self, node: ast.IndexExpression, width: int) -> Sequence[int]:
         """Use array indexing rules without allocating the underlying bits."""
-        positions: Sequence[int]
         positions, _ = self._index_collection(
             range(width), import_types.BitArray(width), node.index, node
         )
-        return positions
+        # A slice or discrete selection over a range yields integer positions.
+        return cast(Sequence[int], positions)
 
     def _index_collection(
         self,
