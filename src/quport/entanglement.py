@@ -188,9 +188,10 @@ def is_standard_gate(operation: Any, name: str | None = None) -> bool:
 
 
 def _is_native_swap(operation: Any) -> bool:
-    """Identify SWAP by its Qiskit gate type, even if renamed."""
+    """Identify an unmodified Qiskit SWAP even if renamed."""
     return bool(
         getattr(operation, "_standard_gate", None) == _standard_gates_by_name()["swap"]
+        and not _standard_gate_array_overridden(operation)
     )
 
 

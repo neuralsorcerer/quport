@@ -552,18 +552,36 @@ def refine_local_moves(
 
     Each listed arc contributes to the cut when its endpoints lie on different
     QPUs. Its weight affects moves of either endpoint. Self-loops contribute
-    no affinity.
+    no affinity. The starting placement must fit and agree with its QPU loads.
     """
     rng = _seeded_rng(seed)
-    _, edges = _distance_weight_units(
-        tuple(
-            (vertex, neighbor, _coerce_binary_weight(weight))
-            for vertex, neighbors in enumerate(nbrs)
-            for neighbor, weight in neighbors
-            if vertex != neighbor
-        )
-    )
-    exact_nbrs = _build_weighted_adjacency(len(part), edges)
+    capacity = _partition_integer(capacity, label="capacity")
+    n = len(part)
+    n_qpus = len(loads)
+    initial_counts = [0] * n_qpus
+    for index, label in enumerate(part):
+        qpu = _partition_integer(label, label=f"part[{index}]")
+        if qpu >= n_qpus:
+            raise ValueError(f"part[{index}] is outside the valid QPU range")
+        initial_counts[qpu] += 1
+    if initial_counts != [
+        _partition_integer(load, label=f"loads[{qpu}]")
+        for qpu, load in enumerate(loads)
+    ]:
+        raise ValueError("loads do not match the starting partition")
+    if any(load > capacity for load in initial_counts):
+        raise ValueError("part exceeds capacity")
+
+    weighted_edges: list[tuple[int, int, float]] = []
+    for vertex, neighbors in enumerate(nbrs):
+        for neighbor, weight in neighbors:
+            other = _partition_integer(neighbor, label="neighbor")
+            if vertex >= n or other >= n:
+                raise ValueError("nbrs contains an out-of-range logical index")
+            if vertex != other:
+                weighted_edges.append((vertex, other, _coerce_binary_weight(weight)))
+    _, edges = _distance_weight_units(weighted_edges)
+    exact_nbrs = _build_weighted_adjacency(n, edges)
     return _refine_local_moves_with_units(
         part, loads, exact_nbrs, capacity, max_passes, rng
     )
@@ -603,8 +621,10 @@ def _refine_local_moves_with_units(
             if best_q != old_q:
                 # apply move
                 part[v] = best_q
-                loads[old_q] -= 1
-                loads[best_q] += 1
+                # Public refinement also receives fixed-width integer counts.
+                # A move can exceed that dtype's range before it fills the QPU.
+                loads[old_q] = int(loads[old_q]) - 1
+                loads[best_q] = int(loads[best_q]) + 1
                 improved = True
 
         if not improved:

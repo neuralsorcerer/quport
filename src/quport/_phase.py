@@ -310,6 +310,14 @@ def _small_controlled_phase(
     body.cp(angle, *wires)
 
 
+def _supports_small_controlled_phase(width: int, angle: float) -> bool:
+    """Check whether all of the small-angle decomposition is representable."""
+    if width < 3 or not 0 < abs(angle) < 8 * ulp(1.0):
+        return False
+    halvings = width - 2
+    return math.ldexp(math.ldexp(angle, -halvings), halvings) == angle
+
+
 class _DeferredControlledPhaseGate(_DeferredPhaseGate):
     """Apply a deferred angle to one computational basis state."""
 
@@ -376,13 +384,23 @@ class _DeferredControlledPhaseGate(_DeferredPhaseGate):
         width = self.num_qubits
         if not 3 <= width <= 6:
             return self._control_definition((angle,) * repetitions)
+        return self._parity_definition((angle,) * repetitions)
 
-        # Diagonal parity synthesis uses only phase gates and CX. Limit this
-        # exponential expansion to at most sixty-three parities.
+    def _parity_definition(
+        self,
+        terms: tuple[float | ParameterExpression, ...],
+        *,
+        use_rz: bool = False,
+    ) -> QuantumCircuit:
+        """Synthesize a state phase as diagonal parity rotations."""
+        width = self.num_qubits
         definition = QuantumCircuit(width)
-        phase = angle / (1 << (width - 1))
-        for _ in range(repetitions):
-            if not self.ctrl_state:
+        rotation = definition.rz if use_rz else definition.p
+        for angle in terms:
+            phase = angle / (1 << (width - 1))
+            if use_rz:
+                definition.append(GlobalPhaseGate(angle / (1 << width)), [])
+            elif not self.ctrl_state:
                 definition.append(GlobalPhaseGate(angle), [])
             for mask in range(1, 1 << width):
                 *controls, target = [
@@ -391,7 +409,7 @@ class _DeferredControlledPhaseGate(_DeferredPhaseGate):
                 for control in controls:
                     definition.cx(control, target)
                 odd = (mask & self.ctrl_state).bit_count() % 2
-                definition.p(phase if odd else -phase, target)
+                rotation(phase if odd else -phase, target)
                 for control in reversed(controls):
                     definition.cx(control, target)
         return definition
@@ -406,7 +424,6 @@ class _DeferredControlledPhaseGate(_DeferredPhaseGate):
                 definition.p(-term, 0)
         elif terms:
             wires = list(range(self.num_qubits))
-            halvings = self.num_qubits - 2
             open_controls = [
                 wire for wire in wires if not self.ctrl_state & (1 << wire)
             ]
@@ -417,10 +434,8 @@ class _DeferredControlledPhaseGate(_DeferredPhaseGate):
                     definition.p(term, 0)
                 elif self.num_qubits == 2:
                     definition.cp(term, 0, 1)
-                elif (
-                    isinstance(term, float)
-                    and abs(term) < 8 * ulp(1.0)
-                    and math.ldexp(math.ldexp(term, -halvings), halvings) == term
+                elif isinstance(term, float) and _supports_small_controlled_phase(
+                    self.num_qubits, term
                 ):
                     # The SDK's general synthesis can lose part of a small
                     # phase when decomposing a multi-controlled gate.

@@ -63,7 +63,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
 from quport._validation import _is_integral_index
-from quport.architecture import MultiQPUArchitecture
+from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.entanglement import (
     _definition_diagonal_positions,
     diagonal_positions,
@@ -448,7 +448,7 @@ def _validate_ports(
         ports_per_qpu, Sequence
     ):
         raise ValueError("ports_per_qpu must be an integer or a sequence of integers")
-    if len(ports_per_qpu) != n_qpus:
+    if _physical_count(ports_per_qpu) != n_qpus:
         raise ValueError("ports_per_qpu length must match n_qpus")
 
     out: list[int] = []

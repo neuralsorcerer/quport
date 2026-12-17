@@ -351,8 +351,12 @@ and finite positive literal bases raised to supported symbolic powers. It
 also preserves grouped phases divided by finite nonzero literals.
 When Qiskit shares gate objects across bindings in a control-flow block,
 QuPort uses the instruction's stored operands for supported phase and
-controlled rotation gates. This preserves the angles of the symbolic circuit
-and of each bound copy during export, compilation, splitting, and reassembly.
+controlled rotation gates, including blocks inside authored definitions and
+definitions wrapped in a single gate annotation.
+This preserves the angles of the symbolic circuit
+and of each bound copy during export, compilation, splitting, reassembly, and
+tele-gate construction. Binding a circuit returned by splitting, reassembly,
+or tele-gate construction leaves the input circuit's symbolic bodies intact.
 An inconsistent authored gate definition can require a fresh copy of the
 circuit from before binding.
 Supported symbolic quotients and powers retain their grouping. Quotients
@@ -365,8 +369,11 @@ its name with an input or an enclosing gate's parameter because they occupy
 separate scopes.
 Other OpenQASM readers can parse the
 phase statements as usual. The QuPort loader supports powers, trigonometric
-functions, exponentials, and logarithms in scalar `gphase` arguments. Bare
-inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
+functions, exponentials, and logarithms in scalar `gphase` arguments.
+An unmarked `gphase(theta)` at program scope retains the supplied input angle
+when it is bound. The loader can recover additive offsets that would otherwise
+round away when added to an exact named full turn.
+Bare inverse and power modifiers on scalar phases follow OpenQASM phase semantics.
 Numeric modifiers retain correction terms when the powered angle requires
 more than one binary64 value. Chained modifiers preserve the precision of
 intermediate fractional angles that later powers amplify. Supported rational
@@ -394,7 +401,9 @@ phases. Integer powers apply to the quotient and to each offset.
 The compiler can apply an unscaled or doubled input phase or a signed
 power-of-two attenuation before binding. With three to six controls, it can
 use parity rotations to avoid fixed-angle gates when lowering a bare symbolic
-phase. Other deferred phases require binding before basis translation.
+phase. Small bound phases in this width range can also use parity rotations
+when the target basis can represent all their component angles exactly.
+Other deferred phases require binding before basis translation.
 A finite scale can also be deferred for supported trigonometric, exponential,
 logarithmic, and square-root functions applied directly to one input.
 One real input attenuated by a literal power of two can also defer its scale,
@@ -612,6 +621,8 @@ Field meanings:
 - `q0_phys`, `q1_phys`: physical qubit indices involved in the remote operation;
 - `qpu0`, `qpu1`: owning QPUs for those physical qubits;
 - `params`: operation parameters converted through JSON-safe encoding;
+  A verified native two-qubit unitary stores its matrix as rows of complex
+  values in the JSON record.
 - `clbits`: classical bit indices associated with the source instruction;
 - `index`: source instruction index in the physical circuit;
 - `index_without_phases` gives the source index with explicit scalar gates
@@ -622,6 +633,8 @@ Field meanings:
   or a supported two-wire phase, including a native `cp` with an open control.
   For those phases, the digest covers the selected control state and a scoped
   angle with verifiable evaluation order.
+  For a supported native two-qubit unitary, the digest covers the stored
+  matrix and the portable OpenQASM gate body.
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
   in the JSON record and the OpenQASM call.
@@ -686,6 +699,10 @@ Field meanings:
   Other arguments use `null`.
   Supported fully bound custom gates add a `definition_sha256` digest of
   their portable definitions, including bound angles and internal operand order.
+  The digest covers the exact sum of portable literal phases, including phases
+  recorded as explicit scalar operations.
+  For portable boxes inside a definition, the digest covers their durations
+  and the operations on each wire.
   The digest includes any bound deferred controlled phase in those definitions.
   Supported two-wire phases also record the digest of their selected
   control state and scoped angle.

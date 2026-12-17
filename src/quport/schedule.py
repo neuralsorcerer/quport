@@ -39,6 +39,7 @@ from qiskit.circuit import (
     WhileLoopOp,
 )
 from qiskit.circuit.classical import expr, types
+from qiskit.circuit.library import SwapGate
 
 from quport._classical import iter_expression_wires
 from quport._validation import (
@@ -56,7 +57,7 @@ from quport.aggregation import (
     _require_plan_for,
     aggregate_remote_operations,
 )
-from quport.architecture import MultiQPUArchitecture
+from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.config import (
     LatencyModel,
     MultiQPUConfig,
@@ -223,20 +224,7 @@ def _qubit_qpu_indices(
     """Build logical-qubit and physical-to-QPU lookup tables with validation."""
     qubits = mapped.qubits
     qindex = {q: i for i, q in enumerate(qubits)}
-    phys_to_qpu: list[int] = []
-    n_qpus = arch.cfg.n_qpus
-    for phys in range(len(qubits)):
-        qpu = arch.qpu_of_phys(phys)
-        if not _is_integral_index(qpu):
-            raise ValueError(
-                f"qpu_of_phys({phys}) must return an integer QPU index, got {qpu!r}"
-            )
-        qpu_index = int(qpu)
-        if qpu_index < 0 or qpu_index >= n_qpus:
-            raise ValueError(
-                f"qpu_of_phys({phys}) returned out-of-range QPU {qpu_index}"
-            )
-        phys_to_qpu.append(qpu_index)
+    phys_to_qpu = [arch._validated_qpu_of_phys(phys) for phys in range(len(qubits))]
     return qindex, phys_to_qpu
 
 
@@ -568,6 +556,12 @@ def _dag_layer_work(
             replacements[index] = instruction.replace(
                 operation=Barrier(len(qubits), label=operation.label),
                 qubits=qubits,
+            )
+        elif isinstance(operation, SwapGate) and not _is_native_swap(operation):
+            # DAG conversion can pack an authored SWAP subclass as native,
+            # although timing must still use the original gate's classification.
+            replacements[index] = instruction.replace(
+                operation=Instruction("gate_timing", 2, 0, [])
             )
         else:
             arguments = _dag_timing_arguments(instruction, clbits, variables)
@@ -1257,7 +1251,7 @@ def _topology_schedule_plan(
     sw_reconf = limits.switch_reconfig_delay
     no_link_or_ports = link_cap == 0 or not any(ports)
 
-    sp = arch.qpu_shortest_paths()
+    sp = arch._validated_qpu_shortest_paths()
     classical_ticks, scale = _effective_classical_rtt_tick_ratio(cfg, lat)
     penalty = _PENALTY_TICKS * scale
 
@@ -1770,7 +1764,7 @@ def audit_topology_schedule_plan(
     lat = _validate_schedule_inputs(arch, model)
     cfg = arch.cfg
     n_qpus = cfg.n_qpus
-    sp = arch.qpu_shortest_paths()
+    sp = arch._validated_qpu_shortest_paths()
     ports = arch._communication_port_counts()
     limits = _network_limits(cfg)
     link_cap = limits.link_capacity
@@ -2501,7 +2495,7 @@ def estimate_entanglement_schedule(
     else:
         _require_schedule_plan_for(plan, mapped, arch, ports)
 
-    sp = arch.qpu_shortest_paths()
+    sp = arch._validated_qpu_shortest_paths()
     oneq = clock.ticks(lat.oneq)
     twoq = clock.ticks(lat.twoq)
     swap = clock.ticks(lat.swap)
@@ -3295,6 +3289,9 @@ def audit_entanglement_schedule(
         One description per violated property, in the order found. Empty means
         the summary is consistent and feasible.
     """
+    if not isinstance(summary, EntanglementScheduleSummary):
+        return ("summary must be an EntanglementScheduleSummary",)
+
     lat = _validate_schedule_inputs(arch, model, exact_gate_costs=True)
     clock = _EntanglementClock(arch.cfg, model, lat)
     # A summary rebuilt from entanglement_plan.json holds each edge as a list.
@@ -3358,7 +3355,7 @@ def audit_entanglement_schedule(
             problems.append(str(error))
             return tuple(problems)
 
-    sp = arch.qpu_shortest_paths()
+    sp = arch._validated_qpu_shortest_paths()
     blocks = _routable_schedule_blocks(plan.blocks, sp, link_cap)
     if supplied and (problem := _schedule_plan_port_problem(plan, blocks, ports)):
         return (*problems, problem)
@@ -4817,7 +4814,7 @@ def _normalized_port_budget(
         ports_per_qpu, Sequence
     ):
         raise ValueError("ports_per_qpu must be an integer or a sequence of integers")
-    if len(ports_per_qpu) != n_qpus:
+    if _physical_count(ports_per_qpu) != n_qpus:
         raise ValueError("ports_per_qpu length must match n_qpus")
     return [
         _validated_nonnegative_int(value, label=f"ports_per_qpu[{index}]")

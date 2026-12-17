@@ -1747,6 +1747,58 @@ def test_refinement_rejects_moves_that_do_not_reduce_the_cut() -> None:
         assert loads == [2, 0]
 
 
+@pytest.mark.parametrize(
+    ("counter_type", "capacity"), [(np.int8, 128), (np.uint8, 256)]
+)
+def test_refinement_preserves_capacity_with_narrow_load_counters(
+    counter_type: Any, capacity: int
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part = [0] * (capacity - 1) + [1, 1]
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in part]
+    # Both remote qubits want the single free slot. The strong local edge
+    # keeps their common neighbor in place throughout refinement.
+    neighbors[0] = [(1, 100.0), (capacity - 1, 1.0), (capacity, 1.0)]
+    expected_part, _ = refine_local_moves(
+        part.copy(), [capacity - 1, 2], neighbors, capacity, seed=0
+    )
+    loads = [counter_type(capacity - 1), counter_type(2)]
+
+    refined, updated_loads = refine_local_moves(
+        part, loads, neighbors, capacity, seed=0
+    )
+
+    assert refined is part
+    assert updated_loads is loads
+    assert refined == expected_part
+    assert loads == [refined.count(0), refined.count(1)] == [capacity, 1]
+
+
+@pytest.mark.parametrize(
+    ("part", "loads", "neighbors", "message"),
+    [
+        ([0, 0, 1], [1, 2], [[], [], [(0, 1.0)]], "loads do not match"),
+        ([0, 1, 1], [1, 2], [[(-1, 1.0)], [], []], "neighbor must be non-negative"),
+        ([0, 0, 0], [3, 0], [[], [], []], "part exceeds capacity"),
+    ],
+)
+def test_refinement_rejects_inconsistent_geometry_before_moving(
+    part: list[int],
+    loads: list[int],
+    neighbors: list[list[tuple[int, float]]],
+    message: str,
+) -> None:
+    from quport.partition import refine_local_moves
+
+    original_part, original_loads = part.copy(), loads.copy()
+    with pytest.raises(ValueError, match=message):
+        refine_local_moves(part, loads, neighbors, capacity=2, max_passes=1, seed=0)
+
+    assert part == original_part
+    assert loads == original_loads
+
+
 def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:
     from quport.interaction import cut_weight
     from quport.partition import refine_local_moves

@@ -1449,17 +1449,22 @@ def test_qasm_symbolic_phase_roundtrip_preserves_binding_mode(
 
 
 def test_qasm_ignores_phase_binding_text_inside_a_block_comment(tmp_path: Path) -> None:
+    from cmath import exp
+
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.quantum_info import Operator
 
     path = tmp_path / "comment.qasm"
     path.write_text(
         "OPENQASM 3.0; input float[64] theta; qubit q;\n"
-        "/*\n// quport: phase binding gate\n*/ gphase(theta);\n",
+        "/*\n// quport: phase binding header\n*/ gphase(theta);\n",
         encoding="utf-8",
     )
     loaded = _load_qasm_circuit(str(path))
-    assert Operator(loaded.assign_parameters({"theta": 2**51 * pi})).data[0, 0] == 1
+    for value in (-1e-16, 2**51 * pi):
+        actual = Operator(loaded.assign_parameters({"theta": value})).data[0, 0]
+        tolerance = 1e-30 if abs(value) < 1 else 5e-16
+        assert actual == pytest.approx(exp(1j * value), rel=0, abs=tolerance)
 
 
 def test_input_qasm_loader_round_trips_small_phase_in_a_custom_gate(

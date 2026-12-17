@@ -49,7 +49,7 @@ unless ``max_nodes`` is exhausted, which the return value reports.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import ClassVar, Literal, Protocol
@@ -598,11 +598,16 @@ def _validate_feasible(part: Sequence[int], n_qpus: int, capacity: int) -> list[
     could score below the optimum and be reported as a heuristic that beat the
     proved optimum, when the real fault is that it solved a different problem.
     """
-    if isinstance(part, str | bytes | bytearray):
-        raise ValueError("part must be a sequence of integer QPU indices")
+    invalid_part = "part must be a sequence of integer QPU indices"
+    if isinstance(part, str | bytes | bytearray | Mapping | Set):
+        raise ValueError(invalid_part)
+    try:
+        labels = iter(part)
+    except TypeError:
+        raise ValueError(invalid_part) from None
     assignments: list[int] = []
     loads: dict[int, int] = {}
-    for index, label in enumerate(part):
+    for index, label in enumerate(labels):
         if not _is_integral_index(label):
             raise ValueError(f"part[{index}] must be an integer QPU index")
         qpu = int(label)

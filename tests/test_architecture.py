@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("qiskit")
 
-from quport.architecture import MultiQPUArchitecture
+from quport.architecture import MultiQPUArchitecture, QPUBlock
 from quport.config import MultiQPUConfig
 
 
@@ -598,6 +598,141 @@ def test_custom_port_ranges_define_realizable_interconnect_links(
     (round_trace,) = layer.remote_rounds
     assert round_trace.unschedulable_ops == 1
     assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+
+@pytest.mark.parametrize(
+    ("ports", "message"),
+    [
+        ([4], "physical qubit index out of range"),
+        ([3], "belongs to QPU 1, expected QPU 0"),
+        ([1, 1], "reuses a physical qubit"),
+    ],
+)
+def test_architecture_rejects_invalid_custom_communication_positions(
+    ports: list[int], message: str
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            if qpu_id == 0:
+                return QPUBlock(compute=[0], comm=ports)
+            return super().block_of_qpu(qpu_id)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    for build in (
+        arch.qpu_graph,
+        arch._communication_port_counts,
+        arch.build_interconnect_coupling_map,
+        arch.build_coupling_map,
+        lambda: arch.build_intra_coupling_map(0),
+    ):
+        with pytest.raises(ValueError, match=message):
+            build()
+
+
+def test_architecture_validates_custom_owners_with_default_blocks() -> None:
+    class CustomOwnerArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return 1 if physical == 1 else super().qpu_of_phys(physical)
+
+    arch = CustomOwnerArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+
+    for build in (
+        arch.qpu_graph,
+        arch._communication_port_counts,
+        arch.build_interconnect_coupling_map,
+        arch.build_coupling_map,
+        lambda: arch.build_intra_coupling_map(0),
+    ):
+        with pytest.raises(ValueError, match="physical qubit 1 belongs to QPU 1"):
+            build()
+
+
+@pytest.mark.parametrize(
+    ("compute", "message"),
+    [
+        ([4], "physical qubit index out of range"),
+        ([1], "reuses a physical qubit"),
+    ],
+)
+def test_intra_coupling_rejects_invalid_custom_compute_positions(
+    compute: list[int], message: str
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            if qpu_id == 0:
+                return QPUBlock(compute=compute, comm=[1])
+            return super().block_of_qpu(qpu_id)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    assert arch.qpu_graph() == [[1], [0]]
+    assert arch._communication_port_counts() == [1, 1]
+    with pytest.raises(ValueError, match=message):
+        arch.build_coupling_map()
+    with pytest.raises(ValueError, match=message):
+        arch.build_intra_coupling_map(0)
+
+
+@pytest.mark.parametrize("custom_owner", [False, True])
+def test_custom_qpu_graph_keeps_large_strided_port_ranges_sparse(
+    custom_owner: bool,
+) -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            compute, ports = super()._block_ranges(qpu_id)
+            return compute, ports[::-2]
+
+    class CustomOwnerArchitecture(CustomArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return super().qpu_of_phys(physical)
+
+    slots = 2**70
+    architecture = CustomOwnerArchitecture if custom_owner else CustomArchitecture
+    arch = architecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=slots)
+    )
+
+    assert arch.qpu_graph() == [[1], [0]]
+    assert arch._communication_port_counts() == [slots // 2, slots // 2]
+
+
+def test_custom_qpu_graph_validates_owner_of_a_dedicated_interior_port() -> None:
+    class CustomArchitecture(MultiQPUArchitecture):
+        def _block_ranges(self, qpu_id: int) -> tuple[range, range]:
+            return super()._block_ranges(qpu_id)
+
+        def qpu_of_phys(self, physical: int) -> int:
+            return 1 if physical == 2 else super().qpu_of_phys(physical)
+
+    arch = CustomArchitecture(
+        MultiQPUConfig(
+            n_qpus=3,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=4,
+            inter_topology="clos",
+        )
+    )
+
+    with pytest.raises(ValueError, match="physical qubit 2 belongs to QPU 1"):
+        arch.qpu_graph()
+
+
+def test_qpu_shortest_paths_rejects_a_graph_with_extra_qpus() -> None:
+    class CustomGraphArchitecture(MultiQPUArchitecture):
+        def qpu_graph(self) -> list[list[int]]:
+            return [[2], [2], [0, 1]]
+
+    arch = CustomGraphArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+
+    with pytest.raises(ValueError, match="QPU graph has 3 rows for 2 configured QPUs"):
+        arch.qpu_shortest_paths()
 
 
 @pytest.mark.parametrize("intra_topology", ["clique", "line", "ring", "grid2d"])

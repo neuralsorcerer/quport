@@ -1179,8 +1179,13 @@ def test_qpu_shortest_paths_require_reciprocal_integer_links(
         paths.path(0, 1)
 
 
-def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
+@pytest.mark.parametrize("include_adjacency", [False, True])
+def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection(
+    include_adjacency: bool,
+) -> None:
     sp = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    if not include_adjacency:
+        sp = QpuShortestPaths(sp.dist, sp.next_hop)
     sp.next_hop[0][2] = 1
     with pytest.raises(ValueError, match="does not match the recorded distance"):
         sp.path(0, 2)
@@ -1190,13 +1195,21 @@ def test_qpu_shortest_paths_reject_a_known_detour_or_disconnection() -> None:
         sp.path(0, 2)
 
 
-def test_qpu_shortest_paths_reject_partial_routes_to_unreachable_qpus() -> None:
+@pytest.mark.parametrize("include_adjacency", [False, True])
+def test_qpu_shortest_paths_reject_partial_routes_to_unreachable_qpus(
+    include_adjacency: bool,
+) -> None:
     paths = all_pairs_shortest_paths([[1], [0], []])
+    if not include_adjacency:
+        paths = QpuShortestPaths(paths.dist, paths.next_hop)
     assert paths.path(0, 2) == []
+    assert path_edges(paths, 0, 2) == []
 
     paths.next_hop[0][2] = 1
     with pytest.raises(ValueError, match="starts a route to an unreachable QPU"):
         paths.path(0, 2)
+    with pytest.raises(ValueError, match="starts a route to an unreachable QPU"):
+        path_edges(paths, 0, 2)
 
 
 @pytest.mark.parametrize(

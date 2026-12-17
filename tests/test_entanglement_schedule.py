@@ -2707,8 +2707,23 @@ def test_schedule_rejects_invalid_arguments() -> None:
         estimate_entanglement_schedule(qc, arch, LatencyModel(), plan=object())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="must be an integer or a sequence"):
         estimate_entanglement_schedule(qc, arch, LatencyModel(), ports_per_qpu="2")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("ports", [[1], range(2**70)])
+def test_schedule_and_audit_reject_incorrect_port_sequence_length(
+    ports: list[int] | range,
+) -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch()
+    qc = QuantumCircuit(arch.n_phys)
+    model = LatencyModel()
+    summary = estimate_entanglement_schedule(qc, arch, model)
+
     with pytest.raises(ValueError, match="length must match n_qpus"):
-        estimate_entanglement_schedule(qc, arch, LatencyModel(), ports_per_qpu=[1])
+        estimate_entanglement_schedule(qc, arch, model, ports_per_qpu=ports)
+    with pytest.raises(ValueError, match="length must match n_qpus"):
+        audit_entanglement_schedule(summary, qc, arch, model, ports_per_qpu=ports)
 
 
 def test_schedule_and_audit_reject_a_plan_for_a_different_circuit() -> None:
@@ -4592,6 +4607,16 @@ def test_entanglement_preserves_small_port_holds_far_out_on_a_timeline():
         forged, mapped, arch, model, plan=plan, ports_per_qpu=ports
     )
     assert sum("hold ports for at least" in problem for problem in problems) == 2
+
+
+def test_audit_reports_a_raw_summary_manifest() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    summary, mapped, arch, model, plan = _scheduled_case()
+
+    assert audit_entanglement_schedule(
+        summary.to_dict(), mapped, arch, model, plan=plan  # type: ignore[arg-type]
+    ) == ("summary must be an EntanglementScheduleSummary",)
 
 
 def test_audit_takes_a_summary_rebuilt_from_json():

@@ -15,7 +15,7 @@ from qiskit import QuantumCircuit
 
 from quport.architecture import MultiQPUArchitecture
 from quport.config import LatencyModel, MultiQPUConfig
-from quport.network import UNREACHABLE_DISTANCE
+from quport.network import UNREACHABLE_DISTANCE, QpuShortestPaths
 from quport.schedule import (
     UNSCHEDULABLE_PENALTY,
     LayerScheduleTrace,
@@ -346,6 +346,48 @@ def test_topology_estimator_handles_disconnected_qpus_with_penalty_not_crash() -
     assert summary.remote_ops == 1
     assert summary.remote_rounds == 1
     assert summary.makespan >= UNSCHEDULABLE_PENALTY
+
+
+@pytest.mark.parametrize(
+    ("paths", "message"),
+    [
+        (
+            QpuShortestPaths([[0, 1], [1, 0]], [[0, -1], [-1, 1]]),
+            "before reaching a connected QPU",
+        ),
+        (
+            QpuShortestPaths(
+                [[0, 2, 1], [2, 0, 1], [1, 1, 0]],
+                [[0, 2, 2], [2, 1, 2], [0, 1, 2]],
+            ),
+            "distance table must be square for 2 configured QPUs",
+        ),
+    ],
+)
+def test_resource_schedulers_reject_inconsistent_qpu_route_tables(
+    paths: QpuShortestPaths, message: str
+) -> None:
+    class BrokenRouteArchitecture(MultiQPUArchitecture):
+        def qpu_shortest_paths(self) -> QpuShortestPaths:
+            return paths
+
+    cfg = MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    arch = BrokenRouteArchitecture(cfg)
+    qc = QuantumCircuit(arch.n_phys)
+    qc.cx(0, 2)
+    model = LatencyModel()
+    valid_arch = MultiQPUArchitecture(cfg)
+    plan = estimate_topology_schedule_plan(qc, valid_arch, model)
+    summary = estimate_entanglement_schedule(qc, valid_arch, model)
+
+    with pytest.raises(ValueError, match=message):
+        estimate_topology_schedule_plan(qc, arch, model)
+    with pytest.raises(ValueError, match=message):
+        audit_topology_schedule_plan(plan, arch, model, qc)
+    with pytest.raises(ValueError, match=message):
+        estimate_entanglement_schedule(qc, arch, model)
+    with pytest.raises(ValueError, match=message):
+        audit_entanglement_schedule(summary, qc, arch, model)
 
 
 def test_topology_estimator_disconnected_pairs_are_unschedulable_even_with_zero_latencies() -> (
@@ -1571,6 +1613,27 @@ def test_schedule_estimators_reject_invalid_qpu_mapping_values(
         estimate_parallel_makespan_topology,
     ):
         with pytest.raises(ValueError, match=error_pattern):
+            estimator(qc, arch, LatencyModel())
+
+
+def test_schedule_estimators_reject_wires_beyond_the_physical_device() -> None:
+    class CustomOwnerArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return 0 if physical >= self.n_phys else super().qpu_of_phys(physical)
+
+    arch = CustomOwnerArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    qc = QuantumCircuit(arch.n_phys + 1)
+    qc.x(arch.n_phys)
+
+    for estimator in (
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_parallel_makespan_topology,
+        estimate_entanglement_schedule,
+    ):
+        with pytest.raises(ValueError, match="physical qubit index out of range"):
             estimator(qc, arch, LatencyModel())
 
 
@@ -4302,13 +4365,25 @@ def test_a_zero_qubit_gate_named_barrier_is_scheduled_as_a_gate() -> None:
 
 def test_only_qiskits_swap_is_charged_swap_latency() -> None:
     """A custom ``swap`` that is one CX cost three times a CX in every estimator."""
+    from qiskit.circuit.library import CXGate, SwapGate
+
+    class AuthoredSwap(SwapGate):
+        def __array__(self, dtype=None, copy=None):
+            return CXGate().__array__(dtype=dtype, copy=copy)
+
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
     )
     one_cx = QuantumCircuit(2)
     one_cx.cx(0, 1)
     model = LatencyModel()
-    for gate, expected in ((_named("swap", one_cx), model.twoq), (None, model.swap)):
+    authored_swap = AuthoredSwap().to_mutable()
+    authored_swap.name = "authored_swap"
+    for gate, expected in (
+        (_named("swap", one_cx), model.twoq),
+        (authored_swap, model.twoq),
+        (None, model.swap),
+    ):
         qc = QuantumCircuit(2)
         if gate is None:
             qc.swap(0, 1)

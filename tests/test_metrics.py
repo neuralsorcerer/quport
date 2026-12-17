@@ -101,6 +101,49 @@ def test_compute_metrics_accepts_idle_nonphysical_operands_in_a_box() -> None:
     assert metrics.n_2q == metrics.remote_2q == 0
 
 
+def test_deeply_nested_boxes_preserve_counts_and_physical_operands() -> None:
+    from sys import getrecursionlimit, setrecursionlimit
+
+    from qiskit.circuit import BoxOp
+
+    from quport.interaction import extract_temporal_twoq_weights, extract_twoq_weights
+    from quport.metrics import count_ops
+
+    arch = _two_qpu_arch()
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    depth = 160
+    for _ in range(depth):
+        parent = QuantumCircuit(2)
+        parent.append(BoxOp(body), [0, 1], copy=False)
+        body = parent
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.append(BoxOp(body), [3, 0], copy=False)
+
+    previous_limit = getrecursionlimit()
+    try:
+        setrecursionlimit(depth)
+        counts = count_ops(circuit)
+        metrics = compute_metrics(circuit, arch)
+        weights = extract_twoq_weights(circuit)
+        decayed = extract_temporal_twoq_weights(circuit, decay=0.5, block_operands=True)
+    except RecursionError:
+        # Formatting the full recursive traceback can compare nested Qiskit
+        # circuits, which itself may exhaust the native stack.
+        pytest.fail(
+            "circuit analysis exceeded the Python recursion limit", pytrace=False
+        )
+    finally:
+        setrecursionlimit(previous_limit)
+
+    assert counts == {"box": depth + 1, "cx": 1}
+    assert metrics == CircuitMetrics(
+        swaps=0, depth=1, size=1, n_1q=0, n_2q=1, remote_2q=1
+    )
+    assert weights == {(0, 3): 1}
+    assert decayed == {(0, 3): 1.5}
+
+
 def test_count_ops_tallies_each_instruction_once() -> None:
     from qiskit import QuantumCircuit
 
@@ -229,6 +272,35 @@ def test_custom_gates_named_swap_do_not_add_swap_cost() -> None:
     assert (metrics.swaps, metrics.n_1q, metrics.n_2q) == (1, 1, 2)
     model = LatencyModel(oneq=1.0, twoq=2.0, swap=4.0)
     assert estimate_cost(metrics, model).local == 9.0
+
+
+def test_swap_subclass_with_a_custom_matrix_uses_two_qubit_cost() -> None:
+    import numpy as np
+    from qiskit.circuit.library import CXGate, SwapGate
+    from qiskit.quantum_info import Operator
+
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+
+    class AuthoredSwap(SwapGate):
+        def __array__(self, dtype=None, copy=None):
+            return CXGate().__array__(dtype=dtype, copy=copy)
+
+    gate = AuthoredSwap().to_mutable()
+    gate.name = "authored_swap"
+    gate.label = "authored label"
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys, metadata={"source": "authored"})
+    circuit.append(gate, [0, 1])
+    operation = circuit.data[0].operation
+    np.testing.assert_array_equal(Operator(operation).data, np.eye(4)[:, [0, 3, 2, 1]])
+
+    metrics = compute_metrics(circuit, arch)
+
+    assert (metrics.swaps, metrics.n_2q) == (0, 1)
+    assert estimate_cost(metrics, LatencyModel(twoq=2.0, swap=4.0)).local == 2.0
+    assert (operation.name, operation.label) == ("authored_swap", "authored label")
+    assert circuit.metadata == {"source": "authored"}
 
 
 def test_metrics_count_the_gates_inside_control_flow() -> None:

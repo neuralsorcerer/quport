@@ -27,7 +27,6 @@ from io import StringIO
 from itertools import groupby, islice
 from keyword import iskeyword
 from pathlib import Path
-from sys import float_info
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -48,6 +47,7 @@ from qiskit.circuit import (
     ForLoopOp,
     Gate,
     IfElseOp,
+    Instruction,
     Measure,
     Parameter,
     ParameterExpression,
@@ -75,8 +75,12 @@ from qiskit.circuit.library import (
     GlobalPhaseGate,
     MCPhaseGate,
     PauliGate,
+    PhaseGate,
+    RXGate,
+    RYGate,
     RZGate,
     UCRZGate,
+    UnitaryGate,
 )
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
 
@@ -109,7 +113,7 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
-from quport._qiskit_compat import _assign_parameters_copy
+from quport._qiskit_compat import _assign_parameters_copy, _detach_parameterized_blocks
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import is_directive, is_standard_gate, is_standard_namesake
@@ -399,6 +403,13 @@ class RemoteOp:
             arguments = _packed_control_parameters(arguments)
         if digest is not None:
             arguments = tuple(map(_closed_gate_parameter, arguments))
+            if (
+                self.name == "unitary"
+                and len(arguments) == 1
+                and isinstance(matrix := arguments[0], np.ndarray)
+                and matrix.shape == (4, 4)
+            ):
+                arguments = (matrix.tolist(),)
         params = _json_safe_sequence(
             tuple(map(_gate_argument_manifest_value, arguments)), set(), _WRITTEN
         )
@@ -968,17 +979,29 @@ def _qasm_safe_inputs(
 
 
 class _InconsistentPackedOperands(ValueError):
-    """A shared gate lost operand data that QuPort cannot reconstruct."""
+    """A shared instruction lost operand data that QuPort cannot reconstruct."""
+
+
+def _packed_unitary_matrix(
+    instruction: CircuitInstruction, operation: object
+) -> np.ndarray | None:
+    """Read Qiskit's native matrix storage without calling a Python override."""
+    if (
+        not isinstance(operation, UnitaryGate)
+        or operation.name != "unitary"
+        or instruction.params
+    ):
+        return None
+    matrix = instruction.matrix
+    return matrix if isinstance(matrix, np.ndarray) else None
 
 
 def _packed_operand_view(
     circuit: QuantumCircuit, *, is_control_body: bool = False
 ) -> QuantumCircuit:
     """Recover stored operands of known gates after a shared Qiskit bind."""
-    if not is_control_body:
-        has_control_flow = getattr(circuit, "has_control_flow_op", None)
-        if has_control_flow is not None and not has_control_flow():
-            return circuit
+    active_definitions: set[int] = set()
+    unchanged_scopes: dict[tuple[int, bool], QuantumCircuit] = {}
 
     def differs(stored: object, exposed: object) -> bool:
         if stored is exposed:
@@ -1002,8 +1025,8 @@ def _packed_operand_view(
         )
 
     def restore(
-        operation: Gate | AnnotatedOperation, stored: Sequence[Any]
-    ) -> Gate | AnnotatedOperation:
+        operation: Instruction | AnnotatedOperation, stored: Sequence[Any]
+    ) -> Instruction | AnnotatedOperation:
         if type(operation) is AnnotatedOperation and isinstance(
             operation.base_op, Gate
         ):
@@ -1022,7 +1045,7 @@ def _packed_operand_view(
                 if native.name == operation.name:
                     return native
             elif (
-                type(operation) in (GlobalPhaseGate, RZGate)
+                type(operation) in (GlobalPhaseGate, PhaseGate, RXGate, RYGate, RZGate)
                 and operation._definition is None
             ):
                 native = type(operation)(angle, label=operation.label)
@@ -1056,12 +1079,39 @@ def _packed_operand_view(
                 recovered_scalar.label = operation.label
                 return recovered_scalar
         raise _InconsistentPackedOperands(
-            f"gate {operation.name!r} has inconsistent stored and exposed Qiskit operands"
+            f"instruction {operation.name!r} has inconsistent stored and exposed Qiskit operands"
         )
 
+    def restore_definition(operation: Any) -> Any:
+        base = operation.base_op if type(operation) is AnnotatedOperation else operation
+        if type(base) not in (Gate, Instruction):
+            return operation
+        # An authored definition can contain a control body even when the
+        # enclosing circuit has no control-flow instruction of its own.
+        definition = base._definition
+        if definition is None or (identity := id(definition)) in active_definitions:
+            return operation
+        active_definitions.add(identity)
+        try:
+            updated = scope(definition, nested=False)
+        finally:
+            active_definitions.remove(identity)
+        if updated is definition:
+            return operation
+        rebuilt = base.copy()
+        rebuilt.definition = updated
+        if base is not operation:
+            return AnnotatedOperation(rebuilt, operation.modifiers.copy())
+        return rebuilt
+
     def scope(block: QuantumCircuit, *, nested: bool) -> QuantumCircuit:
+        key = (id(block), nested)
+        if key in unchanged_scopes:
+            return block
         replacements: dict[int, CircuitInstruction] = {}
         for index, item in enumerate(block.data):
+            if not nested and item.is_standard_gate():
+                continue
             operation = item.operation
             if isinstance(operation, ControlFlowOp):
                 blocks = operation.blocks
@@ -1074,9 +1124,23 @@ def _packed_operand_view(
                     if isinstance(operation, ForLoopOp):
                         _carry_unused_uint_loop_declaration(operation, rebound)
                     replacements[index] = item.replace(operation=rebound)
-            elif nested and isinstance(operation, Gate | AnnotatedOperation):
+                continue
+            if nested and (
+                type(operation) is Instruction
+                or isinstance(operation, Gate | AnnotatedOperation)
+            ):
                 stored = item.params
                 exposed = operation.params
+                if (
+                    not stored
+                    and len(exposed) == 1
+                    and isinstance(exposed[0], np.ndarray)
+                    and (matrix := _packed_unitary_matrix(item, operation)) is not None
+                    and _arrays_equal(matrix, exposed[0])
+                ):
+                    # A native unitary's matrix is packed separately from
+                    # its parameter list; the exposed operand still agrees.
+                    continue
                 mismatched = len(stored) != len(exposed) or any(
                     differs(before, after)
                     for before, after in zip(stored, exposed, strict=True)
@@ -1097,7 +1161,14 @@ def _packed_operand_view(
                     replacements[index] = item.replace(
                         operation=restore(operation, stored)
                     )
+                    continue
+            repaired = restore_definition(operation)
+            if repaired is not operation:
+                replacements[index] = item.replace(operation=repaired)
         if not replacements:
+            # Keep the scope alive for this call's identity cache. Rebuilt
+            # bodies remain independent when callers share the original.
+            unchanged_scopes[key] = block
             return block
         rebuilt = block.copy_empty_like()
         if rebuilt.global_phase != block.global_phase:
@@ -2160,6 +2231,7 @@ def _qasm3_dumps_with_phase(
 
     from qiskit import qasm3
     from qiskit.circuit.library import CU3Gate, CUGate, RGate
+    from qiskit.exceptions import QiskitError
     from qiskit.qasm3 import ast
     from qiskit.qasm3.exceptions import QASM3ExporterError
     from qiskit.qasm3.exporter import (
@@ -2183,6 +2255,7 @@ def _qasm3_dumps_with_phase(
     gate_contexts = count()
     gate_signatures: dict[int, tuple[Gate, tuple[object, ...]]] = {}
     instantiated_gates: dict[int, tuple[Gate, Gate]] = {}
+    unitary_gates: dict[int, tuple[UnitaryGate, np.ndarray, Gate]] = {}
     mcphase_identifiers: dict[tuple[str, int, int], ast.Identifier] = {}
     active_definitions: set[int] = set()
 
@@ -2231,6 +2304,50 @@ def _qasm3_dumps_with_phase(
                 )
         instantiated_gates[identity] = (gate, operation)
         return operation
+
+    def unitary_for_export(
+        instruction: CircuitInstruction, operation: UnitaryGate
+    ) -> Gate:
+        renamed = operation.name != "unitary"
+        if renamed:
+            try:
+                matrix = instruction.matrix
+            except QiskitError:
+                matrix = None
+        else:
+            matrix = _packed_unitary_matrix(instruction, operation)
+        if not isinstance(matrix, np.ndarray):
+            if not renamed or operation.definition is None:
+                return operation
+            # A renamed Python unitary can supply a definition even when its
+            # effective matrix is unavailable.
+            portable = Gate(
+                operation.name, operation.num_qubits, [], label=operation.label
+            )
+            portable.definition = operation.definition
+            return portable
+
+        identity = id(operation)
+        previous = unitary_gates.get(identity)
+        if previous is not None and _arrays_equal(previous[1], matrix):
+            return previous[2]
+        native = UnitaryGate(
+            matrix,
+            label=operation.label,
+            check_input=False,
+            num_qubits=operation.num_qubits,
+        )
+        if renamed:
+            # Some SDK exporters use the original instruction's parameters
+            # even after obtaining a parameterless matrix decomposition.
+            portable = Gate(
+                operation.name, operation.num_qubits, [], label=operation.label
+            )
+            portable.definition = native.definition
+        else:
+            portable = native
+        unitary_gates[identity] = (operation, matrix, portable)
+        return portable
 
     def gate_signature(gate: Gate) -> tuple[object, ...]:
         if isinstance(gate, _DeferredControlledPhaseGate | _DeferredScalarPhaseGate):
@@ -2814,6 +2931,9 @@ def _qasm3_dumps_with_phase(
 
         def build_gate_call(self, instruction: CircuitInstruction) -> ast.Statement:
             operation = instruction.operation
+            if isinstance(operation, UnitaryGate):
+                operation = unitary_for_export(instruction, operation)
+                instruction = instruction.replace(operation=operation)
             if isinstance(operation, _DeferredControlledPhaseGate):
                 return QuantumGlobalPhase(
                     [self._deferred_phase_term(operation)],
@@ -4317,7 +4437,7 @@ def reassemble_distributed_program(
 
     _merge_local_phases(out, phases, scalar_phases)
     # Binding a returned circuit must preserve the source programs' bodies.
-    return _assign_parameters_copy(out, {}) if out.num_parameters else out
+    return _detach_parameterized_blocks(out) if out.num_parameters else out
 
 
 def _expression_classical_bits(node: expr.Expr) -> Iterator[Clbit]:
@@ -5162,7 +5282,95 @@ def _control_body_gate(
 def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
     """Describe fully bound definitions over portable quantum gates."""
     active: set[int] = set()
-    known: dict[int, tuple[QuantumCircuit, dict[str, str]]] = {}
+    known: dict[tuple[int, bool], tuple[QuantumCircuit, dict[str, str]]] = {}
+
+    def describe_box(box: BoxOp, wires: Sequence[int]) -> dict[str, Any] | None:
+        (block,) = box.blocks
+        if (
+            getattr(box, "annotations", ())
+            or block.num_clbits
+            or block.num_vars
+            or block.num_stretches
+            or block.parameters
+            or not wires
+            or {qubit for item in block.data for qubit in item.qubits}
+            != set(block.qubits)
+        ):
+            # A box's OpenQASM syntax has no explicit operand list. Idle
+            # formal wires and nonportable scope data cannot be attested.
+            return None
+        duration = _control_duration(box.duration, box.unit)
+        if box.duration is not None and (
+            duration is None
+            or (literal := finite_phase_angle(duration.get("value", 0))) is None
+            or literal < 0
+        ):
+            return None
+        positions = dict(zip(block.qubits, wires, strict=True))
+        proof = records(block, positions, diagonal_name=False)
+        if proof is None:
+            return None
+        body, phase = proof
+        return {"box_duration": duration, "box_body": body, **phase}
+
+    def records(
+        definition: QuantumCircuit,
+        positions: Mapping[Qubit, int],
+        *,
+        diagonal_name: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[str]]] | None:
+        identity = id(definition)
+        if identity in active:
+            return None
+        header = 0.0 if diagonal_name else _control_gate_angle(definition.global_phase)
+        if header is None:
+            return None
+        phase = Fraction(header)
+        active.add(identity)
+        try:
+            body = []
+            for item in definition.data:
+                operation = item.operation
+                wires = [positions[q] for q in item.qubits]
+                child: dict[str, Any] | None
+                if type(operation) is BoxOp:
+                    child = describe_box(operation, wires)
+                    # QASM can reorder a box's formal operands. Its contents
+                    # already use the enclosing gate's ordered wire indices.
+                    wires.sort()
+                elif type(operation) is GlobalPhaseGate:
+                    angle = _control_gate_angle(operation.params[0])
+                    if angle is None:
+                        return None
+                    if not diagonal_name:
+                        # OpenQASM can fold these scalar statements into the
+                        # scope header or split a header into numeric terms.
+                        phase += Fraction(angle)
+                        continue
+                    child = {"gate": "gphase", "angles": [angle]}
+                elif isinstance(operation, _DeferredControlledPhaseGate):
+                    if _control_gate_angle(operation.params[0]) is None:
+                        return None
+                    child = {
+                        "deferred_controlled_phase": _deferred_controlled_phase_record(
+                            operation
+                        )
+                    }
+                else:
+                    child = _control_body_gate(operation, None, (), {})
+                if child is None:
+                    child = visit(operation)
+                if child is None or None in child.get("angles", ()):
+                    return None
+                body.append({"qubits": wires, **child})
+            phase_record = (
+                {"phase_exact": [hex(phase.numerator), hex(phase.denominator)]}
+                if phase
+                else {}
+            )
+            return body, phase_record
+        finally:
+            active.remove(identity)
 
     def visit(gate: Gate) -> dict[str, str] | None:
         if type(gate) is PauliGate:
@@ -5188,9 +5396,7 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
             "diagonal", gate.name
         )
         phase = 0.0
-        if _has_qasm3_phase(definition):
-            if not diagonal_name:
-                return None
+        if diagonal_name and _has_qasm3_phase(definition):
             global_phase = _control_gate_angle(definition.global_phase)
             if global_phase is None:
                 return None
@@ -5198,44 +5404,23 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
         identity = id(definition)
         if identity in active:
             return None
-        if identity in known:
-            return known[identity][1]
+        key = (identity, diagonal_name)
+        if key in known:
+            return known[key][1]
 
-        active.add(identity)
-        try:
-            positions = {qubit: index for index, qubit in enumerate(definition.qubits)}
-            body = []
-            for item in definition.data:
-                operation = item.operation
-                child: dict[str, Any] | None
-                if diagonal_name and type(operation) is GlobalPhaseGate:
-                    child = {
-                        "gate": "gphase",
-                        "angles": [_control_gate_angle(operation.params[0])],
-                    }
-                elif isinstance(operation, _DeferredControlledPhaseGate):
-                    if _control_gate_angle(operation.params[0]) is None:
-                        return None
-                    child = {
-                        "deferred_controlled_phase": _deferred_controlled_phase_record(
-                            operation
-                        )
-                    }
-                else:
-                    child = _control_body_gate(operation, None, (), {})
-                if child is None:
-                    child = visit(operation)
-                if child is None or None in child.get("angles", ()):
-                    return None
-                body.append({"qubits": [positions[q] for q in item.qubits], **child})
-        finally:
-            active.remove(identity)
+        positions = {qubit: index for index, qubit in enumerate(definition.qubits)}
+        proof = records(definition, positions, diagonal_name=diagonal_name)
+        if proof is None:
+            return None
+        body, phase_record = proof
 
         # Source identifiers can be renamed in OpenQASM. The digest covers
         # the actual gate definitions and their ordered operands instead.
-        payload = [definition.num_qubits, body]
+        payload: list[Any] = [definition.num_qubits, body]
         if phase:
             payload.append(phase)
+        elif phase_record:
+            payload.append(phase_record)
         encoded = json.dumps(
             payload,
             allow_nan=False,
@@ -5244,7 +5429,7 @@ def _control_custom_gate(operation: Gate) -> dict[str, str] | None:
         ).encode("ascii")
         record = {"definition_sha256": hashlib.sha256(encoded).hexdigest()}
         # Keep definitions alive while memoizing by identity.
-        known[identity] = (definition, record)
+        known[key] = (definition, record)
         return record
 
     try:
@@ -5534,11 +5719,64 @@ def _two_wire_phase_source_state(operation: Any) -> int | None:
 
 
 def _remote_gate_definition_digest(
-    operation: object, phase_names: Callable[[], Mapping[Parameter, str]]
+    instruction: CircuitInstruction,
+    phase_names: Callable[[], Mapping[Parameter, str]],
 ) -> str | None:
+    operation = instruction.operation
     if (state := _two_wire_phase_source_state(operation)) is not None:
         return _two_wire_phase_digest(operation, state, phase_names)
+    if (
+        type(operation) is UnitaryGate
+        and operation.num_qubits == 2
+        and (matrix := _packed_unitary_matrix(instruction, operation)) is not None
+    ):
+        return _two_wire_unitary_proof(instruction, matrix)
     return _portable_gate_definition_digest(operation)
+
+
+def _two_wire_unitary_proof(
+    instruction: CircuitInstruction, matrix: np.ndarray
+) -> str | None:
+    """Attest a native matrix and its portable OpenQASM gate body together."""
+    from qiskit.exceptions import QiskitError
+    from qiskit.quantum_info import Operator
+
+    operation = instruction.operation
+    tolerance = 1e-12
+    if (
+        operation.num_qubits != 2
+        or matrix.shape != (4, 4)
+        or not np.isfinite(matrix).all()
+        or np.any(np.abs(matrix.real) > 1 + tolerance)
+        or np.any(np.abs(matrix.imag) > 1 + tolerance)
+    ):
+        return None
+    try:
+        native = UnitaryGate(matrix)
+    except ValueError:
+        return None
+    if type(operation) is UnitaryGate:
+        stored = _packed_unitary_matrix(instruction, operation)
+        if stored is None or not _arrays_equal(stored, matrix):
+            return None
+        # Use the same stock synthesis as the native matrix exporter.
+        operation = Gate("unitary", 2, [])
+        operation.definition = native.definition
+    elif type(operation) is not Gate or operation.params:
+        return None
+    body = _portable_gate_definition_digest(operation)
+    if body is None:
+        return None
+    # A reloaded circuit can be checked directly against the matrix from the
+    # manifest. Its originating SDK's synthesis need not be recreated.
+    try:
+        if not np.allclose(Operator(operation).data, matrix, rtol=0, atol=tolerance):
+            return None
+    except QiskitError:
+        return None
+    payload = ["unitary", body, _json_safe_value(matrix.tolist())]
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _deferred_phase_record(
@@ -8087,6 +8325,44 @@ def _same_gate_expression(named: object, actual: object) -> bool:
     return keys[0] == keys[1]
 
 
+def _manifest_complex(parameter: object) -> complex | None:
+    if type(parameter) is complex:
+        entry = parameter
+    elif (
+        isinstance(parameter, Mapping)
+        and parameter.keys() == {"type", "real", "imag"}
+        and parameter["type"] == "complex"
+        and type(parameter["real"]) in (int, float)
+        and type(parameter["imag"]) in (int, float)
+    ):
+        try:
+            entry = complex(parameter["real"], parameter["imag"])
+        except OverflowError:
+            return None
+    else:
+        return None
+    return entry if math.isfinite(entry.real) and math.isfinite(entry.imag) else None
+
+
+def _manifest_unitary_matrix(params: object) -> np.ndarray | None:
+    if not isinstance(params, Sequence) or len(params) != 1:
+        return None
+    (matrix,) = params
+    if isinstance(matrix, np.ndarray):
+        return matrix if matrix.shape == (4, 4) and matrix.dtype.kind == "c" else None
+    if not isinstance(matrix, list | tuple) or len(matrix) != 4:
+        return None
+    rows = []
+    for row in matrix:
+        if not isinstance(row, list | tuple) or len(row) != 4:
+            return None
+        values = [_manifest_complex(value) for value in row]
+        if any(value is None for value in values):
+            return None
+        rows.append(values)
+    return np.array(rows, dtype=complex)
+
+
 def _manifest_diagonal_gate(
     params: Sequence[object], width: int
 ) -> DiagonalGate | None:
@@ -8096,22 +8372,8 @@ def _manifest_diagonal_gate(
         return None
     diagonal = []
     for parameter in params:
-        if type(parameter) is complex:
-            entry = parameter
-        elif (
-            isinstance(parameter, Mapping)
-            and parameter.keys() == {"type", "real", "imag"}
-            and parameter["type"] == "complex"
-            and type(parameter["real"]) in (int, float)
-            and type(parameter["imag"]) in (int, float)
-        ):
-            try:
-                entry = complex(parameter["real"], parameter["imag"])
-            except OverflowError:
-                return None
-        else:
-            return None
-        if not math.isfinite(entry.real) or not math.isfinite(entry.imag):
+        entry = _manifest_complex(parameter)
+        if entry is None:
             return None
         diagonal.append(entry)
     try:
@@ -8146,22 +8408,38 @@ def _check_manifest_describes(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
         )
+    verified_unitary = None
     if digest is not None and digest != _portable_gate_definition_digest(
         source.operation
     ):
-        state = _two_wire_phase_state(op.name)
-        if state is None or digest != _two_wire_phase_digest(
-            source.operation, state, phase_names
-        ):
-            raise ValueError(
-                f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
-            )
-        if (
-            phase_upgrades is not None
-            and (upgrade := _restore_two_wire_phase_precision(source.operation, state))
-            is not None
-        ):
-            phase_upgrades[()] = upgrade
+        matrix = _manifest_unitary_matrix(op.params) if op.name == "unitary" else None
+        if matrix is not None:
+            stored = _packed_unitary_matrix(source, source.operation)
+            if stored is not None and not _arrays_equal(matrix, stored):
+                raise ValueError(
+                    f"remote_ops[{entry}] gives parameters {_manifest_parameter_text((matrix,))}, "
+                    f"but instruction {index} takes {_manifest_parameter_text((stored,))}"
+                )
+        if matrix is not None and digest == _two_wire_unitary_proof(source, matrix):
+            verified_unitary = matrix
+        else:
+            state = _two_wire_phase_state(op.name)
+            if state is None or digest != _two_wire_phase_digest(
+                source.operation, state, phase_names
+            ):
+                raise ValueError(
+                    f"remote_ops[{entry}] gives a different gate definition from instruction {index}"
+                )
+            if (
+                phase_upgrades is not None
+                and (
+                    upgrade := _restore_two_wire_phase_precision(
+                        source.operation, state
+                    )
+                )
+                is not None
+            ):
+                phase_upgrades[()] = upgrade
     # A root operation tag identifies records that name the structure of
     # every control node. Older records only named selectors and typed loops.
     include_structure = isinstance(op.control, Mapping) and "operation" in op.control
@@ -8179,7 +8457,9 @@ def _check_manifest_describes(
     )
     if isinstance(source.operation, ControlFlowOp):
         named_params = _packed_control_parameters(named_params)
-    if digest is not None and type(source.operation) is Gate and not params:
+    if verified_unitary is not None:
+        named_params = params = (verified_unitary,)
+    elif digest is not None and type(source.operation) is Gate and not params:
         # Imported matrix and Pauli definitions take no angles. The saved
         # payload can still be proven through its exact executable definition.
         width = source.operation.num_qubits
@@ -9476,6 +9756,10 @@ def split_into_qpus(
     mapped = _packed_operand_view(mapped)
     reject_classical_storage(mapped, what="split_into_qpus")
     _reject_unscoped_loop_exits(mapped)
+    if mapped.num_parameters:
+        # Local programs and live manifest bodies retain nested operations.
+        # Detach them from a caller that may bind the mapped circuit later.
+        mapped = _detach_parameterized_blocks(mapped)
     n_qpus = arch.cfg.n_qpus
     local: dict[int, QuantumCircuit] = {}
     # Create per-QPU circuits with the full physical register for clarity.
@@ -9656,7 +9940,7 @@ def split_into_qpus(
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
                         definition_sha256=_remote_gate_definition_digest(
-                            op, phase_names
+                            inst, phase_names
                         ),
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
@@ -9717,7 +10001,7 @@ def split_into_qpus(
                         source_operands=source_operands,
                         index_without_phases=index_without_phases,
                         definition_sha256=_remote_gate_definition_digest(
-                            op, phase_names
+                            inst, phase_names
                         ),
                         qasm_input_aliases=_remote_qasm_input_aliases(op, phase_names),
                     )
@@ -10575,12 +10859,15 @@ def _transpile_with_classical_q(
     return restored
 
 
-def _transpile_with_subnormal_angles(
+_TINY_ROTATION_ANGLE_LIMIT = 8 * math.ulp(1.0)
+
+
+def _transpile_with_tiny_angles(
     circuit: QuantumCircuit,
     run: Callable[[QuantumCircuit], QuantumCircuit],
     basis: set[str],
 ) -> QuantumCircuit:
-    """Keep native subnormal angles out of tolerance-based optimizations."""
+    """Keep tiny native angles out of tolerance-based optimizations."""
     protected: dict[Parameter, tuple[float, str, int]] = {}
     names: set[str] = set()
 
@@ -10600,7 +10887,7 @@ def _transpile_with_subnormal_angles(
                 for index, value in enumerate(params):
                     if (
                         not isinstance(value, float)
-                        or not 0 < abs(value) < float_info.min
+                        or not 0 < abs(value) < _TINY_ROTATION_ANGLE_LIMIT
                     ):
                         continue
                     if not protected:
@@ -10646,9 +10933,7 @@ def _transpile_with_subnormal_angles(
             isinstance(phase, ParameterExpression)
             and protected.keys() & phase.parameters
         ):
-            raise ValueError(
-                "routing moved a preserved subnormal angle into a global phase"
-            )
+            raise ValueError("routing moved a preserved tiny angle into a global phase")
         for item in scope.data:
             for index, value in enumerate(getattr(item.operation, "params", ())):
                 if not isinstance(value, ParameterExpression) or not (
@@ -10656,15 +10941,13 @@ def _transpile_with_subnormal_angles(
                 ):
                     continue
                 if not isinstance(value, Parameter) or value in restored:
-                    raise ValueError("routing combined a preserved subnormal angle")
+                    raise ValueError("routing combined a preserved tiny angle")
                 angle, name, position = protected[value]
                 if (item.operation.name, index) != (name, position):
-                    raise ValueError(
-                        "routing changed a preserved subnormal angle's gate"
-                    )
+                    raise ValueError("routing changed a preserved tiny angle's gate")
                 restored[value] = angle
     if restored.keys() != protected.keys():
-        raise ValueError("routing removed a preserved subnormal angle")
+        raise ValueError("routing removed a preserved tiny angle")
     return _assign_parameters_copy(routed, restored)
 
 
@@ -10718,7 +11001,7 @@ def _route_keeping_order(
         run: Callable[[QuantumCircuit], QuantumCircuit],
     ) -> QuantumCircuit:
         if native_basis and options.get("optimization_level") in (1, 2, 3):
-            run = partial(_transpile_with_subnormal_angles, run=run, basis=native_basis)
+            run = partial(_transpile_with_tiny_angles, run=run, basis=native_basis)
         return _transpile_with_classical_q(circuit, run)
 
     if not (holds_order or preserve_legacy_phase):

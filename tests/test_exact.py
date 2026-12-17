@@ -548,10 +548,28 @@ def test_gap_rejects_an_out_of_range_qpu():
         partition_gap([0, 2], 2, 2, objective="cut", weights=weights)
 
 
-@pytest.mark.parametrize("part", ["", b"\x00\x01", bytearray((0, 1))])
-def test_gap_rejects_string_like_placements(part: object) -> None:
+@pytest.mark.parametrize(
+    "part",
+    [
+        "",
+        b"\x00\x01",
+        bytearray((0, 1)),
+        {0: 0, 1: 0, 2: 1},
+        {0, 1, 2},
+        None,
+        np.array(0),
+    ],
+)
+def test_gap_rejects_placements_without_ordered_labels(part: object) -> None:
     with pytest.raises(ValueError, match="part must be a sequence of integer QPU"):
-        partition_gap(cast(Any, part), 2, 1, weights={})
+        partition_gap(cast(Any, part), 3, 2, weights={(0, 1): 4.0})
+
+
+def test_gap_uses_integer_array_labels_in_logical_order() -> None:
+    weights = {(0, 1): 4.0}
+    ordered = cast(Any, np.array([0, 0, 1], dtype=np.int8))
+
+    assert partition_gap(ordered, 3, 2, weights=weights) == PartitionGap(0.0, 0.0, True)
 
 
 def test_no_shipped_strategy_beats_the_proved_optimum():

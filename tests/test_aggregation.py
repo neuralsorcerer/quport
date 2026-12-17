@@ -563,6 +563,7 @@ def test_default_port_budget_follows_custom_communication_ranges() -> None:
         (-1, "ports_per_qpu must be non-negative"),
         ("2", "must be an integer or a sequence"),
         ([1], "length must match n_qpus"),
+        (range(2**70), "length must match n_qpus"),
         ([1, True], r"ports_per_qpu\[1\] must be an integer"),
         ([1, -2], r"ports_per_qpu\[1\] must be non-negative"),
     ],

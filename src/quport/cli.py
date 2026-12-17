@@ -582,6 +582,7 @@ def _load_qasm_circuit(
                     (
                         "unsupported operand type(s) for *:",
                         "ufunc 'isfinite' not supported",
+                        "Unsupported data type for __rmul__",
                     )
                 )
             )

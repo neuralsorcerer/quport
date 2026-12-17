@@ -7,15 +7,15 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from qiskit import QuantumCircuit
-from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, Qubit
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
 
 from quport.architecture import MultiQPUArchitecture
 from quport.entanglement import _is_native_swap
-from quport.interaction import WeightValue, cut_weight
+from quport.interaction import WeightValue, _mapped_operations, cut_weight
 
 
 @dataclass(frozen=True)
@@ -35,13 +35,7 @@ def count_ops(qc: QuantumCircuit) -> Counter[str]:
     of its bodies counts too, so a SWAP that routing placed inside a branch is
     tallied like one outside it.
     """
-    c: Counter[str] = Counter()
-    for inst in qc.data:
-        c[inst.operation.name] += 1
-        if isinstance(inst.operation, ControlFlowOp):
-            for block in inst.operation.blocks:
-                c.update(count_ops(block))
-    return c
+    return Counter(operation.name for operation, _, _ in _mapped_operations(qc))
 
 
 def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMetrics:
@@ -66,38 +60,21 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
             qpu_at[position] = arch.qpu_of_phys(position)
         return qpu_at[position]
 
-    def walk(circuit: QuantumCircuit, positions: Sequence[int]) -> None:
-        nonlocal swaps, n_1q, n_2q, remote_2q
-        qubit_index: dict[Qubit, int] = dict(zip(circuit.qubits, positions))
-        for inst in circuit.data:
-            operation = inst.operation
-            # Compiler directives (barriers) consume no runtime resources;
-            # qiskit's own depth()/size() exclude them with the same check. A
-            # loop's break or continue spans the loop's qubits but is no gate.
-            if getattr(operation, "_directive", False) or isinstance(
-                operation, (BreakLoopOp, ContinueLoopOp)
-            ):
-                continue
-            qubits = [qubit_index[qubit] for qubit in inst.qubits]
-            if isinstance(operation, ControlFlowOp):
-                for block in operation.blocks:
-                    walk(block, qubits)
-                continue
-            if check_physical_indices:
-                for position in qubits:
-                    qpu_of(position)
-            if _is_native_swap(operation):
-                swaps += 1
-            k = len(qubits)
-            if k == 1:
-                n_1q += 1
-            elif k == 2:
-                n_2q += 1
-                if qpu_of(qubits[0]) != qpu_of(qubits[1]):
-                    remote_2q += 1
-
-    # physical qubit indices in the transpiled circuit are qc.qubits indices
-    walk(qc, range(len(qc.qubits)))
+    for operation, qubits, _ in _mapped_operations(qc, skip_directives=True):
+        # A loop's break or continue spans the loop's qubits but is no gate.
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp, ControlFlowOp)):
+            continue
+        if check_physical_indices:
+            for position in qubits:
+                qpu_of(position)
+        if _is_native_swap(operation):
+            swaps += 1
+        if len(qubits) == 1:
+            n_1q += 1
+        elif len(qubits) == 2:
+            n_2q += 1
+            if qpu_of(qubits[0]) != qpu_of(qubits[1]):
+                remote_2q += 1
 
     return CircuitMetrics(
         swaps=swaps,

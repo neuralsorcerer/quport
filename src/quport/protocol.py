@@ -63,6 +63,7 @@ import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, cast
 
 from qiskit import QuantumCircuit, QuantumRegister
@@ -97,7 +98,10 @@ from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
-from quport._qiskit_compat import _legacy_mcx_synthesis
+from quport._qiskit_compat import (
+    _detach_parameterized_blocks,
+    _legacy_mcx_synthesis,
+)
 from quport._validation import (
     _coerce_unitless_float,
     _is_integral_index,
@@ -120,6 +124,7 @@ from quport.distributed import (
     RemoteOp,
     _fresh_register_name,
     _MissingLocalMeasurement,
+    _packed_operand_view,
     reassemble_distributed_program,
 )
 from quport.entanglement import (
@@ -336,6 +341,10 @@ def _build_telegate_circuit(
             "build_telegate_circuit does not support circuits with classical "
             "variables or stretches"
         )
+
+    mapped = _packed_operand_view(mapped)
+    if mapped.parameters:
+        mapped = _detach_parameterized_blocks(mapped)
 
     resolved = _validate_plan(plan, mapped, arch, ports_per_qpu)
     if plan is not None and validate_cat_copies:
@@ -1380,7 +1389,12 @@ def _validated_atol(atol: object) -> float:
     except (TypeError, ValueError, OverflowError):
         raise ValueError("atol must be numeric") from None
     original = _ordered_scalar(atol, value) if value == MIN_VERIFICATION_ATOL else value
-    if not (MIN_VERIFICATION_ATOL <= original and value < 1.0):
+    minimum = (
+        Decimal.from_float(MIN_VERIFICATION_ATOL)
+        if isinstance(original, Decimal)
+        else MIN_VERIFICATION_ATOL
+    )
+    if not (minimum <= original and value < 1.0):
         raise ValueError(
             f"atol must be a finite tolerance in [{MIN_VERIFICATION_ATOL:g}, 1): "
             "below that, rounding in the simulation fails correct programs"

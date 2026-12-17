@@ -15,7 +15,7 @@ from sys import float_info
 from typing import SupportsFloat, SupportsIndex, TypeAlias
 
 from qiskit import QuantumCircuit
-from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp
+from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, Operation
 
 from quport._validation import (
     _coerce_unitless_float,
@@ -57,21 +57,47 @@ def _iter_validated_weights(
         yield i, j, weight
 
 
-def _interaction_steps(
+def _mapped_operations(
     circuit: QuantumCircuit,
-    outer: Sequence[int],
     *,
-    block_operands: bool = False,
-    top: bool = True,
+    skip_directives: bool = False,
+) -> Iterator[tuple[Operation, tuple[int, ...], bool]]:
+    """Visit operations in program order with operands mapped to the root."""
+
+    def scope(
+        body: QuantumCircuit, outer: Sequence[int], top: bool
+    ) -> Iterator[tuple[Operation, tuple[int, ...], bool]]:
+        positions = dict(zip(body.qubits, outer))
+        for inst in body.data:
+            operation = inst.operation
+            if skip_directives and getattr(operation, "_directive", False):
+                continue
+            yield operation, tuple(positions[qubit] for qubit in inst.qubits), top
+
+    pending = [scope(circuit, range(circuit.num_qubits), True)]
+    while pending:
+        item = next(pending[-1], None)
+        if item is None:
+            pending.pop()
+            continue
+        yield item
+        operation, applied, _ = item
+        if isinstance(operation, ControlFlowOp):
+            pending.extend(
+                scope(body, applied, False) for body in reversed(operation.blocks)
+            )
+
+
+def _interaction_steps(
+    circuit: QuantumCircuit, *, block_operands: bool
 ) -> Iterator[tuple[tuple[int, int], ...]]:
     """The two-qubit interactions, in program order, a step at a time.
 
     Each step is a tuple of sorted index pairs: one two-qubit gate's pair,
     or the links a control-flow operation's operands share (below).
 
-    ``outer[k]`` is the index, in the circuit being analysed, of ``circuit``'s
-    qubit ``k``. The gates in a control-flow operation's bodies count on the
-    qubits the block applies them to -- once each, in every branch -- as
+    The gates in a control-flow operation's bodies count on the qubits the
+    block applies them to -- once each, in every branch -- as
     :func:`quport.metrics.compute_metrics` counts them, so wrapping gates in a
     ``box`` or a condition does not hide them; the operation itself is no
     interaction. A loop's ``break`` or ``continue`` spans the loop's qubits but
@@ -85,11 +111,8 @@ def _interaction_steps(
     links are one step, ahead of the body's. A nested operation adds nothing
     more, since it runs wherever its enclosing one is gathered.
     """
-    position = {qubit: outer[index] for index, qubit in enumerate(circuit.qubits)}
-    for inst in circuit.data:
-        operation = inst.operation
+    for operation, applied, top in _mapped_operations(circuit):
         if isinstance(operation, ControlFlowOp):
-            applied = [position[qubit] for qubit in inst.qubits]
             if block_operands and top and applied:
                 first = applied[0]
                 links = tuple(
@@ -99,18 +122,15 @@ def _interaction_steps(
                 )
                 if links:
                     yield links
-            for block in operation.blocks:
-                yield from _interaction_steps(block, applied, top=False)
             continue
-        if len(inst.qubits) != 2:
+        if len(applied) != 2:
             continue
         # Compiler directives (e.g. a 2-qubit barrier) are not interactions.
         if getattr(operation, "_directive", False):
             continue
         if isinstance(operation, BreakLoopOp | ContinueLoopOp):
             continue
-        i = position[inst.qubits[0]]
-        j = position[inst.qubits[1]]
+        i, j = applied
         if i == j:
             continue
         yield ((i, j) if i < j else (j, i),)
@@ -132,7 +152,7 @@ def extract_twoq_weights(
     This works for random circuits and any circuits with 2Q ops (cx, cz, ecr, rxx, etc.).
     """
     weights: dict[tuple[int, int], int] = defaultdict(int)
-    steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
+    steps = _interaction_steps(qc, block_operands=block_operands)
     for step in steps:
         for edge in step:
             weights[edge] += 1
@@ -313,7 +333,7 @@ def extract_temporal_twoq_weights(
         return {edge: float(count) for edge, count in uniform.items()}
 
     contributions: dict[tuple[int, int], list[float]] = defaultdict(list)
-    steps = _interaction_steps(qc, range(len(qc.qubits)), block_operands=block_operands)
+    steps = _interaction_steps(qc, block_operands=block_operands)
     for t, step in enumerate(steps):
         weight = decay_value**t
         if weight <= float_info.min:

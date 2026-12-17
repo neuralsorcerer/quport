@@ -258,8 +258,8 @@ class QpuShortestPaths:
     def path(self, src: int, dst: int) -> list[int]:
         """Return one shortest path from src to dst (inclusive).
 
-        If the graph is supplied, raise when the recorded route no longer
-        agrees with it.
+        Return an empty list for an unreachable destination. Raise when the
+        route is incomplete or disagrees with the recorded distance or graph.
         """
         next_hop = self.next_hop
         if not _is_nonstring_sequence(next_hop):
@@ -274,24 +274,24 @@ class QpuShortestPaths:
             return [src]
 
         adjacency = self.adj
-        expected_length: int | None = None
-        if adjacency is not None:
-            if not _is_nonstring_sequence(adjacency) or len(adjacency) != n:
-                raise ValueError("shortest-path adjacency dimensions are inconsistent")
-            if not _is_nonstring_sequence(self.dist) or len(self.dist) != n:
-                raise ValueError("shortest-path distance dimensions are inconsistent")
-            distance_row = self.dist[src]
-            if not _is_nonstring_sequence(distance_row) or len(distance_row) != n:
-                raise ValueError("shortest-path distance dimensions are inconsistent")
-            expected_length = _require_nonnegative_int(
-                distance_row[dst], label="shortest-path distance"
-            )
+        if adjacency is not None and (
+            not _is_nonstring_sequence(adjacency) or len(adjacency) != n
+        ):
+            raise ValueError("shortest-path adjacency dimensions are inconsistent")
+        if not _is_nonstring_sequence(self.dist) or len(self.dist) != n:
+            raise ValueError("shortest-path distance dimensions are inconsistent")
+        distance_row = self.dist[src]
+        if not _is_nonstring_sequence(distance_row) or len(distance_row) != n:
+            raise ValueError("shortest-path distance dimensions are inconsistent")
+        expected_length = _require_nonnegative_int(
+            distance_row[dst], label="shortest-path distance"
+        )
 
         out = [src]
         cur = src
         for _ in range(n):
             if cur == dst:
-                if expected_length is not None and len(out) - 1 != expected_length:
+                if len(out) - 1 != expected_length:
                     raise ValueError(
                         "shortest-path next_hop does not match the recorded distance"
                     )
@@ -308,10 +308,7 @@ class QpuShortestPaths:
                 raise ValueError("shortest-path next_hop must contain integer indices")
             nxt = int(hop)
             if nxt == -1:
-                if (
-                    expected_length is not None
-                    and expected_length < UNREACHABLE_DISTANCE
-                ):
+                if expected_length < UNREACHABLE_DISTANCE:
                     raise ValueError(
                         "shortest-path next_hop ends before reaching a connected QPU"
                     )
@@ -319,10 +316,10 @@ class QpuShortestPaths:
                     _require_no_shorter_graph_path(
                         adjacency, src, dst, UNREACHABLE_DISTANCE
                     )
-                    if cur != src:
-                        raise ValueError(
-                            "shortest-path next_hop starts a route to an unreachable QPU"
-                        )
+                if cur != src:
+                    raise ValueError(
+                        "shortest-path next_hop starts a route to an unreachable QPU"
+                    )
                 return []
             if nxt < -1 or nxt >= n:
                 raise ValueError("shortest-path next_hop contains invalid indices")

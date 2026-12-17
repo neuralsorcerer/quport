@@ -2253,6 +2253,29 @@ def test_verifiers_check_the_supplied_tolerance_at_the_rounding_floor() -> None:
     assert verify_telegate_equivalence(empty, arch, atol=minimum)
 
 
+def test_verifiers_accept_decimal_tolerances_with_float_operations_trapped() -> None:
+    from decimal import Decimal, FloatOperation, localcontext
+
+    from quport.protocol import MIN_VERIFICATION_ATOL, verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1)
+    empty = QuantumCircuit(arch.n_phys)
+    minimum = Decimal.from_float(MIN_VERIFICATION_ATOL)
+    below_minimum = minimum.next_minus()
+    assert float(below_minimum) == MIN_VERIFICATION_ATOL
+
+    with localcontext() as context:
+        context.traps[FloatOperation] = True
+        for value in (minimum, str(minimum)):
+            assert verify_telegate_equivalence(empty, arch, atol=value)
+            assert verify_distributed_program(empty, {0: empty}, [], arch, atol=value)
+        for value in (below_minimum, str(below_minimum)):
+            with pytest.raises(ValueError, match="rounding"):
+                verify_telegate_equivalence(empty, arch, atol=value)
+            with pytest.raises(ValueError, match="rounding"):
+                verify_distributed_program(empty, {0: empty}, [], arch, atol=value)
+
+
 def test_a_cross_qpu_gate_the_plan_never_serves_counts_as_unschedulable() -> None:
     """A stale plan used to certify a circuit with a gate left running across QPUs."""
     from quport.config import LatencyModel
@@ -2514,6 +2537,151 @@ def test_nested_symbolic_gates_preserve_the_packet_and_cat_copy() -> None:
     assert list(expanded.circuit.parameters) == [theta]
     assert verify_telegate_equivalence(
         mapped.assign_parameters({theta: 0.7}), arch, plan
+    )
+
+
+@pytest.mark.parametrize("coherent", [False, True])
+def test_telegate_preserves_each_binding_of_a_nested_controlled_phase(
+    coherent: bool,
+) -> None:
+    from qiskit.circuit import IfElseOp, Parameter
+    from qiskit.circuit.library import CPhaseGate
+    from qiskit.quantum_info import Operator
+
+    arch = _arch(compute=1)
+    theta = Parameter("theta")
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    with mapped.if_test((mapped.clbits[0], True)):
+        mapped.append(CPhaseGate(theta, ctrl_state=0), [0, 2])
+
+    def body(circuit: QuantumCircuit) -> QuantumCircuit:
+        return next(
+            item.operation.blocks[0]
+            for item in circuit.data
+            if isinstance(item.operation, IfElseOp)
+        )
+
+    symbolic = build_telegate_circuit(mapped, arch, coherent=coherent).circuit
+    bound = symbolic.assign_parameters({theta: 0.125})
+    assert body(mapped).data[0].operation.params == [theta]
+    assert Operator(body(bound)).data == pytest.approx(
+        Operator(CPhaseGate(0.125, ctrl_state=0)).data, abs=1e-15
+    )
+
+    earlier = mapped.assign_parameters({theta: 0.25})
+    later = mapped.assign_parameters({theta: 0.75})
+    for source, angle in ((earlier, 0.25), (later, 0.75), (mapped, 0.5)):
+        emitted = build_telegate_circuit(source, arch, coherent=coherent).circuit
+        if emitted.parameters:
+            emitted = emitted.assign_parameters({theta: angle})
+        assert Operator(body(emitted)).data == pytest.approx(
+            Operator(CPhaseGate(angle, ctrl_state=0)).data, abs=1e-15
+        )
+
+
+def test_detaching_parameterized_blocks_reuses_unchanged_definition_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections import Counter
+
+    from qiskit.circuit import Gate, Parameter
+
+    from quport._qiskit_compat import _detach_parameterized_blocks
+
+    angle = Parameter("angle")
+    circuit = QuantumCircuit(1)
+    circuit.rz(angle, 0)
+    for depth in range(8):
+        gate = Gate(f"twice_{depth}", 1, [angle])
+        gate.definition = circuit
+        circuit = QuantumCircuit(1)
+        circuit.append(gate, [0], copy=False)
+        circuit.append(gate, [0], copy=False)
+
+    scans: Counter[int] = Counter()
+    data = QuantumCircuit.data
+
+    def counted_data(source: QuantumCircuit):
+        scans[id(source)] += 1
+        return data.fget(source)
+
+    monkeypatch.setattr(QuantumCircuit, "data", property(counted_data, data.fset))
+    assert _detach_parameterized_blocks(circuit) is circuit
+    assert len(scans) == 9
+    assert max(scans.values()) == 1
+
+
+def test_unrelated_binding_keeps_shared_static_boxes_in_place() -> None:
+    from qiskit.circuit import BoxOp, Parameter
+
+    from quport._qiskit_compat import (
+        _assign_parameters_copy,
+        _detach_parameterized_blocks,
+    )
+
+    source = QuantumCircuit(1)
+    source.x(0)
+    for _ in range(8):
+        box = BoxOp(source)
+        source = QuantumCircuit(1)
+        source.append(box, [0], copy=False)
+        source.append(box, [0], copy=False)
+
+    angle = Parameter("angle")
+    source.p(angle, 0)
+    assert _detach_parameterized_blocks(source) is source
+    bound = _assign_parameters_copy(source, {angle: 0.25})
+    assert bound.data[-1].operation.params == [0.25]
+    assert source.data[-1].operation.params == [angle]
+    assert bound.data[0].operation.blocks == source.data[0].operation.blocks
+
+
+@pytest.mark.parametrize("as_gate", [True, False])
+@pytest.mark.parametrize("annotated", [True, False])
+def test_telegate_detaches_boxes_inside_an_authored_definition(
+    as_gate: bool, annotated: bool
+) -> None:
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        Gate,
+        Instruction,
+        InverseModifier,
+        Parameter,
+    )
+    from qiskit.circuit.library import CPhaseGate
+    from qiskit.quantum_info import Operator
+
+    arch = _arch(compute=1)
+    theta = Parameter("theta")
+    definition = QuantumCircuit(2)
+    with definition.box():
+        definition.append(CPhaseGate(theta, ctrl_state=0), [0, 1])
+
+    if as_gate:
+        wrapped = Gate("boxed_rotation", 2, [theta])
+    else:
+        wrapped = Instruction("boxed_rotation", 2, 0, [theta])
+    wrapped.definition = definition
+
+    mapped = QuantumCircuit(arch.n_phys)
+    operation = AnnotatedOperation(wrapped, InverseModifier()) if annotated else wrapped
+    mapped.append(operation, [0, 2])
+
+    def box(circuit: QuantumCircuit) -> QuantumCircuit:
+        for item in circuit.data:
+            operation = item.operation
+            if type(operation) is AnnotatedOperation:
+                assert operation.modifiers == [InverseModifier()]
+                operation = operation.base_op
+            if operation.name == "boxed_rotation":
+                return operation.definition.data[0].operation.blocks[0]
+        raise AssertionError("missing boxed rotation")
+
+    expanded = build_telegate_circuit(mapped, arch).circuit
+    bound = expanded.assign_parameters({theta: 0.125})
+    assert box(mapped).data[0].operation.params == [theta]
+    assert Operator(box(bound)).data == pytest.approx(
+        Operator(CPhaseGate(0.125, ctrl_state=0)).data, abs=1e-15
     )
 
 

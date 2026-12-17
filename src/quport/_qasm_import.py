@@ -22,7 +22,7 @@ from functools import cache, partial
 from itertools import accumulate, pairwise
 from math import isfinite, pi, remainder, tau, ulp
 from sys import float_info
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import openqasm3
@@ -66,6 +66,7 @@ from quport._phase import (
     _DeferredScalarPhaseGate,
     _PhaseBinding,
     _principal_raw_phase,
+    _supports_small_controlled_phase,
     _symbolic_phase_scale_loses_small_inputs,
     finite_phase_angle,
     split_numeric_phase,
@@ -508,6 +509,45 @@ def _reduce_named_turn(multiple: Fraction) -> float:
     if multiple > 1:
         multiple -= 2
     return float(multiple * Fraction(pi))
+
+
+def _without_additive_full_turns(
+    node: ast.Expression,
+    ignored_turn_nodes: set[int] | None,
+    resolve_angle: Callable[[ast.Expression], float | ParameterExpression],
+) -> ast.Expression:
+    """Drop exact full turns only where they are added to a scalar angle."""
+    if not isinstance(node, ast.BinaryExpression) or node.op.name not in {"+", "-"}:
+        return node
+
+    def without_turn(term: ast.Expression) -> ast.Expression | None:
+        if not _has_turn_constant(term, ignored_turn_nodes):
+            return term
+        multiple = _phase_turn_fraction(term, ignored_turn_nodes, resolve_angle)
+        if multiple is not None and multiple[1] and multiple[0] % 2 == 0:
+            return None
+        return _without_additive_full_turns(term, ignored_turn_nodes, resolve_angle)
+
+    left = without_turn(node.lhs)
+    right = without_turn(node.rhs)
+    if left is node.lhs and right is node.rhs:
+        return node
+    rounded = resolve_angle(node)
+    if isinstance(rounded, (int, float)) and rounded % tau != 0:
+        # Keep the existing binary64 result if it already contains a phase
+        # after wrapping the named turn.
+        return node
+    if left is None:
+        if right is None:
+            return ast.FloatLiteral(0.0)
+        return (
+            right
+            if node.op.name == "+"
+            else ast.UnaryExpression(ast.UnaryOperator["-"], right)
+        )
+    if right is None:
+        return left
+    return replace(node, lhs=left, rhs=right)
 
 
 def _has_raw_phase(
@@ -1976,7 +2016,7 @@ class _CompatibilityConverter(ConvertVisitor):
         context: State,
         marker: _PhaseMarker | None,
         *,
-        defer_unit_scale: bool,
+        width: int,
     ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...] | None:
         if marker is not None:
             argument, operations = _deferred_binding_input(node.argument, marker)
@@ -1990,23 +2030,39 @@ class _CompatibilityConverter(ConvertVisitor):
         ignored_turn_nodes: set[int] | None = (
             set() if _has_turn_constant(node.argument) else None
         )
+        resolver = _ScalarAngleResolver(context, ignored_turn_nodes)
         try:
-            angle = _ScalarAngleResolver(context, ignored_turn_nodes).angle(
-                node.argument
+            angle = resolver.angle(node.argument)
+        except (TypeError, ZeroDivisionError) as error:
+            recovered = self._recover_phase_arithmetic(
+                node,
+                context,
+                integer_scale_resolver=(
+                    resolver.angle if isinstance(error, TypeError) else None
+                ),
             )
-        except ZeroDivisionError:
-            recovered = self._recover_literal_phase_quotient(node, context)
             if recovered is None:
                 raise
             deferred, offsets = recovered
             return deferred, *offsets
+        removed_full_turn = False
+        if context.scope is Scope.GLOBAL and ignored_turn_nodes is not None:
+            reduced = _without_additive_full_turns(
+                node.argument, ignored_turn_nodes, resolver.angle
+            )
+            if reduced is not node.argument:
+                node = replace(node, argument=reduced)
+                angle = resolver.angle(reduced)
+                removed_full_turn = True
         addends: tuple[float | ParameterExpression, ...]
+        defer_unit_scale = width >= 3 or removed_full_turn
         if isinstance(angle, ParameterExpression):
             # Bind the symbolic term separately from its numeric offsets.
             # Combining them first can erase a relative phase on binding.
             addends = self._phase_addends(node.argument, angle, context)
             if (
-                not node.modifiers
+                not removed_full_turn
+                and not node.modifiers
                 and len(addends) == 1
                 and not (defer_unit_scale and isinstance(angle, Parameter))
                 and not isinstance(
@@ -2016,7 +2072,12 @@ class _CompatibilityConverter(ConvertVisitor):
                 return None
         else:
             numeric = finite_phase_angle(angle)
-            if numeric is None or (not node.modifiers and 0 <= numeric < tau):
+            if numeric is None or (
+                not removed_full_turn
+                and not node.modifiers
+                and 0 <= numeric < tau
+                and not _supports_small_controlled_phase(width, numeric)
+            ):
                 return None
             addends = (angle,)
         has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
@@ -2038,12 +2099,28 @@ class _CompatibilityConverter(ConvertVisitor):
             defer_unit_scale=defer_unit_scale,
         )
         if (
-            not node.modifiers
+            not removed_full_turn
+            and not node.modifiers
             and isinstance(angle, ParameterExpression)
             and len(phases) == 1
             and not isinstance(phases[0], _DeferredScalarPhaseGate)
         ):
             return None
+        if removed_full_turn and width <= 2:
+            divisor = 1 << width
+            # A generic controlled gate can lose the scalar correction when
+            # translating a tiny phase to RZ. Keep a representable remainder
+            # in the explicit controlled-phase lowering path.
+            return tuple(
+                (
+                    _DeferredScalarPhaseGate(phase, (1,))
+                    if isinstance(phase, float)
+                    and 0 < abs(phase) < 8 * ulp(1.0)
+                    and (phase / divisor) * divisor == phase
+                    else phase
+                )
+                for phase in phases
+            )
         return phases
 
     def _restore_wired_phase(self, node: ast.QuantumPhase, context: State) -> bool:
@@ -2089,9 +2166,7 @@ class _CompatibilityConverter(ConvertVisitor):
         scalar = replace(node, modifiers=list(reversed(scalar_modifiers)), qubits=[])
         # The SDK's wide controlled-phase decomposition can change a small
         # bound angle and introduce phases on inactive states.
-        phases = self._wired_phase_terms(
-            scalar, context, marker, defer_unit_scale=width >= 3
-        )
+        phases = self._wired_phase_terms(scalar, context, marker, width=width)
         if phases is None:
             return False
         base = QuantumCircuit(name="quport_scalar")
@@ -2106,6 +2181,12 @@ class _CompatibilityConverter(ConvertVisitor):
                         state,
                         operations=phase.operations,
                     )
+                )
+            elif isinstance(phase, (int, float)) and _supports_small_controlled_phase(
+                width, phase
+            ):
+                gates.append(
+                    _DeferredControlledPhaseGate(float(phase), (1,), width, state)
                 )
             else:
                 base.append(GlobalPhaseGate(phase), [])
@@ -2132,7 +2213,8 @@ class _CompatibilityConverter(ConvertVisitor):
 
         # Check the ordinary argument first so evaluating its addends cannot
         # turn a previously invalid expression into a series of valid angles.
-        marker = self._phase_bindings.get(id(node))
+        phase_id = id(node)
+        marker = self._phase_bindings.get(phase_id)
         binding = marker.binding if marker is not None else None
         argument, operations = _deferred_binding_input(node.argument, marker)
         has_turn = _has_turn_constant(node.argument)
@@ -2145,31 +2227,42 @@ class _CompatibilityConverter(ConvertVisitor):
             angle = self._resolve_scalar_phase_angle(
                 argument, context, ignored_turn_nodes=ignored_turn_nodes
             )
-        except ZeroDivisionError:
+        except (TypeError, ZeroDivisionError) as error:
             if not self._exact_numeric or binding is not None:
                 raise
-            recovered = self._recover_literal_phase_quotient(node, context)
+            if isinstance(error, TypeError):
+                recovered = self._recover_phase_arithmetic(
+                    node,
+                    context,
+                    integer_scale_resolver=partial(
+                        self._resolve_scalar_phase_angle, context=context
+                    ),
+                )
+            else:
+                recovered = self._recover_phase_arithmetic(
+                    node, context, function_recovery="sdk-error"
+                )
             if recovered is None:
                 raise
             deferred, recovered_offsets = recovered
             angle = deferred.params[0]
-        except TypeError:
-            if not self._exact_numeric or binding is not None or node.modifiers:
-                raise
-            factored = self._scalar_phase_integer_factors(argument, context)
-            if factored is None or not any(
-                abs(factor) > 2**53 for factor in factored[1]
-            ):
-                raise
-            # The SDK can refuse a large integer coefficient before its
-            # symbolic angle exists. Defer the factored product directly.
-            angle, factors = factored
-            deferred = _DeferredScalarPhaseGate(angle, factors)
+        if (
+            self._exact_numeric
+            and binding is None
+            and deferred is None
+            and isinstance(angle, ParameterExpression)
+        ):
+            recovered = self._recover_phase_arithmetic(
+                node, context, function_recovery="nonfinite-reciprocal"
+            )
+            if recovered is not None:
+                deferred, recovered_offsets = recovered
+                angle = deferred.params[0]
         if ignored_turn_nodes:
             has_turn = _has_turn_constant(node.argument, ignored_turn_nodes)
         if self._exact_numeric and deferred is None and context.scope is Scope.LOCAL:
             self._mark_phase_divisor_sources(node, context)
-        ordered = id(node) in self._ordered_phases
+        ordered = phase_id in self._ordered_phases
         if binding in _DEFERRED_PHASE_BINDINGS:
             context.circuit.append(
                 self._read_deferred_phase(node, angle, context, operations), []
@@ -2202,6 +2295,23 @@ class _CompatibilityConverter(ConvertVisitor):
                 context.circuit.append(gate, [])
             self.phase_repaired = True
             return context
+        if (
+            self._exact_numeric
+            and context.scope is Scope.GLOBAL
+            and has_turn
+            and deferred is None
+        ):
+            reduced = _without_additive_full_turns(
+                argument,
+                ignored_turn_nodes,
+                partial(self._resolve_scalar_phase_angle, context=context),
+            )
+            if reduced is not argument:
+                argument = reduced
+                node = replace(node, argument=argument)
+                angle = self._resolve_scalar_phase_angle(argument, context)
+                has_turn = _has_turn_constant(argument, ignored_turn_nodes)
+                self.phase_repaired = True
         turn_multiple = None
         if (
             self._exact_numeric
@@ -2231,7 +2341,7 @@ class _CompatibilityConverter(ConvertVisitor):
             # record. The stock parser and writer can round at different points.
             context.circuit.append(GlobalPhaseGate(angle), [])
             return context
-        group = self._phase_groups.get(id(node)) if self._exact_numeric else None
+        group = self._phase_groups.get(phase_id) if self._exact_numeric else None
         # A large raw offset needs its own gate even on SDKs that preserve
         # small constants in unbound symbolic expressions.
         may_have_raw_offset = not has_turn and isinstance(angle, ParameterExpression)
@@ -2240,6 +2350,18 @@ class _CompatibilityConverter(ConvertVisitor):
             context.circuit.append(deferred, [])
             for offset in recovered_offsets:
                 context.circuit.append(GlobalPhaseGate(offset), [])
+            self.phase_repaired = True
+            addends = ()
+        elif (
+            self._exact_numeric
+            and context.scope is Scope.GLOBAL
+            and not node.modifiers
+            and isinstance(argument, ast.Identifier)
+            and isinstance(angle, Parameter)
+        ):
+            # The circuit header wraps a negative tiny value to one full turn
+            # during binding. An explicit phase retains the supplied angle.
+            context.circuit.append(GlobalPhaseGate(angle), [])
             self.phase_repaired = True
             addends = ()
         else:
@@ -2262,6 +2384,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 context,
                 has_turn=has_turn,
                 turn_multiple=turn_multiple,
+                defer_negative_unit_scale=True,
             )
             retained = []
             for term in modified:
@@ -2269,14 +2392,14 @@ class _CompatibilityConverter(ConvertVisitor):
                     base = term.params[0]
                     if (
                         not term.operations
-                        and abs(term.scale) == 2
+                        and term.scale in {-2, -1, 2}
                         and isinstance(base, Parameter)
                     ):
-                        # Keep both factors independent so the phase can still
-                        # be compiled before the parameter is bound.
+                        # Bind and compile each unscaled phase independently
+                        # so the SDK keeps its sign even close to zero.
                         phase = base if term.scale > 0 else -base
-                        context.circuit.append(GlobalPhaseGate(phase), [])
-                        context.circuit.append(GlobalPhaseGate(phase), [])
+                        for _ in range(abs(term.scale)):
+                            context.circuit.append(GlobalPhaseGate(phase), [])
                     else:
                         context.circuit.append(term, [])
                     self.phase_repaired = True
@@ -2293,7 +2416,7 @@ class _CompatibilityConverter(ConvertVisitor):
         if group is not None:
             pending = self._pending_phases.setdefault(group, [])
             pending.append((node, angle, addends, has_turn))
-            if id(node) == group:
+            if phase_id == group:
                 del self._pending_phases[group]
                 grouped_addends = (term for _, _, items, _ in pending for term in items)
                 raw = any(
@@ -2592,17 +2715,19 @@ class _CompatibilityConverter(ConvertVisitor):
     def _scalar_phase_integer_factors(
         self,
         node: ast.Expression,
-        context: State,
+        resolve_angle: Callable[[ast.Expression], float | ParameterExpression],
         *,
         skip_additive_offsets: bool = False,
     ) -> tuple[Parameter, tuple[int, ...]] | None:
         """Recognize a single input scaled by integer-valued constants."""
         if isinstance(node, ast.Identifier):
-            value = self._resolve_scalar_phase_angle(node, context)
+            value = resolve_angle(node)
             return (value, ()) if isinstance(value, Parameter) else None
         if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
             inner = self._scalar_phase_integer_factors(
-                node.expression, context, skip_additive_offsets=skip_additive_offsets
+                node.expression,
+                resolve_angle,
+                skip_additive_offsets=skip_additive_offsets,
             )
             if inner is not None:
                 parameter, factors = inner
@@ -2614,30 +2739,26 @@ class _CompatibilityConverter(ConvertVisitor):
         ):
             # Only skip terms already detached by _phase_addends. Offsets
             # inside a multiplication must stay part of the expression.
-            if isinstance(
-                self._resolve_scalar_phase_angle(node.lhs, context), (int, float)
-            ):
+            if isinstance(resolve_angle(node.lhs), (int, float)):
                 inner = self._scalar_phase_integer_factors(
-                    node.rhs, context, skip_additive_offsets=True
+                    node.rhs, resolve_angle, skip_additive_offsets=True
                 )
                 if inner is not None and node.op.name == "-":
                     parameter, factors = inner
                     return parameter, (*factors, -1)
                 return inner
-            if isinstance(
-                self._resolve_scalar_phase_angle(node.rhs, context), (int, float)
-            ):
+            if isinstance(resolve_angle(node.rhs), (int, float)):
                 return self._scalar_phase_integer_factors(
-                    node.lhs, context, skip_additive_offsets=True
+                    node.lhs, resolve_angle, skip_additive_offsets=True
                 )
         if isinstance(node, ast.BinaryExpression) and node.op.name == "*":
-            inner = self._scalar_phase_integer_factors(node.lhs, context)
+            inner = self._scalar_phase_integer_factors(node.lhs, resolve_angle)
             constant = node.rhs
             if inner is None:
-                inner = self._scalar_phase_integer_factors(node.rhs, context)
+                inner = self._scalar_phase_integer_factors(node.rhs, resolve_angle)
                 constant = node.lhs
             if inner is not None:
-                value = self._resolve_scalar_phase_angle(constant, context)
+                value = resolve_angle(constant)
                 if (
                     isinstance(value, (int, float))
                     and isfinite(value)
@@ -2645,6 +2766,13 @@ class _CompatibilityConverter(ConvertVisitor):
                 ):
                     parameter, factors = inner
                     return parameter, (*factors, int(value))
+        if isinstance(node, ast.BinaryExpression) and node.op.name == "/":
+            divisor = _signed_phase_literal(node.rhs)
+            if divisor in {-1, 1}:
+                inner = self._scalar_phase_integer_factors(node.lhs, resolve_angle)
+                if inner is not None:
+                    parameter, factors = inner
+                    return parameter, (*factors, int(divisor))
         return None
 
     def _direct_phase_operations(
@@ -2715,10 +2843,17 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         return parameter, tuple(reversed(operations))
 
-    def _recover_literal_phase_quotient(
-        self, node: ast.QuantumPhase, context: State
+    def _recover_phase_arithmetic(
+        self,
+        node: ast.QuantumPhase,
+        context: State,
+        *,
+        function_recovery: Literal["sdk-error", "nonfinite-reciprocal"] | None = None,
+        integer_scale_resolver: (
+            Callable[[ast.Expression], float | ParameterExpression] | None
+        ) = None,
     ) -> tuple[_DeferredScalarPhaseGate, tuple[float, ...]] | None:
-        """Recover a literal quotient and independent offsets rejected by the SDK."""
+        """Recover literal phase arithmetic the SDK cannot represent symbolically."""
 
         def numeric_offset(expression: ast.Expression) -> int | float | None:
             # Only evaluate constant arithmetic. Checking the symbolic
@@ -2764,16 +2899,53 @@ class _CompatibilityConverter(ConvertVisitor):
             else:
                 return None
         offsets = [*leading, *reversed(trailing)]
-        if not offsets:
-            # Keep the established form of signed quotients without offsets.
-            argument, sign = node.argument, 1
-        direct = self._direct_phase_operations(
-            argument, context, skip_additive_offsets=False
+        function = (
+            _deferred_phase_quotient(argument, allow_sqrt=True)
+            if function_recovery is not None and isinstance(argument, ast.FunctionCall)
+            else None
         )
+        if not offsets and function is None:
+            # Preserve the established factors of a signed standalone term.
+            argument, sign = node.argument, 1
+        direct: tuple[Parameter, tuple[_DeferredPhaseOperation, ...]] | None
+        input_factors: tuple[int, ...] = ()
+        if integer_scale_resolver is not None:
+            integer_scale = self._scalar_phase_integer_factors(
+                argument, integer_scale_resolver
+            )
+            if integer_scale is None or not any(
+                abs(factor) > 2**53 for factor in integer_scale[1]
+            ):
+                return None
+            parameter, input_factors = integer_scale
+            direct = parameter, ()
+        elif function is not None:
+            operand, division = function
+            if function_recovery == "nonfinite-reciprocal" and isfinite(
+                1.0 / division.divisor
+            ):
+                return None
+            if isinstance(operand, ast.UnaryExpression) and operand.op.name == "-":
+                operand = operand.expression
+                division = replace(division, divisor=-division.divisor)
+            if not isinstance(operand, ast.Identifier):
+                return None
+            parameter = self._resolve_scalar_phase_angle(operand, context)
+            if not isinstance(parameter, Parameter):
+                return None
+            direct = parameter, (division,)
+        elif function_recovery == "nonfinite-reciprocal":
+            return None
+        else:
+            direct = self._direct_phase_operations(
+                argument, context, skip_additive_offsets=False
+            )
         if direct is None:
             return None
         base, operations = direct
-        if not any(isinstance(step, _DeferredPhaseDivision) for step in operations):
+        if integer_scale_resolver is None and not any(
+            isinstance(step, _DeferredPhaseDivision) for step in operations
+        ):
             return None
         powers = self._scalar_phase_powers(node, context)
         if any(
@@ -2781,9 +2953,11 @@ class _CompatibilityConverter(ConvertVisitor):
             for _, exponent in powers
         ):
             return None
-        factors = tuple(int(exponent) for _, exponent in powers) or (1,)
+        factors = tuple(int(exponent) for _, exponent in powers)
         scale = math.prod(factors)
-        symbolic_factors = (-1, *factors) if sign < 0 else factors
+        symbolic_factors = (*input_factors, *factors) or (1,)
+        if sign < 0:
+            symbolic_factors = (-1, *symbolic_factors)
         deferred = _DeferredScalarPhaseGate(
             base, symbolic_factors, operations=operations
         )
@@ -2929,6 +3103,7 @@ class _CompatibilityConverter(ConvertVisitor):
         has_turn: bool,
         turn_multiple: Fraction | None,
         defer_unit_scale: bool = False,
+        defer_negative_unit_scale: bool = False,
     ) -> tuple[float | ParameterExpression | _DeferredScalarPhaseGate, ...]:
         powers = self._scalar_phase_powers(node, context)
         integer_powers = all(
@@ -2988,7 +3163,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 elif isinstance(term, ParameterExpression) and term.parameters:
                     factored = self._scalar_phase_integer_factors(
                         node.argument,
-                        context,
+                        partial(self._resolve_scalar_phase_angle, context=context),
                         skip_additive_offsets=len(addends) > 1,
                     )
                     if (
@@ -3015,7 +3190,8 @@ class _CompatibilityConverter(ConvertVisitor):
                 if factored is not None:
                     base, initial_factors = factored
                     combined = (*initial_factors, *factors)
-                    magnitude = abs(math.prod(combined))
+                    scale = math.prod(combined)
+                    magnitude = abs(scale)
                     # Keep large integer prefixes out of the SDK's floating
                     # symbolic evaluator, which can erase small inputs even
                     # when the coefficient is still a finite float.
@@ -3029,6 +3205,7 @@ class _CompatibilityConverter(ConvertVisitor):
                             magnitude == 2
                             or (loses_small_inputs and magnitude > 1)
                             or (defer_unit_scale and magnitude == 1)
+                            or (defer_negative_unit_scale and scale == -1)
                         )
                     ):
                         deferred.append(

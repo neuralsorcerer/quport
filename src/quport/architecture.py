@@ -15,7 +15,13 @@ from qiskit.transpiler import CouplingMap
 
 from quport._validation import _is_integral_index
 from quport.config import InterTopology, IntraTopology, MultiQPUConfig
-from quport.network import QpuShortestPaths, all_pairs_shortest_paths, build_qpu_graph
+from quport.network import (
+    QpuShortestPaths,
+    _as_nonstring_sequence,
+    _validate_square_rows,
+    all_pairs_shortest_paths,
+    build_qpu_graph,
+)
 
 _SUPPORTED_INTRA_TOPOLOGIES = frozenset(get_args(IntraTopology))
 _SUPPORTED_INTER_TOPOLOGIES = frozenset(get_args(InterTopology))
@@ -190,6 +196,20 @@ class MultiQPUArchitecture:
             raise ValueError("physical qubit index out of range: no physical qubits")
         return phys // self.block
 
+    def _validated_qpu_of_phys(self, physical: int) -> int:
+        """Resolve a device wire while checking overrides of the owner lookup."""
+        if not 0 <= physical < self.n_phys:
+            raise ValueError(f"physical qubit index out of range: {physical}")
+        owner = self.qpu_of_phys(physical)
+        if not _is_integral_index(owner):
+            raise ValueError(
+                f"qpu_of_phys({physical}) must return an integer QPU index, got {owner!r}"
+            )
+        qpu = int(owner)
+        if not 0 <= qpu < self.cfg.n_qpus:
+            raise ValueError(f"qpu_of_phys({physical}) returned out-of-range QPU {qpu}")
+        return qpu
+
     def block_of_qpu(self, qpu_id: int) -> QPUBlock:
         compute, comm = self._block_ranges(qpu_id)
         return QPUBlock(list(compute), list(comm))
@@ -243,29 +263,100 @@ class MultiQPUArchitecture:
 
         return edges
 
-    def _uses_default_blocks(self) -> bool:
+    def _uses_default_mapping(self) -> bool:
         return (
             getattr(self.block_of_qpu, "__func__", None)
             is MultiQPUArchitecture.block_of_qpu
             and getattr(self._block_ranges, "__func__", None)
             is MultiQPUArchitecture._block_ranges
+            and getattr(self.qpu_of_phys, "__func__", None)
+            is MultiQPUArchitecture.qpu_of_phys
         )
 
-    def _communication_positions(self) -> list[Sequence[int]]:
+    def _custom_physical_position(self, qpu_id: int, value: object) -> int:
+        physical = _coerce_integral(value, label="physical qubit index")
+        owner = self._validated_qpu_of_phys(physical)
+        if owner != qpu_id:
+            raise ValueError(
+                f"physical qubit {physical} belongs to QPU {owner}, expected QPU {qpu_id}"
+            )
+        return physical
+
+    def _custom_physical_positions(
+        self, qpu_id: int, wires: Sequence[int], *, validate_all_owners: bool
+    ) -> Sequence[int]:
+        if isinstance(wires, range):
+            if not wires:
+                return wires
+            if (
+                validate_all_owners
+                and getattr(self.qpu_of_phys, "__func__", None)
+                is not MultiQPUArchitecture.qpu_of_phys
+            ):
+                for wire in wires:
+                    self._custom_physical_position(qpu_id, wire)
+            else:
+                # Range positions are unique. Check the bounds without visiting
+                # every wire when only the port count or topology is needed.
+                self._custom_physical_position(qpu_id, wires[0])
+                self._custom_physical_position(qpu_id, wires[-1])
+            return wires
+
+        positions = [self._custom_physical_position(qpu_id, wire) for wire in wires]
+        if len(set(positions)) != len(positions):
+            raise ValueError(f"QPU {qpu_id} reuses a physical qubit")
+        return positions
+
+    def _coupling_block(self, qpu_id: int) -> QPUBlock:
+        block = self.block_of_qpu(qpu_id)
+        if self._uses_default_mapping():
+            return block
+        compute = list(
+            self._custom_physical_positions(
+                qpu_id, block.compute, validate_all_owners=True
+            )
+        )
+        comm = list(
+            self._custom_physical_positions(
+                qpu_id, block.comm, validate_all_owners=True
+            )
+        )
+        if not set(compute).isdisjoint(comm):
+            raise ValueError(f"QPU {qpu_id} reuses a physical qubit")
+        return QPUBlock(compute, comm)
+
+    def _communication_positions(
+        self, *, validate_all_owners: bool = False
+    ) -> list[Sequence[int]]:
         """Read communication positions without allocating compute ranges."""
         if (
             getattr(self.block_of_qpu, "__func__", None)
             is MultiQPUArchitecture.block_of_qpu
         ):
-            return [self._block_ranges(qpu)[1] for qpu in range(self.cfg.n_qpus)]
-        return [self.block_of_qpu(qpu).comm for qpu in range(self.cfg.n_qpus)]
+            ranges = (self._block_ranges(qpu)[1] for qpu in range(self.cfg.n_qpus))
+            if self._uses_default_mapping():
+                return list(ranges)
+            return [
+                self._custom_physical_positions(
+                    qpu, wires, validate_all_owners=validate_all_owners
+                )
+                for qpu, wires in enumerate(ranges)
+            ]
+        return [
+            self._custom_physical_positions(
+                qpu,
+                self.block_of_qpu(qpu).comm,
+                validate_all_owners=validate_all_owners,
+            )
+            for qpu in range(self.cfg.n_qpus)
+        ]
 
     def _communication_port_counts(self) -> list[int]:
         """Return usable defaults for resources with a per-QPU port budget."""
         nominal = _validate_nonnegative_int(
             self.cfg.comm_qubits_per_qpu, label="comm_qubits_per_qpu"
         )
-        if nominal == 0 or self._uses_default_blocks():
+        if nominal == 0 or self._uses_default_mapping():
             return [nominal] * self.cfg.n_qpus
         return [_physical_count(wires) for wires in self._communication_positions()]
 
@@ -333,7 +424,7 @@ class MultiQPUArchitecture:
         edges: list[tuple[int, int]] = []
         if self.cfg.comm_qubits_per_qpu <= 0:
             return edges
-        comms = self._communication_positions()
+        comms = self._communication_positions(validate_all_owners=True)
         for a, b, port in self._available_interconnect_links(comms):
             if port is None:
                 for qa in comms[a]:
@@ -346,7 +437,7 @@ class MultiQPUArchitecture:
     def build_coupling_map(self) -> CouplingMap:
         edges: list[tuple[int, int]] = []
         for q in range(self.cfg.n_qpus):
-            edges.extend(self._intra_edges(self.block_of_qpu(q)))
+            edges.extend(self._intra_edges(self._coupling_block(q)))
         edges.extend(self._inter_edges())
 
         cm = CouplingMap(edges)
@@ -361,12 +452,20 @@ class MultiQPUArchitecture:
 
     def qpu_graph(self) -> list[list[int]]:
         """Return the inter-QPU adjacency list (undirected)."""
-        if self.cfg.comm_qubits_per_qpu <= 0 or self._uses_default_blocks():
+        if self.cfg.comm_qubits_per_qpu <= 0 or self._uses_default_mapping():
             return build_qpu_graph(self.cfg)
         neighbors: list[set[int]] = [set() for _ in range(self.cfg.n_qpus)]
-        for a, b, _ in self._available_interconnect_links(
-            self._communication_positions()
-        ):
+        comms = self._communication_positions()
+        custom_owner = (
+            getattr(self.qpu_of_phys, "__func__", None)
+            is not MultiQPUArchitecture.qpu_of_phys
+        )
+        for a, b, port in self._available_interconnect_links(comms):
+            if custom_owner and port:
+                # A dedicated port may be an interior position in a range.
+                for qpu in (a, b):
+                    if isinstance(comms[qpu], range):
+                        self._custom_physical_position(qpu, comms[qpu][port])
             neighbors[a].add(b)
             neighbors[b].add(a)
         return [sorted(adjacent) for adjacent in neighbors]
@@ -383,7 +482,7 @@ class MultiQPUArchitecture:
         ``0..n_phys-1``, but contains edges only within ``block_of_qpu(qpu_id)``.
         """
         return self._coupling_map_over_device(
-            self._intra_edges(self.block_of_qpu(qpu_id))
+            self._intra_edges(self._coupling_block(qpu_id))
         )
 
     def build_interconnect_coupling_map(self) -> CouplingMap:
@@ -407,4 +506,30 @@ class MultiQPUArchitecture:
 
     def qpu_shortest_paths(self) -> QpuShortestPaths:
         """All-pairs shortest paths on the inter-QPU network."""
-        return all_pairs_shortest_paths(self.qpu_graph())
+        adjacency = self.qpu_graph()
+        self._require_qpu_graph_size(adjacency)
+        return all_pairs_shortest_paths(adjacency)
+
+    def _require_qpu_graph_size(self, adjacency: object) -> None:
+        rows = _as_nonstring_sequence(adjacency, label="adjacency")
+        if len(rows) != self.cfg.n_qpus:
+            raise ValueError(
+                f"QPU graph has {len(rows)} rows for {self.cfg.n_qpus} configured QPUs"
+            )
+
+    def _validated_qpu_shortest_paths(self) -> QpuShortestPaths:
+        """Resolve routing tables, including custom methods, for this device."""
+        paths = self.qpu_shortest_paths()
+        n_qpus = self.cfg.n_qpus
+        for label, table in (("distance", paths.dist), ("next_hop", paths.next_hop)):
+            _validate_square_rows(
+                _as_nonstring_sequence(table, label=f"shortest-path {label}"),
+                n_qpus,
+                label=f"shortest-path {label}",
+                dimensions_error=(
+                    f"shortest-path {label} table must be square for {n_qpus} configured QPUs"
+                ),
+            )
+        if paths.adj is not None:
+            self._require_qpu_graph_size(paths.adj)
+        return paths
