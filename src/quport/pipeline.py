@@ -21,10 +21,8 @@ from math import atan2, cos, frexp, fsum, isfinite, ldexp, prod, sin, sqrt, tau,
 from operator import index
 from pathlib import Path
 from sys import float_info
-from traceback import walk_tb
 from typing import Any, Literal, TypeAlias, TypeVar, cast, get_args
 
-import qiskit
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
@@ -112,9 +110,11 @@ from quport._phase import (
     split_numeric_phase,
 )
 from quport._qiskit_compat import (
+    _is_rust_panic,
     _legacy_mcx_synthesis,
     _may_exit_control_scope,
     _transpile_preserving_delay_precision,
+    _transpile_preserving_unused_uint_declarations,
     _widen_control_scope_exit,
     _written_scope_vars,
 )
@@ -128,8 +128,10 @@ from quport.distributed import (
     _fresh_register_name,
     _hold_measurement_order,
     _inline_definition,
+    _is_loop_exit_tail_leaf,
     _loop_control_target,
     _packed_operand_view,
+    _qasm3_padding_offsets,
     _release_order_barriers,
     _route_keeping_order,
     _transpile_preserving_residual_phases,
@@ -523,9 +525,9 @@ def _translate_to_basis(
             box, partial(translate, basis_gates=basis)
         )
 
-    with _legacy_mcx_synthesis():
+    def compile_basis(circuit: QuantumCircuit) -> QuantumCircuit:
         circuit = _normalize_basis_input(
-            _packed_operand_view(qc), basis_gates=basis_gates
+            _packed_operand_view(circuit), basis_gates=basis_gates
         )
         circuit = _preserve_loop_exit_operands(circuit)
         target = _loop_control_target(circuit, basis_gates)
@@ -538,6 +540,9 @@ def _translate_to_basis(
             ),
             translate_box=translate_box,
         )
+
+    with _legacy_mcx_synthesis():
+        return _transpile_preserving_unused_uint_declarations(qc, compile_basis)
 
 
 def _preserve_loop_exit_operands(
@@ -598,7 +603,24 @@ def _preserve_loop_exit_operands(
         instructions.append(item)
         changed |= item is not instruction
         if repair_scope and isinstance(operation, BreakLoopOp | ContinueLoopOp):
-            changed |= index + 1 < len(circuit.data)
+            tail = circuit.data[index + 1 :]
+            retained = []
+            padding = _qasm3_padding_offsets((circuit,)) if standalone_only else set()
+            if standalone_only and all(
+                offset in padding or _is_loop_exit_tail_leaf(child)
+                for offset, child in enumerate(tail, start=index + 1)
+            ):
+                # Keep saved marker offsets. The widened jump orders every
+                # retained barrier even when other dead leaf work is removed.
+                jump_qubits = set(item.qubits)
+                retained = [
+                    child
+                    for child in tail
+                    if isinstance(child.operation, Barrier)
+                    and jump_qubits.issuperset(child.qubits)
+                ]
+            instructions.extend(retained)
+            changed |= len(retained) != len(tail)
             break
     if not changed:
         return circuit
@@ -5054,12 +5076,6 @@ def _route_globally(
         disconnected = isinstance(exc, TranspilerError) and "disconnected" in str(exc)
         if not (disconnected or _is_rust_panic(exc)):
             raise
-        if _is_legacy_sabre_scope_panic(qc, cfg.routing_method, exc):
-            raise ValueError(
-                f"Qiskit {qiskit.__version__} SABRE cannot route classical variables "
-                "inside control-flow blocks. Use Qiskit 2.0.3 or newer to route "
-                "this circuit."
-            ) from exc
         qpus = _unreachable_interaction(qc, initial_layout, arch, coupling)
         if qpus is None:
             raise
@@ -5077,41 +5093,6 @@ def _route_globally(
         "inter_topology); compile_distributed schedules such operations "
         "as unschedulable instead"
     ) from cause
-
-
-def _is_rust_panic(exc: BaseException) -> bool:
-    """True for the exception a panic in Qiskit's Rust core surfaces as."""
-    kind = type(exc)
-    return kind.__name__ == "PanicException" and kind.__module__ == "pyo3_runtime"
-
-
-def _is_legacy_sabre_scope_panic(
-    qc: QuantumCircuit, routing_method: str, exc: BaseException
-) -> bool:
-    """Recognize SABRE releases that lost variable wires rebuilding blocks."""
-    if (
-        routing_method not in {"default", "sabre"}
-        or qiskit.__version__.partition("+")[0] not in {"2.0.0", "2.0.1", "2.0.2"}
-        or not _is_rust_panic(exc)
-        or str(exc) != "called `Option::unwrap()` on a `None` value"
-        or not any(
-            frame.f_code.co_name == "_apply_sabre_result"
-            and frame.f_globals.get("__name__")
-            == "qiskit.transpiler.passes.routing.sabre_swap"
-            for frame, _ in walk_tb(exc.__traceback__)
-        )
-    ):
-        return False
-    pending = [qc]
-    while pending:
-        circuit = pending.pop()
-        for instruction in circuit.data:
-            if isinstance(instruction.operation, ControlFlowOp):
-                for block in instruction.operation.blocks:
-                    if block.num_vars or block.num_stretches:
-                        return True
-                    pending.append(block)
-    return False
 
 
 def _unreachable_interaction(

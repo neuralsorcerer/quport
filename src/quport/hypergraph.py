@@ -603,10 +603,9 @@ def _teleport_host_and_foreign(
 ) -> tuple[int, tuple[int, ...]]:
     """Return the host QPU of an unpackable gate and the QPU of each teleport.
 
-    The host is the QPU of the gate's *first* operand, matching how
-    :func:`quport.aggregation.aggregate_remote_operations` and the schedule
-    estimators pick the leading QPU of a multi-QPU operation, so every view of a
-    circuit charges the same links.
+    The packet objective uses the QPU of the gate's first operand as the host.
+    Physical aggregation can choose another operand's QPU if the first QPU
+    lacks enough ports to hold every foreign operand.
 
     The second element has one entry per operand off the host -- the QPU that
     operand is teleported from -- so a QPU holding two of them appears twice.

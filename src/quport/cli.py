@@ -499,6 +499,7 @@ def _load_qasm_circuit(
             if (
                 "uint" not in source
                 and "gphase" not in source
+                and "measure" not in source
                 and _QASM_GATE_MATH_COMMENT not in source
                 and not may_have_control
                 and not may_have_wire_ranges
@@ -591,10 +592,11 @@ def _load_qasm_circuit(
                     )
                 )
             )
-            # The SDK can treat a finite nonzero literal phase divisor as
-            # zero before binding. The compatibility parser reads the literal.
-            phase_literal_division = (
-                isinstance(exc, ZeroDivisionError) and "gphase" in source
+            # A phase literal or a timing operand can round to zero while
+            # the compatibility parser can still recover the exact divisor.
+            literal_division = isinstance(exc, ZeroDivisionError) and (
+                "gphase" in source
+                or re.search(r"\b(?:box|delay)\b", source) is not None
             )
             if not (
                 isinstance(exc, QASM3ImporterError)
@@ -605,7 +607,7 @@ def _load_qasm_circuit(
                 or repeated_bit_error
                 or gate_binding_conflict
                 or phase_integer_scale
-                or phase_literal_division
+                or literal_division
             ):
                 raise
             if not has_compatible_modifier:

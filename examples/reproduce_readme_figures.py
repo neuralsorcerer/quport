@@ -31,7 +31,7 @@ import math
 import random
 import statistics
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from unittest import mock
 
 from qiskit import QuantumCircuit
@@ -54,6 +54,7 @@ from quport.interaction import (
 from quport.network import compute_boundary_counts
 from quport.partition import (
     _objective_tpccap,
+    _prepare_objective_inputs,
     _validate_and_normalize_partition_inputs,
     tpccap_partition,
     tpccap_sa_partition,
@@ -579,21 +580,35 @@ def schedules() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _loses_to_its_seed(n: int, weights: object, cfg: MultiQPUConfig, seed: int) -> bool:
+def _loses_to_its_seed(
+    n: int, weights: Mapping[tuple[int, int], float], cfg: MultiQPUConfig, seed: int
+) -> bool:
     sp = MultiQPUArchitecture(cfg).qpu_shortest_paths()
     capacity = cfg.capacity_per_qpu()
     comm = cfg.comm_qubits_per_qpu
     args = (n, weights, cfg.n_qpus, capacity, comm, sp)
-    start = tpccap_partition(*args, seed=seed)[0].part  # type: ignore[arg-type]
-    annealed = tpccap_sa_partition(*args, seed=seed)[0].part  # type: ignore[arg-type]
-    _, _, _, normalized = _validate_and_normalize_partition_inputs(
-        n, weights, cfg.n_qpus, capacity  # type: ignore[arg-type]
+    start = tpccap_partition(*args, seed=seed)[0].part
+    annealed = tpccap_sa_partition(*args, seed=seed)[0].part
+    _, _, _, edges = _validate_and_normalize_partition_inputs(
+        n, weights, cfg.n_qpus, capacity
     )
+    prepared = _prepare_objective_inputs(edges, n, cfg.n_qpus, sp, "ecmp")
 
     def score(part: list[int]) -> float:
-        return _objective_tpccap(
-            normalized, part, cfg.n_qpus, comm, sp, 1.0, 5.0, 0.05, "ecmp"
-        )[0]
+        return float(
+            _objective_tpccap(
+                weights,
+                part,
+                cfg.n_qpus,
+                comm,
+                sp,
+                1.0,
+                5.0,
+                0.05,
+                "ecmp",
+                prepared=prepared,
+            )[0]
+        )
 
     return score(annealed) > score(start) + 1e-9
 

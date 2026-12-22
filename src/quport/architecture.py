@@ -550,4 +550,7 @@ class MultiQPUArchitecture:
         if paths.adj is not None:
             self._require_qpu_graph_size(paths.adj)
         _require_consistent_qpu_route_tables(paths, n_qpus)
-        return paths
+        if all(type(distance) is int for row in paths.dist for distance in row):
+            return paths
+        # Exact schedule ticks must not inherit a NumPy integer's fixed width.
+        return replace(paths, dist=[list(map(int, row)) for row in paths.dist])

@@ -95,6 +95,9 @@ Important methods:
 `QpuShortestPaths.path` and `path_edges` check recorded distances against the
 available adjacency, including when an edit shortens a route or connects a
 previously disconnected pair.
+Schedulers accept custom shortest-path tables with NumPy integer distances.
+Both scheduling and auditing use the links in those tables, including when
+the distance-one pairs supply the adjacency.
 
 `QPUBlock` has `compute` and `comm` lists. Those lists contain physical qubit indices,
 not logical qubit indices.
@@ -235,8 +238,28 @@ intact when some of the loop's qubits are idle.
 Compilation preserves delays on their routed wires, including durations that
 refer to declared stretches. It also preserves integer-tick expressions and
 positive subnormal durations that the SDK's unit conversion would round.
+Uncalibrated compilation preserves the label and authored unit of delays
+whose durations it can verify.
+Zero delays keep their authored duration and unit alongside delays in a
+different clock unit. Exact cancellation can eliminate one clock's terms
+across successive additions and subtractions in a constant delay expression.
+Combining nonzero device ticks and SI delays in one scope still requires a
+calibrated clock, including in a nested scope or one with a stretch. A single
+delay expression also needs calibration when both clock components remain nonzero.
+Compilation rejects nonfinite literals, provably negative durations, and
+provably zero divisors in delays and boxes, including a zero duration used
+as the divisor of a ratio between durations.
+These checks also apply when a calibrated target supplies the clock. When a
+nonzero divisor rounds to zero in binary64 or an intermediate result overflows,
+compilation uses exact arithmetic to establish the duration. OpenQASM export
+preserves the exact result when it can express the duration as a literal or
+equivalent arithmetic.
+In a duration expression, a Boolean operand that is decisive under both
+exact and rounded evaluation short-circuits `&&` and `||`. Divisors in an
+unevaluated branch do not affect the duration.
 Without a calibrated clock, an unbound SI delay retains its authored unit for
-later parameter binding.
+later parameter binding. Compilation preserves a constant SI delay expression
+when rounding intermediate results would change the final duration.
 OpenQASM import still depends on the syntax supported by the installed Qiskit
 parser.
 
@@ -247,20 +270,42 @@ control-flow blocks.
 
 With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
-as `uint[width]` on Qiskit releases that can represent typed loop variables. It
-also preserves the declared width of unused indices when their scope allows it.
-When an older SDK lowers an unused unsigned index to a parameter, export retains
-the verified width in the OpenQASM text and bundle manifest. Reassembly checks
-the recorded width and iteration values against the imported declaration.
+as `uint[width]`.
+When the SDK uses a parameter for an unused unsigned index, its verified width
+survives compilation and export to OpenQASM and the bundle manifest. Reassembly
+checks the recorded width and iteration values against the imported declaration.
 The loader accepts Boolean literals and casts, whole-register truth tests, and typed
 bitwise operations, shifts, and unsigned arithmetic in classical predicates.
+A nonnegative comparison literal can widen a standalone unsigned variable or
+whole bit register for the comparison. Bit views and sized loop indices use
+their declared widths for implicit comparisons. The loader preserves large
+integer literals in unsigned expressions and signed comparisons. Quoted
+bitstrings retain their declared width and exact bits through stores, indexing,
+and comparisons, including values wider than 64 bits.
+Export and remote manifests record legacy bit-register equality values as exact
+integers.
 Direct assignments to declared bits, bit registers, and writable indexed bits
 retain their value types and control-flow scopes on export and reload.
+A final constant index into nested register views writes the original bit
+selected by those views, including when the view reverses or reorders bits.
+Global `bit` and `bit[n]` declarations can initialize their values with the
+same expressions supported in later assignments. Explicit casts to these types
+preserve the bit pattern of supported inputs. Measurement pairs a scalar qubit
+with a scalar bit, or pairs qubit and bit arrays of equal width in order.
 The loader treats `0` and `1` as scalar bit values in assignments and lowers
 compound bitwise and shift assignments to a single typed store.
+Shifts of scalar bits use one-bit unsigned arithmetic in both ordinary
+expressions and compound assignments.
+Writable standalone unsigned variables also support `+=`, `-=`, `*=`, and `/=`
+as single typed stores. Negation of a compound unsigned expression wraps at
+the operand's width before the result is stored. Division promotes the operands
+before computing the quotient. A narrower destination can receive the result
+when the unsigned numerator's type guarantees the quotient fits. A constant
+right shift can likewise narrow its result when the shift guarantees that it fits.
 The loader also preserves standalone `bool` and explicitly sized `uint` declarations
 and their assignments in the declaring scope. Declared stretches can be used in
-supported delay and box duration expressions.
+supported delay and box duration expressions. Export preserves a box's stretch
+expression when the SDK leaves its unit unspecified.
 If a declaration shadows a name already captured by the current block, the
 loader gives the new declaration a fresh internal name and preserves the
 binding of each earlier reference.
@@ -295,9 +340,8 @@ a reordered view preserves the corresponding source-bit access.
 Nested casts and assignment values retain the width of each read. Assignment
 targets retain their writable register or bit form.
 It loads direct switches on Boolean and unsigned expressions and reloads
-exported switches, including grouped labels and default branches. On Qiskit
-releases that support typed loop variables, QuPort loads switches that read the
-unsigned loop index or a register bit indexed by it. QuPort exports wide
+exported switches, including grouped labels and default branches. A switch can
+read an unsigned loop index or a register bit indexed by it. QuPort exports wide
 selectors and unsigned literal selectors through a temporary of the original
 width. Constant classical-register indices refer to the selected bit in both
 selector and access checks.
@@ -326,11 +370,15 @@ Literal bitwise AND, OR, and XOR indices with matching operand widths record
 the selected bit as the dependency. The same applies to unsigned complements,
 shifts, fixed-width arithmetic, literal comparisons, and Boolean logic that
 resolve to a constant index.
-Distributed compilation keeps each index local to its owning loop and its
-nested scopes. A local alias can shadow a loop index without affecting the
-index binding in sibling or enclosing scopes. Qiskit releases that cannot
-combine a typed inner index with a captured typed outer index produce a
-diagnostic when both bindings are needed.
+Each index belongs to its loop and its nested scopes. A local alias can shadow
+a loop index while sibling and enclosing scopes keep their existing bindings.
+When Qiskit cannot represent a typed loop index or a required outer capture,
+QuPort keeps the original range or discrete iteration set in a legacy `for`
+loop. A typed local holds the authored index value during each iteration. The
+private cursor belongs to the enclosing scope and advances before the authored
+body so `break` and `continue` keep their usual behavior. Export can show the
+local declaration and cursor operations. On SDKs that can store the iteration
+set, the cursor and step preserve exact values wider than 64 bits.
 The QASM loader also keeps small additive offsets to symbolic global phases
 and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
@@ -800,6 +848,10 @@ write_distributed_program(program, path, *, include_empty_circuits=True) -> dict
 `allow_nan=False`. `write_distributed_program` writes `qpu_<id>.qasm` files and a
 `remote_ops.json` manifest to a directory. Before publication, it checks that
 referenced QPUs have programs and recorded markers agree with those programs.
+With `include_empty_circuits=False`, the writer still keeps a QPU file if
+either its initial or final routing placement moves a qubit. An empty
+instruction list can carry a permutation when routing absorbs a SWAP into
+the output layout.
 A program an earlier bundle left there -- a `qpu_<id>.qasm` for a QPU this one does
 not write, or a routed `qpu_<id>_routed.qasm` -- is removed, and so are the
 `layout.json` and schedule summaries a CLI run left, which describe its manifest; the
@@ -836,8 +888,10 @@ Control blocks retain otherwise idle quantum operands through zero-duration
 delays in the exported body.
 The writer uses a duration literal for supported constant arithmetic in
 boxes and delays when one portable literal preserves the exact duration and
-the scheduler's zero classification. The loader reconstructs supported
-constant duration expressions that need to retain their arithmetic, including
+the scheduler's zero classification. It also uses exact literals or equivalent
+arithmetic for durations with rounded-zero divisors or overflowing intermediate
+results. The loader reconstructs supported constant duration expressions
+that need to retain their arithmetic, including
 exact integer literals in device cycles. Export spells out implicit scalar
 casts in timing expressions so reloading keeps their widths and rounding.
 Bind numeric delay parameters before exporting the circuit.
@@ -855,8 +909,12 @@ Zero-duration delays add no modeled work or DAG layers. This includes
 constant duration expressions with compatible units whose value is zero,
 including supported constant unsigned bit operations and casts of constant
 comparisons, Boolean expressions, and numeric values. The zero check accounts
-for both exact arithmetic and binary64 rounding when a cast can round. It also
-includes a stretch subtracted from itself or multiplied by a constant zero.
+for both exact arithmetic and binary64 rounding when a cast can round. If
+binary64 evaluation fails because a nonzero divisor rounds to zero or an
+intermediate result overflows, the exact result determines whether the delay
+is zero. The check also includes a stretch subtracted from itself or multiplied
+by a constant zero. A constant delay that cancels both of its clock components
+also contributes no modeled work.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
 In an entanglement schedule, a nonzero delay on a root waits for earlier work
@@ -1006,6 +1064,12 @@ satisfy whatever the timing:
   the dependent remote gates and return trips.
   A live cat copy holds its host port while a common wire performs local work
   between two scoped barriers that both synchronize its root.
+  The audit accounts for source and receiver reservations that use the
+  remaining ports on a live copy's host during its hold. A receiver reservation
+  counts through its last served gate when that gate must finish before the
+  outer hold ends. When link or port contention lengthens a hold, the audit
+  includes dependent work on the root before setup and after release in its
+  completion bound.
   Barriers over all used quantum wires separate phases, even when idle physical
   wires lie outside the barriers. The audit adds the strongest link,
   route-conflict, gate-dependency, or complete port-hold bound from each phase
@@ -1014,6 +1078,13 @@ satisfy whatever the timing:
   port-busy time even during work unrelated to the copy.
   A scoped barrier that includes every root using a QPU's ports also separates
   the complete port holds on that QPU into successive phases.
+  When scoped barriers synchronize the roots of link transfers, the audit adds
+  the strongest single-link or route-conflict bound from the resulting phases
+  for those roots. It also combines these phases with global barrier boundaries
+  that constrain those routes. Shared wires order consecutive scoped barriers
+  even when their operand lists differ. A local multi-qubit gate or a classical
+  dependency can also connect the work ordered by successive barriers. The
+  bound allows local work and link work between the same barriers to overlap.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -1027,6 +1098,15 @@ satisfy whatever the timing:
 - Times and counts are finite and non-negative. Every listed link appears once
   and belongs to the interconnect. Peak port use counts positive intervals,
   including intervals whose published busy time rounds to zero.
+  A timed source or receiver reservation adds to the peak when it must overlap
+  one or more live cat copies on the same QPU.
+  When several live copies overlap a group of reservations, the audit deducts
+  the ports all those copies hold before bounding the time the reservations need.
+  Reservations can share that bound when an additional copy overlaps some of
+  them.
+  The audit also checks groups of reservations when every pair would exceed
+  capacity together with its enclosing copies. When a receiver is already
+  among the other reservation's enclosing copies, its port counts once.
 - the summary describes the plan: its blocks and EPR pairs, the gates it leaves
   unserved or routes through a block no link can serve, the traffic its blocks put
   on every link, the gate time on each QPU, and at least the port time its blocks
@@ -1107,12 +1187,22 @@ general.
 The search compares congestion scores before rounding the routed demands and
 squared link loads. The published diagnostics remain floating-point values.
 Large integer objective coefficients retain their precision when comparing
-candidate placements.
+candidate placements. All weight contributions to the same logical pair count
+when input indices normalize to the same qubits.
 If a full placement has a cut above the floating-point range, the balanced and
 topology-aware partitioners may use successive capacity-preserving swaps to reach
-a reportable cut.
+a reportable cut. If swaps stall, the balanced partitioner can move a qubit into
+spare capacity when the move reduces the exact cut. If the first TPCCAP
+refinement still leaves an overflowing cut, it can make a second bounded attempt
+from the same balanced placement, ranking overflowing candidates by exact cut
+weight.
 Annealing keeps a constant temperature exact and bounds interpolated
-temperatures by their configured endpoints.
+temperatures by their configured endpoints. A step halfway between the
+endpoints uses the correctly rounded geometric mean. When the endpoints are close
+enough to prove the rounded geometric temperature, the interpolation uses
+exact arithmetic to resolve its rounding. Endpoints with the same binary
+significand also give exact geometric steps wherever the interpolated binary
+exponent is an integer.
 
 `ebit_partition(n, weights, n_qpus, capacity, comm_ports_per_qpu, sp, packets, seed=None)`
 is the `ebit` strategy itself: `tpccap_sa_partition` with `w_dist=0`, `w_ebit=1`,
@@ -1136,7 +1226,8 @@ Branch and bound over set partitions of at most `n_qpus` blocks, for both
 objectives QuPort optimises: `"cut"` (needs `weights`) and `"ebits"` (needs
 `packets`). Symmetry is broken by restricted-growth canonical form, which is valid
 because both objectives are invariant under relabelling QPUs and the capacity is
-uniform.
+uniform. With capacity one, every feasible placement puts each qubit on its own
+QPU, so the first feasible placement proves optimality without a search.
 
 - `ExactPartition(part, objective, proved_optimal, nodes)`. `proved_optimal` is
   false when `max_nodes` ran out first. The objective is then an upper bound on
@@ -1192,7 +1283,8 @@ reaches the incumbent cost.
   reached by the single-window search or by holding a visited window assignment
   for the whole circuit. `cost.total <= stationary_cost <= static_cost` holds by
   construction, and a plan that moves qubits is strictly cheaper than every
-  placement it contains.
+  placement it contains. Both report classes store integral scalar counts as
+  Python integers so totals and savings remain exact.
 
 With refinement enabled, a circuit that fits on one QPU can reach zero cost
 with a stationary placement on that QPU. With `max_passes=0`, the optimizer
@@ -1257,11 +1349,26 @@ and switch targets. Statically empty loop bodies contribute no runtime accesses.
 Top-level stores to existing classical bits or registers and control blocks
 without quantum operands run once in QPU 0's program. Stores in a control block
 with quantum operands stay with its local program or remote manifest event.
-Reassembly checks the stores' targets, values, and ordering. An instruction that
-accesses existing classical bits can contain initialized `bool` and `uint`
-declarations scoped to its control-flow blocks. Reassembly identifies those
-variables by lexical scope, declaration order, and type. A descendant block can
-read or write an ancestor variable in the same operation once a preceding
+Reassembly checks the stores' targets, values, and ordering. After a matched
+direct `break` or `continue`, terminal stores and ordinary wire gates are
+unreachable. Reload preserves wire-bearing barriers in these terminal tails
+when the jump covers all their wires, including tails with idle-wire padding
+added by the exporter. Previously saved marker positions still match.
+A control-flow instruction with an executed store can own initialized `bool`
+and `uint` declarations. Reassembly identifies those variables by lexical
+scope, declaration order, and type. For local scopes that access no shared
+classical bits, reassembly matches each scope by its effects, physical wires,
+and order among the private scopes. It also checks the scope's order relative
+to remote markers that share a source wire. On an isolated wire with stationary
+placement, reassembly can compare the Clifford action, up to global phase, of
+fixed native gates, one-qubit definitions built from those gates, and boxes with
+a literal Boolean selecting a branch. For other unmarked gates it follows the
+wire dependencies in the routed per-QPU program. The final routing permutation
+can locate private scopes in a terminal suffix when every quantum operation on
+that QPU in either program acts on at most one wire. A preceding or following
+remote marker can locate a private one-wire scope within an interval that
+preserves the marked operand's placement. A descendant block can read
+or write an ancestor variable in the same operation once a preceding
 whole-variable store has initialized it. The split format rejects standalone
 declarations at program scope and stretches.
 When a local static `for` loop is unrolled and its only classical effects are
@@ -1301,12 +1408,19 @@ parameter-vector elements, when the exported names identify them unambiguously.
 New QPU exports record the original input names in an OpenQASM comment. The
 QuPort loader retains this information so reassembly against a live mapped
 circuit can match surviving aliases after local optimization removes inputs.
+Resaving a loaded program preserves the recorded names for inputs that remain
+free. A newly added independent input receives a distinct name even when its
+escaped name would match an existing alias.
+For controlled gates with distinct bare inputs and fixed numeric angles,
+OpenQASM preserves the argument positions used by the remote manifest. A
+controlled Pauli word is represented by its gate body in OpenQASM and retains
+its word in the manifest.
 For a file loaded without that information, supply the saved mapped OpenQASM
 as the reference if the live input names are ambiguous.
 Standard OpenQASM omits routing metadata. The library bundle writer records
-both the initial and final positions in a comment when a local circuit has a
-nonidentity initial layout. Reassembly uses the saved or live initial layout
-before running that QPU's program.
+both the initial and final positions in a comment when either layout moves a
+qubit. Reassembly uses the saved or live initial layout before running that
+QPU's program and uses the final positions to restore its output wires.
 For per-QPU files with a final permutation sidecar, pass
 `routing_permutation=layout["routing_permutation"]` to reassembly or
 verification, where `layout` is the decoded `layout.json`. Entry `i` gives the
@@ -1362,6 +1476,8 @@ on a live cat copy's root to be diagonal on that root.
 A cross-QPU gate with a missing block or an unavailable network route counts
 toward `unschedulable_gates` and is emitted verbatim. When a gate requires
 several blocks, its protocol is emitted only if every block can reach its host.
+The protocol builder and the entanglement scheduler use the same reachability
+information when an architecture supplies custom shortest paths.
 
 Both verifiers refuse a circuit with unbound parameters, and take `atol` as a
 tolerance on `1 - fidelity` in `[quport.protocol.MIN_VERIFICATION_ATOL, 1)`.

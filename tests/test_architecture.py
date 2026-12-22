@@ -778,6 +778,52 @@ def test_qpu_shortest_paths_rejects_a_graph_with_extra_qpus() -> None:
         arch.qpu_shortest_paths()
 
 
+@pytest.mark.parametrize("include_adjacency", [False, True])
+def test_schedulers_use_exact_ticks_with_custom_numpy_distances(
+    include_adjacency: bool,
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+
+    from quport.config import LatencyModel
+    from quport.network import QpuShortestPaths
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_topology_schedule_plan,
+    )
+
+    class NumpyDistances(MultiQPUArchitecture):
+        def qpu_shortest_paths(self) -> QpuShortestPaths:
+            paths = super().qpu_shortest_paths()
+            return QpuShortestPaths(
+                [[np.int64(distance) for distance in row] for row in paths.dist],
+                paths.next_hop,
+                paths.adj if include_adjacency else None,
+            )
+
+    cfg = MultiQPUConfig(
+        n_qpus=4,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        inter_topology="ring",
+    )
+    standard = MultiQPUArchitecture(cfg)
+    custom = NumpyDistances(cfg)
+    circuit = QuantumCircuit(standard.n_phys)
+    circuit.h(0)
+    circuit.cx(0, 2 * standard.block)
+    model = LatencyModel()
+
+    topology = estimate_topology_schedule_plan(circuit, standard, model)
+    entanglement = estimate_entanglement_schedule(circuit, standard, model)
+    assert estimate_topology_schedule_plan(circuit, custom, model) == topology
+    assert estimate_entanglement_schedule(circuit, custom, model) == entanglement
+    assert audit_topology_schedule_plan(topology, custom, model, circuit) == ()
+    assert audit_entanglement_schedule(entanglement, circuit, custom, model) == ()
+
+
 @pytest.mark.parametrize("intra_topology", ["clique", "line", "ring", "grid2d"])
 @pytest.mark.parametrize("inter_topology", ["switch", "ring", "degree_d", "fat_tree"])
 def test_intra_coupling_map_contains_only_its_own_qpu_block(

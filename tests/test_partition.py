@@ -452,6 +452,65 @@ def test_partition_diagnostics_preserve_mirrored_integer_weights(
     assert diagnostics.congestion_l2 == float(load**2)
 
 
+@pytest.mark.parametrize(
+    "variant", ["cluster", "balanced", "single_path", "ecmp", "sa"]
+)
+def test_partitioners_keep_every_weight_for_normalized_logical_edges(
+    variant: str,
+) -> None:
+    from itertools import product
+
+    class ScopedIndex(int):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+        __hash__ = object.__hash__
+
+    large = 2**53
+    weights = {
+        (ScopedIndex(0), 1): large + 1,
+        (0, 1): 4.0,
+        (1, 0): 0.75,
+        (1, 2): float(large + 4),
+    }
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    def exact_cut(part) -> Fraction:
+        return sum(
+            (
+                Fraction(weight)
+                for (i, j), weight in weights.items()
+                if part[int(i)] != part[int(j)]
+            ),
+            Fraction(),
+        )
+
+    expected = min(
+        exact_cut(part)
+        for part in product(range(2), repeat=3)
+        if max(part.count(0), part.count(1)) <= 2
+    )
+    assert expected == large + 4
+    if variant == "cluster":
+        part = heavy_edge_clustering_partition(3, weights, 2, 2)
+    elif variant == "balanced":
+        part = balanced_greedy_partition(3, weights, 2, 2, seed=0).part
+    else:
+        if variant == "sa":
+            result, diagnostics, _ = tpccap_sa_partition(
+                3, weights, 2, 2, 1, paths, seed=0, steps=0
+            )
+        else:
+            result, diagnostics = tpccap_partition(
+                3, weights, 2, 2, 1, paths, seed=0, congestion_routing=variant
+            )
+        part = result.part
+        assert result.cut == diagnostics.weighted_cut_distance == float(exact_cut(part))
+        assert diagnostics.congestion_max == float(exact_cut(part))
+        assert diagnostics.congestion_l2 == float(exact_cut(part) ** 2)
+    assert exact_cut(part) == expected
+
+
 @pytest.mark.parametrize("reverse_order", [False, True])
 def test_mirrored_weights_can_exceed_float_range_when_the_edge_stays_local(
     reverse_order: bool,
@@ -1748,6 +1807,48 @@ def test_refinement_rejects_moves_that_do_not_reduce_the_cut() -> None:
 
 
 @pytest.mark.parametrize(
+    ("budget", "message"),
+    [
+        (True, "max_passes must be an integer"),
+        (np.bool_(True), "max_passes must be an integer"),
+        (1.0, "max_passes must be an integer"),
+        (-1, "max_passes must be non-negative"),
+    ],
+)
+def test_refinement_rejects_invalid_pass_budgets_before_moving(
+    budget: Any, message: str
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part, loads = [0, 1], [1, 1]
+    neighbors = [[(1, 1.0)], []]
+    with pytest.raises(ValueError, match=message):
+        refine_local_moves(part, loads, neighbors, 2, max_passes=budget, seed=0)
+
+    assert part == [0, 1]
+    assert loads == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected"), [(np.int64(0), [0, 1]), (np.int64(1), [1, 1])]
+)
+def test_refinement_accepts_numpy_integer_pass_budgets(
+    budget: Any, expected: list[int]
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part, loads = [0, 1], [1, 1]
+    neighbors = [[(1, 1.0)], []]
+    result, counts = refine_local_moves(
+        part, loads, neighbors, 2, max_passes=budget, seed=0
+    )
+
+    assert result is part and counts is loads
+    assert result == expected
+    assert counts == [expected.count(qpu) for qpu in range(2)]
+
+
+@pytest.mark.parametrize(
     ("counter_type", "capacity"), [(np.int8, 128), (np.uint8, 256)]
 )
 def test_refinement_preserves_capacity_with_narrow_load_counters(
@@ -2301,6 +2402,198 @@ def test_annealing_keeps_temperatures_within_the_supplied_endpoints(
     assert anneal.accepted == accepted
 
 
+def test_annealing_keeps_a_geometric_temperature_between_close_endpoints() -> None:
+    from decimal import Context
+
+    paths = all_pairs_shortest_paths([[1], [0]])
+    start = 1e300
+    end = nextafter(start, float("inf"), steps=30)
+    weight = float.fromhex("0x1.5485ead0d25b3p+997")
+    draw = float.fromhex("0x1.d071ef2583660p-6")
+    context = Context(prec=100)
+    midpoint = context.sqrt(
+        context.multiply(Decimal.from_float(start), Decimal.from_float(end))
+    )
+    cutoff = Fraction(context.ln(Decimal.from_float(draw)))
+    assert -2 * Fraction(weight) / Fraction(start) < cutoff
+    assert -2 * Fraction(weight) / Fraction(float(midpoint)) > cutoff
+
+    _, _, anneal = tpccap_sa_partition(
+        4,
+        {(0, 1): weight, (2, 3): weight},
+        2,
+        2,
+        1,
+        paths,
+        seed=1,
+        steps=3,
+        temp0=start,
+        temp_end=end,
+        p_swap=1.0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert anneal.accepted == 2
+
+
+def test_nearby_geometric_temperature_rounds_an_exact_arithmetic_tie_down() -> None:
+    from quport.partition import _nearby_geometric_temperature
+
+    low = nextafter(1.0, float("inf"))
+    high = nextafter(low, float("inf"))
+    start, end = Fraction(low), Fraction(high)
+    assert float((start + end) / 2) == high
+
+    intervals = 10**12
+    middle = intervals // 2
+    for step, expected in ((middle - 1, low), (middle, low), (middle + 1, high)):
+        assert _nearby_geometric_temperature(start, end, step, intervals) == expected
+        assert (
+            _nearby_geometric_temperature(end, start, intervals - step, intervals)
+            == expected
+        )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "middle", "seed", "edge_weight", "accepted"),
+    [
+        (0.75, 0.75 / 64, 0.09375, 1, "0x1.139c16c9b9336p-5", 3),
+        (1.0, 1.0 / 64, 0.125, 1, "0x1.6f7ac90cf6ef4p-5", 1),
+        (2.0**-1000, 2.0**1002, 2.0, 0, "0x1.5e1d475f8f1f5p-1", 2),
+    ],
+)
+def test_annealing_keeps_exact_temperatures_between_binary_scaled_endpoints(
+    start: float, end: float, middle: float, seed: int, edge_weight: str, accepted: int
+) -> None:
+    # The seeded middle proposal is sensitive to the exact geometric mean.
+    assert Fraction(middle) ** 2 == Fraction(start) * Fraction(end)
+    weight = float.fromhex(edge_weight)
+    paths = all_pairs_shortest_paths([[1], [0]])
+
+    _, _, anneal = tpccap_sa_partition(
+        4,
+        {(0, 1): weight, (2, 3): weight},
+        2,
+        2,
+        1,
+        paths,
+        seed=seed,
+        steps=3,
+        temp0=start,
+        temp_end=end,
+        p_swap=1.0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert anneal.accepted == accepted
+
+
+def test_annealing_rounds_the_geometric_midpoint_before_acceptance() -> None:
+    from decimal import Context
+
+    weights = {
+        (0, 1): 3,
+        (0, 2): 2,
+        (0, 3): 7,
+        (0, 4): 3,
+        (0, 5): 10,
+        (1, 2): 6,
+        (1, 3): 10,
+        (1, 5): 9,
+        (2, 4): 1,
+        (3, 4): 10,
+        (4, 5): 8,
+    }
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    context = Context(prec=100)
+    midpoint = float(context.sqrt(Decimal.from_float(0.01)))
+    coefficient = float.fromhex("0x1.5564ed06aad6bp-4")
+    draw = float.fromhex("0x1.24114cc2c5f40p-5")
+    cutoff = Fraction(context.ln(Decimal.from_float(draw)))
+    delta = 4 * Fraction(coefficient)
+    assert midpoint == 0.1
+    assert -delta / Fraction(midpoint) < cutoff
+    assert cutoff < -delta / Fraction(nextafter(midpoint, float("inf")))
+
+    result, _, anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        seed=11,
+        steps=7,
+        temp0=1.0,
+        temp_end=0.01,
+        p_swap=1.0,
+        w_dist=coefficient,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == 43.0
+    assert result.loads == [2, 2, 2]
+    assert anneal.best_objective == 43 * coefficient
+
+
+@pytest.mark.parametrize("accept_first", [False, True])
+def test_annealing_keeps_an_uphill_probability_above_the_seeded_draw(
+    accept_first: bool,
+) -> None:
+    from decimal import Context, Decimal
+    from fractions import Fraction
+
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    weights = {
+        (0, 1): 2,
+        (0, 4): 10,
+        (0, 5): 6,
+        (1, 2): 9,
+        (1, 4): 3,
+        (2, 3): 3,
+        (2, 4): 9,
+        (2, 5): 1,
+        (3, 4): 8,
+        (3, 5): 4,
+        (4, 5): 8,
+    }
+    temperature = float.fromhex("0x1.1b2d19f6a6d80p+2")
+    if not accept_first:
+        temperature = nextafter(temperature, 0.0)
+
+    # Seed zero's first proposed swap increases the cut by four. Its draw
+    # lies between the real acceptance probabilities of these temperatures.
+    draw = float.fromhex("0x1.9ea70df588b3cp-2")
+    threshold = Fraction(Context(prec=80).ln(Decimal.from_float(draw)))
+    assert (-4 / Fraction(temperature) > threshold) == accept_first
+
+    result, _, anneal = tpccap_sa_partition(
+        6,
+        weights,
+        3,
+        2,
+        1,
+        paths,
+        seed=0,
+        steps=5,
+        temp0=temperature,
+        temp_end=temperature,
+        p_swap=1.0,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.cut == anneal.best_objective == (40.0 if accept_first else 48.0)
+    assert result.loads == [2, 2, 2]
+
+
 def test_disabled_congestion_term_does_not_poison_annealing_objective() -> None:
     paths = all_pairs_shortest_paths([[1], [0]])
     _, diagnostics, anneal = tpccap_sa_partition(
@@ -2621,6 +2914,88 @@ def test_partition_can_recover_through_two_swaps(
 
     assert result.loads == [4, 4]
     assert result.cut == 1.7e308
+
+
+@pytest.mark.parametrize("variant", ["balanced", "tpccap", "tpccap_sa"])
+def test_partition_can_recover_a_finite_cut_through_swaps_and_moves(
+    variant: str,
+) -> None:
+    from itertools import product
+
+    counts = {
+        (0, 2): 13,
+        (0, 3): 2,
+        (0, 4): 1,
+        (1, 2): 9,
+        (1, 3): 3,
+        (1, 5): 9,
+        (2, 4): 10,
+        (3, 5): 6,
+        (4, 5): 3,
+    }
+    scale = 2.0**1020
+    weights = {edge: count * scale for edge, count in counts.items()}
+    paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
+    optimum = min(
+        sum(count for (a, b), count in counts.items() if part[a] != part[b])
+        for part in product(range(3), repeat=6)
+        if all(part.count(qpu) <= 4 for qpu in range(3))
+    )
+
+    # The seed's cut is 25 units. A swap brings it to 23, then a move to 17.
+    # Both remain above range. Another move can reach a reportable cut of 14.
+    if variant == "balanced":
+        result = balanced_greedy_partition(6, weights, 3, 4, seed=0)
+    elif variant == "tpccap":
+        result, diagnostics = tpccap_partition(6, weights, 3, 4, 1, paths, seed=0)
+        assert result.cut == diagnostics.weighted_cut_distance
+    else:
+        result, diagnostics, _ = tpccap_sa_partition(
+            6, weights, 3, 4, 1, paths, seed=0, steps=0
+        )
+        assert result.cut == diagnostics.weighted_cut_distance
+
+    assert optimum == 14
+    assert result.loads == [result.part.count(qpu) for qpu in range(3)]
+    assert max(result.loads) <= 4
+    assert result.cut == optimum * scale
+
+
+def test_tpccap_keeps_objective_moves_that_open_a_finite_cut() -> None:
+    from itertools import product
+
+    counts = {
+        (0, 1): 9,
+        (0, 2): 15,
+        (0, 5): 19,
+        (0, 6): 18,
+        (1, 3): 2,
+        (1, 4): 8,
+        (1, 6): 17,
+        (2, 3): 16,
+        (2, 6): 2,
+        (3, 4): 19,
+        (3, 5): 2,
+        (3, 6): 10,
+        (4, 6): 20,
+    }
+    scale = 35 * 2.0**1013
+    weights = {edge: count * scale for edge, count in counts.items()}
+    paths = all_pairs_shortest_paths([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
+    optimum = min(
+        sum(count for (a, b), count in counts.items() if part[a] != part[b])
+        for part in product(range(4), repeat=7)
+        if all(part.count(qpu) <= 4 for qpu in range(4))
+    )
+
+    # The topology objective can reach the finite cut via moves that spread
+    # demand across links while the overall cut still exceeds float range.
+    result, diagnostics = tpccap_partition(7, weights, 4, 4, 1, paths, seed=4)
+
+    assert optimum == 47
+    assert result.part == [1, 3, 1, 3, 3, 1, 3]
+    assert result.loads == [0, 3, 0, 4]
+    assert result.cut == diagnostics.weighted_cut_distance == optimum * scale
 
 
 def test_balanced_partition_recovers_an_overflowing_cut_when_one_qpu_fits() -> None:

@@ -16,7 +16,8 @@ import typer
 pytest.importorskip("qiskit")
 
 from qiskit import QuantumCircuit, qasm2
-from qiskit.circuit import Gate
+from qiskit.circuit import ForLoopOp, Gate
+from qiskit.circuit.classical.expr import Var
 from qiskit.exceptions import MissingOptionalLibraryError
 from rich.text import Text
 from typer.testing import CliRunner
@@ -2386,15 +2387,22 @@ def test_qasm_loader_validates_only_reached_sized_loop_values(
             assert bound.data[0].operation.params == [value]
 
 
+def _uint_loop_parts(
+    loop: ForLoopOp, name: str
+) -> tuple[range | tuple[int, ...], Var, QuantumCircuit]:
+    values, binder, body = loop.params
+    if isinstance(binder, Var):
+        return values, binder, body
+    (snapshot,) = (var for var in body.iter_declared_vars() if var.name == name)
+    return values, snapshot, body
+
+
 def test_input_qasm_loader_preserves_unsigned_loop_comparisons(tmp_path: Path) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit import Parameter
     from qiskit.circuit.classical import expr, types
 
-    from quport._qasm_import import (
-        _supports_uint_loop_captures,
-        _supports_uint_loop_variables,
-    )
+    from quport._qasm_import import _supports_uint_loop_captures
 
     path = tmp_path / "loops.qasm"
     path.write_text(
@@ -2420,30 +2428,33 @@ for uint[7] i in {1, 3} { rx(i) q[1]; }
 """,
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(
-            typer.BadParameter, match="cannot represent unsigned loop variables"
-        ):
-            _load_qasm_circuit(str(path))
-        return
-
     circuit = _load_qasm_circuit(str(path))
-    indices, outer, outer_body = circuit.data[0].operation.params
-    assert indices == range(3)
-    assert isinstance(outer, expr.Var)
-    assert outer.type == types.Uint(8)
-    assert outer_body.data[0].operation.condition == expr.less_equal(1, outer)
-
-    indices, inner, inner_body = outer_body.data[1].operation.params
-    assert indices == range(2, -1, -1)
-    assert isinstance(inner, expr.Var) and inner != outer
-    assert inner.type == types.Uint(5)
-    assert inner_body.data[0].operation.condition == expr.not_equal(inner, 1)
-    assert (
-        inner_body.data[1].operation.blocks[0].data[0].operation.name == "continue_loop"
+    outer_loop, angle_only = (
+        item.operation for item in circuit.data if isinstance(item.operation, ForLoopOp)
     )
+    indices, outer, outer_body = _uint_loop_parts(outer_loop, "i")
+    assert indices == range(3)
+    assert outer.type == types.Uint(8)
+    outer_predicate = next(
+        item.operation for item in outer_body.data if item.operation.name == "if_else"
+    )
+    assert outer_predicate.condition == expr.less_equal(1, outer)
 
-    indices, legacy, legacy_body = outer_body.data[2].operation.params
+    inner_loop, legacy_loop, unused_loop = (
+        item.operation
+        for item in outer_body.data
+        if isinstance(item.operation, ForLoopOp)
+    )
+    indices, inner, inner_body = _uint_loop_parts(inner_loop, "i")
+    assert indices == range(2, -1, -1)
+    assert inner.type == types.Uint(5) and inner != outer
+    inner_predicate, early_exit = (
+        item.operation for item in inner_body.data if item.operation.name == "if_else"
+    )
+    assert inner_predicate.condition == expr.not_equal(inner, 1)
+    assert early_exit.blocks[0].data[0].operation.name == "continue_loop"
+
+    indices, legacy, legacy_body = legacy_loop.params
     assert indices == (1, 3)
     assert isinstance(legacy, Parameter)
     assert legacy_body.data[0].operation.params == [legacy]
@@ -2451,23 +2462,21 @@ for uint[7] i in {1, 3} { rx(i) q[1]; }
     assert while_loop.condition == expr.not_equal(outer, 1)
     assert while_loop.blocks[0].data[1].operation.name == "break_loop"
 
-    _, unused, unused_body = outer_body.data[3].operation.params
+    _, unused, unused_body = unused_loop.params
     assert isinstance(unused, expr.Var if _supports_uint_loop_captures() else Parameter)
     assert unused_body.data[0].operation.condition == expr.equal(outer, 1)
-    assert isinstance(circuit.data[1].operation.params[1], Parameter)
+    assert isinstance(angle_only.params[1], Parameter)
 
 
 @pytest.mark.parametrize("masked", [False, True])
-def test_input_qasm_loader_reports_nested_unsigned_loop_capture(
+def test_input_qasm_loader_preserves_nested_unsigned_loop_capture(
     tmp_path: Path, masked: bool
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
     from qiskit.circuit.classical import expr
 
-    from quport._qasm_import import (
-        _supports_uint_loop_captures,
-        _supports_uint_loop_variables,
-    )
+    from quport._qasm_import import _supports_uint_loop_captures
 
     path = tmp_path / "nested-unsigned.qasm"
     path.write_text(
@@ -2484,21 +2493,17 @@ for uint[8] outer in [0:2] {
 """.replace("outer < inner", "(outer & 3) < inner" if masked else "outer < inner"),
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(typer.BadParameter, match="cannot represent unsigned loop"):
-            _load_qasm_circuit(str(path))
-    elif not _supports_uint_loop_captures():
-        with pytest.raises(
-            typer.BadParameter, match="'inner'.*a captured outer loop index"
-        ):
-            _load_qasm_circuit(str(path))
-    else:
-        circuit = _load_qasm_circuit(str(path))
-        _, outer, outer_body = circuit.data[0].operation.params
-        intermediate = outer_body.data[0].operation.blocks[0]
-        _, inner, inner_body = intermediate.data[0].operation.params
-        selector = expr.bit_and(outer, 3) if masked else outer
-        assert inner_body.data[0].operation.condition == expr.less(selector, inner)
+    circuit = _load_qasm_circuit(str(path))
+    _, outer, outer_body = _uint_loop_parts(circuit.data[-1].operation, "outer")
+    intermediate = outer_body.data[-1].operation.blocks[0]
+    inner_loop = intermediate.data[-1].operation
+    indices, inner, inner_body = _uint_loop_parts(inner_loop, "inner")
+    assert indices == range(3)
+    if not _supports_uint_loop_captures():
+        assert isinstance(inner_loop.params[1], Parameter)
+        assert not tuple(inner_body.iter_input_vars())
+    selector = expr.bit_and(outer, 3) if masked else outer
+    assert inner_body.data[-1].operation.condition == expr.less(selector, inner)
 
 
 def test_input_qasm_loader_keeps_angle_only_loop_indices_legacy(tmp_path: Path) -> None:
@@ -3345,8 +3350,6 @@ def test_qasm_loader_preserves_loop_index_reads(tmp_path: Path, dynamic: bool) -
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr, types
 
-    from quport._qasm_import import _supports_uint_loop_variables
-
     width = 1 if dynamic else 2
     condition = "flags[offset]" if dynamic else "offset[1]"
     path = tmp_path / "indexed-loop.qasm"
@@ -3355,18 +3358,11 @@ def test_qasm_loader_preserves_loop_index_reads(tmp_path: Path, dynamic: bool) -
         f"for uint[{width}] offset in {{0, 1}} {{ if ({condition}) {{ x q; }} }}\n",
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(
-            typer.BadParameter, match="cannot represent unsigned loop variables"
-        ):
-            _load_qasm_circuit(str(path))
-        return
-
     loaded = _load_qasm_circuit(str(path))
-    _, offset, body = loaded.data[0].operation.params
-    assert isinstance(offset, expr.Var) and offset.type == types.Uint(width)
+    values, offset, body = _uint_loop_parts(loaded.data[-1].operation, "offset")
+    assert values == (0, 1) and offset.type == types.Uint(width)
     expected = expr.index(loaded.cregs[0], offset) if dynamic else expr.index(offset, 1)
-    assert body.data[0].operation.condition == expected
+    assert body.data[-1].operation.condition == expected
 
 
 def test_qasm_loader_preserves_an_unhandled_index_error(
@@ -3438,42 +3434,50 @@ def test_qasm_bundle_preserves_unsigned_loop_selectors(
     )
     mapped_path = tmp_path / "mapped.qasm"
     mapped_path.write_text(source, encoding="utf-8")
-    if not _supports_uint_loop_variables():
-        with pytest.raises(
-            typer.BadParameter, match="cannot represent unsigned loop variables"
-        ):
-            _load_qasm_circuit(str(mapped_path))
-        return
+
+    def check_selector(circuit: QuantumCircuit) -> str | None:
+        values, offset, body = _uint_loop_parts(circuit.data[-1].operation, "offset")
+        assert values == (0, 1) and offset.type == types.Uint(width)
+        angle_index = None
+        if form == "captured":
+            legacy = body.data[-1].operation
+            angle_index = legacy.params[1].name
+            body = legacy.blocks[0]
+            assert body.data[0].operation.params == [legacy.params[1]]
+        operation = body.data[-1].operation
+        expected = expr.index(circuit.cregs[0], offset) if indexed else offset
+        if wide and not temporary:
+            expected = expr.cast(expected, types.Uint(width))
+        assert operation.target == expected
+        assert [labels for labels, _ in operation.cases_specifier()][0] == (case_value,)
+        assert [branch.data[0].operation.name for branch in operation.blocks] == [
+            "cx",
+            "x",
+        ]
+        return angle_index
 
     mapped = _load_qasm_circuit(str(mapped_path))
-    _, offset, body = mapped.data[-1].operation.params
-    assert isinstance(offset, expr.Var) and offset.type == types.Uint(width)
-    if form == "captured":
-        legacy = body.data[0].operation
-        body = legacy.blocks[0]
-    operation = body.data[-1].operation
-    expected = expr.index(mapped.cregs[0], offset) if indexed else offset
-    if wide and not temporary:
-        expected = expr.cast(expected, types.Uint(width))
-    assert operation.target == expected
-    assert [labels for labels, _ in operation.cases_specifier()][0] == (case_value,)
-
+    old_name = check_selector(mapped)
     dumped = qasm3_text(mapped)
     mapped_path.write_text(dumped, encoding="utf-8")
     reloaded = _load_qasm_circuit(str(mapped_path))
+    new_name = check_selector(reloaded)
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    if not _supports_uint_loop_variables():
+        with pytest.raises(ValueError, match="classical variables or stretches"):
+            split_into_qpus(reloaded, arch)
+        return
+
     reloaded_source = qasm3_text(reloaded)
-    if form == "captured":
-        reloaded_legacy = reloaded.data[-1].operation.blocks[0].data[0].operation
-        old_name, new_name = legacy.params[1].name, reloaded_legacy.params[1].name
+    if old_name is not None and new_name is not None:
         assert (
             re.sub(rf"\b{re.escape(new_name)}\b", old_name, reloaded_source) == dumped
         )
     else:
         assert reloaded_source == dumped
-
-    arch = MultiQPUArchitecture(
-        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
-    )
     program = split_into_qpus(mapped, arch)
     saved = write_distributed_program(program, tmp_path / "qpus")
     (record,) = json.loads(saved["remote_ops"].read_text(encoding="utf-8"))
@@ -3632,7 +3636,6 @@ def test_qasm_loader_keeps_a_signed_switch_loop_index_in_scope(
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr, types
 
-    from quport._qasm_import import _supports_uint_loop_variables
     from quport.distributed import qasm3_text
 
     selector = "int[2](i[2:3])" if sliced else "int[4](i)"
@@ -3644,29 +3647,25 @@ def test_qasm_loader_keeps_a_signed_switch_loop_index_in_scope(
         f"switch ({selector}) {{ case {first_label}, -1 {{ x q; }} }} }}",
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(
-            typer.BadParameter, match="cannot represent unsigned loop variables"
-        ):
-            _load_qasm_circuit(path)
-        return
     loaded = _load_qasm_circuit(path)
-    values, index, body = loaded.data[0].operation.params
-    assert values == (0, 7, 8, 15)
-    assert isinstance(index, expr.Var) and index.type == types.Uint(4)
-    switch = body.data[0].operation
-    if sliced:
-        width = types.Uint(2)
-        low = expr.cast(expr.index(index, 2), width)
-        high = expr.cast(expr.index(index, 3), width)
-        assert switch.target == expr.bit_or(low, expr.shift_left(high, 1))
-        assert [labels for labels, _ in switch.cases_specifier()] == [(2, 3)]
-    else:
-        assert switch.target == index
-        assert [labels for labels, _ in switch.cases_specifier()] == [(8, 15)]
     source = qasm3_text(loaded)
     path.write_text(source, encoding="utf-8")
-    assert qasm3_text(_load_qasm_circuit(path)) == source
+    reloaded = _load_qasm_circuit(path)
+    for circuit in (loaded, reloaded):
+        values, index, body = _uint_loop_parts(circuit.data[-1].operation, "i")
+        assert values == (0, 7, 8, 15) and index.type == types.Uint(4)
+        switch = body.data[-1].operation
+        if sliced:
+            width = types.Uint(2)
+            low = expr.cast(expr.index(index, 2), width)
+            high = expr.cast(expr.index(index, 3), width)
+            assert switch.target == expr.bit_or(low, expr.shift_left(high, 1))
+            assert [labels for labels, _ in switch.cases_specifier()] == [(2, 3)]
+        else:
+            assert switch.target == index
+            assert [labels for labels, _ in switch.cases_specifier()] == [(8, 15)]
+    if isinstance(loaded.data[-1].operation.params[1], Var):
+        assert qasm3_text(reloaded) == source
 
 
 @pytest.mark.parametrize(("width", "label"), [(4, -9), (4, 8), (3, -1)])
@@ -4476,8 +4475,6 @@ def test_qasm_loader_preserves_boolean_literals_in_a_typed_loop(tmp_path: Path) 
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr
 
-    from quport._qasm_import import _supports_uint_loop_variables
-
     path = tmp_path / "literal-loop.qasm"
     path.write_text(
         'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit q;\nint switch_dummy;\n'
@@ -4487,16 +4484,10 @@ def test_qasm_loader_preserves_boolean_literals_in_a_typed_loop(tmp_path: Path) 
         "switch (switch_dummy) { case 1 { h q; } } } }\n",
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(
-            typer.BadParameter, match="cannot represent unsigned loop variables"
-        ):
-            _load_qasm_circuit(str(path))
-        return
-
     mapped = _load_qasm_circuit(str(path))
-    _, index, body = mapped.data[0].operation.params
-    condition = body.data[0].operation
+    values, index, body = _uint_loop_parts(mapped.data[-1].operation, "offset")
+    assert values == (0, 1)
+    condition = body.data[-1].operation
     assert condition.condition == expr.equal(index, 0)
     branch = condition.blocks[0]
     assert branch.data[0].operation.condition == expr.lift(False)
@@ -4577,12 +4568,10 @@ def test_qasm_loader_checks_nested_unsigned_loop_switch_captures(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Parameter
     from qiskit.circuit.classical import expr
 
-    from quport._qasm_import import (
-        _supports_uint_loop_captures,
-        _supports_uint_loop_variables,
-    )
+    from quport._qasm_import import _supports_uint_loop_captures
 
     path = tmp_path / "captured-switch.qasm"
     path.write_text(
@@ -4592,18 +4581,15 @@ def test_qasm_loader_checks_nested_unsigned_loop_switch_captures(
         "switch (switch_dummy) { case 0 { x q; } } } }\n",
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        diagnostic = "cannot represent unsigned loop variables"
-    elif not _supports_uint_loop_captures():
-        diagnostic = "'inner'.*a captured outer loop index"
-    else:
-        loaded = _load_qasm_circuit(str(path))
-        _, outer, outer_body = loaded.data[0].operation.params
-        _, inner, inner_body = outer_body.data[0].operation.params
-        assert inner_body.data[0].operation.target == expr.bit_xor(outer, inner)
-        return
-    with pytest.raises(typer.BadParameter, match=diagnostic):
-        _load_qasm_circuit(str(path))
+    loaded = _load_qasm_circuit(str(path))
+    _, outer, outer_body = _uint_loop_parts(loaded.data[-1].operation, "outer")
+    inner_loop = outer_body.data[-1].operation
+    indices, inner, inner_body = _uint_loop_parts(inner_loop, "inner")
+    assert indices == (0, 1)
+    if not _supports_uint_loop_captures():
+        assert isinstance(inner_loop.params[1], Parameter)
+        assert not tuple(inner_body.iter_input_vars())
+    assert inner_body.data[-1].operation.target == expr.bit_xor(outer, inner)
 
 
 @pytest.mark.parametrize(
@@ -4635,24 +4621,27 @@ def test_qasm_loader_does_not_fold_an_unproven_switch_temporary(
 
 
 @pytest.mark.parametrize(
-    ("declaration", "assignment"),
+    ("declaration", "assignment", "preserved_widths"),
     [
-        ("int", "uint[33](c)"),
-        ("uint[32]", "uint[33](c)"),
-        ("uint[33]", "uint[32](c)"),
-        ("uint[32]", "uint[32](c)"),
-        ("uint[33]", "c"),
-        ("uint[5]", "uint[5](c)"),
-        ("uint[5]", "uint[4](2)"),
-        ("uint[5]", "uint[5](32)"),
-        ("int", "2147483648"),
+        ("int", "uint[33](c)", None),
+        ("uint[32]", "uint[33](c)", None),
+        ("uint[33]", "uint[32](c)", (33, 32)),
+        ("uint[32]", "uint[32](c)", None),
+        ("uint[33]", "c", (33, None)),
+        ("uint[5]", "uint[5](c)", (5, 5)),
+        ("uint[5]", "uint[4](2)", (5, 4)),
+        ("uint[5]", "uint[5](32)", None),
+        ("int", "2147483648", None),
     ],
 )
 def test_qasm_loader_does_not_discard_an_unproven_switch_conversion(
-    declaration: str, assignment: str
+    declaration: str, assignment: str, preserved_widths: tuple[int, int | None] | None
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit.classical import expr, types
+
     from quport._qasm_import import load_compatible_qasm3
+    from quport.distributed import qasm3_text
 
     source = (
         'OPENQASM 3.0;\ninclude "stdgates.inc";\nbit[33] c;\nqubit q;\n'
@@ -4660,7 +4649,33 @@ def test_qasm_loader_does_not_discard_an_unproven_switch_conversion(
         "switch (switch_dummy) { case 0 { x q; } }\n"
     )
 
-    assert load_compatible_qasm3(source, required_comparisons=True) is None
+    converted = load_compatible_qasm3(source, required_comparisons=True)
+    if preserved_widths is None:
+        assert converted is None
+        return
+    assert converted is not None
+    replayed = load_compatible_qasm3(qasm3_text(converted), required_comparisons=True)
+    assert replayed is not None
+    destination_width, source_width = preserved_widths
+
+    for circuit in (converted, replayed):
+        (variable,) = circuit.iter_declared_vars()
+        store, switch = (item.operation for item in circuit.data)
+        assert variable.name == "switch_dummy" and variable.type == types.Uint(
+            destination_width
+        )
+        assert store.name == "store" and store.lvalue == variable == switch.target
+        source_operand = 2 if assignment == "uint[4](2)" else circuit.cregs[0]
+        expected = (
+            expr.lift(source_operand)
+            if source_width is None
+            else expr.cast(source_operand, types.Uint(source_width))
+        )
+        if expected.type != variable.type:
+            expected = expr.cast(expected, variable.type)
+        assert store.rvalue == expected
+        ((labels, branch),) = switch.cases_specifier()
+        assert labels == (0,) and branch.data[0].operation.name == "x"
 
 
 def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
@@ -4672,9 +4687,6 @@ def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
     from quport._qasm_import import _supports_uint_loop_variables
     from quport.distributed import qasm3_text
 
-    if not _supports_uint_loop_variables():
-        pytest.skip("this Qiskit release cannot construct a typed loop")
-
     def if_condition(index: expr.Var, bit: object) -> expr.Expr:
         return expr.logic_and(
             expr.greater_equal(index, 1),
@@ -4684,24 +4696,32 @@ def test_input_qasm_loader_round_trips_compound_unsigned_loop_conditions(
     def while_condition(index: expr.Var, bit: object) -> expr.Expr:
         return expr.logic_not(expr.logic_or(expr.greater(index, 2), bit))
 
-    original = QuantumCircuit(1, 1)
-    index = expr.Var.new("i", types.Uint(8))
-    with original.for_loop(range(5), index):
-        with original.if_test(if_condition(index, original.clbits[0])):
-            original.x(0)
-        with original.while_loop(while_condition(index, original.clbits[0])):
-            original.h(0)
-            original.break_loop()
     path = tmp_path / "compound-unsigned.qasm"
-    path.write_text(qasm3_text(original), encoding="utf-8")
+    if _supports_uint_loop_variables():
+        original = QuantumCircuit(1, 1)
+        index = expr.Var.new("i", types.Uint(8))
+        with original.for_loop(range(5), index):
+            with original.if_test(if_condition(index, original.clbits[0])):
+                original.x(0)
+            with original.while_loop(while_condition(index, original.clbits[0])):
+                original.h(0)
+                original.break_loop()
+        path.write_text(qasm3_text(original), encoding="utf-8")
+    else:
+        path.write_text(
+            'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit[1] c; '
+            "for uint[8] i in [0:4] { if (i >= 1 && (!(i == 4) || c[0] == true)) { x q; } "
+            "while (!(i > 2 || c[0])) { h q; break; } }",
+            encoding="utf-8",
+        )
 
     loaded = _load_qasm_circuit(str(path))
-    values, bound, body = loaded.data[0].operation.params
+    values, bound, body = _uint_loop_parts(loaded.data[-1].operation, "i")
     assert values == range(5)
-    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
-    assert body.data[0].operation.condition == if_condition(bound, loaded.clbits[0])
-    assert body.data[1].operation.condition == while_condition(bound, loaded.clbits[0])
-    assert body.data[1].operation.blocks[0].data[1].operation.name == "break_loop"
+    assert bound.type == types.Uint(8)
+    assert body.data[-2].operation.condition == if_condition(bound, loaded.clbits[0])
+    assert body.data[-1].operation.condition == while_condition(bound, loaded.clbits[0])
+    assert body.data[-1].operation.blocks[0].data[1].operation.name == "break_loop"
 
 
 @pytest.mark.parametrize(
@@ -4727,9 +4747,6 @@ def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
     from quport._qasm_import import _supports_uint_loop_variables
     from quport.distributed import qasm3_text
 
-    if not _supports_uint_loop_variables():
-        pytest.skip("this Qiskit release cannot construct a typed loop")
-
     def condition(index: expr.Var, circuit: QuantumCircuit) -> expr.Expr:
         if form == "widen":
             return expr.less(expr.cast(index, types.Uint(9)), 256)
@@ -4749,19 +4766,37 @@ def test_input_qasm_loader_round_trips_unsigned_loop_casts_and_truth_tests(
             return expr.cast(expr.less(index, 2), types.Bool())
         return expr.logic_not(index)
 
-    original = QuantumCircuit(1, 1)
-    index = expr.Var.new("i", types.Uint(8))
-    with original.for_loop(range(13), index):
-        with original.if_test(condition(index, original)):
-            original.x(0)
     path = tmp_path / "unsigned-cast.qasm"
-    path.write_text(qasm3_text(original), encoding="utf-8")
+    if _supports_uint_loop_variables():
+        original = QuantumCircuit(1, 1)
+        index = expr.Var.new("i", types.Uint(8))
+        with original.for_loop(range(13), index):
+            with original.if_test(condition(index, original)):
+                original.x(0)
+        path.write_text(qasm3_text(original), encoding="utf-8")
+    else:
+        predicate = {
+            "widen": "uint[9](i) < 256",
+            "narrow": "6 > uint[3](i)",
+            "truth": "i",
+            "negation": "!i",
+            "bool": "bool(i)",
+            "bool-and": "bool(i) && true",
+            "bool-equal": "bool(i) == true",
+            "bool-equal-bit": "bool(i) == c[0]",
+            "bool-wrap": "bool(i < 2)",
+        }[form]
+        path.write_text(
+            'OPENQASM 3.0; include "stdgates.inc"; qubit q; bit[1] c; '
+            f"for uint[8] i in [0:12] {{ if ({predicate}) {{ x q; }} }}",
+            encoding="utf-8",
+        )
 
     loaded = _load_qasm_circuit(str(path))
-    values, bound, body = loaded.data[0].operation.params
+    values, bound, body = _uint_loop_parts(loaded.data[-1].operation, "i")
     assert values == range(13)
-    assert isinstance(bound, expr.Var) and bound.type == types.Uint(8)
-    assert body.data[0].operation.condition == condition(bound, loaded)
+    assert bound.type == types.Uint(8)
+    assert body.data[-1].operation.condition == condition(bound, loaded)
 
 
 def test_input_qasm_loader_keeps_legacy_condition_for_shadowed_loop_index(
@@ -4769,8 +4804,6 @@ def test_input_qasm_loader_keeps_legacy_condition_for_shadowed_loop_index(
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.circuit.classical import expr
-
-    from quport._qasm_import import _supports_uint_loop_variables
 
     path = tmp_path / "shadowed-index.qasm"
     path.write_text(
@@ -4788,17 +4821,12 @@ for uint[8] i in [0:2] {
 """,
         encoding="utf-8",
     )
-    if not _supports_uint_loop_variables():
-        with pytest.raises(typer.BadParameter, match="cannot represent unsigned loop"):
-            _load_qasm_circuit(str(path))
-        return
-
     circuit = _load_qasm_circuit(str(path))
-    _, index, body = circuit.data[0].operation.params
-    assert body.data[0].operation.condition == expr.logic_and(
+    _, index, body = _uint_loop_parts(circuit.data[-1].operation, "i")
+    assert body.data[-2].operation.condition == expr.logic_and(
         expr.less_equal(index, 1), circuit.clbits[0]
     )
-    alias_test = body.data[1].operation.blocks[0].data[0].operation
+    alias_test = body.data[-1].operation.blocks[0].data[0].operation
     register, value = alias_test.condition
     assert list(register) == circuit.clbits
     assert value == 1
@@ -5204,10 +5232,6 @@ def test_unsigned_loop_fallback_preserves_other_import_errors(
     tmp_path: Path, prefix: str, value: int, diagnostic: str
 ) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from quport._qasm_import import _supports_uint_loop_variables
-
-    if not prefix and not _supports_uint_loop_variables():
-        pytest.skip("this Qiskit release cannot construct a typed loop")
     path = tmp_path / "unsupported.qasm"
     path.write_text(
         f"""OPENQASM 3.0;

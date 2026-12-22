@@ -279,8 +279,6 @@ class QpuShortestPaths:
         src, dst = int(src), int(dst)
         if src < 0 or dst < 0 or src >= n or dst >= n:
             raise ValueError("src and dst must be valid QPU indices")
-        if src == dst:
-            return [src]
 
         adjacency = self.adj
         if adjacency is not None and (

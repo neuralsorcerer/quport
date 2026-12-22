@@ -138,7 +138,7 @@ from quport.entanglement import (
     _uses_stored_unitary,
     is_standard_gate,
 )
-from quport.network import _normalize_undirected_adjacency
+from quport.network import UNREACHABLE_DISTANCE, _normalize_undirected_adjacency
 from quport.pipeline import _uses_sdk_annotation_matrix
 from quport.schedule import _is_zero_delay
 
@@ -249,6 +249,15 @@ def _routable_blocks(
         arch.cfg.link_capacity, label="link_capacity"
     ):
         return ()
+    if (
+        getattr(arch.qpu_shortest_paths, "__func__", None)
+        is not MultiQPUArchitecture.qpu_shortest_paths
+    ):
+        # The scheduler already treats custom route tables as authoritative.
+        distances = arch._validated_qpu_shortest_paths().dist
+        return _filter_unroutable_blocks(
+            blocks, lambda source, host: distances[source][host] < UNREACHABLE_DISTANCE
+        )
     graph_for_device = arch.qpu_graph
     built_in_graph = (
         getattr(graph_for_device, "__func__", None) is MultiQPUArchitecture.qpu_graph
@@ -508,7 +517,7 @@ def _build_telegate_circuit(
             operands = with_live_copies(qubits or list(range(n_data)))
             circuit.append(Barrier(len(operands), label=operation.label), operands)
             continue
-        if type(operation) is Delay and copy_of and not _is_zero_delay(operation):
+        if isinstance(operation, Delay) and copy_of and not _is_zero_delay(operation):
             operands = with_live_copies(qubits)
             if len(operands) > len(qubits):
                 circuit.barrier(*operands)

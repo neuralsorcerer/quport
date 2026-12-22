@@ -40,7 +40,8 @@ grow as more are assigned, so it is an admissible lower bound and a node whose
 partial cost already reaches the incumbent can be cut.
 
 *A seeded incumbent.* The search starts from the first-fit partition in search
-order, so pruning has something to prune against from the first node.
+order, so pruning has something to prune against from the first node. At unit
+capacity this already represents the only set partition.
 
 None of the three is a heuristic shortcut: the result is the proved optimum
 unless ``max_nodes`` is exhausted, which the return value reports.
@@ -528,7 +529,9 @@ def _solve_partition(
     # Each frame holds the next QPU candidates and the cost of arriving at
     # that depth. An explicit stack lets the node budget bound deep searches
     # without also depending on Python's recursion limit.
-    stack = [(iter(range(1)), 0, 0)]
+    # Unit capacity forces distinct QPUs for all qubits. First-fit therefore
+    # represents every feasible placement up to QPU labels.
+    stack = [] if capacity_value == 1 else [(iter(range(1)), 0, 0)]
     # Both objectives are nonnegative, so a zero incumbent closes the proof.
     while stack and best_cost > 0:
         depth = len(stack) - 1

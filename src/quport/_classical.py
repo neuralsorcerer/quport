@@ -8,6 +8,7 @@ import operator
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
+from qiskit import QuantumCircuit
 from qiskit.circuit import ClassicalRegister, Clbit, Parameter
 from qiskit.circuit.classical import expr, types
 
@@ -43,6 +44,38 @@ class _UnusedUintDeclaration:
     index: Parameter
     values: range | tuple[int, ...]
     width: int
+
+    def bind(self) -> Parameter:
+        """Attach the proof to the binder that packed scopes can retain."""
+        index = _DeclaredUnusedUintIndex(self.index.name, uuid=self.index.uuid)
+        index.declaration = self
+        return index
+
+
+class _DeclaredUnusedUintIndex(Parameter):
+    __slots__ = ("declaration",)
+
+    declaration: _UnusedUintDeclaration
+
+
+def _unused_uint_loop_declaration(
+    index: Parameter | expr.Var | None,
+    values: range | tuple[int, ...],
+    body: QuantumCircuit,
+) -> _UnusedUintDeclaration | None:
+    """Read a proof only when the same binder and iteration set are still unused."""
+    if not isinstance(index, Parameter) or index in body.parameters:
+        return None
+    proof = (
+        getattr(index, "declaration", None)
+        if isinstance(index, _DeclaredUnusedUintIndex)
+        else getattr(body, "_quport_unused_uint_declaration", None)
+    )
+    if isinstance(proof, _UnusedUintDeclaration) and (
+        proof.index == index and proof.values == values
+    ):
+        return proof
+    return None
 
 
 def _negated_index_value(

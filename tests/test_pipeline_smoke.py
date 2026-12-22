@@ -8220,6 +8220,57 @@ def test_basis_translation_keeps_a_namesake_nested_in_another_custom_gate() -> N
     assert Operator.from_circuit(mapped).equiv(Operator(expected))
 
 
+@pytest.mark.parametrize("entry", ["baseline", "distributed"])
+def test_legacy_sabre_reports_lexical_scope_routing_failure(entry: str) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit import __version__ as qiskit_version
+    from qiskit.circuit import BoxOp
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(4)
+    source.x(0)
+    source.cx(0, 3)
+    for wire, value in ((0, True), (3, False)):
+        with source.box(label=f"private-{wire}"):
+            flag = source.add_var("flag", value)
+            with source.if_test(flag):
+                source.x(wire)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        optimization_level=0,
+        basis_gates=("x", "cx"),
+    )
+
+    def compile_circuit() -> QuantumCircuit:
+        if entry == "baseline":
+            return transpile_baseline(source, config, seed=0).mapped_circuit
+        return compile_distributed(
+            source, config, strategy="balanced", seed=0
+        ).local_routed[0]
+
+    if qiskit_version.partition("+")[0] in {"2.0.0", "2.0.1", "2.0.2"}:
+        with pytest.raises(
+            ValueError, match=r"SABRE cannot route classical variables.*Qiskit 2\.0\.3"
+        ) as error:
+            compile_circuit()
+        assert type(error.value.__cause__).__name__ == "PanicException"
+        return
+
+    mapped = compile_circuit()
+    layout = mapped.layout.final_index_layout()
+    assert layout != list(range(4))
+    assert {
+        item.operation.label: mapped.find_bit(item.qubits[0]).index
+        for item in mapped.data
+        if isinstance(item.operation, BoxOp)
+    } == {f"private-{wire}": layout[wire] for wire in (0, 3)}
+
+
 def test_global_routing_reports_a_failure_that_is_not_disconnection() -> None:
     """Routing method ``basic`` cannot handle control flow on any machine;
     the failure was blamed on the disconnected QPUs instead."""
@@ -8505,6 +8556,1492 @@ def test_compilation_keeps_the_duration_and_wire_of_numeric_delays(unit: str) ->
                 )
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("unit", ["dt", "ns"])
+@pytest.mark.parametrize("optimization_level", [0, 3])
+def test_compilation_preserves_labels_of_adjacent_delays_on_the_routed_wire(
+    nested: bool, unit: str, optimization_level: int
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(3)
+    body = QuantumCircuit(2) if nested else source
+    literal = Duration.dt if unit == "dt" else Duration.ns
+    authored = (
+        Delay(5, unit=unit),
+        Delay(expr.sub(literal(9), literal(2))),
+        Delay(3, unit=unit),
+    )
+    authored[0].label = "first wait"
+    authored[1].label = "second wait"
+    for delay in authored:
+        body.append(delay, [0])
+    if nested:
+        body.cx(0, 1)
+        source.append(BoxOp(body, duration=25, unit=unit), [0, 2])
+    else:
+        source.cx(0, 2)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        basis_gates=("u", "cx"),
+        optimization_level=optimization_level,
+    )
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        if nested:
+            box = mapped.data[0]
+            assert isinstance(box.operation, BoxOp)
+            scope, operands = box.operation.body, box.qubits
+        else:
+            scope, operands = mapped, mapped.qubits
+        waits = [item for item in scope.data if isinstance(item.operation, Delay)]
+        assert mapped.layout is not None
+        wire = mapped.layout.initial_index_layout(filter_ancillas=True)[0]
+        assert [
+            mapped.find_bit(operands[scope.find_bit(item.qubits[0]).index]).index
+            for item in waits
+        ] == [wire, wire, wire]
+        first, second, unlabelled = [item.operation for item in waits]
+        assert (first.duration, first.unit, first.label) == (5, unit, "first wait")
+        assert (second.duration, second.unit, second.label) == (
+            authored[1].duration,
+            "expr",
+            "second wait",
+        )
+        expected = (3e-9, "s") if unit == "ns" and not nested else (3, unit)
+        assert (unlabelled.duration, unlabelled.unit, unlabelled.label) == (
+            *expected,
+            None,
+        )
+
+
+@pytest.mark.parametrize("shape", ["root_delay", "nested_delay", "box_duration"])
+@pytest.mark.parametrize("kind", ["numeric", "duration_literal", "nested_literal"])
+@pytest.mark.parametrize("amount", [float("nan"), float("inf")])
+def test_compilation_rejects_explicit_nonfinite_timing_literals(
+    shape: str, kind: str, amount: float
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    unit = "ns" if kind == "numeric" else "expr"
+    if kind == "nested_literal":
+        duration = expr.add(Duration.ns(1), Duration.ns(amount))
+    elif kind == "duration_literal":
+        duration = expr.lift(Duration.ns(amount))
+    else:
+        duration = amount
+    source = QuantumCircuit(2)
+    if shape == "box_duration":
+        with source.box(duration=duration, unit=unit):
+            source.cx(0, 1)
+    else:
+        body = QuantumCircuit(2) if shape == "nested_delay" else source
+        delay = Delay(duration, unit=unit)
+        delay.label = "invalid wait"
+        body.append(delay, [0])
+        body.cx(0, 1)
+        if shape == "nested_delay":
+            source.append(BoxOp(body, duration=25, unit="ns"), [0, 1])
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(TranspilerError, match="finite duration literals"):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("optimization_level", [0, 3])
+@pytest.mark.parametrize(
+    ("active_duration", "active_unit", "zero_unit"),
+    [
+        (2, "ns", "dt"),
+        (2, "ns", "expr"),
+        (2, "dt", "ns"),
+        (0, "dt", "ns"),
+        (5e-324, "ns", "dt"),
+    ],
+)
+def test_compilers_keep_zero_delays_from_a_different_clock_domain(
+    optimization_level: int,
+    active_duration: int | float,
+    active_unit: str,
+    zero_unit: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    zero = (
+        Delay(expr.sub(Duration.dt(10), Duration.dt(10)))
+        if zero_unit == "expr"
+        else Delay(0, unit=zero_unit)
+    )
+    zero.label = "idle wire reference"
+    source = QuantumCircuit(2)
+    source.delay(active_duration, 0, unit=active_unit)
+    source.append(zero, [1])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=optimization_level,
+    )
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        wire_of = mapped.layout.final_index_layout()
+        delays = {
+            mapped.find_bit(item.qubits[0]).index: item.operation
+            for item in mapped.data
+            if isinstance(item.operation, Delay)
+        }
+        assert set(delays) == set(wire_of)
+        active, idle = [delays[wire] for wire in wire_of]
+        if active_unit == "ns" and active_duration == 2:
+            assert (active.duration, active.unit) == (2e-9, "s")
+        else:
+            assert (active.duration, active.unit) == (active_duration, active_unit)
+        assert (idle.duration, idle.unit, idle.label) == (
+            zero.duration,
+            zero.unit,
+            zero.label,
+        )
+        assert not mapped.parameters
+
+
+@pytest.mark.parametrize("scope", ["flat", "stretch_first", "stretch_last", "nested"])
+@pytest.mark.parametrize(
+    ("wall_duration", "written_expression"),
+    [(5, False), (5e-324, False), (5e-324, True)],
+)
+def test_compilation_still_rejects_nonzero_delays_in_two_uncalibrated_units(
+    scope: str, wall_duration: float, written_expression: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2, 1)
+
+    def add_mixed_delays() -> None:
+        source.delay(3, 0, unit="dt")
+        source.delay(0, 1, unit="dt")
+        if written_expression:
+            source.delay(expr.lift(Duration.ns(wall_duration)), 0)
+        else:
+            source.delay(wall_duration, 0, unit="ns")
+        source.cx(0, 1)
+
+    if scope == "nested":
+        with source.box(duration=10, unit="dt"):
+            with source.if_test((source.clbits[0], True)):
+                add_mixed_delays()
+    else:
+        if scope == "stretch_first":
+            source.delay(source.add_stretch("gap"), 0)
+        add_mixed_delays()
+        if scope == "stretch_last":
+            source.delay(source.add_stretch("gap"), 0)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(
+            TranspilerError, match="SI units and dt unit must not be mixed"
+        ):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("scope", ["box", "if_else"])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_compilation_rejects_two_active_clocks_inside_a_single_scoped_delay(
+    scope: str, scaled: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(3, 1)
+    duration = expr.add(Duration.dt(2), Duration.ns(3))
+    if scaled:
+        duration = expr.div(expr.mul(4.0, duration), 2.0)
+    if scope == "if_else":
+        source.h(1)
+        source.measure(1, 0)
+    context = (
+        source.box() if scope == "box" else source.if_test((source.clbits[0], True))
+    )
+    with context:
+        source.delay(duration, 0)
+        source.cx(0, 2)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        basis_gates=("u", "cx"),
+    )
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(
+            TranspilerError, match="SI units and dt unit must not be mixed"
+        ):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+@pytest.mark.parametrize("case", ["wall", "ticks", "scaled"])
+def test_compilation_keeps_a_delay_when_one_clock_cancels_exactly(
+    tmp_path: Path, boxed: bool, case: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    tick = Duration.dt(2)
+    wall = Duration.ns(3)
+    if case == "ticks":
+        duration = expr.sub(expr.add(tick, wall), wall)
+    elif case == "scaled":
+        duration = expr.sub(expr.mul(expr.add(wall, tick), 2.0), Duration.dt(4))
+    else:
+        duration = expr.sub(expr.add(wall, tick), tick)
+    box_time = expr.add(Duration.dt(10), Duration.ns(10))
+    source = QuantumCircuit(3)
+    if boxed:
+        with source.box(duration=box_time, unit="expr"):
+            source.delay(duration, 0)
+            source.cx(0, 2)
+    else:
+        source.delay(duration, 0)
+        source.cx(0, 2)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        basis_gates=("u", "cx"),
+    )
+
+    def delay_of(circuit: QuantumCircuit) -> Delay:
+        if boxed:
+            box = circuit.data[0].operation
+            assert isinstance(box, BoxOp) and box.duration == box_time
+            circuit = box.body
+        (delay,) = [
+            item.operation for item in circuit.data if isinstance(item.operation, Delay)
+        ]
+        return delay
+
+    destination = tmp_path / "recovered_clock.qasm"
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        assert (delay_of(mapped).duration, delay_of(mapped).unit) == (duration, "expr")
+        destination.write_text(qasm3_text(mapped), encoding="utf-8")
+        reloaded = delay_of(_load_qasm_circuit(destination))
+        assert (reloaded.duration, reloaded.unit) == (duration, "expr")
+
+
+@pytest.mark.parametrize("negative", [False, True])
+def test_compilation_validates_the_net_clock_of_a_scoped_delay(negative: bool) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    tick = Duration.dt(2)
+    duration = expr.sub(expr.add(Duration.ns(1), tick), tick)
+    source = QuantumCircuit(3)
+    with source.box():
+        if negative:
+            duration = expr.sub(duration, Duration.ns(2))
+        else:
+            source.delay(1, 0, unit="dt")
+        source.delay(duration, 0)
+        source.cx(0, 2)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=0,
+        intra_topology="line",
+        basis_gates=("u", "cx"),
+    )
+    diagnostic = (
+        "resolves to a negative duration"
+        if negative
+        else "SI units and dt unit must not be mixed"
+    )
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(TranspilerError, match=diagnostic):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("with_active_wait", [False, True])
+def test_compilation_and_scheduling_keep_a_fully_cancelled_mixed_clock_delay(
+    tmp_path: Path, with_active_wait: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _is_zero_delay, estimate_parallel_makespan
+
+    tick, wall = Duration.dt(2), Duration.ns(3)
+    duration = expr.sub(expr.sub(expr.add(wall, tick), tick), wall)
+    hold = Delay(duration)
+    hold.label = "cancelled wait"
+    source = QuantumCircuit(2)
+    source.append(hold, [0])
+    if with_active_wait:
+        source.delay(5, 0, unit="ns")
+    source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(config)
+    model = LatencyModel(oneq=7.0, twoq=11.0)
+    expected = 18.0 if with_active_wait else 11.0
+    destination = tmp_path / "cancelled_wait.qasm"
+
+    assert _is_zero_delay(source.data[0].operation)
+    assert estimate_parallel_makespan(source, arch, model).makespan == expected
+    for circuit in (
+        source,
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        operation = circuit.data[0].operation
+        assert isinstance(operation, Delay) and operation.label == "cancelled wait"
+        assert (operation.duration, operation.unit) == (duration, "expr")
+        assert _is_zero_delay(operation)
+        assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+
+        destination.write_text(qasm3_text(circuit), encoding="utf-8")
+        reloaded = _load_qasm_circuit(destination)
+        operation = reloaded.data[0].operation
+        assert isinstance(operation, Delay)
+        assert (operation.duration, operation.unit) == (duration, "expr")
+        assert _is_zero_delay(operation)
+        assert estimate_parallel_makespan(reloaded, arch, model).makespan == expected
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_cancelled_clocks_do_not_hide_unresolved_or_invalid_terms(
+    unknown: bool,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _is_zero_delay
+
+    tick, wall = Duration.dt(2), Duration.ns(3)
+    cancelled = expr.sub(expr.sub(expr.add(wall, tick), tick), wall)
+    source = QuantumCircuit(1)
+    if unknown:
+        duration = expr.add(cancelled, source.add_stretch("gap"))
+    else:
+        duration = expr.div(cancelled, 0.0)
+    source.delay(duration, 0)
+    assert not _is_zero_delay(source.data[0].operation)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    if unknown:
+        mapped = transpile_baseline(source, config, seed=0).mapped_circuit
+        assert mapped.data[0].operation.duration == duration
+    else:
+        with pytest.raises(TranspilerError, match="exact zero divisor"):
+            transpile_baseline(source, config, seed=0)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("shape", ["literal", "rounded_zero", "cancelled_stretch"])
+def test_compilation_rejects_exact_negative_delay_expressions(
+    nested: bool, shape: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    source = QuantumCircuit(2)
+    if shape == "rounded_zero":
+        large = Duration.s(2**53)
+        lost = expr.sub(expr.add(large, Duration.s(1)), large)
+        duration = expr.sub(Duration.s(0), lost)
+        assert _constant_duration_value(duration) == (-1, 0, "s")
+    elif shape == "cancelled_stretch":
+        gap = source.add_stretch("gap")
+        duration = expr.sub(expr.sub(gap, gap), Duration.ns(1))
+    else:
+        duration = expr.sub(Duration.ns(2), Duration.ns(3))
+    if nested:
+        with source.box(duration=10, unit="ns"):
+            source.delay(duration, 0)
+            source.cx(0, 1)
+    else:
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(TranspilerError, match="resolves to a negative duration"):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("owner", ["delay", "box"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_compilation_rejects_duration_with_an_exact_zero_divisor(
+    owner: str, nested: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    duration = expr.div(Duration.ns(4), expr.sub(1.0, 1.0))
+    source = QuantumCircuit(2)
+
+    def add_timing() -> None:
+        if owner == "box":
+            with source.box(duration=duration, unit="expr"):
+                source.cx(0, 1)
+        else:
+            source.delay(duration, 0)
+            source.cx(0, 1)
+
+    if nested:
+        with source.box(duration=20, unit="ns"):
+            add_timing()
+    else:
+        add_timing()
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(TranspilerError, match=f"{owner} .*exact zero divisor"):
+            compile_circuit(source, config, seed=0)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("form", ["literal", "grouped", "mixed"])
+def test_compilation_and_loading_reject_zero_duration_divisors_in_ratios(
+    tmp_path: Path, nested: bool, form: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+    from typer import BadParameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    ticks, wall = Duration.dt(2), Duration.ns(3)
+    if form == "literal":
+        divisor = Duration.dt(0)
+        written = "0dt"
+    elif form == "grouped":
+        divisor = expr.add(expr.sub(ticks, ticks), expr.sub(wall, wall))
+        written = "(2dt - 2dt) + (3ns - 3ns)"
+    else:
+        divisor = expr.sub(expr.sub(expr.add(ticks, wall), ticks), wall)
+        written = "2dt + 3ns - 2dt - 3ns"
+    duration = expr.mul(Duration.ns(4), expr.div(Duration.ns(1), divisor))
+    source = QuantumCircuit(3)
+    if nested:
+        with source.box():
+            source.delay(duration, 0)
+            source.cx(0, 2)
+    else:
+        source.delay(duration, 0)
+        source.cx(0, 2)
+    config = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=3, comm_qubits_per_qpu=0, intra_topology="line"
+    )
+    for compile_circuit in (map_and_transpile, transpile_baseline, compile_distributed):
+        with pytest.raises(TranspilerError, match="exact zero divisor"):
+            compile_circuit(source, config, seed=0)
+
+    statements = f"delay[4ns * (1ns / ({written}))] q[0]; cx q[0], q[2];"
+    if nested:
+        statements = f"box {{ {statements} }}"
+    path = tmp_path / "invalid_ratio.qasm"
+    path.write_text(
+        f'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; {statements}',
+        encoding="utf-8",
+    )
+    with pytest.raises(BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+def test_compilation_recovers_a_nonzero_duration_divisor_that_rounds_to_zero() -> None:
+    from fractions import Fraction
+    from math import ulp
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    tiny = Duration.ns(ulp(0.0))
+    duration = expr.mul(tiny, expr.div(Duration.ns(1), tiny))
+    assert _constant_duration_value(duration) == (Fraction(1, 10**9), None, "s")
+    source = QuantumCircuit(2)
+    source.delay(duration, 0)
+    source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        delay = mapped.data[0].operation
+        assert isinstance(delay, Delay) and delay.duration == duration
+        assert "delay[1.0ns]" in qasm3_text(mapped)
+
+
+def test_compilation_retains_an_unresolved_duration_ratio_in_a_box() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    divisor = expr.sub(Duration.dt(2), Duration.ns(3))
+    duration = expr.mul(Duration.ns(4), expr.div(Duration.ns(1), divisor))
+    source = QuantumCircuit(2)
+    with source.box():
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    mapped = transpile_baseline(source, config, seed=0).mapped_circuit
+    box = mapped.data[0].operation
+    assert isinstance(box, BoxOp)
+    delay = box.body.data[0].operation
+    assert isinstance(delay, Delay) and (delay.duration, delay.unit) == (
+        duration,
+        "expr",
+    )
+
+
+@pytest.mark.parametrize("operator", ["and", "or"])
+@pytest.mark.parametrize("short_circuits", [False, True])
+@pytest.mark.parametrize("divisor_unit", ["dt", "ns"])
+def test_duration_ratio_validation_follows_constant_boolean_branches(
+    tmp_path: Path, operator: str, short_circuits: bool, divisor_unit: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    left = operator == "or" if short_circuits else operator == "and"
+    logical = expr.logic_and if operator == "and" else expr.logic_or
+    zero = Duration.dt(0) if divisor_unit == "dt" else Duration.ns(0)
+    right = expr.greater(expr.div(Duration.ns(1), zero), 0.0)
+    duration = expr.mul(Duration.ns(3), expr.cast(logical(left, right), types.Float()))
+    source = QuantumCircuit(2)
+    with source.box():
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    if not short_circuits:
+        with pytest.raises(TranspilerError, match="exact zero divisor"):
+            transpile_baseline(source, config, seed=0)
+        return
+
+    mapped = transpile_baseline(source, config, seed=0).mapped_circuit
+    destination = tmp_path / "short_circuit_duration.qasm"
+    destination.write_text(qasm3_text(mapped), encoding="utf-8")
+
+    def wait(circuit: QuantumCircuit) -> Delay:
+        box = circuit.data[0].operation
+        assert isinstance(box, BoxOp)
+        delay = box.body.data[0].operation
+        assert isinstance(delay, Delay)
+        return delay
+
+    assert wait(mapped).duration == duration
+    reloaded = wait(_load_qasm_circuit(destination))
+    assert (reloaded.duration, reloaded.unit) == (0 if operator == "and" else 3, "ns")
+
+
+@pytest.mark.parametrize("operator", ["and", "or"])
+def test_compilation_and_scheduling_evaluate_short_circuited_duration_logic(
+    tmp_path: Path, operator: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import estimate_parallel_makespan
+
+    rhs = expr.greater(expr.div(Duration.ns(1), Duration.dt(0)), 0.0)
+    condition = (
+        expr.logic_and(False, rhs) if operator == "and" else expr.logic_or(True, rhs)
+    )
+    duration = expr.mul(Duration.ns(3), expr.cast(condition, types.Float()))
+    source = QuantumCircuit(2)
+    source.delay(duration, 0)
+    source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(config)
+    model = LatencyModel(oneq=7.0, twoq=11.0)
+    expected = 11.0 if operator == "and" else 18.0
+    destination = tmp_path / "boolean_duration.qasm"
+    for circuit in (
+        source,
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        delay = circuit.data[0].operation
+        assert isinstance(delay, Delay) and delay.duration == duration
+        assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+        destination.write_text(qasm3_text(circuit), encoding="utf-8")
+        reloaded = _load_qasm_circuit(destination)
+        assert estimate_parallel_makespan(reloaded, arch, model).makespan == expected
+
+
+@pytest.mark.parametrize("operator", ["bit_and", "bit_or", "unresolved_logical_and"])
+def test_duration_divisor_validation_checks_potentially_evaluated_operands(
+    operator: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    rhs = expr.greater(expr.div(Duration.ns(1), Duration.dt(0)), 0.0)
+    if operator == "bit_and":
+        condition = expr.bit_and(False, rhs)
+    elif operator == "bit_or":
+        condition = expr.bit_or(True, rhs)
+    else:
+        gap = source.add_stretch("gap")
+        condition = expr.logic_and(expr.less(gap, Duration.ns(1)), rhs)
+    duration = expr.mul(Duration.ns(3), expr.cast(condition, types.Float()))
+    with source.box():
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    with pytest.raises(TranspilerError, match="exact zero divisor"):
+        transpile_baseline(source, config, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("shape", "unit", "factor", "reciprocal"),
+    [
+        ("root", "ns", 1, False),
+        ("root", "dt", 1, False),
+        ("nested_delay", "ns", 3, False),
+        ("nested_delay", "dt", 3, False),
+        ("box_duration", "dt", 1, False),
+        ("box_duration", "ns", 3, True),
+    ],
+)
+def test_compilation_round_trips_duration_with_a_divisor_that_rounds_to_zero(
+    tmp_path: Path, shape: str, unit: str, factor: int, reciprocal: bool
+) -> None:
+    from fractions import Fraction
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _DURATION_SI_DIVISORS, _constant_duration_value
+
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    assert _constant_duration_value(divisor) == (1, 0, None)
+    if reciprocal:
+        divisor = expr.div(divisor, float(factor))
+    elif factor != 1:
+        divisor = expr.mul(divisor, float(factor))
+    magnitude = Fraction(4 * factor) if reciprocal else Fraction(4, factor)
+    exact, clock = (magnitude, "dt") if unit == "dt" else (magnitude / 10**9, "s")
+    duration = expr.div(Duration.ns(4) if unit == "ns" else Duration.dt(4), divisor)
+    assert _constant_duration_value(duration) == (exact, None, clock)
+    source = QuantumCircuit(2)
+    if shape == "box_duration":
+        with source.box(duration=duration, unit="expr"):
+            source.cx(0, 1)
+    elif shape == "nested_delay":
+        with source.box(duration=20, unit=unit):
+            source.delay(duration, 0)
+            source.cx(0, 1)
+    else:
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    def timing(circuit: QuantumCircuit) -> BoxOp | Delay:
+        operation = circuit.data[0].operation
+        if shape != "root":
+            assert isinstance(operation, BoxOp)
+            if shape == "box_duration":
+                return operation
+            operation = operation.body.data[0].operation
+        assert isinstance(operation, Delay)
+        return operation
+
+    destination = tmp_path / "recovered_duration.qasm"
+    for mapped in (
+        source,
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        assert timing(mapped).duration == duration
+        destination.write_text(qasm3_text(mapped), encoding="utf-8")
+        reloaded = timing(_load_qasm_circuit(destination))
+        if isinstance(reloaded.duration, expr.Expr):
+            proof = _constant_duration_value(reloaded.duration)
+            assert proof is not None and proof[1] is not None
+            assert (proof[0], proof[2]) == (exact, clock)
+        elif clock == "dt":
+            assert (reloaded.duration, reloaded.unit) == (exact, "dt")
+        else:
+            assert (
+                Fraction(reloaded.duration) / _DURATION_SI_DIVISORS[reloaded.unit]
+                == exact
+            )
+
+
+def test_compilation_treats_recovered_exact_zero_duration_as_neutral() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _is_zero_delay
+
+    high = float(2**53)
+    recovered_zero = expr.div(Duration.dt(0), expr.sub(expr.add(high, 1.0), high))
+    source = QuantumCircuit(2)
+    source.delay(3, 0, unit="ns")
+    source.delay(recovered_zero, 0)
+    source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        waits = [
+            item.operation for item in mapped.data if isinstance(item.operation, Delay)
+        ]
+        assert len(waits) == 2
+        assert (waits[0].duration, waits[0].unit) == (3e-9, "s")
+        assert waits[1].duration == recovered_zero
+        assert _is_zero_delay(waits[1])
+
+
+@pytest.mark.parametrize("zero_divisor", [False, True])
+def test_stretch_duration_division_is_validated_in_compilation_and_reload(
+    tmp_path: Path, zero_divisor: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+    from typer import BadParameter
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    gap = source.add_stretch("gap")
+    divisor = expr.sub(1.0 if zero_divisor else 2.0, 1.0)
+    with source.box(duration=20, unit="ns"):
+        source.delay(expr.div(gap, divisor), 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    destination = tmp_path / "stretched_delay.qasm"
+    destination.write_text(qasm3_text(source), encoding="utf-8")
+    if zero_divisor:
+        with pytest.raises(BadParameter, match="Unable to parse OpenQASM 3"):
+            _load_qasm_circuit(destination)
+        for compile_circuit in (
+            map_and_transpile,
+            transpile_baseline,
+            compile_distributed,
+        ):
+            with pytest.raises(TranspilerError, match="exact zero divisor"):
+                compile_circuit(source, config, seed=0)
+        return
+
+    reloaded = _load_qasm_circuit(destination)
+    (reloaded_gap,) = reloaded.iter_declared_stretches()
+    for circuit in (
+        reloaded,
+        transpile_baseline(reloaded, config, seed=0).mapped_circuit,
+        map_and_transpile(reloaded, config, seed=0).mapped_circuit,
+    ):
+        box = circuit.data[0].operation
+        assert isinstance(box, BoxOp)
+        delay = box.body.data[0].operation
+        assert isinstance(delay, Delay)
+        assert delay.duration == expr.div(reloaded_gap, divisor)
+
+
+@pytest.mark.parametrize("as_expression", [False, True])
+@pytest.mark.parametrize("negative", [False, True])
+def test_compilation_validates_the_duration_of_a_nested_box(
+    tmp_path: Path, negative: bool, as_expression: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    value = -1 if negative else 6
+    duration = (
+        expr.sub(Duration.ns(value + 3), Duration.ns(3)) if as_expression else value
+    )
+    unit = "expr" if as_expression else "ns"
+    source = QuantumCircuit(2)
+    with source.box(duration=20, unit="ns"):
+        with source.box(duration=duration, unit=unit, label="timed scope"):
+            source.delay(2, 0, unit="dt")
+            source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+    if negative:
+        for compile_circuit in (
+            map_and_transpile,
+            transpile_baseline,
+            compile_distributed,
+        ):
+            with pytest.raises(TranspilerError, match="box .*negative duration"):
+                compile_circuit(source, config, seed=0)
+        return
+
+    destination = tmp_path / "timed_box.qasm"
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        outer = mapped.data[0].operation
+        assert isinstance(outer, BoxOp)
+        inner = outer.body.data[0].operation
+        assert isinstance(inner, BoxOp)
+        assert (inner.duration, inner.unit, inner.label) == (
+            duration,
+            unit,
+            "timed scope",
+        )
+        destination.write_text(qasm3_text(mapped), encoding="utf-8")
+        reloaded = (
+            _load_qasm_circuit(destination).data[0].operation.body.data[0].operation
+        )
+        assert isinstance(reloaded, BoxOp)
+        assert (reloaded.duration, reloaded.unit) == (6, "ns")
+        delay = reloaded.body.data[0].operation
+        assert isinstance(delay, Delay) and (delay.duration, delay.unit) == (2, "dt")
+
+
+def test_compilation_keeps_independent_clocks_in_separate_timing_scopes() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    cancelled = expr.sub(Duration.dt(2), Duration.dt(2))
+    wall = expr.add(Duration.ns(3), cancelled)
+    assert _constant_duration_value(cancelled) == (0, 0, "dt")
+    source = QuantumCircuit(2)
+    source.delay(2, 0, unit="dt")
+    with source.box(duration=10, unit="ns"):
+        source.delay(wall, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=3,
+    )
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        outer, box = [item.operation for item in mapped.data]
+        assert isinstance(outer, Delay) and (outer.duration, outer.unit) == (2, "dt")
+        assert isinstance(box, BoxOp) and (box.duration, box.unit) == (10, "ns")
+        (inner,) = [
+            item.operation
+            for item in box.body.data
+            if isinstance(item.operation, Delay)
+        ]
+        assert (inner.duration, inner.unit) == (wall, "expr")
+
+
+@pytest.mark.parametrize(
+    "case", ["literal", "mixed_expression", "recovered", "recovered_uint"]
+)
+def test_routing_unifies_active_clocks_with_a_calibrated_target(
+    case: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+
+    from quport.distributed import _route_keeping_order
+
+    source = QuantumCircuit(2)
+    source.delay(2, 0, unit="dt")
+    clock = 1e-9
+    wall_ticks = 3
+    if case == "mixed_expression":
+        source.delay(expr.add(Duration.dt(2), Duration.ns(3)), 0)
+        wall_ticks = 5
+    elif case == "recovered":
+        large = float(2**53)
+        divisor = expr.sub(expr.add(large, 1.0), large)
+        source.delay(expr.div(Duration.ns(3), divisor), 0)
+    elif case == "recovered_uint":
+        large = float(2**56)
+        divisor = expr.sub(expr.add(large, 3.0), large)
+        numerator = expr.mul(Duration.ns(1), expr.add(expr.Value(2, types.Uint(8)), 2))
+        source.delay(expr.div(numerator, divisor), 0)
+        clock = 4e-9 / 3
+        wall_ticks = 1
+    else:
+        source.delay(3, 0, unit="ns")
+    source.cx(0, 1)
+    target = Target(num_qubits=2, dt=clock)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+    mapped = _route_keeping_order(
+        source, target=target, optimization_level=0, seed_transpiler=0
+    )
+    assert [
+        (item.operation.duration, item.operation.unit)
+        for item in mapped.data
+        if isinstance(item.operation, Delay)
+    ] == [(2, "dt"), (wall_ticks, "dt")]
+
+
+@pytest.mark.parametrize(
+    "case", ["mixed_clocks", "recovered", "box", "delay", "zero_divisor"]
+)
+def test_calibrated_routing_validates_exact_durations_in_a_box(
+    tmp_path: Path, case: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+
+    negative = expr.sub(Duration.ns(2), Duration.ns(3))
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    box_duration = expr.sub(Duration.dt(5), Duration.ns(3))
+    if case == "box":
+        box_duration = negative
+    elif case == "recovered":
+        box_duration = expr.div(Duration.dt(5), divisor)
+    source = QuantumCircuit(2)
+    with source.box(duration=box_duration, unit="expr"):
+        if case == "delay":
+            source.delay(negative, 0)
+        elif case == "zero_divisor":
+            source.delay(expr.div(Duration.ns(1), 0.0), 0)
+        elif case == "recovered":
+            source.delay(expr.div(Duration.ns(3), divisor), 0)
+        else:
+            source.delay(1, 0, unit="dt")
+        source.cx(0, 1)
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+    target.add_instruction(BoxOp, name="box")
+    if case in {"box", "delay", "zero_divisor"}:
+        diagnostic = (
+            "exact zero divisor" if case == "zero_divisor" else "negative duration"
+        )
+        with pytest.raises(TranspilerError, match=diagnostic):
+            _route_keeping_order(
+                source, target=target, optimization_level=0, seed_transpiler=0
+            )
+        return
+
+    mapped = _route_keeping_order(
+        source, target=target, optimization_level=0, seed_transpiler=0
+    )
+    destination = tmp_path / "calibrated_box.qasm"
+    destination.write_text(qasm3_text(mapped), encoding="utf-8")
+    result = _load_qasm_circuit(destination).data[0].operation
+    assert isinstance(result, BoxOp)
+    delay = result.body.data[0].operation
+    assert isinstance(delay, Delay)
+    if case == "recovered":
+        assert (result.duration, result.unit) == (5, "dt")
+        assert (delay.duration, delay.unit) == (3, "ns")
+    else:
+        assert result.duration == box_duration
+        assert (delay.duration, delay.unit) == (1, "dt")
+
+
+@pytest.mark.parametrize("scope", ["root_delay", "nested_delay", "box_duration"])
+@pytest.mark.parametrize("case", ["negative_sub", "negative_add", "zero", "positive"])
+def test_calibrated_routing_checks_the_sign_of_mixed_literal_ticks(
+    scope: str, case: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.distributed import _route_keeping_order
+
+    if case == "zero":
+        duration = expr.sub(Duration.ns(1), Duration.dt(1))
+    elif case == "negative_add":
+        duration = expr.add(Duration.dt(2), Duration.ns(-3))
+    else:
+        duration = expr.sub(
+            Duration.dt(2), Duration.ns(3 if case == "negative_sub" else 1)
+        )
+    circuit = QuantumCircuit(2)
+    if scope == "box_duration":
+        with circuit.box(duration=duration, unit="expr"):
+            circuit.cx(0, 1)
+    elif scope == "nested_delay":
+        with circuit.box():
+            circuit.delay(duration, 0)
+            circuit.cx(0, 1)
+    else:
+        circuit.delay(duration, 0)
+        circuit.cx(0, 1)
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+    target.add_instruction(BoxOp, name="box")
+    if case.startswith("negative"):
+        with pytest.raises(TranspilerError, match="resolves to a negative duration"):
+            _route_keeping_order(
+                circuit, target=target, optimization_level=0, seed_transpiler=0
+            )
+        return
+
+    routed = _route_keeping_order(
+        circuit, target=target, optimization_level=0, seed_transpiler=0
+    )
+    timed = routed.data[0].operation
+    if scope == "root_delay":
+        assert isinstance(timed, Delay)
+        assert (timed.duration, timed.unit) == (0 if case == "zero" else 1, "dt")
+    else:
+        assert isinstance(timed, BoxOp)
+        if scope == "nested_delay":
+            timed = timed.body.data[0].operation
+            assert isinstance(timed, Delay)
+        assert (timed.duration, timed.unit) == (duration, "expr")
+
+
+@pytest.mark.parametrize(
+    ("case", "literal"),
+    [
+        ("wall_plus_zero_ticks", "3.0ns"),
+        ("ticks_minus_zero_wall", "4dt"),
+        ("zero_ticks_plus_wall", "3.0ns"),
+        ("scaled_cancellation", "6.0ns"),
+        ("two_zeros", "0dt"),
+        ("odd_ticks", "9007199254740993dt"),
+    ],
+)
+def test_compilation_preserves_delay_expressions_with_a_neutral_clock(
+    tmp_path: Path, case: str, literal: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _is_zero_delay
+
+    odd_ticks = 2**53 + 1
+    expressions = {
+        "wall_plus_zero_ticks": expr.add(Duration.ns(3), Duration.dt(0)),
+        "ticks_minus_zero_wall": expr.sub(Duration.dt(4), Duration.ns(0)),
+        "zero_ticks_plus_wall": expr.add(Duration.dt(0), Duration.ns(3)),
+        "scaled_cancellation": expr.mul(
+            expr.add(Duration.ns(3), expr.sub(Duration.dt(2), Duration.dt(2))), 2
+        ),
+        "two_zeros": expr.add(Duration.dt(0), Duration.ns(0)),
+        "odd_ticks": expr.add(Duration.dt(odd_ticks), Duration.ns(0)),
+    }
+    duration = expressions[case]
+    delay = Delay(duration)
+    delay.label = "neutral duration"
+    source = QuantumCircuit(2)
+    source.append(delay, [0])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=3,
+    )
+    destination = tmp_path / "routed.qasm"
+    assert _is_zero_delay(delay) == (case == "two_zeros")
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        (routed,) = [
+            item.operation for item in mapped.data if isinstance(item.operation, Delay)
+        ]
+        expected = (odd_ticks, "dt") if case == "odd_ticks" else (duration, "expr")
+        assert (routed.duration, routed.unit, routed.label) == (*expected, delay.label)
+        assert _is_zero_delay(routed) == (case == "two_zeros")
+        exported = qasm3_text(mapped)
+        assert f"delay[{literal}]" in exported
+        destination.write_text(exported, encoding="utf-8")
+        (reloaded,) = [
+            item.operation
+            for item in _load_qasm_circuit(destination).data
+            if isinstance(item.operation, Delay)
+        ]
+        assert _is_zero_delay(reloaded) == (case == "two_zeros")
+
+
+def test_compilation_still_rejects_a_mixed_delay_with_a_rounded_away_term() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.pipeline import _translate_to_basis
+    from quport.schedule import _constant_duration_value
+
+    positive = expr.sub(Duration.ns(5e-324), Duration.ns(0))
+    proof = _constant_duration_value(positive)
+    assert proof is not None and proof[0] > 0 and proof[1] == 0
+    circuit = QuantumCircuit(1)
+    circuit.delay(expr.add(Duration.dt(1), positive), 0)
+    with pytest.raises(TranspilerError, match="SI units and dt unit must not be mixed"):
+        _translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+
+@pytest.mark.parametrize("optimization_level", [0, 3])
+def test_compilation_keeps_si_delay_expression_through_cancellation(
+    tmp_path: Path, optimization_level: int
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    large = Duration.s(2**53)
+    duration = expr.sub(expr.add(large, Duration.s(3)), large)
+    delay = Delay(duration)
+    delay.label = "three seconds"
+    source = QuantumCircuit(2)
+    source.append(delay, [1])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=optimization_level,
+    )
+    assert _constant_duration_value(duration) == (3, 4, "s")
+    destination = tmp_path / "timing.qasm"
+    for circuit in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        (item,) = [item for item in circuit.data if isinstance(item.operation, Delay)]
+        assert (item.operation.duration, item.operation.unit, item.operation.label) == (
+            duration,
+            "expr",
+            delay.label,
+        )
+        assert (
+            circuit.find_bit(item.qubits[0]).index
+            == circuit.layout.final_index_layout()[1]
+        )
+        output = qasm3_text(circuit)
+        assert "delay[3000000000.0ns]" in output
+        destination.write_text(output, encoding="utf-8")
+        (reloaded,) = [
+            item.operation
+            for item in _load_qasm_circuit(destination).data
+            if isinstance(item.operation, Delay)
+        ]
+        assert (reloaded.duration, reloaded.unit) == (3e9, "ns")
+
+
+@pytest.mark.parametrize("nested_box", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_compilation_preserves_exact_duration_after_binary64_overflow(
+    tmp_path: Path, nested_box: bool, cancel: bool
+) -> None:
+    from fractions import Fraction
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    large = Duration.s(1e308)
+    total = expr.add(large, large)
+    duration = expr.sub(total, large) if cancel else total
+    exact = Fraction(1e308) * (1 if cancel else 2)
+    assert _constant_duration_value(duration) == (exact, None, "s")
+    source = QuantumCircuit(2)
+    if nested_box:
+        with source.box():
+            with source.box(duration=duration, unit="expr"):
+                source.cx(0, 1)
+    else:
+        source.delay(duration, 0)
+        source.cx(0, 1)
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+
+    def timed(circuit: QuantumCircuit) -> BoxOp | Delay:
+        operation = circuit.data[0].operation
+        if nested_box:
+            assert isinstance(operation, BoxOp)
+            inner = operation.body.data[0].operation
+            assert isinstance(inner, BoxOp)
+            return inner
+        assert isinstance(operation, Delay)
+        return operation
+
+    destination = tmp_path / "wide_duration.qasm"
+    for circuit in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        assert timed(circuit).duration == duration
+        if not cancel:
+            with pytest.raises(
+                QASM3ExporterError, match="cannot represent the exact duration"
+            ):
+                qasm3_text(circuit)
+            continue
+        destination.write_text(qasm3_text(circuit), encoding="utf-8")
+        reloaded = timed(_load_qasm_circuit(destination))
+        assert (reloaded.duration, reloaded.unit) == (1e308, "s")
+
+
+@pytest.mark.parametrize("with_neutral_offset", [False, True])
+def test_compilation_exports_scoped_box_duration_without_explicit_unit(
+    tmp_path: Path, with_neutral_offset: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    gap = source.add_stretch("gap")
+    offset = expr.add(Duration.ns(8), Duration.dt(0))
+    duration = expr.add(gap, offset) if with_neutral_offset else gap
+    with source.box(duration=duration, unit=None, label="timed scope"):
+        source.delay(expr.add(Duration.ns(3), Duration.dt(0)), 1)
+        source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=3,
+    )
+    destination = tmp_path / "box_timing.qasm"
+    for circuit in (
+        source,
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+    ):
+        (box,) = [
+            item.operation for item in circuit.data if isinstance(item.operation, BoxOp)
+        ]
+        assert (box.duration, box.label) == (duration, "timed scope")
+        output = qasm3_text(circuit)
+        assert "delay[3.0ns]" in output
+        destination.write_text(output, encoding="utf-8")
+        loaded = _load_qasm_circuit(destination)
+        (declared_gap,) = loaded.iter_declared_stretches()
+        (reloaded,) = [
+            item.operation for item in loaded.data if isinstance(item.operation, BoxOp)
+        ]
+        expected = (
+            expr.add(declared_gap, offset) if with_neutral_offset else declared_gap
+        )
+        assert (reloaded.duration, reloaded.unit) == (expected, "expr")
+        assert qasm3_text(loaded) == output
+
+
+@pytest.mark.parametrize("optimization_level", [0, 3])
+@pytest.mark.parametrize("active_unit", ["dt", "ns"])
+@pytest.mark.parametrize("stretch_first", [False, True])
+def test_mixed_zero_units_do_not_depend_on_stretch_position(
+    optimization_level: int, active_unit: str, stretch_first: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    gap = source.add_stretch("gap")
+    stretched = Delay(expr.add(gap, Duration.dt(2)))
+    active = Delay(3, unit=active_unit)
+    zero = Delay(0, unit="ns" if active_unit == "dt" else "dt")
+    zero.label = "idle reference"
+    delays = (stretched, active, zero) if stretch_first else (active, zero, stretched)
+    for delay in delays:
+        source.append(delay, [0])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=optimization_level,
+    )
+    for compile_circuit in (map_and_transpile, transpile_baseline):
+        mapped = compile_circuit(source, config, seed=0).mapped_circuit
+        assert tuple(mapped.iter_declared_stretches()) == (gap,)
+        emitted = [item for item in mapped.data if isinstance(item.operation, Delay)]
+        assert [(item.operation.duration, item.operation.unit) for item in emitted] == [
+            (delay.duration, delay.unit) for delay in delays
+        ]
+        assert (
+            next(
+                item.operation.label for item in emitted if item.operation.duration == 0
+            )
+            == zero.label
+        )
+        assert {mapped.find_bit(item.qubits[0]).index for item in emitted} == {
+            mapped.layout.final_index_layout()[0]
+        }
+        assert not mapped.parameters
+
+
 @pytest.mark.parametrize("optimization_level", [0, 3])
 @pytest.mark.parametrize("in_scope", [False, True])
 def test_compilation_preserves_delays_that_lose_precision_in_seconds(
@@ -8611,6 +10148,57 @@ def test_compilation_preserves_exact_integer_delay_expressions(
         assert item.operation.label == delay.label
         assert f"delay[{odd_ticks}dt]" in qasm3_text(mapped)
         assert not mapped.parameters
+
+
+@pytest.mark.parametrize("optimization_level", [0, 3])
+@pytest.mark.parametrize(
+    ("magnitude", "unit", "divisor", "emitted"),
+    [
+        (1, "dt", 2, "1dt / uint[2](2)"),
+        (3, "dt", 2.0, "3dt / 2.0"),
+        (4, "dt", 2, "2dt"),
+        (3, "ns", 2, "1.5ns"),
+    ],
+)
+def test_unscheduled_compilation_preserves_typed_delay_arithmetic(
+    optimization_level: int,
+    magnitude: int,
+    unit: str,
+    divisor: int | float,
+    emitted: str,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    constant = Duration.dt(magnitude) if unit == "dt" else Duration.ns(magnitude)
+    duration = expr.div(constant, divisor)
+    delay = Delay(duration)
+    delay.label = "timed arithmetic"
+    source.append(delay, [0])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+        optimization_level=optimization_level,
+    )
+    for mapped in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        (item,) = [item for item in mapped.data if isinstance(item.operation, Delay)]
+        assert item.operation.duration == duration
+        assert item.operation.unit == "expr"
+        assert item.operation.label == delay.label
+        assert f"delay[{emitted}]" in qasm3_text(mapped)
 
 
 @pytest.mark.parametrize("optimization_level", [0, 3])
@@ -8784,6 +10372,104 @@ def test_loop_exit_keeps_a_reused_typed_index_in_its_own_scope(
         assert "for uint[8]" in qasm3_text(mapped)
 
     assert tuple(indexed.iter_input_vars()) == (local,)
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+def test_compilers_keep_an_imported_unused_uint_loop_declaration(
+    tmp_path: Path, boxed: bool
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    from quport.cli import _load_qasm_circuit, app
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import _translate_to_basis, transpile_baseline
+
+    source_file = tmp_path / "loop.qasm"
+    program = (
+        "uint[3] mode = 1; flag[0] = mode[0]; "
+        "for uint[3] index in [uint[3](1):uint[3](3)] { "
+        "switch (mode) { case 1 { cx q[0], q[2]; } default { h q[2]; } } }"
+    )
+    if boxed:
+        program = f"box {{ {program} }}"
+    source_file.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit[3] q; bit[1] flag; ' + program,
+        encoding="utf-8",
+    )
+    settings = {
+        "n_qpus": 1,
+        "compute_qubits_per_qpu": 3,
+        "comm_qubits_per_qpu": 0,
+        "intra_topology": "clique",
+        "basis_gates": ["u", "cx"],
+        "optimization_level": 3,
+    }
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(settings), encoding="utf-8")
+    cfg = MultiQPUConfig(**settings)
+    source = _load_qasm_circuit(source_file)
+    circuits = [
+        source,
+        _translate_to_basis(source, cfg.basis_gates, seed=0),
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ]
+    if boxed:
+        result = compile_distributed(source, cfg, seed=0)
+        circuits.extend((result.physical_circuit, result.local_routed[0]))
+    for circuit in circuits:
+        assert "for uint[3]" in qasm3_text(circuit)
+
+    mapped_file = tmp_path / "mapped.qasm"
+    runner = CliRunner()
+    arguments = [
+        "--input-qasm",
+        str(source_file),
+        "--config",
+        str(config_file),
+        "--seed",
+        "0",
+    ]
+    result = runner.invoke(app, ["map", *arguments, "--out", str(mapped_file)])
+    assert result.exit_code == 0, result.output
+    assert "for uint[3]" in mapped_file.read_text(encoding="utf-8")
+    if boxed:
+        bundle = tmp_path / "compiled"
+        result = runner.invoke(
+            app, ["compile-dist", *arguments, "--out-dir", str(bundle)]
+        )
+        assert result.exit_code == 0, result.output
+        assert "for uint[3]" in (bundle / "qpu_0_routed.qasm").read_text(
+            encoding="utf-8"
+        )
+
+
+@pytest.mark.parametrize("uses_index", [False, True])
+def test_compilation_does_not_apply_a_stale_uint_declaration(uses_index: bool) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ForLoopOp, Parameter
+
+    from quport._classical import _UnusedUintDeclaration
+    from quport.distributed import qasm3_text
+    from quport.pipeline import _translate_to_basis
+
+    index = _UnusedUintDeclaration(Parameter("j"), range(3), 3).bind()
+    body = QuantumCircuit(1)
+    if uses_index:
+        body.rx(index, 0)
+    else:
+        body.x(0)
+    source = QuantumCircuit(1)
+    source.append(ForLoopOp(range(3 if uses_index else 2), index, body), [0])
+
+    translated = _translate_to_basis(source, ("u", "cx"), seed=0)
+    text = qasm3_text(translated)
+    assert "for int j" in text
+    (loop,) = translated.data
+    assert (index in loop.operation.blocks[0].parameters) == uses_index
 
 
 @pytest.mark.parametrize("optimization_level", [1, 2, 3])

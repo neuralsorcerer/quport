@@ -9,9 +9,6 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from fractions import Fraction
-from itertools import chain
-from sys import float_info
 from typing import SupportsFloat, SupportsIndex, TypeAlias
 
 from qiskit import QuantumCircuit
@@ -222,67 +219,41 @@ def validate_temporal_decay(decay: object, *, label: str = "decay") -> float:
     return decay_value
 
 
-def _subnormal_temporal_weights(
+def _rounded_temporal_weights(
     steps: Iterable[tuple[tuple[int, int], ...]],
-    first_index: int,
     decay: float,
-    contributions: dict[tuple[int, int], list[float]],
-) -> dict[tuple[int, int], float]:
-    """Combine the tail in integer units until each edge's result is rounded."""
+    precision: int,
+) -> dict[tuple[int, int], float] | None:
+    """Accumulate dyadic bounds and round once wherever they agree."""
     numerator, denominator = decay.as_integer_ratio()
-    shift_per_step = denominator.bit_length() - 1
-    # 2**tail_growth bounds 1 / (1 - decay) from above.
-    tail_growth = denominator.bit_length() - (denominator - numerator).bit_length()
-    power = numerator**first_index
-    shift = shift_per_step * first_index
+    shift = denominator.bit_length() - 1
+    one = 1 << precision
+    lower = upper = one
     totals: dict[tuple[int, int], tuple[int, int]] = {}
-
-    def sum_at_common_scale(
-        prior: int, prior_shift: int, extra: int
-    ) -> tuple[int, int]:
-        common_shift = max(prior_shift, shift)
-        total = (prior << (common_shift - prior_shift)) + (
-            extra << (common_shift - shift)
-        )
-        return total, common_shift
-
-    def combined_prefix(edge: tuple[int, int]) -> tuple[int, int]:
-        if edge not in totals:
-            earlier = sum(map(Fraction, contributions.get(edge, [])), Fraction())
-            contributions[edge] = []
-            totals[edge] = earlier.numerator, earlier.denominator.bit_length() - 1
-        return totals[edge]
-
-    def tail_can_change_a_weight() -> bool:
-        bound = power << tail_growth
-        if bound / (1 << shift):
-            # A new edge could still gain a representable weight.
-            return True
-        for edge in contributions:
-            prior, prior_shift = combined_prefix(edge)
-            upper, upper_shift = sum_at_common_scale(prior, prior_shift, bound)
-            if prior / (1 << prior_shift) != upper / (1 << upper_shift):
-                return True
-        return False
-
     for index, step in enumerate(steps):
-        # Batch checks of the remaining geometric tail. Once even its upper
-        # bound cannot move a rounded weight, no later interaction can do so.
-        if index % 64 == 0 and not tail_can_change_a_weight():
-            break
+        if lower == 0 and index % 64 == 0:
+            # Bound all remaining terms, including edges absent so far.
+            tail = -(-(upper << shift) // (denominator - numerator))
+            if not tail / one and all(
+                low / one == (high + tail) / one for low, high in totals.values()
+            ):
+                break
         for edge in step:
-            prior, prior_shift = combined_prefix(edge)
-            totals[edge] = sum_at_common_scale(prior, prior_shift, power)
-        power *= numerator
-        shift += shift_per_step
+            lo, hi = totals.get(edge, (0, 0))
+            totals[edge] = lo + lower, hi + upper
+        lower = (lower * numerator) >> shift
+        upper = (upper * numerator + denominator - 1) >> shift
 
     weights = {}
-    for edge, terms in contributions.items():
-        if edge in totals:
-            total, total_shift = totals[edge]
-            rounded = total / (1 << total_shift)
-        else:
-            rounded = math.fsum(terms)
+    for edge, (low, high) in totals.items():
+        rounded = low / one
+        if low != high:
+            # The first discarded bit makes both bounds strict. Probe just
+            # inside them to resolve a bound that is itself a rounding tie.
+            # Every binary64 rounding midpoint lies on the integer grid.
+            rounded = (2 * low + 1) / (2 * one)
+            if rounded != (2 * high - 1) / (2 * one):
+                return None
         if rounded:
             weights[edge] = rounded
     return weights
@@ -323,8 +294,7 @@ def extract_temporal_twoq_weights(
     Returns
     -------
     dict[(i,j)] -> float
-        Accumulated time-decayed weights. Individually subnormal terms are
-        retained until each edge's total rounds to a float.
+        Time-decayed weights rounded to a float after summing each edge's terms.
     """
     decay_value = validate_temporal_decay(decay)
 
@@ -332,14 +302,15 @@ def extract_temporal_twoq_weights(
         uniform = extract_twoq_weights(qc, block_operands=block_operands)
         return {edge: float(count) for edge, count in uniform.items()}
 
-    contributions: dict[tuple[int, int], list[float]] = defaultdict(list)
-    steps = _interaction_steps(qc, block_operands=block_operands)
-    for t, step in enumerate(steps):
-        weight = decay_value**t
-        if weight <= float_info.min:
-            return _subnormal_temporal_weights(
-                chain((step,), steps), t, decay_value, contributions
-            )
-        for edge in step:
-            contributions[edge].append(weight)
-    return {edge: math.fsum(terms) for edge, terms in contributions.items()}
+    # Every binary64 rounding midpoint fits in 1075 fractional bits. The
+    # extra bits make the integer bounds agree even after many terms.
+    precision = 1152
+    while True:
+        weights = _rounded_temporal_weights(
+            _interaction_steps(qc, block_operands=block_operands),
+            decay_value,
+            precision,
+        )
+        if weights is not None:
+            return weights
+        precision *= 2

@@ -1844,6 +1844,14 @@ def test_shortest_path_walk_is_empty_for_an_unreachable_pair() -> None:
     assert paths.path(0, 0) == [0]
 
 
+@pytest.mark.parametrize("distance", [1, UNREACHABLE_DISTANCE])
+def test_shortest_path_rejects_a_nonzero_distance_to_itself(distance: int) -> None:
+    paths = QpuShortestPaths(dist=[[distance]], next_hop=[[0]], adj=[[]])
+
+    with pytest.raises(ValueError, match="does not match the recorded distance"):
+        paths.path(0, 0)
+
+
 def test_ecmp_rejects_traffic_between_disconnected_qpus() -> None:
     """ECMP cannot route across components, and must say so rather than drop load."""
     adjacency = [[1], [0], [3], [2]]

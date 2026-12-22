@@ -879,18 +879,23 @@ def test_diagonal_root_gates_inside_a_block_are_safe(global_barrier: bool) -> No
 
 @pytest.mark.parametrize("coherent", [False, True])
 @pytest.mark.parametrize(("duration", "delay_qubit"), [(17, 0), (0, 0), (17, 1)])
+@pytest.mark.parametrize("derived", [False, True])
 def test_protocol_delay_orders_every_live_copy_of_the_delayed_root(
-    coherent: bool, duration: int, delay_qubit: int
+    coherent: bool, duration: int, delay_qubit: int, derived: bool
 ) -> None:
     from qiskit.circuit import Delay
     from qiskit.converters import circuit_to_dag
+
+    class AuthoredDelay(Delay):
+        pass
 
     arch = _arch(n_qpus=3, compute=2, comm=2)
     targets = [arch.block_of_qpu(qpu).compute[0] for qpu in (1, 2)]
     mapped = QuantumCircuit(arch.n_phys)
     for target in targets:
         mapped.cx(0, target)
-    mapped.delay(duration, delay_qubit)
+    delay_type = AuthoredDelay if derived else Delay
+    mapped.append(delay_type(duration), [delay_qubit])
     for target in targets:
         mapped.cx(0, target)
 
@@ -2352,6 +2357,38 @@ def test_protocol_requires_a_network_route_for_each_remote_gate(
             assert program.circuit == mapped
             with pytest.raises(ValueError, match="unschedulable gates"):
                 verify_telegate_equivalence(mapped, arch, supplied)
+
+
+def test_protocol_uses_the_same_custom_routes_as_entanglement_scheduling() -> None:
+    from quport.config import LatencyModel
+    from quport.network import QpuShortestPaths, all_pairs_shortest_paths
+    from quport.schedule import estimate_entanglement_schedule
+
+    class RestrictedRoutes(MultiQPUArchitecture):
+        def qpu_shortest_paths(self) -> QpuShortestPaths:
+            return all_pairs_shortest_paths([[1], [0], []])
+
+    arch = RestrictedRoutes(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 2)
+    mapped.cx(0, 4)
+    plan = aggregate_remote_operations(mapped, arch)
+    schedule = estimate_entanglement_schedule(mapped, arch, LatencyModel(), plan=plan)
+    assert schedule.unschedulable_gates == 1
+    for supplied in (None, plan):
+        program = build_telegate_circuit(mapped, arch, supplied)
+        assert program.unschedulable_gates == schedule.unschedulable_gates
+        assert program.blocks == program.epr_pairs == 1
+        unserved = program.circuit.data[-1]
+        assert unserved.operation.name == "cx"
+        assert [program.circuit.find_bit(bit).index for bit in unserved.qubits] == [
+            0,
+            4,
+        ]
+        with pytest.raises(ValueError, match="unschedulable gates"):
+            verify_telegate_equivalence(mapped, arch, supplied)
 
 
 @pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])

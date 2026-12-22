@@ -222,6 +222,49 @@ def test_capacity_forces_a_cut():
     assert result.objective == 4.0
 
 
+@pytest.mark.parametrize(("objective", "expected"), [("cut", 7.0), ("ebits", 8.0)])
+def test_unit_capacity_proves_the_only_partition_without_search(
+    objective: Literal["cut", "ebits"], expected: float
+) -> None:
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.cx(0, 1)
+    circuit.swap(1, 2)
+    circuit.ccx(0, 1, 2)
+    packets = build_distributable_packets(circuit)
+    weights = {(0, 1): 2.0, (0, 2): 1.0, (1, 2): 4.0}
+
+    for part in itertools.permutations(range(4), 3):
+        cost = (
+            cut_weight(weights, list(part))
+            if objective == "cut"
+            else ebit_cost(packets, part, 4)
+        )
+        assert cost == expected
+
+    result = optimal_partition(
+        3, 4, 1, objective=objective, weights=weights, packets=packets, max_nodes=1
+    )
+    assert len(set(result.part)) == 3
+    assert result.objective == expected
+    assert result.proved_optimal and result.nodes == 0
+
+    gap = partition_gap(
+        [3, 1, 0],
+        4,
+        1,
+        objective=objective,
+        weights=weights,
+        packets=packets,
+        max_nodes=1,
+    )
+    assert gap == PartitionGap(
+        heuristic=expected, optimal=expected, proved_optimal=True
+    )
+    assert gap.absolute == gap.relative == 0.0
+
+
 def test_aggregation_beats_cut_weight_on_a_fan_out():
     """Many gates from one control into one QPU are a single e-bit.
 

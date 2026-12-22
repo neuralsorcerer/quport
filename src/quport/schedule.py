@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import chain, groupby
+from itertools import chain, groupby, pairwise
 from numbers import Real
 from sys import float_info
 from typing import Any, TypeAlias, cast
@@ -340,10 +340,85 @@ def _constant_duration_bitwise(
     return result if result.bit_length() <= width else None
 
 
+class _ExactDurationZeroDivisor(ZeroDivisionError):
+    """A duration expression divides by zero even before rounding."""
+
+
+_DurationValue: TypeAlias = tuple[Fraction, int | float | None, str | None]
+
+
+def _is_proven_duration_zero(value: _DurationValue) -> bool:
+    """Require exact zero and agreement from any available native result."""
+    return value[0] == 0 and value[1] in (None, 0)
+
+
+def _short_circuits_duration_logic(
+    op: expr.Binary.Op, left: _DurationValue | None
+) -> bool:
+    """Check for a decisive Boolean value in both arithmetic evaluations."""
+    if op is expr.Binary.Op.LOGIC_AND:
+        return left == (0, 0, None)
+    if op is expr.Binary.Op.LOGIC_OR:
+        return left == (1, 1, None)
+    return False
+
+
+def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
+    """Validate scalar and duration divisors independently of the numerator."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, expr.Binary):
+            if current.left.type.kind is types.Bool and current.op in (
+                expr.Binary.Op.LOGIC_AND,
+                expr.Binary.Op.LOGIC_OR,
+            ):
+                try:
+                    left = _constant_duration_value(current.left)
+                except (ArithmeticError, ValueError, RecursionError):
+                    left = None
+                if _short_circuits_duration_logic(current.op, left):
+                    pending.append(current.left)
+                    continue
+            if (
+                current.op is expr.Binary.Op.DIV
+                and current.left.type.kind is types.Duration
+            ):
+                try:
+                    divisor = _constant_duration_value(current.right)
+                except _ExactDurationZeroDivisor:
+                    raise
+                except (ArithmeticError, ValueError, RecursionError):
+                    divisor = None
+                if divisor is not None:
+                    zero = divisor[0] == 0
+                elif current.right.type.kind is types.Duration:
+                    totals = _mixed_duration_clock_totals(current.right)
+                    zero = totals is not None and not any(totals.values())
+                else:
+                    zero = False
+                if zero:
+                    raise _ExactDurationZeroDivisor(
+                        "duration expression divides by zero"
+                    )
+            pending.extend((current.left, current.right))
+        elif isinstance(current, expr.Cast | expr.Unary):
+            pending.append(current.operand)
+        elif isinstance(current, expr.Index):
+            pending.extend((current.target, current.index))
+
+
 def _constant_duration_value(
-    node: expr.Expr,
-) -> tuple[Fraction, int | float, str | None] | None:
-    """Evaluate a constant with exact and binary arithmetic and track its units."""
+    node: expr.Expr, *, check_zero_divisors: bool = False
+) -> _DurationValue | None:
+    """Evaluate a constant exactly and track its unit and native calculation.
+
+    The native result is unavailable after floating-point overflow or when a
+    nonzero exact divisor rounds to zero. Enclosing expressions still track the
+    exact arithmetic when their native inputs are unavailable.
+    """
+    if check_zero_divisors:
+        _require_nonzero_duration_divisors(node)
     if isinstance(node, expr.Value):
         value = node.value
         if node.type.kind is types.Bool:
@@ -368,8 +443,10 @@ def _constant_duration_value(
             literal = int(value)
             # Explicit Float literals can store integer payloads even though
             # arithmetic on their declared type uses binary64.
-            rounded = float(literal) if node.type.kind is types.Float else literal
-            return Fraction(literal), rounded, None
+            native_literal = (
+                float(literal) if node.type.kind is types.Float else literal
+            )
+            return Fraction(literal), native_literal, None
         if isinstance(value, float):
             # Older Qiskit versions preserve binary64 subclasses such as
             # numpy.float64 in their expression values.
@@ -387,13 +464,18 @@ def _constant_duration_value(
         if node.type.kind is types.Float:
             # Track binary64 conversion even when the value is lossless.
             # Later Float operations must round as floats, including on booleans.
-            return exact, float(rounded), unit
+            return exact, float(rounded) if rounded is not None else None, unit
         if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
             return operand
         if node.type.kind is types.Bool and (
-            node.operand.type.kind is types.Uint or operand == (0, 0, None)
+            node.operand.type.kind is types.Uint
+            or (unit is None and _is_proven_duration_zero(operand))
         ):
-            return Fraction(bool(exact)), int(bool(rounded)), None
+            return (
+                Fraction(bool(exact)),
+                (int(bool(rounded)) if rounded is not None else None),
+                None,
+            )
         if (
             isinstance(node.type, types.Uint)
             and exact == rounded
@@ -414,7 +496,7 @@ def _constant_duration_value(
         operand = _constant_duration_value(node.operand)
         if operand is not None:
             exact, rounded, unit = operand
-            return -exact, -rounded, unit
+            return -exact, -rounded if rounded is not None else None, unit
     if (
         isinstance(node, expr.Unary)
         and node.op in (expr.Unary.Op.LOGIC_NOT, expr.Unary.Op.BIT_NOT)
@@ -424,7 +506,11 @@ def _constant_duration_value(
         operand = _constant_duration_value(node.operand)
         if operand is not None:
             exact, rounded, _ = operand
-            return Fraction(not exact), int(not rounded), None
+            return (
+                Fraction(not exact),
+                (int(not rounded) if rounded is not None else None),
+                None,
+            )
     if not isinstance(node, expr.Binary):
         return None
     arithmetic = _DURATION_ARITHMETIC.get(node.op)
@@ -436,6 +522,8 @@ def _constant_duration_value(
     if arithmetic is None and comparison is None and logic is None:
         return None
     left = _constant_duration_value(node.left)
+    if logic is not None and _short_circuits_duration_logic(node.op, left):
+        return left
     right = _constant_duration_value(node.right)
     if left is None or right is None:
         if node.type.kind is not types.Duration:
@@ -462,31 +550,74 @@ def _constant_duration_value(
                 scalar = None
             # A bare stretch represents a finite duration. Other unknown
             # expressions can contain invalid arithmetic such as division by zero.
-            if scalar is not None and scalar == (0, 0, None):
-                return Fraction(0), 0, None
+            if (
+                scalar is not None
+                and scalar[2] is None
+                and _is_proven_duration_zero(scalar)
+            ):
+                return Fraction(0), scalar[1], None
         return None
     left_exact, left_rounded, left_unit = left
     right_exact, right_rounded, right_unit = right
     if left_unit is not None and right_unit is not None and left_unit != right_unit:
+        if node.type.kind is types.Duration and node.op in (
+            expr.Binary.Op.ADD,
+            expr.Binary.Op.SUB,
+        ):
+            # A proven zero needs no clock conversion. Returning the other
+            # operand directly also avoids converting integer ticks to float.
+            if _is_proven_duration_zero(right):
+                return (
+                    left_exact,
+                    (left_rounded if right_rounded is not None else None),
+                    left_unit,
+                )
+            if _is_proven_duration_zero(left):
+                native_right = right_rounded if left_rounded is not None else None
+                if node.op is expr.Binary.Op.ADD:
+                    return right_exact, native_right, right_unit
+                return (
+                    -right_exact,
+                    (-native_right if native_right is not None else None),
+                    right_unit,
+                )
         # Device cycles cannot be converted to wall time without a backend dt.
         return None
     if comparison is not None:
         return (
             Fraction(comparison(left_exact, right_exact)),
-            int(comparison(left_rounded, right_rounded)),
+            (
+                int(comparison(left_rounded, right_rounded))
+                if left_rounded is not None and right_rounded is not None
+                else None
+            ),
             None,
         )
     if logic is not None:
         return (
             Fraction(logic(bool(left_exact), bool(right_exact))),
-            int(logic(bool(left_rounded), bool(right_rounded))),
+            (
+                int(logic(bool(left_rounded), bool(right_rounded)))
+                if left_rounded is not None and right_rounded is not None
+                else None
+            ),
             None,
         )
     assert arithmetic is not None
+    if node.op is expr.Binary.Op.DIV and right_exact == 0:
+        raise _ExactDurationZeroDivisor("duration expression divides by zero")
     exact = arithmetic(left_exact, right_exact)
-    rounded = arithmetic(left_rounded, right_rounded)
-    if not math.isfinite(rounded):
-        return None
+    rounded_result: int | float | None = None
+    if (
+        left_rounded is not None
+        and right_rounded is not None
+        and (node.op is not expr.Binary.Op.DIV or right_rounded != 0)
+    ):
+        rounded_result = arithmetic(left_rounded, right_rounded)
+        if isinstance(rounded_result, float) and math.isinf(rounded_result):
+            rounded_result = None
+        elif not math.isfinite(rounded_result):
+            return None
     if isinstance(node.type, types.Uint) and (
         exact.denominator != 1
         or exact < 0
@@ -495,7 +626,63 @@ def _constant_duration_value(
         # Conservatively leave truncating division and fixed-width overflow to Qiskit.
         return None
     unit = (left_unit or right_unit) if node.type.kind is types.Duration else None
-    return exact, rounded, unit
+    return exact, rounded_result, unit
+
+
+def _mixed_duration_clock_totals(duration: expr.Expr) -> dict[str, Fraction] | None:
+    """Sum both clock components of a constant linear duration exactly."""
+    totals: dict[str, Fraction] = {}
+    pending = [(duration, Fraction(1))]
+    try:
+        while pending:
+            operand, weight = pending.pop()
+            if isinstance(operand, expr.Binary):
+                left, right = operand.left, operand.right
+                if operand.op is expr.Binary.Op.ADD:
+                    pending.extend(((left, weight), (right, weight)))
+                    continue
+                if operand.op is expr.Binary.Op.SUB:
+                    pending.extend(((left, weight), (right, -weight)))
+                    continue
+                if operand.op in (expr.Binary.Op.MUL, expr.Binary.Op.DIV):
+                    if (
+                        operand.op is expr.Binary.Op.MUL
+                        and right.type.kind is types.Duration
+                    ):
+                        left, right = right, left
+                    if left.type.kind is types.Duration and right.type.kind in (
+                        types.Float,
+                        types.Uint,
+                    ):
+                        scalar = _constant_duration_value(right)
+                        if scalar is None or scalar[2] is not None:
+                            return None
+                        factor = scalar[0]
+                        if (
+                            operand.op is expr.Binary.Op.MUL
+                            and not factor
+                            and _constant_duration_value(left) is None
+                        ):
+                            # Preserve unresolved timing under a zero multiplier.
+                            return None
+                        scaled = (
+                            weight * factor
+                            if operand.op is expr.Binary.Op.MUL
+                            else weight / factor
+                        )
+                        pending.append((left, scaled))
+                        continue
+            value = _constant_duration_value(operand)
+            if value is None:
+                return None
+            exact, _, unit = value
+            if unit in ("dt", "s"):
+                totals[unit] = totals.get(unit, Fraction()) + weight * exact
+            elif not _is_proven_duration_zero(value):
+                return None
+    except (ArithmeticError, ValueError, RecursionError):
+        return None
+    return totals if len(totals) == 2 else None
 
 
 def _is_zero_delay(operation: object) -> bool:
@@ -514,7 +701,10 @@ def _is_zero_delay(operation: object) -> bool:
             return False
         # A rounded zero can hide a positive duration, and rounded arithmetic
         # can leave a residue in an expression that cancels exactly.
-        return result is not None and result[0] == result[1] == 0
+        if result is not None:
+            return _is_proven_duration_zero(result)
+        totals = _mixed_duration_clock_totals(duration)
+        return totals is not None and not any(totals.values())
     return isinstance(duration, Real) and duration == 0
 
 
@@ -2844,14 +3034,19 @@ class _AuditBlockTimes:
     setup_floor: int
     return_floor: int
     edges: tuple[QpuEdge, ...]
+    source_qpu: int
+    host_qpu: int
 
 
 @dataclass(frozen=True, slots=True)
-class _HoldLinkEvent:
+class _HoldResourceEvent:
     index: int
     parents: tuple[int, ...]
     edges: tuple[QpuEdge, ...] = ()
-    duration: int = 0
+    distribution: int = 0
+    port_qpu: int | None = None
+    port_duration: int = 0
+    receiving_copy: int | None = None
     active_copies: frozenset[int] = frozenset()
 
 
@@ -2865,17 +3060,24 @@ class _HostHoldChains:
         *,
         enabled: bool,
         link_capacity: int,
+        port_capacities: Sequence[int],
     ) -> None:
         self.bounds = [(0, 0)] * len(blocks)
         self.link_bounds = [(0, 0)] * len(blocks)
+        self.source_port_bounds = [(0, 0)] * len(blocks)
+        self.receiver_port_bounds = [(0, 0)] * len(blocks)
         self._starts: dict[int, list[int]] = {}
         self._ends: dict[int, int] = {}
         self._by_wire: dict[int | _ClassicalWire, dict[int, tuple[int, int]]] = {}
-        self._events: list[_HoldLinkEvent] = []
+        self._events: list[_HoldResourceEvent] = []
         self._event_on_wire: dict[int | _ClassicalWire, int] = {}
+        self._copies_over_port_event: dict[int, list[int]] = {}
         self._first_gates: dict[int, tuple[int, int]] = {}
+        self._receiver_starts: dict[int, tuple[int, int, frozenset[int]]] = {}
         self._clock = clock
         self._link_capacity = link_capacity
+        self._port_capacities = port_capacities
+        self._blocks = blocks
         if enabled:
             for ordinal, block in enumerate(blocks):
                 if block.start_index != block.end_index:
@@ -2902,34 +3104,60 @@ class _HostHoldChains:
         )
         if len(parents) < 2:
             return parents[0] if parents else None
-        self._events.append(_HoldLinkEvent(index, parents))
+        self._events.append(_HoldResourceEvent(index, parents))
         return len(self._events) - 1
 
-    def _transfer_event(
+    def _resource_event(
         self,
         index: int,
         wire: int,
         timing: _AuditBlockTimes | None,
+        duration: int,
         copies: dict[int, tuple[int, int]],
     ) -> int | None:
         previous = self._event_on_wire.get(wire)
-        if not copies or not self._link_capacity:
+        if not copies:
             return None
-        if timing is None or not timing.distribution:
+        if timing is None:
+            return previous
+        distribution = timing.distribution if self._link_capacity else 0
+        source_duration = duration if self._port_capacities else 0
+        if not (distribution or source_duration):
             return previous
         parents = (previous,) if previous is not None else ()
         self._events.append(
-            _HoldLinkEvent(
-                index, parents, timing.edges, timing.distribution, frozenset(copies)
+            _HoldResourceEvent(
+                index=index,
+                parents=parents,
+                edges=timing.edges,
+                distribution=distribution,
+                port_qpu=timing.source_qpu,
+                port_duration=source_duration,
+                active_copies=frozenset(copies),
             )
         )
         return len(self._events) - 1
 
-    def _link_work_bound(
-        self, ordinal: int, event: int, last_gate: int
+    def _port_work_bound(
+        self, windows_by_qpu: dict[int, Counter[int]], host: int, steps_per_round: int
     ) -> tuple[int, int]:
+        bound = (0, 0)
+        for qpu, windows in windows_by_qpu.items():
+            # The held copy takes one port throughout this work on its host.
+            capacity = self._port_capacities[qpu] - int(qpu == host)
+            if 0 < capacity < windows.total():
+                work, rounds = _resource_window_floor(windows, capacity, self._clock)
+                bound = max(bound, (work, rounds * steps_per_round))
+        return bound
+
+    def _resource_work_bounds(
+        self, ordinal: int, event: int, last_gate: int
+    ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
         first_index, first_gate = self._first_gates[ordinal]
-        windows: dict[QpuEdge, Counter[int]] = {}
+        host = self._blocks[ordinal].remote_qpu
+        link_windows: dict[QpuEdge, Counter[int]] = {}
+        source_windows: dict[int, Counter[int]] = {}
+        receiver_windows: dict[int, Counter[int]] = {}
         pending = [event]
         visited: set[int] = set()
         while pending:
@@ -2941,24 +3169,162 @@ class _HostHoldChains:
             if node.index < first_index:
                 continue
             if ordinal in node.active_copies:
-                for edge in node.edges:
-                    windows.setdefault(edge, Counter())[node.duration] += 1
+                if node.distribution:
+                    for edge in node.edges:
+                        link_windows.setdefault(edge, Counter())[node.distribution] += 1
+                if node.port_qpu is not None and node.port_duration:
+                    windows = (
+                        source_windows
+                        if node.receiving_copy is None
+                        else receiver_windows
+                    )
+                    windows.setdefault(node.port_qpu, Counter())[
+                        node.port_duration
+                    ] += 1
+                    if node.port_qpu == host:
+                        # This reservation lies inside the hold, so it needs
+                        # its own port while this copy still occupies one.
+                        self._copies_over_port_event.setdefault(event, []).append(
+                            ordinal
+                        )
             pending.extend(node.parents)
-        work, steps = max(
+        link_bound = max(
             (
                 _resource_window_floor(edge_windows, self._link_capacity, self._clock)
-                for edge_windows in windows.values()
+                for edge_windows in link_windows.values()
                 if edge_windows.total() > self._link_capacity
             ),
             default=(0, 0),
         )
-        if not work:
-            return 0, 0
-        # Every counted transfer follows the first gate and reaches the final
-        # gate, so neither endpoint can overlap this link work.
-        return work + first_gate + last_gate, steps + int(first_gate > 0) + int(
-            last_gate > 0
+        source_bound = self._port_work_bound(
+            source_windows, host, _SETUP_ROUNDING_STEPS
         )
+        # Source and receiver reservations consume the same QPU port pool.
+        for qpu, receiver_slots in receiver_windows.items():
+            source_slots = source_windows.get(qpu)
+            if source_slots is not None:
+                receiver_slots.update(source_slots)
+        receiver_bound = self._port_work_bound(
+            receiver_windows, host, _SETUP_ROUNDING_STEPS + 1
+        )
+
+        def with_endpoint_gates(bound: tuple[int, int]) -> tuple[int, int]:
+            work, steps = bound
+            if not work:
+                return 0, 0
+            # Required work follows the first gate and reaches the last, so
+            # neither endpoint can overlap it.
+            return work + first_gate + last_gate, steps + int(first_gate > 0) + int(
+                last_gate > 0
+            )
+
+        return (
+            with_endpoint_gates(link_bound),
+            with_endpoint_gates(source_bound),
+            with_endpoint_gates(receiver_bound),
+        )
+
+    def port_overlap_bounds(
+        self,
+    ) -> tuple[list[tuple[int, int, int]], list[tuple[int, int]]]:
+        peaks: list[tuple[int, int, int]] = []
+        shared_windows: dict[frozenset[int], Counter[int]] = {}
+        sources_by_host: dict[int, dict[frozenset[int], _HoldResourceEvent]] = {}
+        receivers_by_host: dict[int, dict[frozenset[int], _HoldResourceEvent]] = {}
+        for event, ordinals in self._copies_over_port_event.items():
+            host = self._blocks[ordinals[0]].remote_qpu
+            reservation = self._events[event]
+            duration = reservation.port_duration
+            peaks.append((host, duration, len(ordinals) + 1))
+            if len(ordinals) > 1:
+                copies = frozenset(ordinals)
+                shared_windows.setdefault(copies, Counter())[duration] += 1
+                pools = (
+                    sources_by_host
+                    if reservation.receiving_copy is None
+                    else receivers_by_host
+                )
+                representatives = pools.setdefault(host, {})
+                previous = representatives.get(copies)
+                if previous is None or duration > previous.port_duration:
+                    representatives[copies] = reservation
+
+        common_windows = {
+            copies: windows.copy() for copies, windows in shared_windows.items()
+        }
+        copy_groups = Counter(
+            ordinal for copies in shared_windows for ordinal in copies
+        )
+        anchored_groups: dict[int, list[frozenset[int]]] = {}
+        for copies in shared_windows:
+            anchor = min(copies, key=copy_groups.__getitem__)
+            anchored_groups.setdefault(anchor, []).append(copies)
+        for copies, windows in shared_windows.items():
+            # When another copy joins a reservation, the original copies
+            # are still pinned for its whole interval. A single anchor per
+            # observed group counts each additional window only once.
+            for ordinal in copies:
+                for common in anchored_groups.get(ordinal, ()):
+                    if common < copies:
+                        common_windows[common].update(windows)
+
+        shared_work = [(0, 0)] * len(self._blocks)
+
+        def record_work(
+            copies: frozenset[int], windows: Counter[int], capacity: int
+        ) -> None:
+            if 0 < capacity < windows.total():
+                work, rounds = _resource_window_floor(windows, capacity, self._clock)
+                bound = (work, rounds * (_SETUP_ROUNDING_STEPS + 1))
+                for ordinal in copies:
+                    shared_work[ordinal] = max(shared_work[ordinal], bound)
+
+        for copies, windows in common_windows.items():
+            host = self._blocks[next(iter(copies))].remote_qpu
+            record_work(copies, windows, self._port_capacities[host] - len(copies))
+
+        def record_serial_windows(
+            host: int, representatives: dict[frozenset[int], _HoldResourceEvent]
+        ) -> None:
+            capacity = self._port_capacities[host]
+            common = frozenset[int]()
+            selected: list[tuple[frozenset[int], int]] = []
+            serial: Counter[int] = Counter()
+            for copies, reservation in sorted(
+                representatives.items(),
+                key=lambda item: (-item[1].port_duration, tuple(sorted(item[0]))),
+            ):
+                remaining = common & copies if selected else copies
+                receiver = reservation.receiving_copy
+                occupied_copies = copies if receiver is None else copies | {receiver}
+                own_source = int(receiver is None)
+                # A receiving copy may also enclose another reservation.
+                # Count its host port once in the union of occupied copies.
+                if remaining and all(
+                    len(occupied_copies | other_copies) + own_source + other_source
+                    > capacity
+                    for other_copies, other_source in selected
+                ):
+                    common = remaining
+                    selected.append((occupied_copies, own_source))
+                    serial[reservation.port_duration] += 1
+            record_work(common, serial, 1)
+
+        for host, sources in sources_by_host.items():
+            record_serial_windows(host, sources)
+        for host, receivers in receivers_by_host.items():
+            # Keep the source-only proof even if a longer receiver changes
+            # the representative chosen for its group in the combined proof.
+            combined = sources_by_host.get(host, {}).copy()
+            for copies, reservation in receivers.items():
+                previous = combined.get(copies)
+                if (
+                    previous is None
+                    or reservation.port_duration > previous.port_duration
+                ):
+                    combined[copies] = reservation
+            record_serial_windows(host, combined)
+        return peaks, shared_work
 
     def establish(
         self,
@@ -2979,7 +3345,9 @@ class _HostHoldChains:
         }
         self._by_wire[root] = ready
         self._by_wire[copy] = ready
-        event = self._transfer_event(index, root, timing, ready)
+        event = self._resource_event(index, root, timing, duration, ready)
+        if timing is not None and self._port_capacities and ready:
+            self._receiver_starts[copy] = timing.host_qpu, duration, frozenset(ready)
         self._write_event(root, event)
         self._write_event(copy, event)
 
@@ -3009,7 +3377,7 @@ class _HostHoldChains:
         for ordinal, bound in copy_paths.items():
             ready[ordinal] = max(bound, ready.get(ordinal, (0, 0)))
         self._by_wire[root] = ready
-        event = self._transfer_event(index, copy, timing, copy_paths)
+        event = self._resource_event(index, copy, timing, duration, copy_paths)
         self._write_event(copy, event)
         self._write_event(
             root, self._join_events(index, (root, copy)) if ready else None
@@ -3022,6 +3390,7 @@ class _HostHoldChains:
         qubits: Sequence[int],
         classical_wires: Sequence[_ClassicalWire],
         duration: int,
+        ending_copies: Iterable[tuple[int, int]] = (),
     ) -> None:
         if not self._ends:
             return
@@ -3029,7 +3398,7 @@ class _HostHoldChains:
         preceding: dict[int, tuple[int, int]] = {
             ordinal: (0, 0) for ordinal in self._starts.get(index, ())
         }
-        if self._link_capacity:
+        if self._link_capacity or self._port_capacities:
             for ordinal in preceding:
                 self._first_gates[ordinal] = index, duration
         for wire in wires:
@@ -3042,12 +3411,35 @@ class _HostHoldChains:
             bound = elapsed + duration, steps + int(duration > 0)
             if index == self._ends[ordinal]:
                 if event is not None:
-                    self.link_bounds[ordinal] = self._link_work_bound(
-                        ordinal, event, duration
-                    )
+                    (
+                        self.link_bounds[ordinal],
+                        self.source_port_bounds[ordinal],
+                        self.receiver_port_bounds[ordinal],
+                    ) = self._resource_work_bounds(ordinal, event, duration)
                 self.bounds[ordinal] = bound
             else:
                 following[ordinal] = bound
+        # A receiver stays reserved from setup through its last served gate.
+        # Gate outputs carry that completed prefix to dependent instructions.
+        # Return work can continue after these outputs are ready.
+        for copy, receiving_ordinal in ending_copies:
+            receiver = self._receiver_starts.pop(copy, None)
+            if receiver is None:
+                continue
+            qpu, setup, origins = receiver
+            active = origins.intersection(following)
+            if (setup or duration) and active:
+                self._events.append(
+                    _HoldResourceEvent(
+                        index=index,
+                        parents=(event,) if event is not None else (),
+                        port_qpu=qpu,
+                        port_duration=setup + duration,
+                        receiving_copy=receiving_ordinal,
+                        active_copies=active,
+                    )
+                )
+                event = len(self._events) - 1
         # Each operand leaves the instruction with the strongest incoming chain.
         # Wires share this snapshot and discard completed chains on next use.
         for wire in wires:
@@ -3069,12 +3461,17 @@ class _GateWork:
     block_scoped_holds: list[tuple[int, int]]
     block_dependency_holds: list[tuple[int, int]]
     block_link_holds: list[tuple[int, int]]
+    block_source_port_holds: list[tuple[int, int]]
+    block_receiver_port_holds: list[tuple[int, int]]
+    block_shared_port_work: list[tuple[int, int]]
+    port_overlap_windows: list[tuple[int, int, int]]
     block_starts: list[tuple[int, int]]
     block_returns: list[tuple[int, int]]
     block_local_tails: list[tuple[int, int]]
     global_barriers: list[int]
     scoped_barriers: list[tuple[int, list[int]]]
     phase_bounds: list[tuple[int, int]]
+    local_phase_work: dict[int, dict[int, tuple[int, int]]]
 
 
 def _local_work_after_release(
@@ -3121,6 +3518,8 @@ def _gate_work(
     host_of: dict[int, int],
     failed: set[int],
     link_capacity: int,
+    port_capacities: Sequence[int],
+    reported_peaks: Sequence[int],
 ) -> _GateWork:
     """Find local work and the longest gate dependency chain.
 
@@ -3153,16 +3552,28 @@ def _gate_work(
     block_scoped_holds = [(0, 0)] * len(blocks)
     # Earlier schedules could partially run an unroutable gate. Their failed
     # blocks do not establish the same gate dependencies as a routed copy.
-    timed_distributions = sum(
-        2 if block.protocol == "teleport" else 1
-        for block, times in zip(blocks, block_times)
-        if times is not None and times.distribution
+    timed_distributions = 0
+    port_holds: Counter[int] = Counter()
+    for block, times in zip(blocks, block_times):
+        if times is not None:
+            teleport = block.protocol == "teleport"
+            timed_distributions += (1 + int(teleport)) * int(times.distribution > 0)
+            port_holds[block.root_qpu] += int(times.setup_floor > 0) + int(
+                teleport and times.return_floor > 0
+            )
+            port_holds[block.remote_qpu] += 1
+    track_ports = any(
+        count >= port_capacities[qpu] and count > 0 for qpu, count in port_holds.items()
+    ) or any(
+        qpu < len(reported_peaks) and port_holds[qpu] > reported_peaks[qpu]
+        for qpu in spanning_hosts
     )
     host_hold_chains = _HostHoldChains(
         blocks,
         clock,
         enabled=not failed,
         link_capacity=link_capacity if timed_distributions > link_capacity else 0,
+        port_capacities=port_capacities if track_ports else (),
     )
     block_starts = [(0, 0)] * len(blocks)
     block_returns = [(0, 0)] * len(blocks)
@@ -3171,6 +3582,9 @@ def _gate_work(
     global_barriers: list[int] = []
     scoped_barriers: list[tuple[int, list[int]]] = []
     phase_bounds: list[tuple[int, int]] = []
+    local_phase_work: dict[int, dict[int, tuple[int, int]]] = {}
+    phase_loads = [(-1, 0, 0)] * mapped.num_qubits if timed_distributions else []
+    track_local_phase = False
     phase_qubits: set[object] | None = None
     steps = 0
     prior_sync = prior_steps = 0
@@ -3192,6 +3606,17 @@ def _gate_work(
 
     classical_ready: dict[Any, int] = {}
     classical_load_indices: dict[_ClassicalWire, int] = {}
+
+    def record_local_phase(index: int, targets: Iterable[int]) -> None:
+        incoming = local_phase_work.setdefault(index, {})
+        for wire in targets:
+            before, ticks, count = phase_loads[wire]
+            incoming[before] = max(
+                incoming.get(before, (0, 0)),
+                (load[wire] - ticks, load_steps[wire] - count),
+            )
+            phase_loads[wire] = index, load[wire], load_steps[wire]
+
     for index, instruction in enumerate(mapped.data):
         operation = instruction.operation
         if _is_timing_noop(operation):
@@ -3215,6 +3640,9 @@ def _gate_work(
             if snapshot and block_release_loads:
                 synchronization_loads.append((index, snapshot))
             if isinstance(operation, Barrier):
+                if phase_loads:
+                    record_local_phase(index, targets)
+                    track_local_phase = True
                 whole_circuit = len(targets) == mapped.num_qubits
                 if not whole_circuit:
                     if phase_qubits is None:
@@ -3304,7 +3732,14 @@ def _gate_work(
             for copy in copies:
                 block_delays[copy - mapped.num_qubits] += 1
         wires = _classical_wires(instruction)
-        host_hold_chains.advance(index, operands, wires, duration)
+        ending_blocks = copy_ends.get(index, ())
+        host_hold_chains.advance(
+            index,
+            operands,
+            wires,
+            duration,
+            ((copy, copy - mapped.num_qubits) for _, copy, _ in ending_blocks),
+        )
         after = max((classical_ready.get(wire, 0) for wire in wires), default=0)
         after_qubits = max((ready[qubit] for qubit in operands), default=0)
         finish = max(after_qubits, after) + duration
@@ -3314,7 +3749,7 @@ def _gate_work(
             classical_ready[wire] = finish
         if not is_remote:
             load_indices = qubits
-            if wires and block_release_loads:
+            if wires and (block_release_loads or track_local_phase):
                 load_indices = qubits.copy()
                 for wire in wires:
                     position = classical_load_indices.get(wire)
@@ -3323,6 +3758,8 @@ def _gate_work(
                         classical_load_indices[wire] = position
                         load.append(0)
                         load_steps.append(0)
+                        if phase_loads:
+                            phase_loads.append((-1, 0, 0))
                     load_indices.append(position)
             if len(load_indices) > 1 and block_release_loads:
                 # Save the load before the local gate so its duration is
@@ -3337,6 +3774,10 @@ def _gate_work(
             for wire_index in load_indices:
                 load[wire_index] += duration
                 load_steps[wire_index] += int(duration > 0)
+            if track_local_phase and len(load_indices) > 1:
+                # All operands leave with the gate's finish time. Each path
+                # enters on only one operand and includes this gate once.
+                record_local_phase(index, load_indices)
             if qpus:
                 qpu = qpus.pop()
                 work[qpu] += duration
@@ -3344,7 +3785,7 @@ def _gate_work(
                 if qpu in spanning_hosts and (duration or len(qubits) > 1):
                     host_operands[index] = tuple(qubits)
                     local_host_times[index] = qpu, duration
-        for root, copy, return_time in copy_ends.get(index, ()):
+        for root, copy, return_time in ending_blocks:
             ordinal = copy - mapped.num_qubits
             block_release_loads.append((ordinal, (load[root], load_steps[root])))
             teleport = blocks[ordinal].protocol == "teleport"
@@ -3361,11 +3802,14 @@ def _gate_work(
             ready[root] = max(ready[root], ready[copy] + return_time)
             open_copies[root].remove(copy)
             scoped_loads.pop(copy, None)
+    if scoped_barriers and phase_loads:
+        record_local_phase(len(mapped.data), range(mapped.num_qubits))
     dependency_floor = max(ready, default=0)
     phase_bounds.append((dependency_floor - prior_sync, steps - prior_steps))
     block_local_tails = _local_work_after_release(
         blocks, block_release_loads, synchronization_loads, list(zip(load, load_steps))
     )
+    port_overlaps, shared_port_work = host_hold_chains.port_overlap_bounds()
     return _GateWork(
         load[: mapped.num_qubits],
         work,
@@ -3379,12 +3823,17 @@ def _gate_work(
         block_scoped_holds,
         host_hold_chains.bounds,
         host_hold_chains.link_bounds,
+        host_hold_chains.source_port_bounds,
+        host_hold_chains.receiver_port_bounds,
+        shared_port_work,
+        port_overlaps,
         block_starts,
         block_returns,
         block_local_tails,
         global_barriers,
         scoped_barriers,
         phase_bounds,
+        local_phase_work,
     )
 
 
@@ -3427,6 +3876,8 @@ def _remote_gate_resources(
                 setup_floor=_legacy_phase_floor(clock, setup, previous_setup),
                 return_floor=_legacy_phase_floor(clock, return_time, previous_return),
                 edges=tuple(path_edges(sp, block.root_qpu, block.remote_qpu)),
+                source_qpu=block.root_qpu,
+                host_qpu=block.remote_qpu,
             )
         )
     return host_of, failed, block_times
@@ -3500,7 +3951,9 @@ def audit_entanglement_schedule(
       dependencies, link transfers (including pairwise conflicting routes) and
       complete port holds within the phase. Live copies that span both phase boundaries use ports
       throughout the phase. The strongest bound in each phase contributes to
-      the makespan;
+      the makespan. Local work and link transfers in successive intervals
+      ordered by scoped barriers and local dependencies also lower-bound the
+      makespan;
     - ``entanglement_time`` is the total link occupancy before individual
       link times round. The plan determines the total and every link's time;
     - gates, barriers, and classical accesses form dependency chains whose
@@ -3683,7 +4136,17 @@ def _audit_entanglement_work(
         previous_classical,
     )
     gate_work = _gate_work(
-        mapped, arch, lat, clock, blocks, block_times, host_of, failed, link_cap
+        mapped,
+        arch,
+        lat,
+        clock,
+        blocks,
+        block_times,
+        host_of,
+        failed,
+        link_cap,
+        ports,
+        summary.peak_ports_in_use,
     )
     load_floor = max(gate_work.qubit_load, default=0)
     floor = clock.audit_time(load_floor)
@@ -3728,7 +4191,7 @@ def _audit_entanglement_work(
         and lat.remote_gate_overhead == 0
         and 0 < clock.classical * 2 <= clock.scale
     )
-    problems.extend(_entanglement_field_problems(summary, arch, may_round_busy_to_zero))
+    problems.extend(_entanglement_field_problems(summary, sp, may_round_busy_to_zero))
 
     if summary.blocks != len(plan.blocks):
         problems.append(
@@ -3805,18 +4268,18 @@ def _entanglement_scalar_problems(summary: EntanglementScheduleSummary) -> list[
 
 def _entanglement_field_problems(
     summary: EntanglementScheduleSummary,
-    arch: MultiQPUArchitecture,
+    sp: QpuShortestPaths,
     may_round_busy_to_zero: bool,
 ) -> list[str]:
-    """Check that links and port holds describe the known architecture."""
+    """Check that reported links match the scheduler's routing tables."""
     problems: list[str] = []
-    graph = arch.qpu_graph()
-    links = {(u, v) for u, neighbours in enumerate(graph) for v in neighbours if u < v}
+    distances = sp.dist
     seen: set[QpuEdge] = set()
     for edge, _busy in summary.link_busy_time:
+        u, v = map(int, edge)
         if edge in seen:
             problems.append(f"link {edge} is listed more than once")
-        elif edge not in links:
+        elif not (0 <= u < v < len(distances) and distances[u][v] == 1):
             problems.append(f"link {edge} is not a link of the interconnect")
         seen.add(edge)
 
@@ -3964,6 +4427,140 @@ def _scoped_port_hold_floor(
     return floor, steps
 
 
+def _scoped_phase_floors(
+    gate_work: _GateWork,
+    finish: int,
+    blocks: Sequence[RemoteBlock],
+    block_times: Sequence[_AuditBlockTimes | None],
+    capacity: int,
+    clock: _EntanglementClock,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Bound link work alone and along chains that also include local work."""
+    by_root: dict[int, list[tuple[int, int, tuple[QpuEdge, ...]]]] = {}
+    for block, times in zip(blocks, block_times):
+        if times is None or not (times.distribution and times.edges):
+            continue
+        route = tuple(sorted(times.edges))
+        transfers = by_root.setdefault(block.root_phys, [])
+        transfers.append((block.start_index, times.distribution, route))
+        if block.protocol == "teleport":
+            transfers.append((block.end_index, times.distribution, route))
+    if not by_root:
+        return (0, 0), (0, 0)
+
+    barriers = gate_work.scoped_barriers
+    global_barriers = gate_work.global_barriers
+    barriers_on_wire: dict[int, list[int]] = {}
+    scopes: dict[tuple[int, ...], list[int]] = {}
+    for index, operands in barriers:
+        for wire in operands:
+            barriers_on_wire.setdefault(wire, []).append(index)
+        roots = tuple(sorted(qubit for qubit in operands if qubit in by_root))
+        if roots:
+            scopes.setdefault(roots, []).append(index)
+    if not scopes:
+        return (0, 0), (0, 0)
+
+    # A global barrier orders every wire. Join each scoped cut to its adjacent
+    # global boundaries without expanding all global cuts onto every wire.
+    origin = -1
+    global_bounds = (origin, *global_barriers, finish)
+    segments: dict[int, dict[int, dict[tuple[QpuEdge, ...], Counter[int]]]] = {
+        after: {before: {}} for before, after in pairwise(global_bounds)
+    }
+    for index, _ in barriers:
+        phase = bisect_left(global_barriers, index)
+        before, after = global_bounds[phase : phase + 2]
+        segments.setdefault(index, {}).setdefault(before, {})
+        segments[after].setdefault(index, {})
+    for cuts in barriers_on_wire.values():
+        for before, after in pairwise(cuts):
+            segments.setdefault(after, {}).setdefault(before, {})
+    for wire, transfers in by_root.items():
+        cuts = barriers_on_wire.get(wire, [])
+        for index, duration, route in transfers:
+            global_phase = bisect_left(global_barriers, index)
+            before, after = global_bounds[global_phase : global_phase + 2]
+            phase = bisect_left(cuts, index)
+            if phase:
+                before = max(before, cuts[phase - 1])
+            if phase < len(cuts):
+                after = min(after, cuts[phase])
+            windows = segments[after].setdefault(before, {})
+            windows.setdefault(route, Counter())[duration] += 1
+    local_work = gate_work.local_phase_work
+
+    def link_work(
+        windows_by_route: dict[tuple[QpuEdge, ...], Counter[int]],
+    ) -> tuple[int, int]:
+        windows_by_edge: dict[QpuEdge, Counter[int]] = {}
+        for route, windows in windows_by_route.items():
+            for edge in route:
+                windows_by_edge.setdefault(edge, Counter()).update(windows)
+        single_link = max(
+            (
+                _resource_window_floor(windows, capacity, clock)
+                for windows in windows_by_edge.values()
+            ),
+            default=(0, 0),
+        )
+        # Routes in the same interval can exclude one another on different
+        # links. Use the same legacy per-transfer widths as for global phases.
+        rounded_routes: dict[tuple[QpuEdge, ...], Counter[int]] = {}
+        if len(windows_by_route) >= 3:
+            for route, windows in windows_by_route.items():
+                if len(route) < 2:
+                    continue
+                for duration, count in windows.items():
+                    floor = _legacy_phase_floor(
+                        clock, duration, clock.audit_time(duration)
+                    )
+                    if floor:
+                        rounded_routes.setdefault(route, Counter())[floor] += count
+        route_bound, _ = _conflicting_route_floors(rounded_routes, capacity, clock)
+        return max(single_link, route_bound)
+
+    link_ready = {origin: (0, 0)}
+    combined_ready = link_ready.copy()
+    for after in sorted(segments.keys() | local_work.keys()):
+        link_bound = combined_bound = (0, 0)
+        for before, windows in segments.get(after, {}).items():
+            work, steps = link_work(windows)
+            prior, prior_steps = link_ready[before]
+            link_bound = max(link_bound, (prior + work, prior_steps + steps))
+            prior, prior_steps = combined_ready[before]
+            combined_bound = max(combined_bound, (prior + work, prior_steps + steps))
+        # Local operations can join wires between two cuts. A path chooses one
+        # incoming bound at each node, so intervals that can overlap are never
+        # added, even when link and local work share the same endpoints.
+        for before, (work, steps) in local_work.get(after, {}).items():
+            prior, prior_steps = combined_ready[before]
+            combined_bound = max(combined_bound, (prior + work, prior_steps + steps))
+        link_ready[after] = link_bound
+        combined_ready[after] = combined_bound
+    strongest = link_ready[finish]
+
+    # Repeated equal scopes also bound the entire work between their cuts
+    # when an intervening barrier touches only some of those roots.
+    for roots, cuts in scopes.items():
+        phases: dict[int, dict[tuple[QpuEdge, ...], Counter[int]]] = {}
+        for root in roots:
+            for index, duration, route in by_root[root]:
+                # Setup advances its root through distribution. A teleport
+                # return also completes before its root can reach a barrier.
+                phase = bisect_left(cuts, index) + bisect_left(global_barriers, index)
+                phase_windows = phases.setdefault(phase, {})
+                phase_windows.setdefault(route, Counter())[duration] += 1
+        if len(phases) < 2:
+            continue
+        bounds = [link_work(windows_by_route) for windows_by_route in phases.values()]
+        strongest = max(
+            strongest,
+            (sum(work for work, _ in bounds), sum(steps for _, steps in bounds)),
+        )
+    return strongest, combined_ready[finish]
+
+
 def _phased_resource_makespan_problem(
     makespan: float,
     gate_bounds: Sequence[tuple[int, int]],
@@ -4097,6 +4694,9 @@ def _plan_derived_problems(
     phase_port_extensions = [(0, 0)] * n_qpus
     dependency_port_extensions = [(0, 0)] * n_qpus
     link_port_extensions = [(0, 0)] * n_qpus
+    source_port_extensions = [(0, 0)] * n_qpus
+    receiver_port_extensions = [(0, 0)] * n_qpus
+    shared_port_extensions = [(0, 0)] * n_qpus
     scoped_port_extensions: set[int] = set()
     port_floor = [0] * n_qpus
     source_acquisitions = [0] * n_qpus
@@ -4107,6 +4707,9 @@ def _plan_derived_problems(
     host_spans: list[dict[int, list[tuple[int, int]]]] = [{} for _ in range(n_qpus)]
     root_work = [0] * len(load)
     longest_hold = (0, 0)
+    longest_contended_hold = (0, 0)
+    longest_contended_completion = (0, 0)
+    contended_holds_by_root: dict[int, list[tuple[int, int, _ReadyWindow]]] = {}
 
     def record_port_timing(
         qpu: int, ready_at: tuple[int, int], local_tail: tuple[int, int]
@@ -4168,6 +4771,9 @@ def _plan_derived_problems(
         (scoped_hold, scoped_steps),
         (dependency_hold, dependency_steps),
         (link_hold, link_steps),
+        (source_window_hold, source_window_steps),
+        (receiver_window_hold, receiver_window_steps),
+        (shared_window_hold, shared_window_steps),
         ready_at,
         return_ready_at,
         local_tail,
@@ -4178,6 +4784,9 @@ def _plan_derived_problems(
         gate_work.block_scoped_holds,
         gate_work.block_dependency_holds,
         gate_work.block_link_holds,
+        gate_work.block_source_port_holds,
+        gate_work.block_receiver_port_holds,
+        gate_work.block_shared_port_work,
         gate_work.block_starts,
         gate_work.block_returns,
         gate_work.block_local_tails,
@@ -4329,6 +4938,68 @@ def _plan_derived_problems(
             link_port_extensions[block.remote_qpu] = (
                 previous + link_hold - served,
                 previous_steps + link_steps,
+            )
+        if source_window_hold > served:
+            previous, previous_steps = source_port_extensions[block.remote_qpu]
+            source_port_extensions[block.remote_qpu] = (
+                previous + source_window_hold - served,
+                previous_steps + source_window_steps,
+            )
+        if shared_window_hold:
+            for gate in (block.start_index, block.end_index):
+                boundary = gate_duration(gate)
+                shared_window_hold += boundary
+                shared_window_steps += int(boundary > 0)
+        for window_hold, window_steps, extensions in (
+            (receiver_window_hold, receiver_window_steps, receiver_port_extensions),
+            (shared_window_hold, shared_window_steps, shared_port_extensions),
+        ):
+            if window_hold <= served:
+                continue
+            previous, previous_steps = extensions[block.remote_qpu]
+            extensions[block.remote_qpu] = (
+                previous + window_hold - served,
+                previous_steps + window_steps,
+            )
+            longest_contended_hold = max(
+                longest_contended_hold,
+                (
+                    times.setup_floor + window_hold + times.return_floor,
+                    setup_steps + window_steps + return_steps,
+                ),
+            )
+        window_hold, window_steps = max(
+            (link_hold, link_steps),
+            (source_window_hold, source_window_steps),
+            (receiver_window_hold, receiver_window_steps),
+            (shared_window_hold, shared_window_steps),
+        )
+        if window_hold > served:
+            # Setup waits for its root, and the root's dependent local work
+            # follows release. Neither interval overlaps the proved hold.
+            occupancy = times.setup_floor + window_hold + times.return_floor
+            occupancy_steps = setup_steps + window_steps + return_steps
+            longest_contended_completion = max(
+                longest_contended_completion,
+                (
+                    start + occupancy + tail,
+                    start_steps + occupancy_steps + tail_steps,
+                ),
+            )
+            contended_holds_by_root.setdefault(block.root_phys, []).append(
+                (
+                    block.start_index,
+                    block.end_index,
+                    _ReadyWindow(
+                        start,
+                        start_steps,
+                        occupancy,
+                        occupancy_steps,
+                        1,
+                        tail,
+                        tail_steps,
+                    ),
+                )
             )
         # A live copy can carry its hold across a barrier. Count complete holds
         # in their own phase and reserve their ports throughout interior phases.
@@ -4725,6 +5396,12 @@ def _plan_derived_problems(
         required = during if 2 * floor > clock_ulp else before
         if during >= 2 and required > host_gate_peaks[host][0]:
             host_gate_peaks[host] = required, gate
+    dependent_port_peaks = [0] * n_qpus
+    for qpu, duration, simultaneous in gate_work.port_overlap_windows:
+        # An earlier float clock could erase a short reservation. Require
+        # enough time to survive rounding its setup and served gate.
+        if duration > (_SETUP_ROUNDING_STEPS + 1) * clock_ulp:
+            dependent_port_peaks[qpu] = max(dependent_port_peaks[qpu], simultaneous)
     for qpu, peak in enumerate(summary.peak_ports_in_use[:n_qpus]):
         required, gate = host_gate_peaks[qpu]
         if required > peak:
@@ -4735,6 +5412,14 @@ def _plan_derived_problems(
                 else f"remote gate {gate} needs at least {required} host ports at once"
             )
             problems.append(f"QPU {qpu} reports a port peak of {peak}, but {reason}")
+            continue
+        required = dependent_port_peaks[qpu]
+        if required > peak and qpu not in peak_conflicts:
+            peak_conflicts.add(qpu)
+            problems.append(
+                f"QPU {qpu} reports a port peak of {peak}, but dependent reservations "
+                f"need at least {required} ports at once"
+            )
             continue
         acquisitions = source_acquisitions[qpu] + host_acquisitions[qpu]
         if peak > acquisitions:
@@ -4916,8 +5601,31 @@ def _plan_derived_problems(
                 extension_problem = hold_extension_problem(
                     qpu, busy, link_port_extensions[qpu], "dependent link transfers"
                 )
+            if extension_problem is None and phase_problem is None:
+                extension_problem = hold_extension_problem(
+                    qpu,
+                    busy,
+                    source_port_extensions[qpu],
+                    "dependent source-port reservations",
+                )
+            if extension_problem is None and phase_problem is None:
+                extension_problem = hold_extension_problem(
+                    qpu,
+                    busy,
+                    receiver_port_extensions[qpu],
+                    "dependent receiver-port reservations",
+                )
+            if extension_problem is None and phase_problem is None:
+                extension_problem = hold_extension_problem(
+                    qpu,
+                    busy,
+                    shared_port_extensions[qpu],
+                    "reservations within multiple host holds",
+                )
             if extension_problem is not None:
                 problems.append(extension_problem)
+    if phase_problem is None:
+        longest_hold = max(longest_hold, longest_contended_hold)
     hold, hold_steps = longest_hold
     hold_duration = clock.audit_time(hold)
     if _below_makespan_floor(makespan, hold_duration, hold_steps):
@@ -4950,6 +5658,54 @@ def _plan_derived_problems(
             f"makespan is {makespan}, below the {busiest} of gates, entanglers, "
             "teleport returns and penalties the plan serialises on one qubit"
         )
+    # Keep the existing resource diagnostic when it already proves a violation.
+    scoped_combined = (0, 0)
+    if not problems and gate_work.scoped_barriers:
+        (floor, steps), scoped_combined = _scoped_phase_floors(
+            gate_work,
+            len(mapped.data),
+            blocks,
+            block_times,
+            link_cap,
+            clock,
+        )
+        duration = clock.audit_time(floor)
+        if _below_makespan_floor(makespan, duration, steps):
+            problems.append(
+                f"makespan is {makespan}, but link transfers in phases separated by "
+                f"barriers over their roots need at least {duration}"
+            )
+    if not problems:
+        completion, steps = longest_contended_completion
+        duration = clock.audit_time(completion)
+        if _below_makespan_floor(makespan, duration, steps):
+            problems.append(
+                f"makespan is {makespan}, but a contended host hold and its root "
+                f"dependencies need at least {duration}"
+            )
+        else:
+            completion, steps = max(
+                (
+                    _serial_contended_completion(root_holds)
+                    for root_holds in contended_holds_by_root.values()
+                    if len(root_holds) > 1
+                ),
+                default=(0, 0),
+            )
+            duration = clock.audit_time(completion)
+            if _below_makespan_floor(makespan, duration, steps):
+                problems.append(
+                    f"makespan is {makespan}, but serial contended host holds on "
+                    f"the same root need at least {duration}"
+                )
+    if not problems:
+        floor, steps = scoped_combined
+        duration = clock.audit_time(floor)
+        if _below_makespan_floor(makespan, duration, steps):
+            problems.append(
+                f"makespan is {makespan}, but local work and link transfers ordered "
+                f"by barriers need at least {duration}"
+            )
     return problems
 
 
@@ -4994,6 +5750,27 @@ class _ReadyWindow:
     count: int
     followup: int
     followup_steps: int
+
+
+def _serial_contended_completion(
+    holds: Sequence[tuple[int, int, _ReadyWindow]],
+) -> tuple[int, int]:
+    """Use completed host holds as readiness bounds for their root's next setup."""
+    ordered = sorted(holds, key=lambda hold: hold[1])
+    ends = [end for _, end, _ in ordered]
+    releases = [(0, 0)]
+    completion = (0, 0)
+    for start, _, hold in ordered:
+        # Setups precede releases at a shared instruction. Only strictly
+        # earlier endings can force this root to wait for another host.
+        prior_release = releases[bisect_left(ends, start)]
+        start_ticks, start_steps = max(prior_release, (hold.start, hold.start_steps))
+        finish = start_ticks + hold.duration, start_steps + hold.duration_steps
+        releases.append(max(releases[-1], finish))
+        completion = max(
+            completion, (finish[0] + hold.followup, finish[1] + hold.followup_steps)
+        )
+    return completion
 
 
 def _late_resource_work_interval(

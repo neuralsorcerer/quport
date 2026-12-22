@@ -686,6 +686,7 @@ def test_loop_body_scope_markers_do_not_require_communication(jump: str) -> None
         "literal",
         "bound_parameter",
         "difference",
+        "mixed_clock_zero",
         "product",
         "numpy_scalar",
         "numpy_boolean_scalar",
@@ -736,6 +737,11 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
         else:
             zero = expr.sub(Duration.us(1), Duration.ns(1000))
         delay = Delay(zero)
+    elif form == "mixed_clock_zero":
+        dt = expr.sub(Duration.dt(2), Duration.dt(2))
+        wall = expr.sub(Duration.us(1), Duration.ns(1000))
+        operands = (dt, wall) if unit == "dt" else (wall, dt)
+        delay = Delay(expr.add(*operands))
     elif form == "product":
         magnitude = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
         delay = Delay(expr.mul(magnitude, expr.sub(1.0, 1.0)))
@@ -1149,6 +1155,7 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
         "stretch",
         "symbolic",
         "mixed",
+        "mixed_clock_rounded_zero",
         "subtick",
         "lossy_nonzero_cast",
         "rounded_zero",
@@ -1181,7 +1188,9 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     elif form == "symbolic":
         delay = Delay(2 * Parameter("duration"), unit="s")
     elif form == "mixed":
-        delay = Delay(expr.add(Duration.dt(0), Duration.s(0)))
+        delay = Delay(expr.add(Duration.dt(1), Duration.ns(1)))
+    elif form == "mixed_clock_rounded_zero":
+        delay = Delay(expr.add(Duration.dt(0), Duration.ns(ulp(0.0))))
     elif form == "subtick":
         delay = Delay(expr.mul(Duration.dt(1), 0.25))
     elif form == "lossy_nonzero_cast":
@@ -1239,6 +1248,104 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     for estimate in _all_estimators():
         summary = estimate(circuit, arch, model)  # type: ignore[operator]
         assert summary.makespan == model.oneq
+
+
+def test_exact_duration_survives_a_divisor_that_rounds_to_zero() -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.schedule import _constant_duration_value, _ExactDurationZeroDivisor
+
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    assert _constant_duration_value(divisor) == (1, 0, None)
+    assert _constant_duration_value(expr.div(Duration.ns(4), divisor)) == (
+        Fraction(4, 10**9),
+        None,
+        "s",
+    )
+    quotient = expr.div(2.0, divisor)
+    assert _constant_duration_value(quotient) == (2, None, None)
+    assert _constant_duration_value(expr.div(Duration.dt(4), quotient)) == (
+        2,
+        None,
+        "dt",
+    )
+    predicate = expr.greater(quotient, 1.0)
+    assert _constant_duration_value(expr.cast(predicate, types.Float())) == (
+        1,
+        None,
+        None,
+    )
+    assert _constant_duration_value(expr.cast(quotient, types.Uint(8))) is None
+    assert _constant_duration_value(expr.div(Duration.dt(4), 2.0)) == (2, 2, "dt")
+    with pytest.raises(_ExactDurationZeroDivisor):
+        _constant_duration_value(expr.div(Duration.dt(4), expr.sub(quotient, quotient)))
+
+
+def test_an_exact_zero_with_no_native_result_is_a_schedule_noop() -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import _constant_duration_value
+
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    duration = expr.div(Duration.dt(0), divisor)
+    assert _constant_duration_value(duration) == (0, None, "dt")
+    assert _constant_duration_value(expr.add(duration, Duration.ns(3))) == (
+        Fraction(3, 10**9),
+        None,
+        "s",
+    )
+    assert _constant_duration_value(expr.sub(Duration.ns(3), duration)) == (
+        Fraction(3, 10**9),
+        None,
+        "s",
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=20.0)
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(duration), [0])
+    for estimate in _all_estimators():
+        summary = estimate(circuit, arch, model)  # type: ignore[operator]
+        assert summary.makespan == 0.0
+
+
+@pytest.mark.parametrize("form", ["with_stretch", "inside_sum", "mixed_clocks"])
+@pytest.mark.parametrize("rounded_nonzero", [False, True])
+def test_exact_zero_divisor_validation_does_not_depend_on_its_numerator(
+    form: str, rounded_nonzero: bool
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.schedule import _constant_duration_value, _ExactDurationZeroDivisor
+
+    owner = QuantumCircuit(1)
+    gap = owner.add_stretch("gap")
+    zero: expr.Expr | float = 0.0
+    if rounded_nonzero:
+        large = float(2**53)
+        lost = expr.sub(expr.add(large, 1.0), large)
+        zero = expr.sub(1.0, lost)
+        assert _constant_duration_value(zero) == (0, 1, None)
+    if form == "with_stretch":
+        duration = expr.div(expr.add(gap, Duration.ns(1)), zero)
+    elif form == "inside_sum":
+        duration = expr.add(Duration.ns(1), expr.div(gap, zero))
+    else:
+        duration = expr.div(expr.add(Duration.ns(1), Duration.dt(1)), zero)
+    assert _constant_duration_value(duration) is None
+    with pytest.raises(_ExactDurationZeroDivisor):
+        _constant_duration_value(duration, check_zero_divisors=True)
 
 
 def test_topology_estimator_rejects_boolean_comm_ports() -> None:

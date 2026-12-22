@@ -10,8 +10,12 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from fractions import Fraction
+from math import isfinite
+from numbers import Real
 from sys import float_info
+from traceback import walk_tb
 
+import qiskit
 from qiskit import QuantumCircuit
 from qiskit.circuit import (
     AnnotatedOperation,
@@ -22,6 +26,7 @@ from qiskit.circuit import (
     ContinueLoopOp,
     ControlFlowOp,
     Delay,
+    Duration,
     ForLoopOp,
     Gate,
     Instruction,
@@ -32,9 +37,68 @@ from qiskit.circuit import (
     WhileLoopOp,
 )
 from qiskit.circuit._classical_resource_map import VariableMapper
-from qiskit.circuit.classical import expr
+from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import GlobalPhaseGate
+from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.utils.units import apply_prefix
+
+from ._classical import (
+    _DeclaredUnusedUintIndex,
+    _unused_uint_loop_declaration,
+    _UnusedUintDeclaration,
+)
+
+
+def _is_rust_panic(exc: BaseException) -> bool:
+    """Recognize a panic propagated from Qiskit's Rust core."""
+    kind = type(exc)
+    return kind.__name__ == "PanicException" and kind.__module__ == "pyo3_runtime"
+
+
+def _is_legacy_sabre_scope_panic(
+    circuit: QuantumCircuit, routing_method: str | None, exc: BaseException
+) -> bool:
+    """Recognize SABRE releases that lose variable wires rebuilding blocks."""
+    if (
+        routing_method not in {None, "default", "sabre"}
+        or qiskit.__version__.partition("+")[0] not in {"2.0.0", "2.0.1", "2.0.2"}
+        or not _is_rust_panic(exc)
+        or str(exc) != "called `Option::unwrap()` on a `None` value"
+        or not any(
+            frame.f_code.co_name == "_apply_sabre_result"
+            and frame.f_globals.get("__name__")
+            == "qiskit.transpiler.passes.routing.sabre_swap"
+            for frame, _ in walk_tb(exc.__traceback__)
+        )
+    ):
+        return False
+    pending = [circuit]
+    while pending:
+        for instruction in pending.pop().data:
+            operation = instruction.operation
+            if isinstance(operation, ControlFlowOp):
+                for block in operation.blocks:
+                    if block.num_vars or block.num_stretches:
+                        return True
+                    pending.append(block)
+    return False
+
+
+@contextmanager
+def _report_legacy_sabre_scope_failure(
+    circuit: QuantumCircuit, routing_method: str | None
+) -> Iterator[None]:
+    """Report a known routing bug in early Qiskit 2.0 releases."""
+    try:
+        yield
+    except BaseException as exc:
+        if not _is_legacy_sabre_scope_panic(circuit, routing_method, exc):
+            raise
+        raise ValueError(
+            f"Qiskit {qiskit.__version__} SABRE cannot route classical variables "
+            "inside control-flow blocks. Use Qiskit 2.0.3 or newer to route "
+            "this circuit."
+        ) from exc
 
 
 def _may_exit_control_scope(operation: object) -> bool:
@@ -306,6 +370,264 @@ def _widen_control_scope_exit(
     return widened
 
 
+def _rewrite_for_loops(
+    source: QuantumCircuit,
+    update_loop: Callable[[ForLoopOp, QuantumCircuit], ForLoopOp],
+) -> QuantumCircuit:
+    """Rebuild only scopes with a changed ForLoopOp."""
+    updates = {}
+    for position, item in enumerate(source.data):
+        operation = item.operation
+        if not isinstance(operation, ControlFlowOp):
+            continue
+        blocks = operation.blocks
+        rewritten = tuple(_rewrite_for_loops(block, update_loop) for block in blocks)
+        if isinstance(operation, ForLoopOp):
+            replacement: ControlFlowOp = update_loop(operation, rewritten[0])
+        elif any(old is not new for old, new in zip(blocks, rewritten, strict=True)):
+            replacement = operation.replace_blocks(rewritten)
+            replacement.label = operation.label
+        else:
+            continue
+        if replacement is not operation:
+            updates[position] = item.replace(operation=replacement)
+    if not updates:
+        return source
+    out = source.copy_empty_like()
+    for position, item in enumerate(source.data):
+        out.append(updates.get(position, item), copy=False)
+    return out
+
+
+def _restore_imported_unused_uint_declarations(
+    circuit: QuantumCircuit,
+    declarations: Mapping[Parameter, _UnusedUintDeclaration],
+) -> QuantumCircuit:
+    """Reattach valid proofs after a builder packs nested loop bodies."""
+    if not declarations:
+        return circuit
+
+    def restore(loop: ForLoopOp, updated: QuantumCircuit) -> ForLoopOp:
+        values, index, body = loop.params
+        proof = declarations.get(index) if isinstance(index, Parameter) else None
+        if (
+            proof is None
+            or proof.index != index
+            or proof.values != values
+            or index in updated.parameters
+        ):
+            return loop if updated is body else loop.replace_blocks((updated,))
+        if isinstance(index, _DeclaredUnusedUintIndex) and (
+            _unused_uint_loop_declaration(index, values, updated) == proof
+        ):
+            return loop if updated is body else loop.replace_blocks((updated,))
+        return ForLoopOp(values, proof.bind(), updated, label=loop.label)
+
+    return _rewrite_for_loops(circuit, restore)
+
+
+def _transpile_preserving_unused_uint_declarations(
+    circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
+) -> QuantumCircuit:
+    """Carry verified unused loop declarations through native body copies."""
+    from .distributed import _routing_scopes
+
+    protected: dict[Parameter, tuple[_UnusedUintDeclaration, Parameter, str | None]] = (
+        {}
+    )
+    names: set[str] = set()
+    restored: set[Parameter] = set()
+
+    def prepare(loop: ForLoopOp, updated: QuantumCircuit) -> ForLoopOp:
+        values, index, body = loop.params
+        proof = _unused_uint_loop_declaration(index, values, body)
+        if proof is None:
+            return loop if updated is body else loop.replace_blocks((updated,))
+        if not protected:
+            for scope in _routing_scopes(circuit):
+                names.update(parameter.name for parameter in scope.parameters)
+                for item in scope.data:
+                    operation = item.operation
+                    if (
+                        isinstance(operation, ForLoopOp)
+                        and operation.params[1] is not None
+                    ):
+                        names.add(operation.params[1].name)
+        position = len(protected)
+        while (name := f"_quport_uint_loop{position}") in names:
+            position += 1
+        names.add(name)
+        mark = Parameter(name)
+        original = (
+            index if isinstance(index, _DeclaredUnusedUintIndex) else proof.bind()
+        )
+        protected[mark] = (proof, original, loop.label)
+        # Native transpilation can rebuild both the loop body and the
+        # Parameter object, but it retains the binder's unique identity.
+        return ForLoopOp(values, mark, updated, label=loop.label)
+
+    def restore(loop: ForLoopOp, updated: QuantumCircuit) -> ForLoopOp:
+        values, index, body = loop.params
+        if not isinstance(index, Parameter) or index not in protected:
+            return loop if updated is body else loop.replace_blocks((updated,))
+        proof, original, label = protected[index]
+        if (
+            index in restored
+            or values != proof.values
+            or index in updated.parameters
+            or original in updated.parameters
+        ):
+            raise ValueError(
+                "transpilation changed a preserved unsigned loop declaration"
+            )
+        restored.add(index)
+        return ForLoopOp(values, original, updated, label=label)
+
+    result = run(_rewrite_for_loops(circuit, prepare))
+    if not protected:
+        return result
+    result = _rewrite_for_loops(result, restore)
+    if restored != protected.keys() or protected.keys() & set(result.parameters):
+        raise ValueError("transpilation lost a preserved unsigned loop declaration")
+    return result
+
+
+def _needs_duration_expression_guard(duration: expr.Expr) -> bool:
+    """Find operands that Qiskit's unit converter rejects before evaluation."""
+    units: set[str] = set()
+    pending = [duration]
+    while pending:
+        operand = pending.pop()
+        if operand.type.kind in (types.Uint, types.Bool) or (
+            isinstance(operand, expr.Value) and isinstance(operand.value, int)
+        ):
+            return True
+        if isinstance(operand, expr.Value) and isinstance(operand.value, Duration):
+            units.add("dt" if operand.value.unit() == "dt" else "s")
+            if len(units) > 1:
+                return True
+        elif isinstance(operand, expr.Binary):
+            pending.extend((operand.left, operand.right))
+        elif isinstance(operand, expr.Cast | expr.Unary):
+            pending.append(operand.operand)
+    return False
+
+
+def _duration_has_stretch(duration: expr.Expr) -> bool:
+    return any(isinstance(var, expr.Stretch) for var in expr.iter_identifiers(duration))
+
+
+def _is_negative_target_duration(duration: expr.Expr, dt: float) -> bool:
+    """Recognize literal unlike-clock timing that the target rounds below zero."""
+    from .schedule import _constant_duration_value
+
+    if not isinstance(duration, expr.Binary) or duration.op not in (
+        expr.Binary.Op.ADD,
+        expr.Binary.Op.SUB,
+    ):
+        return False
+    exact_ticks: list[Fraction] = []
+    native_ticks: list[int | float] = []
+    clocks = set()
+    for operand in (duration.left, duration.right):
+        if not isinstance(operand, expr.Value) or not isinstance(
+            operand.value, Duration
+        ):
+            return False
+        value = _constant_duration_value(operand)
+        if value is None:
+            return False
+        exact, rounded, unit = value
+        if rounded is None or unit not in ("dt", "s"):
+            return False
+        clocks.add(unit)
+        exact_ticks.append(exact / Fraction(dt) if unit == "s" else exact)
+        native_ticks.append(rounded / dt if unit == "s" else rounded)
+    if len(clocks) != 2:
+        return False
+    sign = -1 if duration.op is expr.Binary.Op.SUB else 1
+    native = native_ticks[0] + sign * native_ticks[1]
+    # Match the native whole-tick sign check without rejecting exact
+    # near-zero cancellation that rounds to zero on the target.
+    return (
+        exact_ticks[0] + sign * exact_ticks[1] < 0
+        and isfinite(native)
+        and round(native) < 0
+    )
+
+
+def _check_constant_duration(
+    duration: object, *, label: str, target_dt: float | None = None
+) -> tuple[Fraction, int | float | None, str | None] | None:
+    """Check authored timing literals and return any exact expression proof."""
+    from .distributed import _require_finite_qasm_number
+
+    pending = [duration]
+    try:
+        while pending:
+            literal = pending.pop()
+            if isinstance(literal, expr.Binary):
+                pending.extend((literal.left, literal.right))
+            elif isinstance(literal, expr.Cast | expr.Unary):
+                pending.append(literal.operand)
+            elif isinstance(literal, expr.Value):
+                pending.append(literal.value)
+            elif isinstance(literal, (Real, Duration)):
+                _require_finite_qasm_number(literal, label=label)
+    except ValueError as error:
+        raise TranspilerError(f"{label} must have finite duration literals.") from error
+    if isinstance(duration, (int, float)) and duration < 0:
+        raise TranspilerError(f"{label} has a negative duration.")
+    if not isinstance(duration, expr.Expr):
+        return None
+    from .schedule import _constant_duration_value, _ExactDurationZeroDivisor
+
+    try:
+        value = _constant_duration_value(duration, check_zero_divisors=True)
+    except _ExactDurationZeroDivisor as error:
+        raise TranspilerError(f"{label} has an exact zero divisor.") from error
+    except (ArithmeticError, ValueError, RecursionError):
+        return None
+    negative = (
+        value[0] < 0
+        if value is not None
+        else target_dt is not None
+        and 0 < target_dt <= float_info.max
+        and _is_negative_target_duration(duration, target_dt)
+    )
+    if negative:
+        raise TranspilerError(f"{label} resolves to a negative duration.")
+    return value
+
+
+def _recover_native_duration(
+    duration: object, *, label: str, target_dt: float | None
+) -> tuple[int | float | expr.Expr, str] | None:
+    """Give native timing an exact operand it can evaluate."""
+    value = _check_constant_duration(duration, label=label, target_dt=target_dt)
+    if value is None or value[1] is not None:
+        return None
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    from .distributed import _exact_qasm_duration_quotient, _qasm_duration_parts
+
+    try:
+        normalized, unit = _qasm_duration_parts(duration, "expr")
+    except QASM3ExporterError as error:
+        raise TranspilerError(
+            f"{label} cannot be represented for native timing."
+        ) from error
+    if isinstance(normalized, expr.Expr) and _needs_duration_expression_guard(
+        normalized
+    ):
+        # The OpenQASM operand can still use types rejected by the SDK's
+        # timing visitor. A quotient of a duration and a float is supported.
+        normalized = _exact_qasm_duration_quotient(value[0], value[2])
+        if normalized is None:
+            raise TranspilerError(f"{label} cannot be represented for native timing.")
+    return normalized, unit
+
+
 def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
     """Select an authored duration that cannot survive native unit conversion."""
     from .schedule import _DURATION_SI_DIVISORS, _constant_duration_value
@@ -321,16 +643,13 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
         # Conversion before binding could underflow even when the eventual
         # value fits in the authored unit.
         return delay, "s"
-    if (
-        unit == "dt"
-        and delay.label is not None
-        and isinstance(duration, int)
-        and int(float(duration)) != duration
-    ):
-        # Preserve the label in subsequent passes after an exact expression
-        # has already been lowered to this form.
-        return delay, "dt"
+    if delay.label is not None and isinstance(duration, (int, float)):
+        # The SDK's conversion loses Delay labels even when the time is exact.
+        return delay, "s" if unit in _DURATION_SI_DIVISORS else unit
     if isinstance(duration, expr.Expr):
+        if _duration_has_stretch(duration):
+            # Qiskit already keeps stretches out of ordinary unit conversion.
+            return None
         try:
             result = _constant_duration_value(duration)
         except (ArithmeticError, ValueError, RecursionError):
@@ -338,14 +657,43 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
         if result is None:
             return None
         exact, rounded, unit = result
-        if unit == "dt" and exact == rounded and exact.denominator == 1:
+        if unit not in {"dt", "s"} or exact < 0:
+            return None
+        if rounded is None:
+            # The exact duration is defined even though the SDK's staged
+            # binary64 arithmetic could not evaluate it.
+            return delay, unit
+        if rounded < 0:
+            return None
+        if unit == "s":
+            try:
+                exact_seconds = float(exact)
+            except OverflowError:
+                return None
+            if exact_seconds != rounded:
+                # Native evaluation rounds each operand and intermediate
+                # result. Cancellation can then change the remaining wait.
+                return delay, unit
+        else:
+            if max(exact, rounded) >= 2**63:
+                return None
+            # An unscheduled circuit can retain a fractional clock duration.
+            # The SDK's unit conversion would round it to an integer tick.
+            if exact.denominator != 1 or exact != rounded:
+                return delay, unit
             ticks = exact.numerator
-            if 0 < ticks < 2**63 and int(float(ticks)) != ticks:
+            if int(float(ticks)) != ticks:
                 # The native expression path first divides by 1.0, whereas
                 # a literal tick count stays an integer throughout.
                 literal = Delay(ticks, unit="dt")
                 literal.label = delay.label
                 return literal, "dt"
+        if _needs_duration_expression_guard(duration):
+            # The SDK's duration pass rejects uint operands and mixed clocks
+            # before arithmetic can establish the proven result.
+            return delay, unit
+        if delay.label is not None:
+            return delay, unit
     elif isinstance(duration, float) and duration > 0 and unit in _DURATION_SI_DIVISORS:
         rounded = apply_prefix(duration, unit)
         if rounded >= float_info.min:
@@ -359,10 +707,96 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
     return None
 
 
+def _delay_clock_overrides(
+    delays: list[tuple[int, Delay]],
+) -> dict[int, str]:
+    """Validate an uncalibrated scope and select clocks for protected delays."""
+    if not delays:
+        return {}
+    from .schedule import (
+        _DURATION_SI_DIVISORS,
+        _is_proven_duration_zero,
+        _mixed_duration_clock_totals,
+    )
+
+    units: set[str] = set()
+    active_units: set[str] = set()
+    positive_units: set[str] = set()
+    zeros: dict[int, str] = {}
+    overrides: dict[int, str] = {}
+    unknown = False
+    for position, delay in delays:
+        duration = delay.duration
+        value = _check_constant_duration(duration, label="A delay expression")
+        if isinstance(duration, expr.Expr):
+            has_stretch = _duration_has_stretch(duration)
+            if value is None and not has_stretch:
+                totals = _mixed_duration_clock_totals(duration)
+                if totals is not None:
+                    active = [(unit, exact) for unit, exact in totals.items() if exact]
+                    if len(active) > 1:
+                        positive_units.update(clock for clock, _ in active)
+                    else:
+                        clock, exact = active[0] if active else ("dt", Fraction())
+                        if exact < 0:
+                            raise TranspilerError(
+                                "A delay expression resolves to a negative duration."
+                            )
+                        value = exact, None, clock
+                        # Keep the authored grouping. Qiskit checks units before
+                        # recognizing that the other clock cancels completely.
+                        overrides[position] = clock
+            if value is None:
+                unknown |= not has_stretch
+                continue
+            exact, rounded, unit = value
+            if has_stretch:
+                # Classify other delays for clock aliasing. Qiskit keeps the
+                # stretch expression and can stop unit conversion at it.
+                continue
+            zero = _is_proven_duration_zero(value)
+            positive = exact > 0 and (rounded is None or rounded >= 0)
+        else:
+            unit = "s" if delay.unit in _DURATION_SI_DIVISORS else delay.unit
+            zero = isinstance(duration, (int, float)) and duration == 0
+            positive = (
+                isinstance(duration, (int, float)) and 0 < duration <= float_info.max
+            )
+        if unit not in ("s", "dt"):
+            unknown = True
+            continue
+        units.add(unit)
+        if zero:
+            zeros[position] = unit
+        else:
+            active_units.add(unit)
+        if positive:
+            positive_units.add(unit)
+    if len(positive_units) > 1:
+        # Native conversion can stop at a stretch or skip a nested scope.
+        # Two proven positive durations still need a common calibrated clock.
+        raise TranspilerError(
+            "SI units and dt unit must not be mixed when dt is not supplied."
+        )
+    if unknown or len(units) < 2 or len(active_units) > 1:
+        return overrides
+    active_unit = next(iter(active_units), "dt")
+    overrides.update(
+        (position, active_unit)
+        for position, unit in zeros.items()
+        if unit != active_unit
+    )
+    return overrides
+
+
 def _transpile_preserving_delay_precision(
-    circuit: QuantumCircuit, run: Callable[[QuantumCircuit], QuantumCircuit]
+    circuit: QuantumCircuit,
+    run: Callable[[QuantumCircuit], QuantumCircuit],
+    *,
+    native_timing: bool = False,
+    target_dt: float | None = None,
 ) -> QuantumCircuit:
-    """Carry precise durations through unscheduled, uncalibrated transpilation."""
+    """Prepare precise durations and leave scheduled clock conversion to Qiskit."""
     from .distributed import _carry_unused_uint_loop_declaration, _routing_scopes
 
     protected: dict[Parameter, tuple[Delay, str]] = {}
@@ -370,20 +804,55 @@ def _transpile_preserving_delay_precision(
     names: set[str] = set()
 
     def transform(
-        source: QuantumCircuit, transform_delay: Callable[[Delay], Delay]
+        source: QuantumCircuit,
+        transform_delay: Callable[[Delay, str | None], Delay],
+        *,
+        prepare_timing: bool = False,
     ) -> QuantumCircuit:
+        items = list(source.data)
+        overrides = (
+            _delay_clock_overrides(
+                [
+                    (index, item.operation)
+                    for index, item in enumerate(items)
+                    if type(item.operation) is Delay
+                ]
+            )
+            if prepare_timing and not native_timing
+            else {}
+        )
         updates = {}
-        for index, item in enumerate(source.data):
+        for index, item in enumerate(items):
             operation = item.operation
             if type(operation) is Delay:
-                replacement = transform_delay(operation)
+                replacement = transform_delay(operation, overrides.get(index))
             elif isinstance(operation, ControlFlowOp):
+                recovered = None
+                if prepare_timing and isinstance(operation, BoxOp):
+                    if native_timing:
+                        recovered = _recover_native_duration(
+                            operation.duration, label="A box", target_dt=target_dt
+                        )
+                    else:
+                        _check_constant_duration(operation.duration, label="A box")
                 blocks = operation.blocks
-                updated = tuple(transform(block, transform_delay) for block in blocks)
-                if all(old is new for old, new in zip(blocks, updated, strict=True)):
+                updated = tuple(
+                    transform(
+                        block,
+                        transform_delay,
+                        prepare_timing=prepare_timing,
+                    )
+                    for block in blocks
+                )
+                if recovered is None and all(
+                    old is new for old, new in zip(blocks, updated, strict=True)
+                ):
                     continue
                 replacement = operation.replace_blocks(updated)
                 replacement.label = operation.label
+                if recovered is not None:
+                    assert isinstance(replacement, BoxOp)
+                    replacement.duration, replacement.unit = recovered
                 if isinstance(operation, ForLoopOp):
                     _carry_unused_uint_loop_declaration(operation, replacement)
             else:
@@ -393,12 +862,29 @@ def _transpile_preserving_delay_precision(
         if not updates:
             return source
         out = source.copy_empty_like()
-        for index, item in enumerate(source.data):
+        for index, item in enumerate(items):
             out.append(updates.get(index, item))
         return out
 
-    def prepare(delay: Delay) -> Delay:
-        plan = _delay_precision_plan(delay)
+    def prepare_native(delay: Delay, _: str | None) -> Delay:
+        recovered = _recover_native_duration(
+            delay.duration, label="A delay expression", target_dt=target_dt
+        )
+        if recovered is None:
+            return delay
+        replacement = Delay(*recovered)
+        replacement.label = delay.label
+        return replacement
+
+    if native_timing:
+        return run(transform(circuit, prepare_native, prepare_timing=True))
+
+    def prepare(delay: Delay, clock_override: str | None) -> Delay:
+        plan = (
+            _delay_precision_plan(delay)
+            if clock_override is None
+            else (delay, clock_override)
+        )
         if plan is None:
             return delay
         if not protected:
@@ -421,7 +907,7 @@ def _transpile_preserving_delay_precision(
         # and the SDK has no unit arithmetic to perform on its parameter.
         return Delay(token, unit=plan[1])
 
-    def restore(delay: Delay) -> Delay:
+    def restore(delay: Delay, _: str | None) -> Delay:
         duration = delay.duration
         if not isinstance(duration, Parameter) or duration not in protected:
             return delay
@@ -431,7 +917,7 @@ def _transpile_preserving_delay_precision(
         restored.add(duration)
         return original
 
-    result = run(transform(circuit, prepare))
+    result = run(transform(circuit, prepare, prepare_timing=True))
     if not protected:
         return result
     result = transform(result, restore)

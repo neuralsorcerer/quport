@@ -54,7 +54,7 @@ from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.expression import ValueResolver
 from qiskit_qasm3_import.state import LocalScope, State
 
-from quport._classical import _constant_index_value, _UnusedUintDeclaration
+from quport._classical import _WORD_BITS, _constant_index_value, _UnusedUintDeclaration
 from quport._phase import (
     _ORDERED_PHASE_FUNCTIONS,
     _PHASE_FUNCTION_ALIASES,
@@ -72,8 +72,12 @@ from quport._phase import (
     split_numeric_phase,
     split_raw_phase,
 )
-from quport._qiskit_compat import _assign_parameters_copy, _legacy_mcx_synthesis
-from quport.distributed import _QASM_GATE_MATH_COMMENT
+from quport._qiskit_compat import (
+    _assign_parameters_copy,
+    _legacy_mcx_synthesis,
+    _restore_imported_unused_uint_declarations,
+)
+from quport.distributed import _QASM_GATE_MATH_COMMENT, _repair_qasm_duration_divisors
 
 if TYPE_CHECKING:
     from quport.distributed import _QasmPhaseDivisorSource
@@ -98,9 +102,13 @@ _VALUE_BINARIES = {
     "*": expr.mul,
     "/": expr.div,
 }
-_BIT_COMPOUND_ASSIGNMENTS = {
+_UNSIGNED_ARITHMETIC = ("+", "-", "*", "/")
+# Wire selectors can use wider temporary integers than Qiskit stores in one
+# literal. Bound the import proof independently of the authored type width.
+_WIRE_INDEX_PROOF_BITS = 1024
+_COMPOUND_ASSIGNMENTS = {
     ast.AssignmentOperator[operator + "="]: operator
-    for operator in ("&", "|", "^", "<<", ">>")
+    for operator in ("&", "|", "^", "<<", ">>", *_UNSIGNED_ARITHMETIC)
 }
 _DURATION_BINARIES = _VALUE_BINARIES | _COMPARISONS | _LOGICAL_BINARIES
 _DURATION_UNITS = {
@@ -308,9 +316,15 @@ def _deferred_binding_input(
 class _ScalarAngleResolver(ValueResolver):
     """Identify subexpressions that contribute no named turn."""
 
-    def __init__(self, context: State, ignored_turn_nodes: set[int] | None):
+    def __init__(
+        self,
+        context: State,
+        ignored_turn_nodes: set[int] | None,
+        loop_angle: Callable[[expr.Var], expr.Var | Parameter] | None = None,
+    ):
         super().__init__(context, strict=False)
         self._ignored_turn_nodes = ignored_turn_nodes
+        self._loop_angle = loop_angle
 
     def visit(
         self, node: ast.QASMNode, context: None = None
@@ -327,6 +341,8 @@ class _ScalarAngleResolver(ValueResolver):
 
     def visit_Identifier(self, node: ast.Identifier) -> tuple[Any, import_types.Type]:
         value, value_type = super().visit_Identifier(node)
+        if self._loop_angle is not None and isinstance(value, expr.Var):
+            value = self._loop_angle(value)
         if self._ignored_turn_nodes is not None and node.name in _TURN_CONSTANT_NAMES:
             symbol = self._context.symbol_table.get(node.name, node)
             if symbol is not None and symbol.scope is not Scope.BUILTIN:
@@ -341,6 +357,14 @@ class _ScalarAngleResolver(ValueResolver):
             raise QASM3ImporterError("an OpenQASM angle must be finite")
         angle: float | ParameterExpression = value
         return angle
+
+
+class _MaterializeTypedLoop(Exception):
+    """Request a second conversion with one incompatible SDK input lowered."""
+
+    def __init__(self, loop_id: int):
+        super().__init__(loop_id)
+        self.loop_id = loop_id
 
 
 class _ScalarPhaseResolver(_ScalarAngleResolver):
@@ -685,10 +709,14 @@ def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
 
 
 def _single_index_target(node: ast.IndexedIdentifier) -> ast.IndexExpression | None:
-    if len(node.indices) == 1:
-        access = ast.IndexExpression(node.name, node.indices[0])
-        if _single_index_operand(access) is not None:
-            return access
+    target: ast.Expression = node.name
+    for index in node.indices:
+        target = ast.IndexExpression(target, index)
+    if (
+        isinstance(target, ast.IndexExpression)
+        and _single_index_operand(target) is not None
+    ):
+        return target
     return None
 
 
@@ -710,6 +738,101 @@ def _has_explicit_cast(node: ast.Expression | ast.RangeDefinition | None) -> boo
     return False
 
 
+def _typed_integer_collection_operands(
+    node: ast.RangeDefinition | ast.DiscreteSet,
+) -> Iterable[ast.Expression]:
+    operands: Iterable[ast.Expression | None] = (
+        node.values
+        if isinstance(node, ast.DiscreteSet)
+        else (node.start, node.step, node.end)
+    )
+    return (
+        operand
+        for operand in operands
+        if operand is not None and _has_explicit_cast(operand)
+    )
+
+
+def _unsigned_binary_result_fits(value: expr.Expr, width: int) -> bool:
+    if not isinstance(value, expr.Binary) or value.op not in (
+        expr.Binary.Op.DIV,
+        expr.Binary.Op.SHIFT_RIGHT,
+    ):
+        return False
+    source = value.left
+    # Neither operation can increase the unsigned left operand. Follow only
+    # width-preserving casts so the operation still uses its authored width.
+    while (
+        isinstance(source, expr.Cast)
+        and isinstance(source.type, types.Uint)
+        and isinstance(source.operand.type, types.Uint)
+        and source.operand.type.width <= source.type.width
+    ):
+        source = source.operand
+    if not isinstance(source.type, types.Uint):
+        return False
+    excess = source.type.width - width
+    if excess <= 0:
+        return True
+    if value.op is not expr.Binary.Op.SHIFT_RIGHT:
+        return False
+    distance = _constant_index_value(value.right, excess.bit_length())
+    return distance is not None and distance >= excess
+
+
+def _unsigned_literal(value: int, width: int) -> expr.Expr:
+    dtype = types.Uint(width)
+    bits = value.bit_length()
+    if bits <= _WORD_BITS:
+        return expr.Value(value, dtype)
+    # Some Qiskit versions store integers wider than a word as binary64.
+    # Assemble the exact value from integer words in the final width.
+    mask = (1 << _WORD_BITS) - 1
+    terms: deque[expr.Expr] = deque()
+    for offset in range(0, bits, _WORD_BITS):
+        word = (value >> offset) & mask
+        if word:
+            term = expr.Value(word, dtype)
+            terms.append(expr.shift_left(term, offset) if offset else term)
+    while len(terms) > 1:
+        terms.append(expr.bit_or(terms.popleft(), terms.popleft()))
+    return terms[0]
+
+
+def _classical_value_binary(operator: str, left: object, right: object) -> expr.Expr:
+    shift = operator in ("<<", ">>")
+    scalar_bit = shift and (
+        isinstance(left, (Clbit, bool))
+        or isinstance(left, expr.Expr)
+        and left.type.kind is types.Bool
+    )
+    if scalar_bit:
+        # Qiskit shifts unsigned integers. A scalar bit uses one bit of
+        # storage, and its shifted result is still a scalar bit.
+        left = expr.cast(left, types.Uint(1))
+    operands = [left, right]
+    for position, value in enumerate(operands):
+        if type(value) is not int or value < 0 or value.bit_length() <= _WORD_BITS:
+            continue
+        other = operands[1 - position]
+        if shift:
+            if position == 0:
+                continue
+            width = value.bit_length()
+        elif isinstance(other, ClassicalRegister):
+            width = other.size
+        elif isinstance(other, expr.Expr) and isinstance(other.type, types.Uint):
+            width = other.type.width
+        else:
+            continue
+        # Match Qiskit's literal-width inference, including its fit checks.
+        # Only replace the storage of the integer payload.
+        if _fits_uint(value, width):
+            operands[position] = _unsigned_literal(value, width)
+    result = _VALUE_BINARIES[operator](*operands)
+    return expr.cast(result, types.Bool()) if scalar_bit else result
+
+
 def _is_bit_view(node: ast.IndexExpression) -> bool:
     return isinstance(node.index, ast.DiscreteSet) or _is_range_index(node.index)
 
@@ -729,14 +852,14 @@ def _classical_identifiers(node: ast.Expression) -> Iterator[str]:
     if isinstance(node, ast.Identifier):
         yield node.name
     elif isinstance(node, ast.Cast) and (
-        isinstance(node.type, ast.BoolType)
+        isinstance(node.type, (ast.BitType, ast.BoolType))
         or (
             isinstance(node.type, (ast.IntType, ast.UintType))
             and node.type.size is not None
         )
     ):
         yield from _classical_identifiers(node.argument)
-    elif isinstance(node, ast.UnaryExpression) and node.op.name in ("!", "~"):
+    elif isinstance(node, ast.UnaryExpression) and node.op.name in ("!", "~", "-"):
         yield from _classical_identifiers(node.expression)
     elif isinstance(node, ast.BinaryExpression) and (
         node.op.name in _PREDICATE_BINARY_OPERATORS
@@ -756,11 +879,11 @@ def _contains_condition_extension(node: ast.Expression) -> bool:
     if isinstance(node, ast.BooleanLiteral):
         return True
     if isinstance(node, ast.Cast):
-        return isinstance(node.type, ast.BoolType) or (
+        return isinstance(node.type, (ast.BitType, ast.BoolType)) or (
             isinstance(node.type, ast.UintType) and node.type.size is not None
         )
     if isinstance(node, ast.UnaryExpression):
-        return bool(node.op.name in ("!", "~"))
+        return bool(node.op.name in ("!", "~", "-"))
     if isinstance(node, ast.BinaryExpression):
         return node.op.name in _PREDICATE_BINARY_OPERATORS
     if isinstance(node, ast.IndexExpression):
@@ -804,6 +927,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.gate_powers = False
         self.typed_gate_modifiers = False
         self.classical_storage = False
+        self.measurements = False
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
         self._binders: dict[str, ast.ForInLoop | None] = {}
@@ -823,6 +947,11 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
         self.visit(node.type)
         self.visit(node.set_declaration)
+        if isinstance(
+            node.set_declaration, (ast.RangeDefinition, ast.DiscreteSet)
+        ) and any(_typed_integer_collection_operands(node.set_declaration)):
+            # Loop sets and array views share the typed constant resolver.
+            self.register_view_operands.add(id(node.set_declaration))
         name = node.identifier.name
         previous = self._binders.get(name)
         if (
@@ -877,9 +1006,18 @@ class _ControlFlowUsage(QASMVisitor):
             self.register_view_operands.add(id(node.target))
         self.generic_visit(node)
 
+    def visit_QuantumMeasurement(self, node: ast.QuantumMeasurement) -> None:
+        self.measurements = True
+        self.generic_visit(node)
+
     def visit_ClassicalDeclaration(self, node: ast.ClassicalDeclaration) -> None:
-        if isinstance(node.type, (ast.BoolType, ast.StretchType)) or (
-            isinstance(node.type, ast.UintType) and node.type.size is not None
+        initialized_bit = isinstance(node.type, ast.BitType) and isinstance(
+            node.init_expression, ast.Expression
+        )
+        if (
+            initialized_bit
+            or isinstance(node.type, (ast.BoolType, ast.StretchType))
+            or (isinstance(node.type, ast.UintType) and node.type.size is not None)
         ):
             self.classical_storage = True
             if isinstance(node.init_expression, ast.Expression):
@@ -888,10 +1026,7 @@ class _ControlFlowUsage(QASMVisitor):
         self._shadow_loop_binding(node.identifier.name)
 
     def visit_ClassicalAssignment(self, node: ast.ClassicalAssignment) -> None:
-        if (
-            node.op is ast.AssignmentOperator["="]
-            or node.op in _BIT_COMPOUND_ASSIGNMENTS
-        ):
+        if node.op is ast.AssignmentOperator["="] or node.op in _COMPOUND_ASSIGNMENTS:
             self.classical_storage = True
             self._select_loop_bindings(node.rvalue)
             if (
@@ -1376,6 +1511,10 @@ class _RegisterViewResolver(ValueResolver):
     def visit(
         self, node: ast.QASMNode, context: None = None
     ) -> tuple[Any, import_types.Type]:
+        if isinstance(node, (ast.RangeDefinition, ast.DiscreteSet)):
+            self._typed_indices.update(
+                map(id, _typed_integer_collection_operands(node))
+            )
         if isinstance(node, ast.Expression) and id(node) in self._typed_indices:
             value, value_type = self._integer_constant(node)
             self.repaired = True
@@ -1422,19 +1561,14 @@ class _RegisterViewResolver(ValueResolver):
         base: ast.QASMNode,
     ) -> tuple[Any, import_types.Type]:
         range_operand = None
-        operands: Iterable[ast.Expression | ast.RangeDefinition | None]
-        if isinstance(indexer, ast.DiscreteSet):
-            operands = indexer.values
-        elif len(indexer) == 1 and isinstance(indexer[0], ast.RangeDefinition):
-            range_operand = indexer[0]
-            operands = (range_operand.start, range_operand.step, range_operand.end)
-        else:
-            operands = indexer
-        # Fold typed selectors as a whole to preserve the width of each
-        # intermediate arithmetic result.
-        self._typed_indices.update(
-            id(operand) for operand in operands if _has_explicit_cast(operand)
-        )
+        if isinstance(indexer, list):
+            if len(indexer) == 1 and isinstance(indexer[0], ast.RangeDefinition):
+                range_operand = indexer[0]
+            else:
+                # Preserve each typed index's intermediate arithmetic widths.
+                self._typed_indices.update(
+                    id(operand) for operand in indexer if _has_explicit_cast(operand)
+                )
         if (
             isinstance(
                 collection_type, (import_types.BitArray, import_types.QubitArray)
@@ -1571,6 +1705,39 @@ def _compound_duration_node(
     return None
 
 
+def _repair_stretch_scale(duration: expr.Expr) -> expr.Expr | None:
+    """Recover a bare stretch scaled by a provable nonnegative scalar."""
+    from quport.schedule import _constant_duration_value
+
+    if not isinstance(duration, expr.Binary) or duration.op is not expr.Binary.Op.MUL:
+        return None
+    left, right = duration.left, duration.right
+    if isinstance(left, expr.Stretch):
+        scalar = right
+    elif isinstance(right, expr.Stretch):
+        scalar = left
+    else:
+        return None
+    value = _constant_duration_value(scalar)
+    if value is None or value[0] < 0 or value[1] is not None or value[2] is not None:
+        return None
+    repaired, unavailable = _repair_qasm_duration_divisors(scalar)
+    if unavailable or repaired is scalar:
+        return None
+    proof = _constant_duration_value(repaired)
+    if (
+        proof is None
+        or proof[0] != value[0]
+        or proof[1] is None
+        or proof[1] < 0
+        or proof[2] is not None
+    ):
+        return None
+    if isinstance(left, expr.Stretch):
+        return expr.mul(left, repaired)
+    return expr.mul(repaired, right)
+
+
 class _CompatibilityConverter(ConvertVisitor):
     def __init__(
         self,
@@ -1581,6 +1748,8 @@ class _CompatibilityConverter(ConvertVisitor):
         *,
         register_view_operands: set[int],
         unused_legacy_indices: set[int],
+        unused_typed_indices: set[int],
+        materialized_indices: set[int],
         preserve_phases: bool,
         ordered_phases: set[int],
         phase_groups: dict[int, int],
@@ -1597,8 +1766,10 @@ class _CompatibilityConverter(ConvertVisitor):
         self._switches = switches
         self._register_view_operands = register_view_operands
         self._unused_legacy_indices = unused_legacy_indices
-        self._unused_uint_declarations: dict[Parameter, _UnusedUintDeclaration] = {}
-        self._active: dict[expr.Var, bool] = {}
+        self._unused_typed_indices = unused_typed_indices
+        self._materialized_indices = materialized_indices
+        self.unused_uint_declarations: dict[Parameter, _UnusedUintDeclaration] = {}
+        self._active: dict[expr.Var, int | Parameter] = {}
         self._preserve_phases = preserve_phases
         self._ordered_phases = ordered_phases
         self._phase_groups = phase_groups
@@ -1670,7 +1841,7 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> tuple[Any, str]:
         try:
             duration, unit = super()._resolve_constant_duration(node, context)
-        except ConversionError as error:
+        except (ConversionError, ZeroDivisionError) as error:
             if isinstance(
                 node, ast.BinaryExpression | ast.UnaryExpression | ast.Identifier
             ):
@@ -1686,12 +1857,27 @@ class _CompatibilityConverter(ConvertVisitor):
                     from quport.schedule import _constant_duration_value
 
                     try:
-                        value = _constant_duration_value(compound)
+                        value = _constant_duration_value(
+                            compound, check_zero_divisors=True
+                        )
+                        if (
+                            value is None
+                            and isinstance(error, ZeroDivisionError)
+                            and (repaired := _repair_stretch_scale(compound))
+                            is not None
+                        ):
+                            self.duration_expression_repaired = True
+                            return repaired, "expr"
                     except ZeroDivisionError:
                         raise error from None
                     except (OverflowError, ValueError, RecursionError):
                         value = None
-                    if value is None or value[0] >= 0:
+                    # A native division failure needs positive evidence of a
+                    # valid exact duration. Other native diagnostics also
+                    # allow deferred timing expressions such as stretches.
+                    if (value is not None and value[0] >= 0) or (
+                        value is None and isinstance(error, ConversionError)
+                    ):
                         self.duration_expression_repaired = True
                         return compound, "expr"
             raise
@@ -2132,8 +2318,22 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.Expression, context: State
     ) -> float | ParameterExpression:
         if id(node) in self._gate_math_arguments:
-            return _ScalarPhaseResolver(context, None).angle(node)
-        return super()._resolve_angle(node, context)
+            return _ScalarPhaseResolver(context, None, self._loop_angle).angle(node)
+        try:
+            angle = super()._resolve_angle(node, context)
+        except (ConversionError, TypeError):
+            if not self._active:
+                raise
+        else:
+            if not isinstance(angle, expr.Var) or angle not in self._active:
+                return angle
+        return _ScalarAngleResolver(context, None, self._loop_angle).angle(node)
+
+    def _loop_angle(self, variable: expr.Var) -> expr.Var | Parameter:
+        binding = self._active.get(variable)
+        if isinstance(binding, int):
+            raise _MaterializeTypedLoop(binding)
+        return variable if binding is None else binding
 
     def visit_QuantumGate(self, node: ast.QuantumGate, context: State) -> State:
         try:
@@ -2174,7 +2374,7 @@ class _CompatibilityConverter(ConvertVisitor):
         ignored_turn_nodes: set[int] | None = (
             set() if _has_turn_constant(node.argument) else None
         )
-        resolver = _ScalarAngleResolver(context, ignored_turn_nodes)
+        resolver = _ScalarAngleResolver(context, ignored_turn_nodes, self._loop_angle)
         try:
             angle = resolver.angle(node.argument)
         except (TypeError, ZeroDivisionError) as error:
@@ -3167,7 +3367,9 @@ class _CompatibilityConverter(ConvertVisitor):
         if not isinstance(input_node, ast.Identifier):
             return None
         # An integer denominator must still select real division on reload.
-        value, kind = _ScalarAngleResolver(context, None).visit(input_node)
+        value, kind = _ScalarAngleResolver(context, None, self._loop_angle).visit(
+            input_node
+        )
         if not isinstance(value, Parameter) or not isinstance(kind, import_types.Float):
             return None
         base: ParameterExpression = value
@@ -3468,11 +3670,15 @@ class _CompatibilityConverter(ConvertVisitor):
         try:
             if ignored_turn_nodes is None:
                 return self._resolve_angle(node, context)
-            return _ScalarAngleResolver(context, ignored_turn_nodes).angle(node)
+            return _ScalarAngleResolver(
+                context, ignored_turn_nodes, self._loop_angle
+            ).angle(node)
         except ConversionError:
             if ignored_turn_nodes is not None:
                 ignored_turn_nodes.clear()
-            angle = _ScalarPhaseResolver(context, ignored_turn_nodes).angle(node)
+            angle = _ScalarPhaseResolver(
+                context, ignored_turn_nodes, self._loop_angle
+            ).angle(node)
             self.phase_repaired = True
             return angle
 
@@ -3558,7 +3764,9 @@ class _CompatibilityConverter(ConvertVisitor):
             context,
             strict,
             integer_constant=partial(
-                self._resolve_constant_integer_expression, context=context
+                self._resolve_constant_integer_expression,
+                context=context,
+                index_proof_bits=_WIRE_INDEX_PROOF_BITS,
             ),
         )
 
@@ -3580,18 +3788,20 @@ class _CompatibilityConverter(ConvertVisitor):
         return value
 
     def _resolve_constant_integer_expression(
-        self, node: ast.Expression, context: State
+        self, node: ast.Expression, context: State, *, index_proof_bits: int = 0
     ) -> tuple[int, import_types.Int | import_types.Uint]:
         if not _has_explicit_cast(node):
             return self._resolve_integer_constant(node, context)
         if isinstance(node, ast.Cast):
             try:
-                return self._resolve_integer_constant(node, context)
+                return self._resolve_integer_constant(
+                    node, context, index_proof_bits=index_proof_bits
+                )
             except ConversionError:
                 pass
         value = self._resolve_operand(node, context)
         if isinstance(value, expr.Expr) and isinstance(value.type, types.Uint):
-            constant = _constant_index_value(value, 0)
+            constant = _constant_index_value(value, index_proof_bits)
             if constant is not None:
                 return constant, import_types.Uint(const=True, size=value.type.width)
         raise ConversionError("required a constant integer", node)
@@ -3608,7 +3818,9 @@ class _CompatibilityConverter(ConvertVisitor):
             resolver = self._register_view_resolver(context, strict=True)
             collection, value_type = resolver.resolve(reference.collection)
             if isinstance(value_type, (import_types.BitArray, import_types.QubitArray)):
-                position, _ = self._resolve_constant_integer_expression(index, context)
+                position, _ = self._resolve_constant_integer_expression(
+                    index, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
+                )
                 if not -len(collection) <= position < len(collection):
                     raise_from_node(index, "an alias index is outside its bit array")
                 value = collection[position]
@@ -3663,6 +3875,8 @@ class _CompatibilityConverter(ConvertVisitor):
         if use_legacy_index:
             index = Parameter(context.unique_name("_quport_unused_index_"))
             values = indexset if isinstance(indexset, range) else tuple(indexset)
+            declaration = _UnusedUintDeclaration(index, values, width)
+            index = declaration.bind()
             with context.circuit.for_loop(values, index):
                 with LocalScope(context) as inner:
                     inner.symbol_table.insert(
@@ -3676,74 +3890,94 @@ class _CompatibilityConverter(ConvertVisitor):
                     )
                     for statement in node.block:
                         self.visit(statement, inner)
-            self._unused_uint_declarations[index] = _UnusedUintDeclaration(
-                index, values, width
-            )
+            self.unused_uint_declarations[index] = declaration
             return context
-        if not _supports_uint_loop_variables():
-            raise QASM3ImporterError(
-                "This Qiskit version cannot represent unsigned loop variables "
-                "in classical conditions, switch selectors, or assignments."
-            )
-
         variable = expr.Var.new(name, types.Uint(width))
+        if (
+            not _supports_uint_loop_variables()
+            or id(node) in self._materialized_indices
+        ):
+            values = indexset if isinstance(indexset, range) else tuple(indexset)
+            self._materialize_uint_loop(node, context, variable, values)
+            return context
         with context.circuit.for_loop(indexset, variable):
-            self._active[variable] = False
-            try:
-                with LocalScope(context) as inner:
-                    inner.symbol_table.insert(
-                        Symbol(
-                            name,
-                            variable,
-                            import_types.Uint(size=width),
-                            Scope.LOCAL,
-                            node,
-                        )
-                    )
-                    for statement in node.block:
-                        self.visit(statement, inner)
-                if self._active[variable] and not _supports_uint_loop_captures():
-                    raise QASM3ImporterError(
-                        f"This Qiskit version cannot represent the unsigned loop {name!r} "
-                        "with both its own typed index and a captured outer loop index."
-                    )
-            finally:
-                del self._active[variable]
+            self._visit_uint_loop_body(node, context, variable, id(node))
+            if (
+                id(node) not in self._unused_typed_indices
+                and not _supports_uint_loop_captures()
+                and tuple(context.circuit.iter_captures())
+            ):
+                raise _MaterializeTypedLoop(id(node))
         return context
 
-    def remember_unused_uint_declarations(self, circuit: QuantumCircuit) -> bool:
-        if not self._unused_uint_declarations:
-            return False
-        remembered = False
-        pending = [circuit]
-        while pending:
-            for instruction in pending.pop().data:
-                operation = instruction.operation
-                if isinstance(operation, ForLoopOp):
-                    _, index, body = operation.params
-                    if (
-                        index in self._unused_uint_declarations
-                        and index not in body.parameters
-                    ):
-                        body._quport_unused_uint_declaration = (
-                            self._unused_uint_declarations[index]
-                        )
-                        remembered = True
-                if isinstance(operation, ControlFlowOp):
-                    pending.extend(operation.blocks)
-        return remembered
+    def _visit_uint_loop_body(
+        self,
+        node: ast.ForInLoop,
+        context: State,
+        variable: expr.Var,
+        binding: int | Parameter,
+    ) -> None:
+        self._active[variable] = binding
+        try:
+            with LocalScope(context) as inner:
+                inner.symbol_table.insert(
+                    Symbol(
+                        node.identifier.name,
+                        variable,
+                        import_types.Uint(size=variable.type.width),
+                        Scope.LOCAL,
+                        node,
+                    )
+                )
+                for statement in node.block:
+                    self.visit(statement, inner)
+        finally:
+            del self._active[variable]
 
-    def _record_loop_index_uses(self, variables: Iterable[expr.Var]) -> bool:
-        uses_index = False
-        for variable in variables:
-            if variable not in self._active:
-                continue
-            uses_index = True
-            for loop_variable in reversed(self._active):
-                if loop_variable == variable:
-                    break
-                self._active[loop_variable] = True
-        return uses_index
+    def _materialize_uint_loop(
+        self,
+        node: ast.ForInLoop,
+        context: State,
+        variable: expr.Var,
+        values: range | tuple[int, ...],
+    ) -> None:
+        """Provide a typed snapshot when the SDK cannot use a native loop input."""
+        circuit = context.circuit
+        index = Parameter(self._fresh_local_binding_name(context))
+        literal = partial(_unsigned_literal, width=variable.type.width)
+        first = literal(values[0] if values else 0)
+        cursor = None
+        if isinstance(values, range):
+            if values and first != values[-1]:
+                cursor = expr.Var.new(
+                    self._fresh_local_binding_name(context), variable.type
+                )
+                circuit.add_var(cursor, first)
+        elif len(values) > 1:
+            # The ordinal distinguishes repeated values and arbitrary order.
+            ordinal_width = (len(values) - 1).bit_length()
+            cursor = expr.Var.new(
+                self._fresh_local_binding_name(context), types.Uint(ordinal_width)
+            )
+            circuit.add_var(cursor, 0)
+        with circuit.for_loop(values, index):
+            if cursor is None:
+                circuit.add_var(variable, first)
+            elif isinstance(values, range):
+                circuit.add_var(variable, cursor)
+                step = expr.add if values.step > 0 else expr.sub
+                circuit.store(cursor, step(cursor, literal(abs(values.step))))
+            else:
+                circuit.add_var(variable, first)
+                with circuit.switch(cursor) as case:
+                    for ordinal, value in enumerate(values):
+                        with case(ordinal):
+                            circuit.store(variable, literal(value))
+                circuit.store(cursor, expr.add(cursor, 1))
+            # Advance before the authored body so continue skips no increment.
+            self._visit_uint_loop_body(node, context, variable, index)
+        self.classical_storage_repaired = True
+        self.declared_standalone_variables = True
 
     def _resolve_condition(self, node: ast.Expression, context: State) -> object:
         if isinstance(node, ast.BinaryExpression) and any(
@@ -3756,18 +3990,19 @@ class _CompatibilityConverter(ConvertVisitor):
             except ConversionError as exc:
                 # Preserve the view diagnostic even if the SDK accepted it.
                 raise QASM3ImporterError(str(exc)) from exc
-            self._record_loop_index_uses(expr.iter_vars(condition))
             self.compound_condition_repaired = True
             return condition
         if id(node) in self._conditions:
             condition = self._resolve_predicate(node, context)
-            if self._record_loop_index_uses(expr.iter_vars(condition)):
+            if any(variable in self._active for variable in expr.iter_vars(condition)):
                 if condition.type.kind is types.Uint:
                     return expr.Cast(condition, types.Bool(), implicit=True)
                 return condition
         try:
             return super()._resolve_condition(node, context)
-        except (ConversionError, IndexError):
+        except (ConversionError, IndexError, TypeError):
+            # The native resolver can attempt Python arithmetic on a typed
+            # variable before it reaches its unsupported-condition diagnostic.
             if id(node) not in self._compound_conditions:
                 raise
             condition = self._resolve_predicate(node, context)
@@ -3805,17 +4040,79 @@ class _CompatibilityConverter(ConvertVisitor):
         ):
             # Qiskit stores all captures and declarations together. Keep the
             # earlier capture and give only the new local a distinct SDK name.
-            fresh: str = context.unique_name(_LOCAL_BINDING_PREFIX)
-            while fresh in self._reserved_local_names:
-                fresh = context.unique_name(_LOCAL_BINDING_PREFIX)
-            return fresh
+            return self._fresh_local_binding_name(context)
         return name
+
+    def _fresh_local_binding_name(self, context: State) -> str:
+        fresh: str = context.unique_name(_LOCAL_BINDING_PREFIX)
+        while fresh in self._reserved_local_names:
+            fresh = context.unique_name(_LOCAL_BINDING_PREFIX)
+        return fresh
+
+    def _append_measurement(
+        self,
+        measurement: ast.QuantumMeasurement,
+        target: ast.Expression,
+        context: State,
+    ) -> State:
+        qubits = self._resolve_qarg(measurement.qubit, context)
+        bits = self._resolve_carg(target, context)
+        # Qiskit can broadcast a single qubit across unrelated classical bits.
+        # OpenQASM pairs scalars or equal-sized arrays in their authored order.
+        if isinstance(qubits, Qubit) != isinstance(bits, Clbit):
+            raise QASM3ImporterError(
+                "measurement operands must both be scalar or both be registers"
+            )
+        if (
+            not isinstance(qubits, Qubit)
+            and not isinstance(bits, Clbit)
+            and len(qubits) != len(bits)
+        ):
+            raise QASM3ImporterError(
+                "register size error: measurement registers must have equal sizes"
+            )
+        context.circuit.measure(qubits, bits)
+        return context
+
+    def visit_QuantumMeasurementStatement(
+        self, node: ast.QuantumMeasurementStatement, context: State
+    ) -> State:
+        if node.target is None:
+            converted: State = super().visit_QuantumMeasurementStatement(node, context)
+            return converted
+        return self._append_measurement(node.measure, node.target, context)
 
     def visit_ClassicalDeclaration(
         self, node: ast.ClassicalDeclaration, context: State
     ) -> State:
         if id(node) in self._switches.ignored:
             return context
+        initializer = node.init_expression
+        if isinstance(node.type, ast.BitType) and isinstance(
+            initializer, ast.QuantumMeasurement
+        ):
+            declaration = replace(node, init_expression=None)
+            declaration.span = node.span
+            declared: State = super().visit_ClassicalDeclaration(declaration, context)
+            return self._append_measurement(initializer, node.identifier, declared)
+        if (
+            isinstance(node.type, ast.BitType)
+            and isinstance(initializer, ast.Expression)
+            and context.scope is Scope.GLOBAL
+            and not node.annotations
+        ):
+            # The native importer can allocate the bits. Evaluate the
+            # initializer in the original scope before declaring the target.
+            rhs = self._resolve_operand(initializer, context)
+            declaration = replace(node, init_expression=None)
+            declaration.span = node.span
+            declared = super().visit_ClassicalDeclaration(declaration, context)
+            target = expr.lift(self._resolve_operand(node.identifier, declared))
+            declared.circuit.store(
+                target, self._coerce_store_value(initializer, rhs, target)
+            )
+            self.classical_storage_repaired = True
+            return declared
         kind: types.Bool | types.Uint | None
         source_kind: import_types.Bool | import_types.Uint | import_types.Duration
         if isinstance(node.type, ast.BoolType):
@@ -3845,11 +4142,11 @@ class _CompatibilityConverter(ConvertVisitor):
         else:
             variable = expr.Var.new(name, kind)
             value = None
-            if isinstance(node.init_expression, ast.Expression):
-                value = self._resolve_store_value(
-                    node.init_expression, context, variable
+            if isinstance(initializer, ast.Expression):
+                value = self._coerce_store_value(
+                    initializer, self._resolve_operand(initializer, context), variable
                 )
-            elif node.init_expression is not None:
+            elif initializer is not None:
                 raise_from_node(
                     node, "a classical variable needs a compatible initializer"
                 )
@@ -3878,9 +4175,9 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> State:
         if id(node) in self._switches.ignored:
             return context
-        operator = _BIT_COMPOUND_ASSIGNMENTS.get(node.op)
+        operator = _COMPOUND_ASSIGNMENTS.get(node.op)
         if operator is None and node.op is not ast.AssignmentOperator["="]:
-            raise_from_node(node, "only direct and bitwise assignments are supported")
+            raise_from_node(node, "this compound assignment is unsupported")
         target: ast.Expression
         if isinstance(node.lvalue, ast.Identifier):
             target = node.lvalue
@@ -3901,54 +4198,62 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(
                 node.lvalue, "an assignment needs writable classical storage"
             )
-        self._record_loop_index_uses(expr.iter_vars(lvalue))
-        value = self._resolve_store_value(node.rvalue, context, lvalue, operator)
+        if operator in _UNSIGNED_ARITHMETIC and not (
+            isinstance(lvalue, expr.Var)
+            and lvalue.standalone
+            and isinstance(lvalue.type, types.Uint)
+        ):
+            raise_from_node(
+                node.lvalue, "an arithmetic assignment needs an unsigned variable"
+            )
+        value = self._coerce_store_value(
+            node.rvalue, self._resolve_operand(node.rvalue, context), lvalue, operator
+        )
         context.circuit.store(lvalue, value)
         self.classical_storage_repaired = True
         return context
 
-    def _resolve_store_value(
-        self,
+    @staticmethod
+    def _coerce_store_value(
         node: ast.Expression,
-        context: State,
+        value: object,
         lvalue: expr.Expr,
         operator: str | None = None,
     ) -> Clbit | ClassicalRegister | expr.Expr | bool | int:
-        value = self._resolve_operand(node, context)
         is_bit = lvalue.type.kind is types.Bool
         shift = operator in ("<<", ">>")
         if is_bit and not shift and type(value) is int and value in (0, 1):
             value = bool(value)
         if operator is not None:
             # Both sides of the update address the same original storage.
-            if is_bit and shift:
-                shifted = _VALUE_BINARIES[operator](
-                    expr.cast(lvalue, types.Uint(1)), value
-                )
-                value = expr.cast(shifted, lvalue.type)
-            else:
-                value = _VALUE_BINARIES[operator](lvalue, value)
+            value = _classical_value_binary(operator, lvalue, value)
         if (
             isinstance(lvalue, expr.Var)
             and lvalue.standalone
             and isinstance(lvalue.type, types.Uint)
             and isinstance(value, expr.Expr)
             and isinstance(value.type, types.Uint)
-            and value.type.width < lvalue.type.width
+            and value.type.width != lvalue.type.width
+            and (
+                value.type.width < lvalue.type.width
+                or _unsigned_binary_result_fits(value, lvalue.type.width)
+            )
         ):
             value = expr.cast(value, lvalue.type)
-        if isinstance(value, (Clbit, ClassicalRegister, expr.Expr, bool)) or (
+        if isinstance(value, (Clbit, ClassicalRegister, expr.Expr, bool)):
+            return value
+        if (
             type(value) is int
             and isinstance(lvalue.type, types.Uint)
             and _fits_uint(value, lvalue.type.width)
         ):
-            if isinstance(value, expr.Expr):
-                self._record_loop_index_uses(expr.iter_vars(value))
+            if value.bit_length() > _WORD_BITS:
+                return _unsigned_literal(value, lvalue.type.width)
             return value
         raise ConversionError("an assignment needs a compatible classical value", node)
 
     def _resolve_integer_constant(
-        self, node: ast.Expression, context: State
+        self, node: ast.Expression, context: State, *, index_proof_bits: int = 0
     ) -> tuple[int, import_types.Int | import_types.Uint]:
         if (
             isinstance(node, ast.Cast)
@@ -3958,7 +4263,9 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an integer cast width must be positive")
-            value, source_type = self._resolve_integer_constant(node.argument, context)
+            value, source_type = self._resolve_constant_integer_expression(
+                node.argument, context, index_proof_bits=index_proof_bits
+            )
             signed = isinstance(node.type, ast.IntType)
             if source_type.size == width:
                 # Same-width signed and unsigned casts keep the bit pattern.
@@ -4009,7 +4316,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 if isinstance(operand_type, types.Uint) and operand_type.width == width:
                     return operand, width
             raise_from_node(node, "a signed cast must preserve the operand's bit width")
-        return expr.Value(_signed_bits(value, width), types.Uint(width)), width
+        return _unsigned_literal(_signed_bits(value, width), width), width
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
         switch_selector = self._switches.selectors.get(id(node))
@@ -4058,7 +4365,12 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         lifted = expr.lift(target)
         variables = tuple(expr.iter_vars(lifted))
-        if any(var.standalone and var not in self._active for var in variables):
+        if any(
+            var.standalone
+            and var not in self._active
+            and not context.circuit.has_var(var)
+            for var in variables
+        ):
             raise_from_node(selector, "a switch selector reads an unsupported variable")
         if width is not None:
             if not isinstance(lifted.type, types.Uint) or lifted.type.width != width:
@@ -4071,7 +4383,6 @@ class _CompatibilityConverter(ConvertVisitor):
             and lifted.type.width >= 32
         ):
             raise_from_node(selector, "a switch selector must fit its signed temporary")
-        self._record_loop_index_uses(variables)
 
         def import_branch(branch: ast.CompoundStatement) -> None:
             if branch.annotations:
@@ -4084,7 +4395,7 @@ class _CompatibilityConverter(ConvertVisitor):
             for labels, branch in node.cases:
                 values = []
                 for label in labels:
-                    value, _ = self._resolve_integer_constant(label, context)
+                    value, _ = self._resolve_constant_integer_expression(label, context)
                     if signed_width is not None:
                         if not _fits_int(value, signed_width):
                             raise_from_node(label, "a case must fit the signed width")
@@ -4183,7 +4494,9 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.Cast, context: State, size: int
     ) -> int | expr.Expr:
         try:
-            value, _ = self._resolve_integer_constant(node, context)
+            value, _ = self._resolve_integer_constant(
+                node, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
+            )
         except ConversionError:
             bits, width = self._resolve_signed_cast_bits(node, context)
             if width > size.bit_length():
@@ -4222,7 +4535,9 @@ class _CompatibilityConverter(ConvertVisitor):
             try:
                 value, _ = self._resolve_integer_constant(node, context)
             except ConversionError:
-                value = _constant_index_value(offset, (size - 1).bit_length())
+                value = _constant_index_value(
+                    offset, max(_WIRE_INDEX_PROOF_BITS, (size - 1).bit_length())
+                )
             if value is not None:
                 if not 0 <= value < size:
                     raise_from_node(node, "an index is outside its bit array")
@@ -4230,9 +4545,43 @@ class _CompatibilityConverter(ConvertVisitor):
                     return value
         return offset
 
+    def _resolve_bit_cast(self, node: ast.Cast, context: State) -> expr.Expr:
+        size = node.type.size
+        width = 1 if size is None else self._resolve_constant_int(size, context)
+        if width <= 0:
+            raise_from_node(node, "a bit register cast width must be positive")
+        bits = None
+        if (signed := _sized_signed_cast(node.argument)) is not None:
+            operand_bits, operand_width = self._resolve_signed_cast_bits(
+                signed, context
+            )
+            if width == operand_width:
+                bits = expr.lift(operand_bits)
+        else:
+            bits = self._resolve_bit_view(node.argument, context, width)
+            if bits is None:
+                operand = self._resolve_operand(node.argument, context)
+                if size is None and type(operand) is int and operand in (0, 1):
+                    operand = bool(operand)
+                if isinstance(operand, (expr.Expr, Clbit, ClassicalRegister, bool)):
+                    value = expr.lift(operand)
+                    if value.type == types.Uint(width) or (
+                        width == 1 and isinstance(value.type, types.Bool)
+                    ):
+                        bits = value
+        if bits is None:
+            raise ConversionError("a bit cast must preserve the operand's width", node)
+        if size is None:
+            return expr.cast(bits, types.Bool())
+        if isinstance(bits.type, types.Bool):
+            return expr.cast(bits, types.Uint(1))
+        return bits
+
     def _resolve_operand(self, node: ast.Expression, context: State) -> object:
         if isinstance(node, ast.BitstringLiteral):
             # Leading zeroes determine the width of bit operations and indices.
+            if node.value.bit_length() > _WORD_BITS:
+                return _unsigned_literal(node.value, node.width)
             return expr.cast(node.value, types.Uint(node.width))
         if isinstance(node, ast.IndexExpression):
             if (index := _single_index_operand(node)) is not None:
@@ -4285,6 +4634,29 @@ class _CompatibilityConverter(ConvertVisitor):
                 return expr.logic_not(self._resolve_predicate(node.expression, context))
             if node.op.name == "~":
                 return expr.bit_not(self._resolve_predicate(node.expression, context))
+            argument = node.expression
+            if node.op.name == "-" and (
+                isinstance(argument, ast.Identifier)
+                or (
+                    isinstance(argument, ast.BinaryExpression)
+                    and argument.op.name in _UNSIGNED_ARITHMETIC
+                )
+                or (
+                    isinstance(argument, ast.UnaryExpression)
+                    and argument.op.name == "-"
+                )
+                or (
+                    isinstance(argument, ast.Cast)
+                    and isinstance(argument.type, ast.UintType)
+                    and argument.type.size is not None
+                )
+            ):
+                operand = self._resolve_operand(argument, context)
+                if isinstance(operand, expr.Expr) and isinstance(
+                    operand.type, types.Uint
+                ):
+                    # Unsigned negation wraps in the authored operand width.
+                    return expr.sub(0, operand)
         if isinstance(node, ast.BinaryExpression):
             operator = node.op.name
             if operator in _LOGICAL_BINARIES:
@@ -4311,16 +4683,20 @@ class _CompatibilityConverter(ConvertVisitor):
                         raise_from_node(
                             node, "a shifted literal needs an unsigned width"
                         )
-                    return _VALUE_BINARIES[operator](left, right)
+                    return _classical_value_binary(operator, left, right)
+        if isinstance(node, ast.Cast) and isinstance(node.type, ast.BitType):
+            return self._resolve_bit_cast(node, context)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
             if (signed := _sized_signed_cast(node.argument)) is not None:
                 bits, _ = self._resolve_signed_cast_bits(signed, context)
                 # The encoded value is zero exactly when the signed value is zero.
                 return expr.cast(bits, types.Bool())
             argument = self._resolve_operand(node.argument, context)
-            if type(argument) is int and argument < 0:
+            if type(argument) is int and (
+                argument < 0 or argument.bit_length() > _WORD_BITS
+            ):
                 # Qiskit's integer expressions are unsigned, but the truth
-                # value of a negative integer constant is already known.
+                # value of these nonzero integer constants is already known.
                 return expr.lift(True)
             return expr.cast(argument, types.Bool())
         if (
@@ -4342,13 +4718,16 @@ class _CompatibilityConverter(ConvertVisitor):
                             "an unsigned cast must preserve its signed operand's width",
                         )
                     return expr.cast(bits, types.Uint(width))
-                return expr.Value(value, types.Uint(width))
+                return _unsigned_literal(value, width)
             view = self._resolve_bit_view(node.argument, context, width)
             if view is not None:
                 return view
-            return expr.cast(
-                self._resolve_operand(node.argument, context), types.Uint(width)
-            )
+            argument = self._resolve_operand(node.argument, context)
+            if type(argument) is int and argument >= 0:
+                bits = argument.bit_length()
+                if bits > _WORD_BITS:
+                    argument = _unsigned_literal(argument, bits)
+            return expr.cast(argument, types.Uint(width))
         return self._resolve_generic(node, context, strict=True)[0]
 
     def _resolve_comparison(
@@ -4369,7 +4748,12 @@ class _CompatibilityConverter(ConvertVisitor):
             # Translating both constants preserves their relative order and
             # lets the SDK represent them as unsigned integer values.
             base = min(left, right, 0)
-            return _COMPARISONS[node.op.name](left - base, right - base)
+            left, right = left - base, right - base
+            constant_width = max(left.bit_length(), right.bit_length(), 1)
+            return _COMPARISONS[node.op.name](
+                _unsigned_literal(left, constant_width),
+                _unsigned_literal(right, constant_width),
+            )
         width = next(
             (
                 len(value) if isinstance(value, ClassicalRegister) else value.type.width
@@ -4380,14 +4764,27 @@ class _CompatibilityConverter(ConvertVisitor):
             None,
         )
         if width is not None:
+            # A raw comparison against a sized view or loop index uses its
+            # authored width. An explicit unsigned cast supplies wider types.
+            requires_fit = any(
+                isinstance(operand, ast.IndexExpression) and _is_bit_view(operand)
+                for operand in operands
+            ) or any(
+                isinstance(value, expr.Var) and value in self._active
+                for value in values
+            )
             for position, value in enumerate(values):
                 if type(value) is int:
-                    if not _fits_uint(value, width):
+                    if value < 0 or (requires_fit and not _fits_uint(value, width)):
                         raise_from_node(
                             node,
                             "a comparison constant does not fit the unsigned operand width",
                         )
-                    values[position] = expr.Value(value, types.Uint(width))
+                    # Give a wider literal its exact width so Qiskit promotes
+                    # the runtime operand instead of narrowing the comparison.
+                    values[position] = _unsigned_literal(
+                        value, max(width, value.bit_length())
+                    )
         return _COMPARISONS[node.op.name](*values)
 
     def _resolve_signed_comparison(
@@ -4421,17 +4818,18 @@ class _CompatibilityConverter(ConvertVisitor):
                     raise_from_node(
                         operand, "a comparison constant must fit the signed width"
                     )
-                value = expr.Value(_signed_bits(constant, width), types.Uint(width))
+                value = _unsigned_literal(_signed_bits(constant, width), width)
             values.append(value)
         if node.op.name not in ("==", "!="):
             # Flipping the sign bit places negatives before nonnegatives while
             # maintaining order within each half of the two's-complement range.
             sign_bit = 1 << (width - 1)
+            mask = _unsigned_literal(sign_bit, width)
             values = [
                 (
-                    expr.Value(value.value ^ sign_bit, value.type)
+                    _unsigned_literal(value.value ^ sign_bit, width)
                     if isinstance(value, expr.Value) and type(value.value) is int
-                    else expr.bit_xor(value, sign_bit)
+                    else expr.bit_xor(value, mask)
                 )
                 for value in values
             ]
@@ -4510,10 +4908,12 @@ def load_compatible_qasm3(
     )
     unused = collector.explicit_uint - collector.referenced
     unused_legacy_indices: set[int] = set()
+    retry_unused_indices: set[int] = set()
     if unused and _supports_uint_loop_variables():
         if not _supports_uint_loop_captures():
             # A legacy unused index leaves the parent variables capturable.
             unused.difference_update(collector.capturing)
+            retry_unused_indices = unused
         selected.update(unused)
     elif unused:
         unused_legacy_indices = unused
@@ -4546,6 +4946,7 @@ def load_compatible_qasm3(
         and not collector.gate_powers
         and not collector.typed_gate_modifiers
         and not collector.classical_storage
+        and not collector.measurements
     ):
         return None
     conversion_errors = (
@@ -4558,6 +4959,7 @@ def load_compatible_qasm3(
         OverflowError,
         ZeroDivisionError,
     )
+    materialized_indices: set[int] = set()
     make_converter = partial(
         _CompatibilityConverter,
         selected,
@@ -4566,6 +4968,8 @@ def load_compatible_qasm3(
         switches,
         register_view_operands=collector.register_view_operands,
         unused_legacy_indices=unused_legacy_indices,
+        unused_typed_indices=retry_unused_indices,
+        materialized_indices=materialized_indices,
         preserve_phases=preserve_phases,
         ordered_phases=ordered_phases,
         phase_groups=phase_groups,
@@ -4577,9 +4981,28 @@ def load_compatible_qasm3(
         ),
     )
     try:
-        converter = make_converter()
         with _legacy_mcx_synthesis():
-            state = converter.convert(program)
+            while True:
+                converter = make_converter()
+                try:
+                    state = converter.convert(program)
+                except _MaterializeTypedLoop as retry:
+                    if retry.loop_id in materialized_indices:
+                        raise QASM3ImporterError(
+                            "could not bind the typed loop index"
+                        ) from retry
+                    materialized_indices.add(retry.loop_id)
+                except CircuitError:
+                    if not retry_unused_indices:
+                        raise
+                    # The SDK can discover owned captures while building the
+                    # body. An unused index retains its declared width without
+                    # introducing a typed input.
+                    selected.difference_update(retry_unused_indices)
+                    unused_legacy_indices.update(retry_unused_indices)
+                    retry_unused_indices = set()
+                else:
+                    break
     except conversion_errors:
         # Keep the ordinary importer diagnostic for unsupported input.
         return None
@@ -4590,8 +5013,8 @@ def load_compatible_qasm3(
             state.circuit, standalone_only=True
         )
     has_divisor_sources = converter.remember_phase_divisor_sources(state.circuit)
-    has_unused_uint_declarations = converter.remember_unused_uint_declarations(
-        state.circuit
+    state.circuit = _restore_imported_unused_uint_declarations(
+        state.circuit, converter.unused_uint_declarations
     )
     if converter.numeric_phase_repaired:
         # An old bundle can record the rounded entry phase from these same
@@ -4601,13 +5024,13 @@ def load_compatible_qasm3(
         try:
             with _legacy_mcx_synthesis():
                 rounded = make_converter(exact_numeric=False).convert(program)
-        except conversion_errors:
+        except (*conversion_errors, _MaterializeTypedLoop):
             pass
         else:
             _remember_rounded_qasm_phases(state.circuit, rounded.circuit)
     repaired = (
         selected
-        or has_unused_uint_declarations
+        or converter.unused_uint_declarations
         or converter.phase_repaired
         or has_divisor_sources
         or converter.compound_condition_repaired

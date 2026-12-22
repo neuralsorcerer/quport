@@ -346,6 +346,36 @@ def test_temporal_extraction_does_not_round_a_decayed_edge_back_to_uniform() -> 
     assert extract_temporal_twoq_weights(circuit, decay=1.0) == {(0, 1): 3.0}
 
 
+def test_temporal_weight_sums_keep_a_preferred_partition_at_one_ulp() -> None:
+    from fractions import Fraction
+    from math import inf, nextafter
+
+    from quport import MultiQPUConfig, compile_distributed
+
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(1, 2)
+    circuit.cx(1, 2)
+    decay = float.fromhex("0x1.3c6ef372fe950p-1")
+    exact_decay = Fraction(decay)
+    assert float(exact_decay + exact_decay**2) == nextafter(1.0, inf)
+    config = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        optimization_level=0,
+    )
+
+    result = compile_distributed(
+        circuit, config, strategy="tpccap", temporal_decay=decay, seed=0
+    )
+
+    first, second, third = result.partition
+    assert first != second == third
+    assert result.partition_cut == 1.0
+    assert result.ebits.cut_gates == 1
+
+
 def test_temporal_weight_underflows_to_zero_at_the_documented_step() -> None:
     """README names the exact step where gamma**t stops being representable.
 

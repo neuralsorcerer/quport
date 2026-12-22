@@ -78,6 +78,14 @@ def _temporal_integer(value: object, *, label: str) -> int:
     return int(value)
 
 
+def _normalize_report_counts(report: object, names: tuple[str, ...]) -> None:
+    """Store integral report counts with Python's unbounded precision."""
+    for name in names:
+        count = getattr(report, name)
+        if type(count) is not int and _is_integral_index(count):
+            object.__setattr__(report, name, int(count))
+
+
 @dataclass(frozen=True)
 class TemporalWindow:
     """A half-open range of instruction indices, ``[start, stop)``."""
@@ -170,6 +178,8 @@ class TemporalPartition:
 class TemporalCost:
     """EPR pairs a temporal partition consumes, split by where they go.
 
+    Counts supplied as integral scalars are stored as Python integers.
+
     Attributes
     ----------
     packet_ebits:
@@ -187,6 +197,11 @@ class TemporalCost:
     migration_ebits: int
     moves: int
 
+    def __post_init__(self) -> None:
+        _normalize_report_counts(
+            self, ("packet_ebits", "unpackable_ebits", "migration_ebits", "moves")
+        )
+
     @property
     def total(self) -> int:
         """Total EPR pairs."""
@@ -196,6 +211,8 @@ class TemporalCost:
 @dataclass(frozen=True)
 class TemporalResult:
     """What the search found, against the static placement it started from.
+
+    Counts supplied as integral scalars are stored as Python integers.
 
     Attributes
     ----------
@@ -222,8 +239,8 @@ class TemporalResult:
         moves qubits is strictly cheaper than every placement it contains, and
         the difference between the first two is what migration actually bought.
     passes:
-        Improvement passes performed before the search stalled, over both
-        phases.
+        Sweeps started across both phases, including the sweep that finds
+        zero cost or ends without an improvement.
     """
 
     partition: TemporalPartition
@@ -231,6 +248,9 @@ class TemporalResult:
     static_cost: int
     stationary_cost: int
     passes: int
+
+    def __post_init__(self) -> None:
+        _normalize_report_counts(self, ("static_cost", "stationary_cost", "passes"))
 
     @property
     def saved(self) -> int:
@@ -581,8 +601,8 @@ def optimize_temporal_partition(
         Qubits per QPU, enforced in every window.
     max_passes:
         Maximum sweeps in each search phase. A sweep without improvement ends
-        its phase early. A zero budget reports the held seed directly. A
-        zero-cost stationary placement proves optimality for both phases.
+        its phase early. A zero budget reports the held seed directly. Finding
+        zero cost ends the search because all objective terms are nonnegative.
     seed:
         Orders the candidates within a sweep. Results are deterministic given a
         seed; a different one explores a different local optimum.
@@ -692,7 +712,8 @@ def optimize_temporal_partition(
     held_cost = stationary_cost
     seen = {held_assignment}
 
-    def record_stationary(placed: list[list[int]], span: range) -> None:
+    def record_stationary(placed: list[list[int]], span: range) -> bool:
+        """Save better held placements and signal when one proves optimality."""
         nonlocal held_assignment, held_cost
         for window in span:
             assignment = tuple(placed[window])
@@ -702,6 +723,9 @@ def optimize_temporal_partition(
             candidate = _cost(decomposition, [assignment], [0], last_stop, migration)
             if candidate.total < held_cost.total:
                 held_assignment, held_cost = assignment, candidate
+                if candidate.total == 0:
+                    return True
+        return False
 
     if len(windows) == 1 or stationary_cost.total == 0:
         assignments = [list(base) for _ in windows]
@@ -761,22 +785,25 @@ def _descend(
     migration: int,
     max_passes: int,
     seed: int | None,
-    on_improvement: Callable[[list[list[int]], range], None] | None = None,
+    on_improvement: Callable[[list[list[int]], range], bool] | None = None,
 ) -> tuple[list[list[int]], TemporalCost, int]:
     """First-improvement descent over interval moves and interval swaps.
 
     Mutates ``assignments`` and ``loads`` in place and returns them alongside
     the cost of the local optimum reached and the sweeps it took. Used twice:
     once over a single window to settle the stationary placement, then over the
-    real windows to look for migrations worth paying for.
+    real windows to look for migrations worth paying for. The improvement
+    callback can stop the search when it finds a zero-cost held placement.
     """
     n_qubits = len(assignments[0])
     n_windows = len(assignments)
+    best = _cost(decomposition, assignments, starts, last_stop, migration)
+    if best.total == 0:
+        return assignments, best, 0
     intervals = [
         (first, last) for first in range(n_windows) for last in range(first, n_windows)
     ]
     rng = random.Random(seed)
-    best = _cost(decomposition, assignments, starts, last_stop, migration)
     bound_migrations = migration > 0 and n_windows > 1
     passes = 0
 
@@ -829,8 +856,11 @@ def _descend(
                             if origin != target:
                                 loads[w][origin] -= 1
                                 loads[w][target] += 1
-                        if on_improvement is not None:
-                            on_improvement(assignments, span)
+                        if (
+                            on_improvement is not None
+                            and on_improvement(assignments, span)
+                        ) or best.total == 0:
+                            return assignments, best, passes
                         improved = True
                         break
                     for offset, w in enumerate(span):
@@ -876,8 +906,11 @@ def _descend(
                         # A swap puts each qubit in the slot the other left, so
                         # every QPU's load is unchanged in every window.
                         best = candidate
-                        if on_improvement is not None:
-                            on_improvement(assignments, span)
+                        if (
+                            on_improvement is not None
+                            and on_improvement(assignments, span)
+                        ) or best.total == 0:
+                            return assignments, best, passes
                         improved = True
                         break
                     for w in span:

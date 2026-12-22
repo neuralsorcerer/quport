@@ -26,6 +26,7 @@ from quport.hypergraph import build_distributable_packets, ebit_cost
 from quport.temporal import (
     TemporalCost,
     TemporalPartition,
+    TemporalResult,
     TemporalWindow,
     optimize_temporal_partition,
     split_windows,
@@ -526,6 +527,50 @@ def test_integral_window_and_qpu_labels_describe_the_same_migration() -> None:
     )
 
 
+def test_temporal_cost_counts_integral_scalars_without_overflow() -> None:
+    import numpy as np
+
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    packets = build_distributable_packets(circuit)
+    windows = (TemporalWindow(0, 1), TemporalWindow(1, 2))
+    partition = TemporalPartition(windows, ((0, 1), (1, 1)))
+    migration_cost = np.int64(2**63 - 1)
+    expected = temporal_ebit_cost(
+        packets, partition, 2, migration_cost=migration_cost  # type: ignore[arg-type]
+    )
+    cost = TemporalCost(1, 0, migration_cost, 1)  # type: ignore[arg-type]
+
+    assert cost.total == expected.total == 2**63
+    assert cost == expected
+    assert type(cost.migration_ebits) is int
+
+
+def test_temporal_result_preserves_small_savings_between_large_integral_scalars() -> (
+    None
+):
+    import numpy as np
+
+    windows = (TemporalWindow(0, 1), TemporalWindow(1, 2))
+    partition = TemporalPartition(windows, ((0,), (1,)))
+    cost = TemporalCost(0, 0, np.int64(2**63 - 1), 1)  # type: ignore[arg-type]
+    static_cost = 2**63 + 4
+    stationary_cost = 2**63 + 1
+    result = TemporalResult(
+        partition,
+        cost,
+        np.uint64(static_cost),  # type: ignore[arg-type]
+        np.uint64(stationary_cost),  # type: ignore[arg-type]
+        np.int32(2),  # type: ignore[arg-type]
+    )
+
+    assert result.saved == 5
+    assert result.migration_saved == 2
+    assert result.reduction == 5 / static_cost
+    assert result.migration_reduction == 2 / stationary_cost
+    assert type(result.passes) is int
+
+
 def test_temporal_optimizer_normalizes_integral_geometry_and_controls() -> None:
     import numpy as np
 
@@ -766,10 +811,30 @@ def test_zero_stationary_cost_skips_the_temporal_search() -> None:
         packets, part, 2, 2, split_windows(packets, 2), seed=0
     )
 
-    assert temporal.passes == stationary.passes
+    assert temporal.passes == stationary.passes == 1
     assert temporal.partition.assignments == stationary.partition.assignments * 2
     assert temporal.stationary_cost == temporal.cost.total == 0
     assert temporal.cost == temporal_ebit_cost(packets, temporal.partition, 2)
+
+
+def test_zero_temporal_cost_ends_the_sweep_with_free_migration() -> None:
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    packets = build_distributable_packets(circuit)
+    windows = split_windows(packets, 2)
+
+    result = optimize_temporal_partition(
+        packets, [0, 0, 1], 2, 2, windows, migration_cost=0, max_passes=8, seed=0
+    )
+
+    assert result.static_cost == result.stationary_cost == 1
+    assert result.cost.total == 0
+    assert result.cost.moves == 1
+    assert result.passes == 2
+    assert result.cost == temporal_ebit_cost(
+        packets, result.partition, 2, migration_cost=0
+    )
 
 
 def test_a_bad_first_window_is_reported_as_a_value_error() -> None:
@@ -978,6 +1043,33 @@ def test_temporal_search_keeps_the_stationary_cost_of_an_intermediate_plan() -> 
     assert plan.stationary_cost == plan.cost.total == 1
     assert plan.cost.moves == plan.migration_saved == 0
     assert temporal_ebit_cost(packets, plan.partition, 2) == plan.cost
+
+
+def test_zero_cost_held_window_ends_the_temporal_search() -> None:
+    circuit = QuantumCircuit(8)
+    pairs = [(0, 1), (2, 3), (4, 5), (6, 7)]
+    bridges = [(0, 2), (1, 3), (4, 6), (5, 7)]
+    windows = []
+    for edges in (pairs, bridges, pairs, bridges):
+        start = len(circuit)
+        for root, partner in edges * 3:
+            circuit.cx(root, partner)
+            circuit.h(root)
+        windows.append(TemporalWindow(start, len(circuit)))
+    packets = build_distributable_packets(circuit)
+
+    # Full QPUs trap the seed in a stationary local optimum. During the first
+    # temporal sweep, holding the improved second window costs nothing even
+    # though the moving plan still pays for migrations and other windows.
+    result = optimize_temporal_partition(
+        packets, [0, 0, 1, 1, 0, 0, 1, 1], 2, 4, windows, seed=6
+    )
+
+    assert result.static_cost == 24
+    assert result.stationary_cost == result.cost.total == result.cost.moves == 0
+    assert result.partition.assignments == ((0, 0, 0, 0, 1, 1, 1, 1),) * 4
+    assert result.passes == 2
+    assert result.cost == temporal_ebit_cost(packets, result.partition, 2)
 
 
 @pytest.mark.parametrize("seed", range(12))

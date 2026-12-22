@@ -1484,6 +1484,416 @@ def test_audit_adds_channel_work_between_global_barriers(
         )
 
 
+@pytest.mark.parametrize(
+    ("gate", "scope", "makespan", "claim", "floor"),
+    [
+        ("cx", "roots", 42.0, 35.0, 40.0),
+        ("swap", "roots", 84.0, 75.0, 80.0),
+        ("cx", "partial", 32.0, None, None),
+        ("cx", "hosts", 22.0, None, None),
+        ("cx", "none", 21.0, None, None),
+    ],
+)
+def test_audit_adds_channel_work_across_scoped_transfer_roots(
+    gate: str, scope: str, makespan: float, claim: float | None, floor: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    model = LatencyModel(
+        twoq=1.0, swap=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    first_roots, first_hosts, second_roots, second_hosts = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def transfer(roots: list[int], hosts: list[int]) -> None:
+        for root, host in zip(roots, hosts, strict=True):
+            if gate == "swap":
+                mapped.swap(host, root)
+            else:
+                mapped.cx(root, host)
+
+    transfer(first_roots, first_hosts)
+    if scope == "roots":
+        mapped.barrier(*first_roots, *second_roots)
+    elif scope == "partial":
+        mapped.barrier(first_roots[0], *second_roots)
+    elif scope == "hosts":
+        mapped.barrier(*first_hosts, *second_hosts)
+    transfer(second_roots, second_hosts)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but link transfers in phases separated by "
+            f"barriers over their roots need at least {floor}",
+        )
+
+
+@pytest.mark.parametrize(
+    ("scope", "makespan", "claim", "floor"),
+    [
+        ("chain", 63.0, 55.0, 60.0),
+        ("bridge", 42.0, 35.0, 40.0),
+        ("partial", 53.0, None, None),
+        ("hosts", 23.0, None, None),
+        ("none", 21.0, None, None),
+        ("fractional", 0.6000000000000001, 0.55, 0.6000000000000001),
+    ],
+)
+def test_audit_follows_link_work_across_different_barrier_scopes(
+    scope: str, makespan: float, claim: float | None, floor: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(n_qpus=6, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2)
+    fractional = scope == "fractional"
+    model = LatencyModel(
+        twoq=0.0 if fractional else 1.0,
+        epr_gen=0.1 if fractional else 10.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    first_roots, first_hosts, middle_roots, middle_hosts, last_roots, last_hosts = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def transfer(roots: list[int], hosts: list[int]) -> None:
+        for root, host in zip(roots, hosts, strict=True):
+            mapped.cx(root, host)
+
+    transfer(first_roots, first_hosts)
+    if scope == "bridge":
+        # No transfer uses this wire, but the first barrier still needs
+        # to finish before the second synchronizes it.
+        mapped.barrier(*first_roots, middle_roots[0])
+        mapped.barrier(middle_roots[0], *last_roots)
+    else:
+        if scope == "hosts":
+            mapped.barrier(*first_hosts, *middle_hosts)
+        elif scope != "none":
+            mapped.barrier(*first_roots, *middle_roots)
+        transfer(middle_roots, middle_hosts)
+        if scope == "hosts":
+            mapped.barrier(*middle_hosts, *last_hosts)
+        elif scope == "partial":
+            mapped.barrier(middle_roots[0], *last_roots)
+        elif scope != "none":
+            mapped.barrier(*middle_roots, *last_roots)
+    transfer(last_roots, last_hosts)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but link transfers in phases separated by "
+            f"barriers over their roots need at least {floor}",
+        )
+    if fractional:
+        accumulated = 0.0
+        for _ in range(6):
+            accumulated += 0.1
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.6 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("barriers", "distribution", "makespan", "claim"),
+    [
+        (("roots", "full"), 10.0, 63.0, 55.0),
+        (("full", "roots"), 10.0, 63.0, 55.0),
+        (("roots", "used"), 10.0, 63.0, 55.0),
+        (("roots", "empty"), 10.0, 63.0, 55.0),
+        (("partial", "full"), 10.0, 53.0, None),
+        (("hosts", "full"), 10.0, 43.0, None),
+        (("none", "full"), 10.0, 42.0, None),
+        (("roots", "full"), 0.1, 0.6000000000000001, 0.55),
+    ],
+)
+def test_audit_composes_scoped_and_global_link_phases(
+    barriers: tuple[str, str],
+    distribution: float,
+    makespan: float,
+    claim: float | None,
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=6, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, link_capacity=1
+    )
+    model = LatencyModel(
+        twoq=0.0 if distribution < 1.0 else 1.0,
+        epr_gen=distribution,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    compute = [block.compute for block in arch.all_blocks()]
+    mapped = QuantumCircuit(arch.n_phys)
+    for stage in range(3):
+        roots, hosts = compute[2 * stage : 2 * stage + 2]
+        for root, host in zip(roots, hosts, strict=True):
+            mapped.cx(root, host)
+        if stage == len(barriers):
+            break
+        scope = barriers[stage]
+        next_roots, next_hosts = compute[2 * stage + 2 : 2 * stage + 4]
+        if scope == "roots":
+            mapped.barrier(*roots, *next_roots)
+        elif scope == "partial":
+            mapped.barrier(roots[0], *next_roots)
+        elif scope == "hosts":
+            mapped.barrier(*hosts, *next_hosts)
+        elif scope == "used":
+            mapped.barrier(*(wire for wires in compute for wire in wires))
+        elif scope == "full":
+            mapped.barrier()
+        elif scope == "empty":
+            mapped.append(Barrier(0), [])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Two single-channel transfers on each distinct link must fit in its
+        # own stage. Both kinds of barrier separate these stages.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but link transfers in phases separated by "
+            f"barriers over their roots need at least {6 * distribution}",
+        )
+    if distribution == 0.1:
+        accumulated = 0.0
+        for _ in range(6):
+            accumulated += distribution
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.6 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("case", "duration", "makespan", "claim"),
+    [
+        ("scoped", 10.0, 80.0, 70.0),
+        ("full-first", 10.0, 80.0, 70.0),
+        ("full-last", 10.0, 80.0, 70.0),
+        ("empty-last", 10.0, 80.0, 70.0),
+        ("local-bridge", 10.0, 80.0, 70.0),
+        ("delay", 10.0, 80.0, 70.0),
+        ("scoped", 0.1, 0.8, 0.7),
+        ("partial", 10.0, 70.0, None),
+        ("host-only", 10.0, 60.0, None),
+        ("disconnected", 10.0, 40.0, None),
+        ("parallel", 10.0, 60.0, None),
+    ],
+)
+def test_audit_composes_local_work_and_link_intervals_ordered_by_scoped_barriers(
+    case: str,
+    duration: float,
+    makespan: float,
+    claim: float | None,
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=5, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, link_capacity=1
+    )
+    model = LatencyModel(
+        oneq=duration,
+        twoq=0.0,
+        epr_gen=duration,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    first_roots, first_hosts, last_roots, last_hosts, (local, spare) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def local_work(wire: int, count: int) -> None:
+        for _ in range(count):
+            if case == "delay":
+                mapped.delay(10, wire)
+            else:
+                mapped.h(wire)
+
+    for root, host in zip(first_roots, first_hosts, strict=True):
+        mapped.cx(root, host)
+    if case == "parallel":
+        local_work(local, 4)
+    if case == "full-first":
+        mapped.barrier()
+    elif case == "partial":
+        mapped.barrier(first_roots[0], local)
+    else:
+        mapped.barrier(*first_roots, local)
+
+    if case in ("local-bridge", "disconnected"):
+        local_work(local, 2)
+        if case == "local-bridge":
+            mapped.barrier(local, spare)
+        local_work(spare, 2)
+        mapped.barrier(spare, *last_roots)
+    else:
+        if case != "parallel":
+            local_work(local, 4)
+        if case == "full-last":
+            mapped.barrier()
+        elif case == "empty-last":
+            mapped.append(Barrier(0), [])
+        elif case == "host-only":
+            mapped.barrier(local, *last_hosts)
+        else:
+            mapped.barrier(local, *last_roots)
+    for root, host in zip(last_roots, last_hosts, strict=True):
+        mapped.cx(root, host)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Two setups on each single-channel link and four local instructions
+        # all occupy successive intervals of the same barrier chain.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {8 * duration}",
+        )
+    if duration == 0.1:
+        accumulated = 0.0
+        for _ in range(8):
+            accumulated += duration
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.7999999999999999 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("join", "cut", "duration", "makespan", "claim"),
+    [
+        ("cx", "scoped", 10.0, 80.0, 70.0),
+        ("swap", "scoped", 10.0, 83.0, 75.0),
+        ("cx", "full-first", 10.0, 80.0, 70.0),
+        ("cx", "full-last", 10.0, 80.0, 70.0),
+        ("cx", "empty-first", 10.0, 80.0, 70.0),
+        ("cx", "scoped", 0.1, 0.8, 0.7),
+        ("measure", "scoped", 10.0, 90.0, 80.0),
+        ("store", "scoped", 10.0, 90.0, 80.0),
+        ("cx", "partial", 10.0, 70.0, None),
+        ("early", "scoped", 10.0, 60.0, None),
+        ("late", "scoped", 10.0, 60.0, None),
+        ("missing", "scoped", 10.0, 40.0, None),
+        ("unrelated", "scoped", 10.0, 50.0, None),
+    ],
+)
+def test_audit_follows_local_dependencies_between_scoped_link_intervals(
+    join: str,
+    cut: str,
+    duration: float,
+    makespan: float,
+    claim: float | None,
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=5, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, link_capacity=1
+    )
+    model = LatencyModel(
+        oneq=duration,
+        twoq=0.0,
+        swap=3.0,
+        epr_gen=duration,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    first_roots, first_hosts, last_roots, last_hosts, (left, right) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys, 2)
+    for root, host in zip(first_roots, first_hosts, strict=True):
+        mapped.cx(root, host)
+    if cut == "full-first":
+        mapped.barrier()
+    elif cut == "empty-first":
+        mapped.append(Barrier(0), [])
+    elif cut == "partial":
+        mapped.barrier(first_roots[0], left)
+    else:
+        mapped.barrier(*first_roots, left)
+
+    if join == "early":
+        mapped.cx(left, right)
+    for _ in range(2):
+        mapped.h(left)
+    if join == "cx":
+        mapped.cx(left, right)
+    elif join == "swap":
+        mapped.swap(left, right)
+    elif join in ("measure", "store", "unrelated"):
+        mapped.measure(left, 0)
+        if join == "store":
+            mapped.store(mapped.clbits[1], mapped.clbits[0])
+    for _ in range(2):
+        if join in ("measure", "store", "unrelated"):
+            bit = 0 if join == "measure" else 1
+            with mapped.if_test((mapped.clbits[bit], True)):
+                mapped.h(right)
+        else:
+            mapped.h(right)
+    if join == "late":
+        mapped.cx(left, right)
+
+    if cut == "full-last":
+        mapped.barrier()
+    else:
+        mapped.barrier(right, *last_roots)
+    for root, host in zip(last_roots, last_hosts, strict=True):
+        mapped.cx(root, host)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Each link has two transfers. The join serializes the four local
+        # gates between them and adds its own duration for SWAP or measurement.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {makespan}",
+        )
+    if duration == 0.1:
+        accumulated = 0.0
+        for _ in range(8):
+            accumulated += duration
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.7999999999999999 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize("local_first", [False, True])
 def test_audit_combines_gate_and_channel_bounds_in_different_phases(
@@ -2358,6 +2768,106 @@ def test_audit_combines_conflicting_routes_and_work_in_different_phases(
 
 
 @pytest.mark.parametrize(
+    ("capacity", "case", "makespan", "claim"),
+    [
+        (1, "scoped", 775.0, 750.0),
+        (1, "global-first", 775.0, 750.0),
+        (1, "global-last", 775.0, 750.0),
+        (1, "empty-last", 775.0, 750.0),
+        (3, "scoped", 775.0, 750.0),
+        (2, "interleaved", 675.0, None),
+        (1, "partial-first", 675.0, None),
+        (1, "partial-last", 750.0, None),
+        (1, "independent", 400.0, None),
+        (1, "fractional", 2.1700000000000004, 2.07),
+        (1, "zero-local", 375.0, 350.0),
+    ],
+)
+def test_audit_composes_conflicting_route_work_across_scoped_intervals(
+    capacity: int, case: str, makespan: float, claim: float | None
+) -> None:
+    from dataclasses import replace
+
+    from qiskit.circuit import Barrier
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=9,
+        compute_qubits_per_qpu=4 * capacity,
+        comm_qubits_per_qpu=capacity,
+        link_capacity=capacity,
+        inter_topology="ring",
+    )
+    epr = 0.07 if case == "fractional" else 25.0
+    model = LatencyModel(
+        oneq=0.0 if case == "zero-local" else 16 * epr,
+        twoq=0.0,
+        epr_gen=epr,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    compute = [block.compute for block in arch.all_blocks()]
+    routes = [
+        (compute[src][:capacity], compute[dst][:capacity])
+        for src, dst in ((0, 4), (3, 7), (6, 1))
+    ]
+    mapped = QuantumCircuit(arch.n_phys)
+    if case == "interleaved":
+        for wire in range(capacity):
+            for roots, hosts in routes:
+                mapped.cx(roots[wire], hosts[wire])
+    else:
+        for roots, hosts in routes:
+            for root, host in zip(roots, hosts, strict=True):
+                mapped.cx(root, host)
+
+    local = compute[8][0]
+    first_roots = [wire for roots, _ in routes for wire in roots]
+    if case == "global-first":
+        mapped.barrier()
+    elif case == "partial-first":
+        mapped.barrier(local, *first_roots[: 2 * capacity])
+    elif case != "independent":
+        mapped.barrier(local, *first_roots)
+    mapped.h(local)
+
+    last_roots, last_hosts = compute[2][: 3 * capacity], compute[1][capacity:]
+    if case == "global-last":
+        mapped.barrier()
+    elif case == "empty-last":
+        mapped.append(Barrier(0), [])
+    elif case == "partial-last":
+        mapped.barrier(local, *last_roots[1:])
+    elif case != "independent":
+        mapped.barrier(local, *last_roots)
+    for root, host in zip(last_roots, last_hosts, strict=True):
+        mapped.cx(root, host)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # On one channel the first three routes are mutually exclusive. On
+        # three channels, at most four of nine run at once. Both cases need
+        # three four-hop transfers before moving on to the later work.
+        if case == "zero-local":
+            reason = "link transfers in phases separated by barriers over their roots"
+        else:
+            reason = "local work and link transfers ordered by barriers"
+        assert audit_entanglement_schedule(
+            replace(summary, makespan=claim), mapped, arch, model
+        ) == (f"makespan is {claim}, but {reason} need at least {makespan}",)
+    if case == "fractional":
+        accumulated = 0.0
+        for window in [4 * epr] * 3 + [model.oneq] + [epr] * 3:
+            accumulated += window
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 2.17 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
     "barrier", ["full", "used", "zero_delay_padding", "mixed_global", "scoped"]
 )
 def test_audit_counts_phases_across_barriers_covering_used_wires(barrier: str) -> None:
@@ -2957,6 +3467,56 @@ def test_audit_holds_a_schedule_to_the_plan_it_describes():
         assert any(
             expected in problem for problem in problems
         ), f"audit reported {problems} for {expected!r}"
+
+
+@pytest.mark.parametrize("include_adjacency", [False, True])
+def test_audit_uses_the_custom_interconnect_selected_for_scheduling(
+    include_adjacency: bool,
+) -> None:
+    from dataclasses import replace
+
+    from quport.network import QpuShortestPaths, all_pairs_shortest_paths
+    from quport.schedule import audit_entanglement_schedule
+
+    paths = all_pairs_shortest_paths([[], [3], [3], [1, 2]])
+    if not include_adjacency:
+        paths = replace(paths, adj=None)
+
+    class CustomRoutes(MultiQPUArchitecture):
+        def qpu_shortest_paths(self) -> QpuShortestPaths:
+            return paths
+
+    arch = CustomRoutes(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="ring",
+        )
+    )
+    assert 2 in arch.qpu_graph()[1] and 3 not in arch.qpu_graph()[1]
+    model = LatencyModel(
+        twoq=0.0, epr_gen=3.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(arch.block_of_qpu(1).compute[0], arch.block_of_qpu(2).compute[0])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 6.0
+    assert summary.link_busy_time == (((1, 3), 6.0), ((2, 3), 6.0))
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    for edge in ((1, 2), (3, 1)):
+        altered = replace(
+            summary, link_busy_time=summary.link_busy_time + ((edge, 0.0),)
+        )
+        problems = audit_entanglement_schedule(altered, mapped, arch, model)
+        assert f"link {edge} is not a link of the interconnect" in problems
+    duplicate = replace(
+        summary, link_busy_time=summary.link_busy_time + (((1, 3), 0.0),)
+    )
+    problems = audit_entanglement_schedule(duplicate, mapped, arch, model)
+    assert "link (1, 3) is listed more than once" in problems
 
 
 def test_audit_reports_malformed_numeric_fields_before_arithmetic() -> None:
@@ -3607,6 +4167,8 @@ def test_audit_allows_root_work_to_overlap_another_copys_disentangling() -> None
         ("parallel", 26.0, 46.0),
         ("not_ancestor", 33.0, 45.0),
         ("not_descendant", 26.0, 46.0),
+        ("root_work", 55.0, 55.0),
+        ("independent_work", 35.0, 55.0),
     ],
 )
 def test_audit_charges_link_contention_inside_the_host_hold(
@@ -3623,12 +4185,16 @@ def test_audit_charges_link_contention_inside_the_host_hold(
         link_capacity=2 if case == "parallel" else 1,
     )
     model = LatencyModel(
-        twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+        oneq=1.0, twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
     )
     opener, first_root, second_root, closing = arch.block_of_qpu(0).compute
-    root = arch.block_of_qpu(1).compute[0]
+    root, independent, *_ = arch.block_of_qpu(1).compute
     first_target, second_target, *_ = arch.block_of_qpu(2).compute
     mapped = QuantumCircuit(arch.n_phys)
+    work = {"root_work": root, "independent_work": independent}.get(case)
+    if work is not None:
+        for _ in range(10):
+            mapped.x(work)
     mapped.cx(root, opener)
     mapped.cx(opener, first_root)
     if case == "not_descendant":
@@ -3642,6 +4208,9 @@ def test_audit_charges_link_contention_inside_the_host_hold(
     if case != "not_ancestor":
         mapped.cx(second_root, closing)
     mapped.cx(root, closing)
+    if work is not None:
+        for _ in range(10):
+            mapped.x(work)
 
     summary = estimate_entanglement_schedule(mapped, arch, model)
     assert summary.makespan == makespan
@@ -3656,6 +4225,873 @@ def test_audit_charges_link_contention_inside_the_host_hold(
             "at least 52.0 including holds through dependent link transfers" in p
             for p in problems
         )
+    if case == "root_work":
+        forged = replace(summary, makespan=51.0)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            "makespan is 51.0, but a contended host hold and its root "
+            "dependencies need at least 52.0",
+        )
+
+
+def _contended_source_circuit(
+    arch: MultiQPUArchitecture, *, teleport: bool, root_work: int
+) -> QuantumCircuit:
+    opener, first_root, second_root, closing = arch.block_of_qpu(0).compute
+    root = arch.block_of_qpu(1).compute[0]
+    first_target, second_target, *_ = arch.block_of_qpu(2).compute
+    mapped = QuantumCircuit(arch.n_phys)
+    for _ in range(root_work):
+        mapped.x(root)
+    mapped.cx(root, opener)
+    mapped.cx(opener, first_root)
+    mapped.cx(opener, second_root)
+    for source, target in ((first_root, first_target), (second_root, second_target)):
+        if teleport:
+            mapped.swap(target, source)
+        else:
+            mapped.cx(source, target)
+        mapped.cx(source, closing)
+    mapped.cx(root, closing)
+    for _ in range(root_work):
+        mapped.x(root)
+    return mapped
+
+
+@pytest.mark.parametrize("root_work", [0, 10])
+@pytest.mark.parametrize(
+    ("teleport", "epr", "rtt", "overhead", "makespan", "host_busy", "required_busy"),
+    [
+        (False, 10.0, 0.0, 0.0, 35.0, 55.0, 52.0),
+        (False, 0.0, 0.0, 10.0, 35.0, 55.0, 52.0),
+        (True, 0.0, 10.0, 0.0, 66.0, 106.0, 102.0),
+    ],
+)
+def test_audit_charges_source_port_contention_inside_the_host_hold(
+    teleport: bool,
+    epr: float,
+    rtt: float,
+    overhead: float,
+    makespan: float,
+    host_busy: float,
+    required_busy: float,
+    root_work: int,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=2,
+        link_capacity=2,
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=1.0,
+        twoq=1.0,
+        swap=1.0,
+        epr_gen=epr,
+        classical_rtt=rtt,
+        remote_gate_overhead=overhead,
+    )
+    mapped = _contended_source_circuit(arch, teleport=teleport, root_work=root_work)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan + 2 * root_work
+    assert summary.port_busy_time[0] == host_busy
+    assert dict(summary.link_busy_time)[0, 2] == 2 * epr
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+
+    forged = replace(
+        summary, port_busy_time=(required_busy - 2, *summary.port_busy_time[1:])
+    )
+    problems = audit_entanglement_schedule(forged, mapped, arch, model)
+    assert any(
+        f"at least {required_busy} including holds through dependent source-port reservations"
+        in problem
+        for problem in problems
+    )
+    completion = (62.0 if teleport else 32.0) + 2 * root_work
+    forged = replace(summary, makespan=completion - 1)
+    assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+        f"makespan is {completion - 1}, but a contended host hold and its root "
+        f"dependencies need at least {completion}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "makespan", "claim", "floor"),
+    [
+        ("serial", 71.0, 63.0, 64.0),
+        ("overlapping", 45.0, None, None),
+        ("fractional", 0.6000000000000001, 0.55, 0.6000000000000001),
+    ],
+)
+def test_audit_composes_contended_host_holds_only_in_root_order(
+    case: str, makespan: float, claim: float | None, floor: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=5, compute_qubits_per_qpu=8, comm_qubits_per_qpu=2, link_capacity=2
+    )
+    fractional = case == "fractional"
+    model = LatencyModel(
+        oneq=0.0 if fractional else 1.0,
+        twoq=0.0 if fractional else 1.0,
+        epr_gen=0.0,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.1 if fractional else 10.0,
+    )
+    root = arch.block_of_qpu(1).compute[0]
+    host = arch.block_of_qpu(0).compute
+    targets = arch.block_of_qpu(3).compute
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def contained_work(wires: list[int], peers: list[int]) -> None:
+        opening, first, second, closing = wires
+        mapped.cx(opening, first)
+        mapped.cx(opening, second)
+        mapped.cx(first, peers[0])
+        mapped.cx(first, closing)
+        mapped.cx(second, peers[1])
+        mapped.cx(second, closing)
+
+    if case == "overlapping":
+        second_host = arch.block_of_qpu(2).compute[:4]
+        other_targets = arch.block_of_qpu(4).compute[:2]
+        mapped.cx(root, host[0])
+        mapped.cx(root, second_host[0])
+        contained_work(host[:4], targets[:2])
+        contained_work(second_host, other_targets)
+        mapped.cx(root, host[3])
+        mapped.cx(root, second_host[3])
+    else:
+        mapped.cx(root, host[0])
+        contained_work(host[:4], targets[:2])
+        mapped.cx(root, host[3])
+        mapped.x(root)
+        mapped.cx(root, host[4])
+        contained_work(host[4:], targets[2:4])
+        mapped.cx(root, host[7])
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Each hold includes its own setup, endpoint gates and the two
+        # source setups sharing its host's remaining port.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but serial contended host holds on "
+            f"the same root need at least {floor}",
+        )
+    if fractional:
+        historical = 0.0
+        for _ in range(6):
+            historical += 0.1
+        assert historical == 0.6
+        legacy = replace(summary, makespan=historical)
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+def test_audit_allows_legacy_rounding_of_contended_completion() -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3, compute_qubits_per_qpu=4, comm_qubits_per_qpu=2, link_capacity=2
+    )
+    model = LatencyModel(
+        oneq=0.1, twoq=0.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=0.1
+    )
+    mapped = _contended_source_circuit(arch, teleport=False, root_work=2)
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == 0.7000000000000001
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    historical = 0.0
+    for _ in range(7):
+        historical += 0.1
+    assert historical == 0.7
+    legacy = replace(summary, makespan=historical)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+    forged = replace(summary, makespan=0.65)
+    assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+        "makespan is 0.65, but a contended host hold and its root dependencies "
+        "need at least 0.7000000000000001",
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "makespan", "host_busy", "required_busy"),
+    [
+        ("serialized", 37.0, 59.0, 56.0),
+        ("overhead_only", 37.0, 59.0, 56.0),
+        ("mixed", 37.0, 58.0, 54.0),
+        ("root_work", 57.0, 59.0, 56.0),
+        ("parallel", 27.0, 49.0, None),
+        ("not_ancestor", 35.0, 48.0, None),
+        ("not_descendant", 27.0, 49.0, None),
+        ("overlapping_return", 80.0, 134.0, None),
+    ],
+)
+def test_audit_charges_receiver_port_contention_inside_the_host_hold(
+    case: str, makespan: float, host_busy: float, required_busy: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3,
+        compute_qubits_per_qpu=4,
+        comm_qubits_per_qpu=3,
+        link_capacity=2,
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=1.0,
+        twoq=1.0,
+        swap=1.0,
+        epr_gen=0.0 if case == "overhead_only" else 10.0,
+        classical_rtt=5.0 if case == "overlapping_return" else 0.0,
+        remote_gate_overhead=10.0 if case == "overhead_only" else 0.0,
+    )
+    ports = (3 if case == "parallel" else 2, 2, 2)
+    opener, first_target, second_target, closing = arch.block_of_qpu(0).compute
+    root, first_source, *_ = arch.block_of_qpu(1).compute
+    second_source = arch.block_of_qpu(2).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    measured, left, right = mapped.clbits
+    if case == "root_work":
+        for _ in range(10):
+            mapped.x(root)
+    mapped.cx(root, opener)
+    mapped.measure(opener, measured)
+    mapped.store(left, measured)
+    mapped.store(right, measured)
+    with mapped.if_test((left, True)):
+        mapped.x(first_source)
+    if case == "not_descendant":
+        mapped.cx(second_source, second_target)
+        mapped.x(second_source)
+    else:
+        with mapped.if_test((right, True)):
+            mapped.x(second_target if case == "mixed" else second_source)
+    if case == "overlapping_return":
+        mapped.swap(first_target, first_source)
+    else:
+        mapped.cx(first_source, first_target)
+    mapped.x(first_source)
+    if case == "mixed":
+        mapped.cx(second_target, second_source)
+    elif case == "overlapping_return":
+        mapped.swap(second_target, second_source)
+    elif case != "not_descendant":
+        mapped.cx(second_source, second_target)
+    mapped.cx(first_target, closing)
+    if case != "not_ancestor":
+        mapped.cx(second_target, closing)
+    mapped.cx(root, closing)
+    if case == "root_work":
+        for _ in range(10):
+            mapped.x(root)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time[0] == host_busy
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+
+    if required_busy is not None:
+        forged = replace(
+            summary, port_busy_time=(required_busy - 1, *summary.port_busy_time[1:])
+        )
+        problems = audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+        assert any(
+            f"at least {required_busy} including holds through dependent receiver-port reservations"
+            in problem
+            for problem in problems
+        )
+    if case == "serialized":
+        forged = replace(summary, makespan=30.0)
+        problems = audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+        assert (
+            "makespan is 30.0, shorter than the 34.0 one block holds its host's port for"
+            in problems
+        )
+    if case == "root_work":
+        forged = replace(summary, makespan=53.0)
+        assert audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        ) == (
+            "makespan is 53.0, but a contended host hold and its root "
+            "dependencies need at least 54.0",
+        )
+
+
+@pytest.mark.parametrize(
+    ("receiver", "inside_hold", "epr", "host_ports", "host_busy", "host_peak"),
+    [
+        (False, True, 10.0, 2, 35.0, 2),
+        (False, True, 10.0, 4, 35.0, 2),
+        (True, True, 10.0, 4, 37.0, 2),
+        (False, True, 0.0, 2, 5.0, 1),
+        (True, True, 0.0, 2, 7.0, 2),
+        (False, False, 10.0, 2, 24.0, 1),
+        (True, False, 10.0, 2, 23.0, 1),
+    ],
+)
+def test_audit_checks_port_peak_inside_a_dependent_host_hold(
+    receiver: bool,
+    inside_hold: bool,
+    epr: float,
+    host_ports: int,
+    host_busy: float,
+    host_peak: int,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3, compute_qubits_per_qpu=4, comm_qubits_per_qpu=4, link_capacity=2
+    )
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=epr, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    ports = (host_ports, 2, 2)
+    opening, intermediate, closing, independent = arch.block_of_qpu(0).compute
+    root = arch.block_of_qpu(1).compute[0]
+    other = arch.block_of_qpu(2).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    measured = mapped.clbits[0]
+    mapped.cx(root, opening)
+    if receiver:
+        if not inside_hold:
+            mapped.cx(root, closing)
+        mapped.measure(opening if inside_hold else closing, measured)
+        with mapped.if_test((measured, True)):
+            mapped.x(other)
+        mapped.cx(other, intermediate)
+        if inside_hold:
+            mapped.cx(intermediate, closing)
+            mapped.cx(root, closing)
+    else:
+        mapped.cx(opening, intermediate)
+        if inside_hold:
+            mapped.cx(intermediate, other)
+        mapped.cx(intermediate, closing)
+        mapped.cx(root, closing)
+        if not inside_hold:
+            mapped.cx(closing, intermediate)
+            mapped.cx(intermediate, other)
+    # The unrelated critical path makes one port appear sufficient by volume.
+    for _ in range(45):
+        mapped.x(independent)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == 45.0
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == host_peak
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    if host_peak == 2:
+        forged = replace(summary, peak_ports_in_use=(1, *summary.peak_ports_in_use[1:]))
+        assert (
+            "QPU 0 reports a port peak of 1, but dependent reservations need at least 2 ports at once"
+            in audit_entanglement_schedule(
+                forged, mapped, arch, model, ports_per_qpu=ports
+            )
+        )
+
+
+@pytest.mark.parametrize(("receiver", "host_busy"), [(False, 63.0), (True, 68.0)])
+def test_audit_counts_both_host_copies_containing_one_reservation(
+    receiver: bool, host_busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3, compute_qubits_per_qpu=6, comm_qubits_per_qpu=4, link_capacity=2
+    )
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    ports = (4, 2, 2)
+    left, right, common, left_end, right_end, independent = arch.block_of_qpu(0).compute
+    left_root, right_root, *_ = arch.block_of_qpu(1).compute
+    other = arch.block_of_qpu(2).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    measured = mapped.clbits[0]
+    mapped.cx(left_root, left)
+    mapped.cx(right_root, right)
+    mapped.cx(left, common)
+    mapped.cx(right, common)
+    if receiver:
+        mapped.measure(common, measured)
+        with mapped.if_test((measured, True)):
+            mapped.x(other)
+        mapped.cx(other, common)
+    else:
+        mapped.cx(common, other)
+    mapped.cx(common, left_end)
+    mapped.cx(common, right_end)
+    mapped.cx(left_root, left_end)
+    mapped.cx(right_root, right_end)
+    for _ in range(75):
+        mapped.x(independent)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == 75.0
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == 3
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    forged = replace(summary, peak_ports_in_use=(2, *summary.peak_ports_in_use[1:]))
+    assert (
+        "QPU 0 reports a port peak of 2, but dependent reservations need at least 3 ports at once"
+        in audit_entanglement_schedule(forged, mapped, arch, model, ports_per_qpu=ports)
+    )
+
+
+@pytest.mark.parametrize(
+    ("host_ports", "makespan", "host_busy"), [(3, 40.0, 102.0), (4, 30.0, 82.0)]
+)
+def test_audit_counts_ports_pinned_by_both_host_copies(
+    host_ports: int, makespan: float, host_busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3, compute_qubits_per_qpu=8, comm_qubits_per_qpu=4, link_capacity=2
+    )
+    ports = (host_ports, 3, 2)
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    left, right, join, first_target, second_target, left_end, right_end, _ = (
+        arch.block_of_qpu(0).compute
+    )
+    left_root, right_root, first_source, *_ = arch.block_of_qpu(1).compute
+    second_source = arch.block_of_qpu(2).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    measured, first_bit, second_bit = mapped.clbits
+    mapped.cx(left_root, left)
+    mapped.cx(right_root, right)
+    mapped.cx(left, join)
+    mapped.cx(right, join)
+    mapped.measure(join, measured)
+    mapped.store(first_bit, measured)
+    mapped.store(second_bit, measured)
+    with mapped.if_test((first_bit, True)):
+        mapped.x(first_source)
+    with mapped.if_test((second_bit, True)):
+        mapped.x(second_source)
+    mapped.cx(first_source, first_target)
+    mapped.x(first_source)
+    mapped.cx(second_source, second_target)
+    mapped.cx(first_target, left_end)
+    mapped.cx(second_target, left_end)
+    mapped.cx(left_end, right_end)
+    mapped.cx(left_root, left_end)
+    mapped.cx(right_root, right_end)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == host_ports
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    if host_ports == 3:
+        # The two copies leave one port for both 11-tick reservations.
+        # Each copy needs 10 ticks of setup, both endpoint gates and both
+        # serialized reservations. The total volume is at least 2*34 + 22.
+        forged = replace(summary, port_busy_time=(89.0, *summary.port_busy_time[1:]))
+        assert (
+            "QPU 0 accrues 89.0 port-busy time, the plan needs at least 90.0 "
+            "including holds through reservations within multiple host holds"
+        ) in audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+        forged = replace(
+            summary, makespan=33.0, port_busy_time=(95.0, *summary.port_busy_time[1:])
+        )
+        assert (
+            "makespan is 33.0, shorter than the 34.0 one block holds its host's port for"
+            in audit_entanglement_schedule(
+                forged, mapped, arch, model, ports_per_qpu=ports
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("host_ports", "makespan", "host_busy"), [(3, 39.0, 97.0), (4, 30.0, 79.0)]
+)
+def test_audit_counts_source_windows_between_two_live_copies(
+    host_ports: int, makespan: float, host_busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4, compute_qubits_per_qpu=8, comm_qubits_per_qpu=4, link_capacity=2
+    )
+    ports = (host_ports, 2, 2, 2)
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    (
+        left,
+        right,
+        opening_join,
+        first_source,
+        second_source,
+        closing_join,
+        left_end,
+        right_end,
+    ) = arch.block_of_qpu(0).compute
+    left_root, right_root, *_ = arch.block_of_qpu(1).compute
+    first_target = arch.block_of_qpu(2).compute[0]
+    second_target = arch.block_of_qpu(3).compute[0]
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(left_root, left)
+    mapped.cx(right_root, right)
+    mapped.cx(left, opening_join)
+    mapped.cx(right, opening_join)
+    mapped.cx(opening_join, first_source)
+    mapped.cx(opening_join, second_source)
+    mapped.cx(first_source, first_target)
+    mapped.cx(second_source, second_target)
+    mapped.cx(first_source, closing_join)
+    mapped.cx(second_source, closing_join)
+    mapped.cx(closing_join, left_end)
+    mapped.cx(closing_join, right_end)
+    mapped.cx(left_root, left_end)
+    mapped.cx(right_root, right_end)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == host_ports
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    if host_ports == 3:
+        forged = replace(summary, port_busy_time=(83.0, *summary.port_busy_time[1:]))
+        assert (
+            "QPU 0 accrues 83.0 port-busy time, the plan needs at least 84.0 "
+            "including holds through reservations within multiple host holds"
+        ) in audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+
+
+@pytest.mark.parametrize(
+    ("capacity", "makespan", "host_busy"), [(4, 410.0, 1526.0), (5, 310.0, 1226.0)]
+)
+def test_audit_counts_a_shared_reservation_when_another_copy_joins(
+    capacity: int, makespan: float, host_busy: float
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=5, compute_qubits_per_qpu=13, comm_qubits_per_qpu=4, link_capacity=3
+    )
+    ports = (capacity, 3, 1, 1, 1)
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    (
+        left,
+        right,
+        third,
+        opening_join,
+        first,
+        second,
+        last,
+        ending_join,
+        third_end,
+        left_end,
+        right_end,
+        *_,
+    ) = arch.block_of_qpu(0).compute
+    left_root, right_root, third_root, *_ = arch.block_of_qpu(1).compute
+    first_target, second_target, last_target = (
+        arch.block_of_qpu(qpu).compute[0] for qpu in (2, 3, 4)
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(left_root, left)
+    mapped.cx(right_root, right)
+    mapped.cx(third_root, third)
+    mapped.cx(left, opening_join)
+    mapped.cx(right, opening_join)
+    mapped.cx(opening_join, first)
+    mapped.cx(opening_join, second)
+    mapped.cx(opening_join, last)
+    mapped.cx(third, last)
+    mapped.cx(first, first_target)
+    mapped.cx(second, second_target)
+    mapped.cx(last, last_target)
+    mapped.cx(last, third_end)
+    mapped.cx(third_root, third_end)
+    mapped.cx(first, ending_join)
+    mapped.cx(second, ending_join)
+    mapped.cx(last, ending_join)
+    mapped.cx(ending_join, left_end)
+    mapped.cx(ending_join, right_end)
+    mapped.cx(left_root, left_end)
+    mapped.cx(right_root, right_end)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == capacity
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    if capacity == 4:
+        # Two copies enclose all three outward setups. The third copy is
+        # proved active during only the last setup. Two remaining ports
+        # must cover three 100-tick setups, so both shared holds last at
+        # least 302 ticks. Add the third hold's 102 ticks and 300 of setup.
+        forged = replace(summary, port_busy_time=(1005.0, *summary.port_busy_time[1:]))
+        assert (
+            "QPU 0 accrues 1005.0 port-busy time, the plan needs at least 1006.0 "
+            "including holds through reservations within multiple host holds"
+        ) in audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+
+
+@pytest.mark.parametrize(
+    ("role", "capacity", "makespan", "host_busy", "minimum_busy"),
+    [
+        ("source", 5, 413.0, 1942.0, 1308.0),
+        ("source", 6, 313.0, 1542.0, None),
+        ("receiver", 5, 417.0, 1961.0, 1317.0),
+        ("receiver", 6, 316.0, 1557.0, None),
+        ("mixed", 5, 417.0, 1960.0, 1314.0),
+        ("mixed", 6, 316.0, 1556.0, None),
+    ],
+)
+def test_audit_counts_incompatible_port_windows_with_distinct_holders(
+    role: str,
+    capacity: int,
+    makespan: float,
+    host_busy: float,
+    minimum_busy: float | None,
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=5, compute_qubits_per_qpu=15, comm_qubits_per_qpu=5, link_capacity=4
+    )
+    ports = (capacity, 4, 1, 1, 1)
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=100.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    (
+        left,
+        right,
+        third,
+        fourth,
+        join,
+        first,
+        last,
+        second,
+        end,
+        third_end,
+        fourth_end,
+        left_end,
+        right_end,
+        *_,
+    ) = arch.block_of_qpu(0).compute
+    left_root, right_root, third_root, fourth_root, *_ = arch.block_of_qpu(1).compute
+    first_target, second_target, last_target = (
+        arch.block_of_qpu(qpu).compute[0] for qpu in (2, 3, 4)
+    )
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    for root, target in (
+        (left_root, left),
+        (right_root, right),
+        (third_root, third),
+        (fourth_root, fourth),
+        (left, join),
+        (right, join),
+        (join, first),
+        (join, last),
+        (join, second),
+        (third, first),
+        (third, last),
+        (fourth, second),
+        (fourth, last),
+    ):
+        mapped.cx(root, target)
+    for index, (local, peer) in enumerate(
+        ((first, first_target), (second, second_target), (last, last_target))
+    ):
+        if role == "source" or (role == "mixed" and index == 2):
+            mapped.cx(local, peer)
+        else:
+            bit = mapped.clbits[index]
+            mapped.measure(local, bit)
+            with mapped.if_test((bit, True)):
+                mapped.x(peer)
+            mapped.cx(peer, local)
+            mapped.x(peer)
+    for root, target in (
+        (first, third_end),
+        (last, third_end),
+        (third_root, third_end),
+        (second, fourth_end),
+        (last, fourth_end),
+        (fourth_root, fourth_end),
+        (first, end),
+        (last, end),
+        (second, end),
+        (end, left_end),
+        (end, right_end),
+        (left_root, left_end),
+        (right_root, right_end),
+    ):
+        mapped.cx(root, target)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == makespan
+    assert summary.port_busy_time[0] == host_busy
+    assert summary.peak_ports_in_use[0] == capacity
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+    if minimum_busy is not None:
+        # Two windows together would need four pinned copies and two
+        # additional ports. The two copies common to all three windows
+        # must hold through their serial work and both endpoint gates.
+        forged = replace(
+            summary, port_busy_time=(minimum_busy - 1, *summary.port_busy_time[1:])
+        )
+        assert (
+            f"QPU 0 accrues {minimum_busy - 1} port-busy time, "
+            f"the plan needs at least {minimum_busy} "
+            "including holds through reservations within multiple host holds"
+        ) in audit_entanglement_schedule(
+            forged, mapped, arch, model, ports_per_qpu=ports
+        )
+
+
+def test_receiving_copy_keeps_its_port_while_enclosing_a_source_window() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4, compute_qubits_per_qpu=8, comm_qubits_per_qpu=4, link_capacity=2
+    )
+    ports = (4, 2, 1, 1)
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=10.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    left, right, join, receive_first, receive_last, left_end, right_end, _ = (
+        arch.block_of_qpu(0).compute
+    )
+    left_root, right_root, *_ = arch.block_of_qpu(1).compute
+    receiver_root = arch.block_of_qpu(2).compute[0]
+    last_target = arch.block_of_qpu(3).compute[0]
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.cx(left_root, left)
+    mapped.cx(right_root, right)
+    mapped.cx(left, join)
+    mapped.cx(right, join)
+    bit = mapped.clbits[0]
+    mapped.measure(join, bit)
+    with mapped.if_test((bit, True)):
+        mapped.x(receiver_root)
+    mapped.cx(receiver_root, receive_first)
+    mapped.cx(receive_first, last_target)
+    mapped.cx(receive_first, receive_last)
+    mapped.cx(receiver_root, receive_last)
+    mapped.cx(receive_last, left_end)
+    mapped.cx(receive_last, right_end)
+    mapped.cx(left_root, left_end)
+    mapped.cx(right_root, right_end)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    # The inbound copy holds its port from 15 to 39. The outgoing
+    # reservation from 26 to 36 uses the fourth port beside that copy
+    # and the two outer copies, which hold from 0 to 41 and 42.
+    assert summary.makespan == 42.0
+    assert summary.port_busy_time[0] == 117.0
+    assert summary.peak_ports_in_use[0] == 4
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
+
+
+def test_held_copy_leaves_ports_on_other_qpus_available() -> None:
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=4, compute_qubits_per_qpu=4, comm_qubits_per_qpu=3, link_capacity=2
+    )
+    model = LatencyModel(
+        oneq=1.0, twoq=1.0, epr_gen=0.0, classical_rtt=0.0, remote_gate_overhead=10.0
+    )
+    ports = (3, 1, 2, 3)
+    first, last, *_ = arch.block_of_qpu(0).compute
+    root = arch.block_of_qpu(1).compute[0]
+    first_source, second_source, *_ = arch.block_of_qpu(2).compute
+    first_target, second_target, *_ = arch.block_of_qpu(3).compute
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    measured, left, right = mapped.clbits
+    mapped.cx(root, first)
+    mapped.measure(first, measured)
+    for source in (first_source, second_source):
+        with mapped.if_test((measured, True)):
+            mapped.x(source)
+    mapped.cx(first_source, first_target)
+    mapped.cx(second_source, second_target)
+    mapped.measure(first_source, left)
+    mapped.measure(second_source, right)
+    for condition in (left, right):
+        with mapped.if_test((condition, True)):
+            mapped.x(last)
+    mapped.cx(root, last)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model, ports_per_qpu=ports)
+    assert summary.makespan == 28.0
+    assert summary.port_busy_time == (28.0, 10.0, 20.0, 22.0)
+    assert (
+        audit_entanglement_schedule(summary, mapped, arch, model, ports_per_qpu=ports)
+        == ()
+    )
 
 
 def test_audit_bounds_makespan_for_mixed_source_and_host_port_holds() -> None:

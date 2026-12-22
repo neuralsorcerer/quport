@@ -11,6 +11,7 @@ import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Context, Decimal
 from fractions import Fraction
 from itertools import combinations
 from sys import float_info
@@ -51,6 +52,7 @@ from quport.network import (
 #: consumed after aggregation, which needs a packet decomposition.
 CongestionSource = Literal["gates", "ebits"]
 _Weight = TypeVar("_Weight", int, float)
+_RecoveryRank = tuple[bool, int, float | Fraction]
 
 
 def _partition_integer(value: object, *, label: str, positive: bool = False) -> int:
@@ -70,11 +72,11 @@ def _validate_and_normalize_partition_inputs(
     weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     capacity: int,
-) -> tuple[int, int, int, dict[tuple[int, int], float]]:
-    """Return the normalized sizes and canonical undirected edge weights.
+) -> tuple[int, int, int, tuple[tuple[int, int, float], ...]]:
+    """Return normalized sizes and every positive, non-loop edge contribution.
 
-    The map excludes zero weights and self-loops. Opposite orientations
-    stay separate if their sum would lose precision.
+    Distinct supplied keys can refer to the same logical edge once their
+    indices are normalized. Keep all contributions for exact scoring.
     """
     n = _partition_integer(n, label="n")
     n_qpus = _partition_integer(n_qpus, label="n_qpus", positive=True)
@@ -86,28 +88,9 @@ def _validate_and_normalize_partition_inputs(
             raise ValueError("weights must be a mapping of 2-tuples to numeric values")
         if weights:
             raise ValueError("weights must be empty when n == 0")
-        return n, n_qpus, capacity, {}
+        return n, n_qpus, capacity, ()
 
-    normalized: dict[tuple[int, int], float] = {}
-    for u, v, w in _iter_validated_weights(weights, n):
-        a, b = (u, v) if u < v else (v, u)
-        previous = normalized.get((a, b))
-        if previous is None:
-            normalized[(a, b)] = w
-            continue
-        if isinstance(previous, int) or isinstance(w, int):
-            # The validator retained an integer that float addition would round.
-            normalized[(b, a)] = w
-            continue
-        merged = previous + w
-        if merged - max(previous, w) != min(previous, w):
-            # With a finite sum, subtracting its larger addend is exact.
-            # Keep both contributions when their sum was rounded.
-            normalized[(b, a)] = w
-        else:
-            normalized[(a, b)] = merged
-
-    return n, n_qpus, capacity, normalized
+    return n, n_qpus, capacity, tuple(_iter_validated_weights(weights, n))
 
 
 def _build_weighted_adjacency(
@@ -302,7 +285,7 @@ def heavy_edge_clustering_partition(
         be finite, non-boolean numerics and are treated as non-negative edge
         strengths.
     """
-    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, edges = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -319,7 +302,7 @@ def heavy_edge_clustering_partition(
     # Fast path: when every logical qubit must remain a singleton cluster
     # (unit capacity) or edges cannot induce merges (empty normalized edge set),
     # first-fit placement is deterministic and equivalent to i // capacity.
-    if capacity == 1 or not normalized_weights:
+    if capacity == 1 or not edges:
         return [i // capacity for i in range(n)]
 
     dsu = DSU(n)
@@ -327,19 +310,15 @@ def heavy_edge_clustering_partition(
     size = dsu.size
     union_roots = dsu.union_roots
 
-    def priority(edge: tuple[int, int]) -> tuple[float | Fraction, int, int]:
-        u, v = edge
-        weight = normalized_weights[edge]
-        reverse = normalized_weights.get((v, u))
-        total = weight if reverse is None else Fraction(weight) + Fraction(reverse)
-        return -total, u, v
+    _, weighted_edges = _distance_weight_units(edges)
+    strengths: dict[tuple[int, int], int] = {}
+    for u, v, units in weighted_edges:
+        edge = (u, v) if u < v else (v, u)
+        strengths[edge] = strengths.get(edge, 0) + units
 
     # Deterministic tie-breaks by edge endpoints avoid dependence on mapping
     # insertion order when multiple edges have equal weights.
-    for u, v in sorted(
-        (edge for edge in normalized_weights if edge[0] < edge[1]),
-        key=priority,
-    ):
+    for u, v in sorted(strengths, key=lambda edge: (-strengths[edge], edge)):
         ru, rv = find(u), find(v)
         if ru == rv:
             continue
@@ -384,7 +363,7 @@ class PartitionResult:
 
 def _balanced_greedy_partition_from_normalized(
     n: int,
-    normalized_weights: Mapping[tuple[int, int], float],
+    edges: Sequence[tuple[int, int, float]],
     n_qpus: int,
     capacity: int,
     seed: int | None,
@@ -394,7 +373,6 @@ def _balanced_greedy_partition_from_normalized(
     if n == 0:
         return [], [0] * n_qpus
 
-    edges = tuple((i, j, weight) for (i, j), weight in normalized_weights.items())
     weight_scale, weighted_edges = _distance_weight_units(edges)
     neighbors = _build_weighted_adjacency(n, weighted_edges)
     degrees = [sum(weight for _, weight in row) for row in neighbors]
@@ -468,11 +446,12 @@ def balanced_greedy_partition(
     3) Local refinement with greedy moves to reduce cut weight.
 
     If the cut exceeds the floating-point range, try placing everything on
-    one QPU when it fits, or try successive swaps to recover a reportable cut.
+    one QPU when it fits. Otherwise try successive swaps, using an improving
+    move into spare capacity when swaps stall.
 
     This has no external deps (unlike METIS) but is strong enough for research baselines.
     """
-    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, edges = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -481,7 +460,7 @@ def balanced_greedy_partition(
     alpha = _validate_alpha_balance(alpha_balance)
     part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
-        normalized_weights=normalized_weights,
+        edges=edges,
         n_qpus=n_qpus,
         capacity=capacity,
         seed=_validate_seed(seed),
@@ -497,21 +476,24 @@ def balanced_greedy_partition(
             part = [qpu] * n
             loads = [n if label == qpu else 0 for label in range(n_qpus)]
         elif capacity > 1:
-            _swap_to_recover_cut(part, weights)
+            _recover_reportable_cut(part, loads, edges, capacity)
         cut = cut_weight(weights, part)
     return PartitionResult(part=part, cut=cut, loads=loads)
 
 
-def _swap_to_recover_cut(
-    part: list[int], weights: Mapping[tuple[int, int], float]
+def _recover_reportable_cut(
+    part: list[int],
+    loads: list[int],
+    weighted_edges: Sequence[tuple[int, int, float]],
+    capacity: int,
 ) -> None:
-    """Try successive capacity-preserving exchanges when the greedy cut overflows."""
-    scale, edges = _distance_weight_units(
-        tuple(_iter_validated_weights(weights, len(part)))
-    )
+    """Try capacity-preserving exchanges and moves while the cut overflows."""
+    scale, edges = _distance_weight_units(weighted_edges)
     neighbors = _build_weighted_adjacency(len(part), edges)
 
-    def cut_change(node: int, source: int, target: int, exchanged: int) -> int:
+    def cut_change(
+        node: int, source: int, target: int, exchanged: int | None = None
+    ) -> int:
         # The edge between the exchanged vertices remains a cut edge.
         return sum(
             units * ((part[other] == source) - (part[other] == target))
@@ -531,10 +513,25 @@ def _swap_to_recover_cut(
             trial += cut_change(second, b, a, first)
             if trial < best:
                 best, swap = trial, (first, second)
-        if swap is None:
-            break
-        first, second = swap
-        part[first], part[second] = part[second], part[first]
+        if swap is not None:
+            first, second = swap
+            part[first], part[second] = part[second], part[first]
+        else:
+            move = None
+            destinations = [q for q, load in enumerate(loads) if load < capacity]
+            for node, source in enumerate(part):
+                for target in destinations:
+                    if target == source:
+                        continue
+                    trial = current + cut_change(node, source, target)
+                    if trial < best:
+                        best, move = trial, (node, source, target)
+            if move is None:
+                break
+            node, source, target = move
+            part[node] = target
+            loads[source] -= 1
+            loads[target] += 1
         current = best
         if math.isfinite(_round_nonnegative_ratio(current, scale)):
             break
@@ -553,11 +550,13 @@ def refine_local_moves(
     Each listed arc contributes to the cut when its endpoints lie on different
     QPUs. Its weight affects moves of either endpoint. Self-loops contribute
     no affinity. The starting placement must fit and agree with its QPU loads.
+    The pass budget is a nonnegative integer, and zero keeps the placement.
     When both arguments refer to the same list, that list holds the refined
     placement and the returned QPU loads use a separate list.
     """
     rng = _seeded_rng(seed)
     capacity = _partition_integer(capacity, label="capacity")
+    max_passes = _partition_integer(max_passes, label="max_passes")
     n = len(part)
     n_qpus = len(loads)
     initial_counts = [0] * n_qpus
@@ -804,17 +803,14 @@ def _exact_routed_congestion(
     )
 
 
-def _weight_sums_can_lose_small_terms(weights: Mapping[tuple[int, int], float]) -> bool:
+def _weight_sums_can_lose_small_terms(weights: Sequence[float]) -> bool:
     """Detect demand that floating-point aggregation may lose."""
-    if any(
-        isinstance(weight, int) and weight != float(weight)
-        for weight in weights.values()
-    ):
+    if any(isinstance(weight, int) and weight != float(weight) for weight in weights):
         return True
-    largest = max(weights.values(), default=0.0)
+    largest = max(weights, default=0.0)
     if not largest:
         return False
-    smallest = min(weight for weight in weights.values() if weight > 0)
+    smallest = min(weight for weight in weights if weight > 0)
     return math.frexp(largest)[1] - math.frexp(smallest)[1] >= float_info.mant_dig - 1
 
 
@@ -870,21 +866,13 @@ class _ObjectiveInputs:
 
 
 def _prepare_objective_inputs(
-    normalized_weights: Mapping[tuple[int, int], float],
+    edges: tuple[tuple[int, int, float], ...],
     n: int,
     n_qpus: int,
     sp: QpuShortestPaths,
     congestion_routing: Literal["single_path", "ecmp"],
 ) -> _ObjectiveInputs:
-    """Validate the partition-independent objective inputs exactly once.
-
-    Edges are materialised in the mapping's own iteration order, which is the
-    order the streaming validator would have yielded them in, so accumulation
-    rounds identically.
-    """
-    edges = tuple(
-        (i, j, w) for (i, j), w in normalized_weights.items() if i != j and w != 0.0
-    )
+    """Prepare exact edge units and validate the routing tables once."""
     distance_scale, distance_edges = _distance_weight_units(edges)
     return _ObjectiveInputs(
         edges=edges,
@@ -894,7 +882,7 @@ def _prepare_objective_inputs(
         n_logical=n,
         tables=prepare_routing_tables(sp, n_qpus, congestion_routing),
         congestion_can_erase_demand=_weight_sums_can_lose_small_terms(
-            normalized_weights
+            tuple(weight for _, _, weight in edges)
         ),
     )
 
@@ -949,8 +937,10 @@ def _objective_tpccap(
     # Fold the hop weights and the objective coefficient into integer units
     # before rounding, including when the unscaled diagnostic would overflow.
     if prepared is None:
-        distance_scale, distance_edges = _distance_weight_units(
-            tuple(_iter_validated_weights(weights, len(part)))
+        edges = tuple(_iter_validated_weights(weights, len(part)))
+        distance_scale, distance_edges = _distance_weight_units(edges)
+        wide_weights = _weight_sums_can_lose_small_terms(
+            tuple(weight for _, _, weight in edges)
         )
         distances = [list(map(int, row)) for row in sp.dist]
     else:
@@ -959,6 +949,7 @@ def _objective_tpccap(
             prepared.distance_edges,
         )
         distances = prepared.distances
+        wide_weights = prepared.congestion_can_erase_demand
     total_units = 0
     for i, j, units in distance_edges:
         qi, qj = part[i], part[j]
@@ -1024,11 +1015,6 @@ def _objective_tpccap(
         return _exact_routed_congestion(pairs, scale, sp, routing, routes)
 
     exact_metrics = None
-    wide_weights = (
-        _weight_sums_can_lose_small_terms(weights)
-        if prepared is None
-        else prepared.congestion_can_erase_demand
-    )
     if precision == "exact" or (
         ebit_traffic is None and (wide_weights or wcd > float_info.max / 2)
     ):
@@ -1180,7 +1166,7 @@ def _normalize_shortest_paths(
 
 def _tpccap_partition_from_normalized(
     n: int,
-    normalized_weights: Mapping[tuple[int, int], float],
+    edges: tuple[tuple[int, int, float], ...],
     report_weights: Mapping[tuple[int, int], float],
     n_qpus: int,
     capacity: int,
@@ -1198,25 +1184,21 @@ def _tpccap_partition_from_normalized(
     congestion_source: CongestionSource = "gates",
 ) -> tuple[list[int], list[int], PartitionDiagnostics]:
     """TPCCAP search core operating on validated, normalized weights."""
-    rng = _seeded_rng(seed)
-
     part, loads = _balanced_greedy_partition_from_normalized(
         n=n,
-        normalized_weights=normalized_weights,
+        edges=edges,
         n_qpus=n_qpus,
         capacity=capacity,
         seed=seed,
         alpha_balance=0.25,
     )
 
-    prepared = _prepare_objective_inputs(
-        normalized_weights, n, n_qpus, sp, congestion_routing
-    )
+    prepared = _prepare_objective_inputs(edges, n, n_qpus, sp, congestion_routing)
     nbrs = _build_weighted_adjacency(n, prepared.distance_edges)
 
-    def evaluate() -> tuple[tuple[bool, float | Fraction], PartitionDiagnostics]:
+    def evaluate() -> tuple[_RecoveryRank, PartitionDiagnostics]:
         objective, diagnostics = _objective_tpccap(
-            weights=normalized_weights,
+            weights=report_weights,
             part=part,
             n_qpus=n_qpus,
             comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1231,9 +1213,22 @@ def _tpccap_partition_from_normalized(
             prepared=prepared,
             precision="exact",
         )
-        return _search_score(objective, diagnostics, report_weights, part), diagnostics
+        overflowing, objective = _search_score(
+            objective, diagnostics, report_weights, part
+        )
+        # A move or swap can reduce an overflowing cut and open a later
+        # step that brings it into range. Rank those intermediate cuts exactly.
+        cut_units = (
+            sum(units for i, j, units in prepared.distance_edges if part[i] != part[j])
+            if overflowing
+            else 0
+        )
+        return (overflowing, cut_units, objective), diagnostics
 
-    best_score, best_diag = evaluate()
+    initial_score, initial_diag = evaluate()
+    recovery_seed = (
+        (part.copy(), loads.copy()) if initial_score[0] and max_passes else None
+    )
 
     topk = min(max_candidate_qpus, n_qpus)
 
@@ -1247,75 +1242,74 @@ def _tpccap_partition_from_normalized(
             affinity[part[u]] += unit
         return heapq.nlargest(topk, available, key=affinity.__getitem__)
 
-    def recovery_rank(
-        score: tuple[bool, float | Fraction],
-    ) -> tuple[bool, int, float | Fraction]:
-        overflowing, objective = score
-        cut_units = (
-            sum(units for i, j, units in prepared.distance_edges if part[i] != part[j])
-            if overflowing
-            else 0
-        )
-        return overflowing, cut_units, objective
+    def refine(*, prioritize_cut: bool) -> tuple[_RecoveryRank, PartitionDiagnostics]:
+        rng = _seeded_rng(seed)
+        order = list(range(n))
+        best_score, best_diag = initial_score, initial_diag
 
-    order = list(range(n))
-    for _pass in range(max_passes):
-        improved = False
-        rng.shuffle(order)
+        def move_rank(score: _RecoveryRank) -> _RecoveryRank:
+            if prioritize_cut or not score[0]:
+                return score
+            return score[0], 0, score[2]
 
-        for v in order:
-            old_q = part[v]
-            cands = candidate_qpus(v)
-            best_q = old_q
-            best_here_score = best_score
-            best_here_diag = best_diag
+        for _pass in range(max_passes):
+            improved = False
+            rng.shuffle(order)
 
-            for q in cands:
-                part[v] = q
-                score, diag = evaluate()
-                part[v] = old_q
+            for v in order:
+                old_q = part[v]
+                cands = candidate_qpus(v)
+                best_q = old_q
+                best_here_score = best_score
+                best_here_diag = best_diag
+                best_here_rank = move_rank(best_score)
 
-                if score < best_here_score:
-                    best_here_score = score
-                    best_here_diag = diag
-                    best_q = q
+                for q in cands:
+                    part[v] = q
+                    score, diag = evaluate()
+                    part[v] = old_q
+                    rank = move_rank(score)
 
-            if best_q != old_q:
-                part[v] = best_q
-                loads[old_q] -= 1
-                loads[best_q] += 1
-                best_score = best_here_score
-                best_diag = best_here_diag
-                improved = True
+                    if rank < best_here_rank:
+                        best_here_rank = rank
+                        best_here_score = score
+                        best_here_diag = diag
+                        best_q = q
 
-        if best_score[0] and 1 < capacity < n:
-            # A reportable cut takes priority. If ordinary moves have
-            # stalled, reducing a cut that still overflows can make the next
-            # sweep's swap reportable.
-            best_swap: tuple[int, int] | None = None
-            best_recovery = recovery_rank(best_score)
-            for first, second in combinations(order, 2):
-                a, b = part[first], part[second]
-                if a == b:
-                    continue
-                part[first], part[second] = b, a
-                score, diag = evaluate()
-                if not score[0] or (not improved and best_recovery[0]):
-                    candidate = recovery_rank(score)
-                    if candidate < best_recovery:
+                if best_q != old_q:
+                    part[v] = best_q
+                    loads[old_q] -= 1
+                    loads[best_q] += 1
+                    best_score = best_here_score
+                    best_diag = best_here_diag
+                    improved = True
+
+            if best_score[0] and 1 < capacity < n:
+                # A reportable cut takes priority. If moves have stalled,
+                # a swap can reduce the cut and open another recovery step.
+                best_swap: tuple[int, int] | None = None
+                for first, second in combinations(order, 2):
+                    a, b = part[first], part[second]
+                    if a == b:
+                        continue
+                    part[first], part[second] = b, a
+                    score, diag = evaluate()
+                    if (not improved or not score[0]) and score < best_score:
                         best_swap = first, second
-                        best_recovery = candidate
                         best_score, best_diag = score, diag
-                part[first], part[second] = a, b
-            if best_swap is not None:
-                first, second = best_swap
-                part[first], part[second] = part[second], part[first]
-                improved = True
+                    part[first], part[second] = a, b
+                if best_swap is not None:
+                    first, second = best_swap
+                    part[first], part[second] = part[second], part[first]
+                    improved = True
 
-        if not improved:
-            break
+            if not improved:
+                break
+        return best_score, best_diag
 
-    if max_passes and n <= capacity and best_score > (False, 0.0):
+    best_score, best_diag = refine(prioritize_cut=False)
+
+    if max_passes and n <= capacity and best_score > (False, 0, 0.0):
         # Every objective term is nonnegative and vanishes when all qubits
         # share a QPU. A sequence of improving single-qubit moves may be
         # unable to reach that placement from the balanced seed.
@@ -1325,6 +1319,10 @@ def _tpccap_partition_from_normalized(
             [n if i == qpu else 0 for i in range(n_qpus)],
             _zero_partition_diagnostics(),
         )
+
+    if best_score[0] and recovery_seed is not None:
+        part, loads = recovery_seed
+        _, best_diag = refine(prioritize_cut=True)
 
     return part, loads, best_diag
 
@@ -1403,6 +1401,9 @@ def tpccap_partition(
     max_candidate_qpus:
         Maximum destinations scored per qubit and pass, selected by interaction
         weight from the other QPUs with free capacity.
+    max_passes:
+        Maximum refinement sweeps per attempt. An overflowing final cut can
+        trigger a second attempt from the same balanced placement.
 
     Returns
     -------
@@ -1416,8 +1417,9 @@ def tpccap_partition(
     Refinement considers a zero-cost single-QPU placement when the entire
     circuit fits.
     Placements with a cut weight representable as a float take priority over
-    candidates whose cut exceeds that range. If the selected cut still
-    overflows, refinement also checks capacity-preserving swaps.
+    candidates whose cut exceeds that range. Refinement checks capacity-preserving
+    swaps when a cut overflows. The second attempt also ranks overflowing moves
+    by exact cut weight before their objective.
     """
     comm_ports_per_qpu, max_passes, max_candidate_qpus = _validate_tpccap_parameters(
         comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1431,7 +1433,7 @@ def tpccap_partition(
         congestion_routing=congestion_routing,
     )
     w_ebit_value = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
-    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, edges = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -1452,7 +1454,7 @@ def tpccap_partition(
 
     part, loads, diagnostics = _tpccap_partition_from_normalized(
         n=n,
-        normalized_weights=normalized_weights,
+        edges=edges,
         report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
@@ -1473,6 +1475,66 @@ def tpccap_partition(
         PartitionResult(part=part, cut=cut_weight(weights, part), loads=loads),
         diagnostics,
     )
+
+
+def _nearby_geometric_temperature(
+    start: Fraction, end: Fraction, step: int, intervals: int
+) -> float:
+    """Use an arithmetic mean whose only rounding ambiguity is a tie."""
+    mean = (start * (intervals - step) + end * step) / intervals
+    rounded = float(mean)
+    if rounded > mean:
+        below = math.nextafter(rounded, 0.0)
+        if 2 * mean == Fraction(below) + Fraction(rounded):
+            # The geometric mean is strictly below an exact rounding midpoint.
+            return below
+    return rounded
+
+
+def _geometric_midpoint(start: Fraction, end: Fraction) -> float:
+    """Round the geometric mean of two positive binary64 temperatures."""
+    square = start * end
+    numerator = square.numerator
+    shift = square.denominator.bit_length() - 1
+    square_exponent = numerator.bit_length() - 1 - shift
+    # Use the binary64 spacing around the result, including subnormal spacing.
+    unit_exponent = max(
+        square_exponent // 2 - float_info.mant_dig + 1,
+        float_info.min_exp - float_info.mant_dig,
+    )
+    shift += 2 * unit_exponent
+    if shift < 0:
+        numerator <<= -shift
+    denominator = 1 << max(shift, 0)
+    lower = math.isqrt(numerator // denominator)
+    # Compare with the square of the rounding midpoint in these units.
+    comparison = 4 * numerator - denominator * (2 * lower + 1) ** 2
+    if comparison > 0 or (comparison == 0 and lower % 2):
+        lower += 1
+    return math.ldexp(float(lower), unit_exponent)
+
+
+def _accept_uphill_move(exponent: Fraction, draw: float) -> bool:
+    """Apply the Metropolis decision without rounding the acceptance probability."""
+    if draw == 0.0:
+        return True
+
+    cutoff = math.log(draw)
+    approximate = _objective_float(exponent)
+    if abs(approximate - cutoff) > 4 * math.ulp(cutoff):
+        return approximate > cutoff
+
+    # Near a seeded draw, use correctly rounded logarithms to enclose the
+    # boundary. Increase precision only when it overlaps the exact exponent.
+    exact_draw = Decimal.from_float(draw)
+    context = Context(prec=40)
+    while True:
+        cutoff_decimal = context.ln(exact_draw)
+        if exponent <= Fraction(context.next_minus(cutoff_decimal)):
+            return False
+        if exponent >= Fraction(context.next_plus(cutoff_decimal)):
+            return True
+        context.prec *= 2
 
 
 @dataclass(frozen=True)
@@ -1564,6 +1626,7 @@ def tpccap_sa_partition(
     Notes
     -----
     - This is designed for research workloads where n_qpus is small (e.g., 10).
+    - A halfway step uses the rounded geometric mean of the exact endpoints.
     - The objective is recomputed in full for every proposal, accepted or not.
       This is still fast for typical random circuits (<= few thousand unique 2Q
       pairs).
@@ -1593,7 +1656,7 @@ def tpccap_sa_partition(
             anneal_w_cong, label="anneal_w_cong"
         )
     w_ebit = _validate_nonnegative_coefficient(w_ebit, label="w_ebit")
-    n, n_qpus, capacity, normalized_weights = _validate_and_normalize_partition_inputs(
+    n, n_qpus, capacity, edges = _validate_and_normalize_partition_inputs(
         n=n,
         weights=weights,
         n_qpus=n_qpus,
@@ -1612,7 +1675,7 @@ def tpccap_sa_partition(
 
     part, loads, _ = _tpccap_partition_from_normalized(
         n=n,
-        normalized_weights=normalized_weights,
+        edges=edges,
         report_weights=weights,
         n_qpus=n_qpus,
         capacity=capacity,
@@ -1631,13 +1694,13 @@ def tpccap_sa_partition(
     )
 
     anneal_cong = w_cong if anneal_w_cong is None else anneal_w_cong
-    prepared = _prepare_objective_inputs(normalized_weights, n, n_qpus, sp, "ecmp")
+    prepared = _prepare_objective_inputs(edges, n, n_qpus, sp, "ecmp")
 
     def objective(
         part_: list[int],
     ) -> tuple[tuple[bool, float | Fraction], PartitionDiagnostics]:
         value, diagnostics = _objective_tpccap(
-            weights=normalized_weights,
+            weights=weights,
             part=part_,
             n_qpus=n_qpus,
             comm_ports_per_qpu=comm_ports_per_qpu,
@@ -1766,15 +1829,41 @@ def tpccap_sa_partition(
     log_start, log_end = math.log(temp0), math.log(temp_end)
     log_min, log_max = min(log_start, log_end), max(log_start, log_end)
     temp_min, temp_max = min(temp0, temp_end), max(temp0, temp_end)
+    start_significand, start_exponent = math.frexp(temp0)
+    end_significand, end_exponent = math.frexp(temp_end)
+    exponent_delta = end_exponent - start_exponent
+    intervals = steps - 1
+    start_exact, end_exact = Fraction(temp0), Fraction(temp_end)
+    # All rounding midpoints lie on the half-ULP grid of the smaller endpoint.
+    # The arithmetic mean is either on a midpoint or at least ULP / (2 *
+    # intervals) away. The arithmetic–harmonic mean gap bounds its deviation
+    # from the geometric mean by (end - start)**2 / (4 * temp_min).
+    nearby_temperatures = intervals > 1 and (
+        end_exact - start_exact
+    ) ** 2 * intervals < 2 * min(start_exact, end_exact) * Fraction(math.ulp(temp_min))
     for step in range(steps):
         # Interpolate the logarithms: the ratio of two positive finite
         # temperatures can still overflow or underflow.
-        if step == steps - 1:
+        if step == intervals:
             temp = temp_end
         elif step == 0 or temp0 == temp_end:
             temp = temp0
+        elif nearby_temperatures:
+            temp = _nearby_geometric_temperature(
+                start_exact, end_exact, step, intervals
+            )
+        elif (
+            start_significand == end_significand
+            and (step * exponent_delta) % intervals == 0
+        ):
+            # A whole binary exponent shift gives the exact geometric mean.
+            temp = math.ldexp(
+                start_significand, start_exponent + (step * exponent_delta) // intervals
+            )
+        elif 2 * step == intervals:
+            temp = _geometric_midpoint(start_exact, end_exact)
         else:
-            fraction = step / (steps - 1)
+            fraction = step / intervals
             log_temp = log_start + fraction * (log_end - log_start)
             temp = math.exp(min(log_max, max(log_min, log_temp)))
             # Exponentiating a rounded endpoint logarithm can move outside
@@ -1828,14 +1917,8 @@ def tpccap_sa_partition(
         accept = new_score <= cur_score
         if not accept and new_score[0] == cur_score[0]:
             current, proposed = cur_score[1], new_score[1]
-            exponent = (
-                _objective_float(
-                    (Fraction(current) - Fraction(proposed)) / Fraction(temp)
-                )
-                if isinstance(current, Fraction) or isinstance(proposed, Fraction)
-                else (current - proposed) / temp
-            )
-            accept = rng.random() < math.exp(exponent)
+            exponent = (Fraction(current) - Fraction(proposed)) / Fraction(temp)
+            accept = _accept_uphill_move(exponent, rng.random())
 
         if accept:
             accepted += 1
