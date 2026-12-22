@@ -1036,7 +1036,10 @@ def test_portable_unsigned_loop_keeps_wide_values_and_strides(
     try:
         probe.append(ForLoopOp((wide,), None, QuantumCircuit(1)), [0])
     except TypeError as error:
-        if "too large to convert to C long" not in str(error):
+        if not any(
+            message in str(error)
+            for message in ("too large to convert to C long", "int too big to convert")
+        ):
             raise
         supports_wide_indexset = False
     else:
