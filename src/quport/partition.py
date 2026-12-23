@@ -17,6 +17,8 @@ from itertools import combinations
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 
+import numpy as np
+
 # The unvalidated e-bit evaluator is used deliberately: the public
 # `ebit_objective` re-validates the partition and distance table on every call,
 # which the annealing loop invokes thousands of times per run. Inputs are
@@ -551,8 +553,10 @@ def refine_local_moves(
     QPUs. Its weight affects moves of either endpoint. Self-loops contribute
     no affinity. The starting placement must fit and agree with its QPU loads.
     The pass budget is a nonnegative integer, and zero keeps the placement.
-    When both arguments refer to the same list, that list holds the refined
-    placement and the returned QPU loads use a separate list.
+    For a shared list or overlapping NumPy views, the placement receives the
+    refined assignments and the returned QPU loads use a separate list.
+    Read-only arrays, arrays with overlapping elements, and results exceeding
+    a NumPy integer dtype use separate lists for both outputs.
     """
     rng = _seeded_rng(seed)
     capacity = _partition_integer(capacity, label="capacity")
@@ -583,10 +587,58 @@ def refine_local_moves(
                 weighted_edges.append((vertex, other, _coerce_binary_weight(weight)))
     _, edges = _distance_weight_units(weighted_edges)
     exact_nbrs = _build_weighted_adjacency(n, edges)
-    if part is loads:
-        loads = initial_counts
-    return _refine_local_moves_with_units(
-        part, loads, exact_nbrs, capacity, max_passes, rng
+    shared = part is loads or (
+        isinstance(part, np.ndarray)
+        and isinstance(loads, np.ndarray)
+        and np.shares_memory(part, loads)
+    )
+    part_limit = _refinement_dtype_limit(part)
+    load_limit = None if shared else _refinement_dtype_limit(loads)
+    detach = _refinement_needs_output_copy(part) or (
+        not shared and _refinement_needs_output_copy(loads)
+    )
+    stage = max_passes > 0 and (
+        detach
+        or (part_limit is not None and n_qpus - 1 > part_limit)
+        or (load_limit is not None and min(capacity, n) > load_limit)
+    )
+    working_loads = initial_counts if shared or stage else loads
+    refined, counts = _refine_local_moves_with_units(
+        list(part) if stage else part,
+        working_loads,
+        exact_nbrs,
+        capacity,
+        max_passes,
+        rng,
+    )
+    if not stage:
+        return refined, counts
+    if (
+        detach
+        or (part_limit is not None and max(map(int, refined), default=0) > part_limit)
+        or (load_limit is not None and max(counts, default=0) > load_limit)
+    ):
+        return refined, counts
+
+    part[:] = refined
+    if not shared:
+        loads[:] = counts
+        counts = loads
+    return part, counts
+
+
+def _refinement_dtype_limit(values: object) -> int | None:
+    """Return the largest index that a fixed-width integer array can hold."""
+    if isinstance(values, np.ndarray) and values.dtype.kind in "iu":
+        return int(np.iinfo(values.dtype).max)
+    return None
+
+
+def _refinement_needs_output_copy(values: object) -> bool:
+    """Check whether an array can store independent output elements."""
+    return isinstance(values, np.ndarray) and (
+        not values.flags.writeable
+        or (len(values) > 1 and abs(values.strides[0]) < values.itemsize)
     )
 
 

@@ -1934,6 +1934,126 @@ def test_refinement_detaches_loads_when_they_share_the_placement_list() -> None:
     assert cut_weight({(1, 3): 1.0}, part) == 0.0
 
 
+@pytest.mark.parametrize("overlap", [True, False])
+def test_refinement_preserves_capacity_for_numpy_views(overlap: bool) -> None:
+    from quport.partition import refine_local_moves
+
+    storage = np.empty((4, 2), dtype=np.int64)
+    part = storage[:, 0]
+    loads = storage[:, 0 if overlap else 1]
+    part[:] = loads[:] = [1, 2, 1, 0]
+    neighbors = [[], [(3, 1.0)], [], []]
+
+    refined, counts = refine_local_moves(
+        part, loads, neighbors, capacity=2, max_passes=1, seed=0
+    )
+
+    assert refined is part
+    assert part.tolist() == [1, 0, 1, 0]
+    assert list(counts) == [2, 2, 0, 0]
+    assert max(np.bincount(part)) <= 2
+    if overlap:
+        assert counts is not loads
+        assert loads.tolist() == part.tolist()
+    else:
+        assert counts is loads
+        assert loads.tolist() == [2, 2, 0, 0]
+
+
+@pytest.mark.parametrize("readonly", ["part", "loads", "both"])
+def test_refinement_returns_detached_results_for_readonly_numpy_arrays(
+    readonly: str,
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part = np.array([0, 0, 1])
+    loads = np.array([2, 1])
+    if readonly in {"part", "both"}:
+        part.setflags(write=False)
+    if readonly in {"loads", "both"}:
+        loads.setflags(write=False)
+    neighbors = [[(2, 1.0)], [], [(0, 1.0)]]
+
+    refined, counts = refine_local_moves(part, loads, neighbors, capacity=2, seed=0)
+
+    assert refined is not part and list(refined) == [1, 0, 1]
+    assert counts is not loads and list(counts) == [1, 2]
+    assert part.tolist() == [0, 0, 1]
+    assert loads.tolist() == [2, 1]
+
+
+def test_refinement_detaches_a_numpy_view_with_overlapping_elements() -> None:
+    from quport.partition import refine_local_moves
+
+    backing = np.array([0], dtype=np.int64)
+    part = np.ndarray((2,), dtype=backing.dtype, buffer=backing, strides=(0,))
+    loads = [2, 0]
+
+    refined, counts = refine_local_moves(
+        part, loads, [[(1, -1.0)], []], capacity=2, max_passes=1, seed=0
+    )
+
+    assert refined is not part and list(refined) == [1, 0]
+    assert counts is not loads and list(counts) == [1, 1]
+    assert part.tolist() == [0, 0] and loads == [2, 0]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_refinement_preserves_inputs_if_loads_exceed_array_dtype(
+    overflow: bool,
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part = [0] * 127 + [1, 1]
+    initial_part = part.copy()
+    loads = np.array([127, 2], dtype=np.int8)
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in part]
+    if overflow:
+        neighbors[0] = [(1, 100.0), (127, 1.0), (128, 1.0)]
+    else:
+        neighbors[0] = [(127, 1.0)]
+        neighbors[127] = [(128, 100.0)]
+
+    refined, counts = refine_local_moves(part, loads, neighbors, 128, seed=0)
+
+    assert [refined.count(qpu) for qpu in range(2)] == list(counts)
+    if overflow:
+        assert counts == [128, 1]
+        assert refined is not part and counts is not loads
+        assert part == initial_part and loads.tolist() == [127, 2]
+    else:
+        assert counts.tolist() == [126, 3]
+        assert refined is part and counts is loads
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_refinement_preserves_inputs_if_qpu_ids_exceed_array_dtype(
+    overflow: bool,
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part = np.repeat(np.arange(128, dtype=np.int8), 2)
+    if not overflow:
+        part = part[part != 127]
+    initial_part = part.tolist()
+    loads = [initial_part.count(qpu) for qpu in range(129)]
+    initial_loads = loads.copy()
+    neighbors: list[list[tuple[int, float]]] = [[] for _ in part]
+    neighbors[0] = [(1, -1.0)]
+
+    refined, counts = refine_local_moves(part, loads, neighbors, 2, seed=0)
+
+    destination = 128 if overflow else 127
+    assert set(refined[:2]) == {0, destination}
+    assert counts[0] == counts[destination] == 1
+    assert list(counts) == [list(refined).count(qpu) for qpu in range(len(loads))]
+    if overflow:
+        assert refined is not part and counts is not loads
+        assert part.tolist() == initial_part and loads == initial_loads
+    else:
+        assert refined is part and counts is loads
+
+
 @pytest.mark.parametrize(
     ("part", "loads", "neighbors", "message"),
     [

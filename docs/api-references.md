@@ -249,9 +249,11 @@ delay expression also needs calibration when both clock components remain nonzer
 Compilation rejects nonfinite literals, provably negative durations, and
 provably zero divisors in delays and boxes, including a zero duration used
 as the divisor of a ratio between durations.
-These checks also apply when a calibrated target supplies the clock. When a
-nonzero divisor rounds to zero in binary64 or an intermediate result overflows,
-compilation uses exact arithmetic to establish the duration. OpenQASM export
+These checks also apply when a calibrated target supplies the clock. Constant
+grouped and scaled mixed-clock durations inside delays and boxes are checked
+using the target's whole-tick rounding. When a nonzero divisor rounds to zero
+in binary64 or an intermediate result overflows, compilation uses exact
+arithmetic to establish the duration. OpenQASM export
 preserves the exact result when it can express the duration as a literal or
 equivalent arithmetic.
 In a duration expression, a Boolean operand that is decisive under both
@@ -294,6 +296,10 @@ preserve the bit pattern of supported inputs. Measurement pairs a scalar qubit
 with a scalar bit, or pairs qubit and bit arrays of equal width in order.
 The loader treats `0` and `1` as scalar bit values in assignments and lowers
 compound bitwise and shift assignments to a single typed store.
+Bitwise expressions accept `0` and `1` on either side of a scalar bit operand.
+One-bit `bit[1]` registers support `&`, `|`, and `^` with indexed integer
+reads in both direct expressions and compound assignments.
+Ordered comparisons of individual bits use one-bit unsigned values.
 Shifts of scalar bits use one-bit unsigned arithmetic in both ordinary
 expressions and compound assignments.
 Writable standalone unsigned variables also support `+=`, `-=`, `*=`, and `/=`
@@ -317,6 +323,8 @@ For `int[width]` and `uint[width]` loop declarations, the loader checks that
 every value the loop reaches fits the declared type, including when the body
 does not read the index.
 An in-range literal index can select a bit from a typed unsigned expression.
+A bit read from an integer variable or expression can initialize or be assigned
+to a one-bit `bit[1]` register, including when the index is evaluated at runtime.
 Widened indexed reads and switch selectors keep their declared widths when
 those widths affect the read or the type of the selector.
 Equality and inequality preserve inclusive classical bit slices in compound
@@ -379,6 +387,8 @@ private cursor belongs to the enclosing scope and advances before the authored
 body so `break` and `continue` keep their usual behavior. Export can show the
 local declaration and cursor operations. On SDKs that can store the iteration
 set, the cursor and step preserve exact values wider than 64 bits.
+A range with one iteration keeps its original stride and uses its sole index
+directly, without advancing a cursor.
 The QASM loader also keeps small additive offsets to symbolic global phases
 and tiny numeric phases that Qiskit can round away, including when the
 importer adds a dummy parameter reference. Consecutive numeric phase
@@ -708,8 +718,9 @@ Field meanings:
   skipped when the source has explicit scalar gates or a symbolic global
   phase. Reassembly uses it when OpenQASM import changes how those phases are
   represented.
-- `definition_sha256` verifies a portable, fully bound custom gate definition
-  or a supported two-wire phase, including a native `cp` with an open control.
+- `definition_sha256` verifies a supported custom gate definition or two-wire
+  phase, including a native `cp` with an open control. Supported custom gates
+  include fully bound definitions and some authored symbolic definitions.
   For those phases, the digest covers the selected control state and a scoped
   angle with verifiable evaluation order.
   For a supported native two-qubit unitary, the digest covers the stored
@@ -909,7 +920,9 @@ Zero-duration delays add no modeled work or DAG layers. This includes
 constant duration expressions with compatible units whose value is zero,
 including supported constant unsigned bit operations and casts of constant
 comparisons, Boolean expressions, and numeric values. The zero check accounts
-for both exact arithmetic and binary64 rounding when a cast can round. If
+for both exact arithmetic and binary64 rounding when a cast can round.
+Constant unsigned arithmetic retains an intermediate integer that fits its
+declared width even when it exceeds the binary64 range. If
 binary64 evaluation fails because a nonzero divisor rounds to zero or an
 intermediate result overflows, the exact result determines whether the delay
 is zero. The check also includes a stretch subtracted from itself or multiplied
@@ -1085,6 +1098,10 @@ satisfy whatever the timing:
   even when their operand lists differ. A local multi-qubit gate or a classical
   dependency can also connect the work ordered by successive barriers. The
   bound allows local work and link work between the same barriers to overlap.
+  A barrier on a gate's physical host operands also gives the outward transfer
+  a deadline. It can still overlap local work before the gate uses it. The audit
+  includes any remaining protocol and gate work that must follow the last
+  transfer before a shared barrier deadline.
 - Every gate on a qubit occupies that qubit's timeline. Teleported operands
   also occupy their original qubits for the full round trip. The busiest qubit's
   own work gives a lower bound on the makespan. A second bound follows
@@ -1411,16 +1428,32 @@ circuit can match surviving aliases after local optimization removes inputs.
 Resaving a loaded program preserves the recorded names for inputs that remain
 free. A newly added independent input receives a distinct name even when its
 escaped name would match an existing alias.
-For controlled gates with distinct bare inputs and fixed numeric angles,
-OpenQASM preserves the argument positions used by the remote manifest. A
-controlled Pauli word is represented by its gate body in OpenQASM and retains
-its word in the manifest.
+For controlled gates that pass every free parameter as a bare argument,
+OpenQASM preserves the argument positions used by the remote manifest. Other
+arguments can include fixed angles, repeated inputs, and expressions of those
+parameters. Resaving the loaded gate preserves those positions. A controlled
+Pauli word is represented by its gate body in OpenQASM and retains its word in
+the manifest. This includes multi-control Pauli gates whose definitions use the
+legacy Qiskit 2.0 MCX synthesis. Older records without a definition digest can
+replay stock Pauli words with up to six controls when the saved body establishes
+the word, control state, and ordered wires.
+For plain gates with distinct bare arguments and bodies made directly of
+supported standard gates, reassembly checks the gate body and each parameter's
+argument position. This allows it to verify a gate renamed during OpenQASM
+export. Supported authored gates with compound call arguments also retain their
+original formal parameter order. The exporter and manifest writer check the
+formal body against its current binding before using it.
+For supported gates with one or two inputs bound numerically after import,
+OpenQASM includes the numeric values as annotated constants. QuPort restores
+the original call before applying those bindings, preserving the order in
+which Qiskit evaluates the remaining expressions.
 For a file loaded without that information, supply the saved mapped OpenQASM
 as the reference if the live input names are ambiguous.
 Standard OpenQASM omits routing metadata. The library bundle writer records
 both the initial and final positions in a comment when either layout moves a
-qubit. Reassembly uses the saved or live initial layout before running that
-QPU's program and uses the final positions to restore its output wires.
+qubit. Resaving a loaded circuit preserves that comment. Reassembly uses the
+saved or live initial layout before running that QPU's program and uses the
+final positions to restore its output wires.
 For per-QPU files with a final permutation sidecar, pass
 `routing_permutation=layout["routing_permutation"]` to reassembly or
 verification, where `layout` is the decoded `layout.json`. Entry `i` gives the

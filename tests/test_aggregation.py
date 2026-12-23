@@ -75,6 +75,41 @@ def test_loop_body_terminator_needs_no_entanglement(
     assert ebit_cost(packets, [0, 0, 1, 1], 2) == 1
 
 
+def test_deeply_nested_local_boxes_do_not_split_remote_gates() -> None:
+    from sys import getrecursionlimit, setrecursionlimit
+
+    from qiskit.circuit import BoxOp
+
+    arch = _arch(compute=1, comm=1)
+    body = QuantumCircuit(1)
+    body.x(0)
+    depth = 160
+    for _ in range(depth):
+        enclosing = QuantumCircuit(1)
+        enclosing.append(BoxOp(body), [0], copy=False)
+        body = enclosing
+
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2)
+    circuit.append(BoxOp(body), [1], copy=False)
+    circuit.cx(0, 2)
+
+    previous_limit = getrecursionlimit()
+    try:
+        setrecursionlimit(depth)
+        plan = aggregate_remote_operations(circuit, arch)
+        packets = build_distributable_packets(circuit)
+    except RecursionError:
+        pytest.fail(
+            "control-flow analysis exceeded the Python recursion limit", pytrace=False
+        )
+    finally:
+        setrecursionlimit(previous_limit)
+
+    assert [block.gate_indices for block in plan.blocks] == [(0, 2)]
+    assert ebit_cost(packets, [0, 0, 1, 1], 2) == plan.epr_pairs == 1
+
+
 def test_run_of_gates_from_one_root_costs_a_single_epr_pair() -> None:
     arch = _arch()
     qc = QuantumCircuit(arch.n_phys)

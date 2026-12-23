@@ -1894,6 +1894,250 @@ def test_audit_follows_local_dependencies_between_scoped_link_intervals(
         assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("scope", "distribution", "makespan", "claim"),
+    [
+        ("host-after", 10.0, 60.0, 55.0),
+        ("host-bridge", 10.0, 60.0, 55.0),
+        ("mixed", 10.0, 60.0, 55.0),
+        ("successive", 10.0, 60.0, None),
+        ("later-host-use", 10.0, 60.0, 55.0),
+        ("host-before", 10.0, 40.0, None),
+        ("partial", 10.0, 50.0, None),
+        ("same-cut", 10.0, 60.0, None),
+        ("teleport", 10.0, 50.0, None),
+        ("host-after", 0.1, 0.6000000000000001, 0.55),
+    ],
+)
+def test_audit_follows_outward_transfers_to_scoped_host_barriers(
+    scope: str, distribution: float, makespan: float, claim: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3, compute_qubits_per_qpu=3, comm_qubits_per_qpu=2, link_capacity=1
+    )
+    model = LatencyModel(
+        oneq=distribution,
+        twoq=0.0,
+        swap=0.0,
+        epr_gen=distribution,
+        classical_rtt=0.0,
+        remote_gate_overhead=0.0,
+    )
+    (first, second, _), (first_host, second_host, third_host), (local, spare, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def append_local_work() -> None:
+        for _ in range(4):
+            mapped.h(local)
+
+    if scope == "host-before":
+        append_local_work()
+        mapped.barrier(first_host, second_host, local)
+    if scope == "teleport":
+        mapped.swap(first_host, first)
+    else:
+        mapped.cx(first, first_host)
+        mapped.cx(second, second_host)
+
+    if scope == "host-bridge":
+        mapped.barrier(first_host, second_host, spare)
+        mapped.barrier(spare, local)
+    elif scope == "mixed":
+        mapped.barrier(first, second_host, local)
+    elif scope == "successive":
+        mapped.barrier(first, second, spare)
+        mapped.barrier(first_host, second_host, spare, local)
+    elif scope == "later-host-use":
+        mapped.cx(first, third_host)
+        mapped.barrier(second_host, third_host, local)
+    elif scope == "partial":
+        mapped.barrier(first_host, local)
+    elif scope == "same-cut":
+        mapped.h(spare)
+        mapped.barrier(first, second, first_host, second_host, local)
+    elif scope != "host-before":
+        mapped.barrier(first_host, second_host, local)
+    if scope != "host-before":
+        append_local_work()
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Both outward transfers must finish before the local work. A barrier
+        # on a host operand before its gate does let preparation overlap.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {makespan}",
+        )
+    if distribution == 0.1:
+        accumulated = 0.0
+        for _ in range(6):
+            accumulated += distribution
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.6 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("case", "makespan", "claim"),
+    [
+        ("gate", 65.0, 62.0),
+        ("overhead", 65.0, 62.0),
+        ("classical", 65.0, 62.0),
+        ("mixed", 65.0, 62.0),
+        ("later-host-use", 65.0, 62.0),
+        ("fractional", 0.65, 0.62),
+        ("before", 45.0, None),
+        ("partial", 55.0, None),
+        ("teleport", 55.0, None),
+        ("different-tails", 60.0, None),
+        ("same-cut", 65.0, None),
+    ],
+)
+def test_audit_leaves_time_between_link_transfers_and_scoped_barriers(
+    case: str, makespan: float, claim: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3,
+        compute_qubits_per_qpu=3,
+        comm_qubits_per_qpu=2,
+        link_capacity=1,
+        async_classical=False,
+    )
+    epr = 0.1 if case == "fractional" else 10.0
+    model = LatencyModel(
+        oneq=epr,
+        twoq=0.0 if case in ("overhead", "classical") else epr / 2,
+        swap=0.0 if case == "different-tails" else epr / 2,
+        epr_gen=epr,
+        classical_rtt=epr / 2 if case == "classical" else 0.0,
+        remote_gate_overhead=epr / 2 if case == "overhead" else 0.0,
+    )
+    (first, second, _), (first_host, second_host, third_host), (local, spare, _) = (
+        block.compute for block in arch.all_blocks()
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def append_local_work() -> None:
+        for _ in range(4):
+            mapped.h(local)
+
+    if case == "before":
+        append_local_work()
+        mapped.barrier(first_host, second_host, local)
+    if case == "teleport":
+        mapped.swap(first_host, first)
+    else:
+        mapped.cx(first, first_host)
+        if case == "different-tails":
+            mapped.swap(second_host, second)
+        else:
+            mapped.cx(second, second_host)
+
+    if case == "partial":
+        mapped.barrier(first_host, local)
+    elif case == "mixed":
+        mapped.barrier(first, second_host, local)
+    elif case == "later-host-use":
+        mapped.cx(first, third_host)
+        mapped.barrier(second_host, third_host, local)
+    elif case == "same-cut":
+        mapped.h(spare)
+        mapped.barrier(first, second, first_host, second_host, local)
+    elif case != "before":
+        mapped.barrier(first_host, second_host, local)
+    if case != "before":
+        append_local_work()
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # The last transfer's remaining setup and gate work precede the
+        # barrier, even while earlier transfers' tails can overlap.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {makespan}",
+        )
+    if case == "fractional":
+        previous = 0.0
+        for value in (epr, epr, model.twoq, epr, epr, epr, epr):
+            previous += value
+        legacy = replace(summary, makespan=previous)
+        assert legacy.makespan == 0.6499999999999999 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("epr", "success", "classical", "overhead", "width_rounds_down"),
+    [(0.07, 0.9, 0.25, 0.09, True), (0.1, 0.7, 0.1, 0.09, False)],
+)
+def test_audit_preserves_legacy_rounding_of_scoped_transfer_tails(
+    epr: float,
+    success: float,
+    classical: float,
+    overhead: float,
+    width_rounds_down: bool,
+) -> None:
+    from dataclasses import replace
+    from fractions import Fraction
+
+    from quport.schedule import audit_entanglement_schedule
+
+    arch = _arch(
+        n_qpus=3,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=2,
+        link_capacity=1,
+        async_classical=False,
+    )
+    model = LatencyModel(
+        oneq=0.1,
+        twoq=0.1,
+        epr_gen=epr,
+        epr_success_prob=success,
+        classical_rtt=classical,
+        remote_gate_overhead=overhead,
+    )
+    roots, hosts, (local, _) = (block.compute for block in arch.all_blocks())
+    mapped = QuantumCircuit(arch.n_phys)
+    for root, host in zip(roots, hosts, strict=True):
+        mapped.cx(root, host)
+    mapped.barrier(*hosts, local)
+    for _ in range(4):
+        mapped.h(local)
+
+    width = Fraction(epr) / Fraction(success)
+    setup = width + Fraction(classical) + Fraction(overhead)
+    legacy_width = float(width)
+    legacy_setup = legacy_width + classical + overhead
+    assert (Fraction(legacy_width) < width) == width_rounds_down
+    assert (Fraction(legacy_setup) < setup) != width_rounds_down
+    previous = legacy_width + legacy_setup + model.twoq
+    for _ in range(4):
+        previous += model.oneq
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == float(width + setup + 5 * Fraction(0.1))
+    assert previous < summary.makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    legacy = replace(summary, makespan=previous)
+    assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize("local_first", [False, True])
 def test_audit_combines_gate_and_channel_bounds_in_different_phases(

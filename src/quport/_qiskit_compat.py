@@ -103,17 +103,25 @@ def _report_legacy_sabre_scope_failure(
 
 def _may_exit_control_scope(operation: object) -> bool:
     """Whether an instruction can exit the current body before its next item."""
-    if isinstance(operation, BreakLoopOp | ContinueLoopOp):
-        return True
-    return (
-        isinstance(operation, ControlFlowOp)
-        and not isinstance(operation, ForLoopOp | WhileLoopOp)
-        and any(
-            _may_exit_control_scope(instruction.operation)
-            for block in operation.blocks
-            for instruction in block.data
-        )
-    )
+    if not isinstance(operation, ControlFlowOp):
+        return isinstance(operation, BreakLoopOp | ContinueLoopOp)
+
+    pending: list[Iterator[object]] = [iter((operation,))]
+    while pending:
+        current = next(pending[-1], None)
+        if current is None:
+            pending.pop()
+        elif isinstance(current, BreakLoopOp | ContinueLoopOp):
+            return True
+        elif isinstance(current, ControlFlowOp) and not isinstance(
+            current, ForLoopOp | WhileLoopOp
+        ):
+            pending.append(
+                instruction.operation
+                for block in current.blocks
+                for instruction in block.data
+            )
+    return False
 
 
 def _written_scope_vars(
@@ -518,42 +526,23 @@ def _duration_has_stretch(duration: expr.Expr) -> bool:
 
 
 def _is_negative_target_duration(duration: expr.Expr, dt: float) -> bool:
-    """Recognize literal unlike-clock timing that the target rounds below zero."""
-    from .schedule import _constant_duration_value
-
-    if not isinstance(duration, expr.Binary) or duration.op not in (
-        expr.Binary.Op.ADD,
-        expr.Binary.Op.SUB,
-    ):
-        return False
-    exact_ticks: list[Fraction] = []
-    native_ticks: list[int | float] = []
-    clocks = set()
-    for operand in (duration.left, duration.right):
-        if not isinstance(operand, expr.Value) or not isinstance(
-            operand.value, Duration
-        ):
-            return False
-        value = _constant_duration_value(operand)
-        if value is None:
-            return False
-        exact, rounded, unit = value
-        if rounded is None or unit not in ("dt", "s"):
-            return False
-        clocks.add(unit)
-        exact_ticks.append(exact / Fraction(dt) if unit == "s" else exact)
-        native_ticks.append(rounded / dt if unit == "s" else rounded)
-    if len(clocks) != 2:
-        return False
-    sign = -1 if duration.op is expr.Binary.Op.SUB else 1
-    native = native_ticks[0] + sign * native_ticks[1]
-    # Match the native whole-tick sign check without rejecting exact
-    # near-zero cancellation that rounds to zero on the target.
-    return (
-        exact_ticks[0] + sign * exact_ticks[1] < 0
-        and isfinite(native)
-        and round(native) < 0
+    """Recognize constant mixed-clock timing that the target rounds below zero."""
+    from qiskit.transpiler.passes.scheduling.time_unit_conversion import (
+        _EvalDurationImpl,
     )
+
+    from .schedule import _mixed_duration_clock_totals
+
+    totals = _mixed_duration_clock_totals(duration)
+    if totals is None or totals["dt"] + totals["s"] / Fraction(dt) >= 0:
+        return False
+    # Use the same grouping and unit conversion as the native timing pass.
+    # Its final whole-tick rounding can make near-zero results valid.
+    try:
+        native = duration.accept(_EvalDurationImpl(dt))
+    except (ArithmeticError, ValueError, RecursionError, TranspilerError):
+        return False
+    return isfinite(native) and round(native) < 0
 
 
 def _check_constant_duration(

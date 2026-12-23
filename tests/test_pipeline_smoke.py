@@ -9678,9 +9678,21 @@ def test_calibrated_routing_validates_exact_durations_in_a_box(
 
 
 @pytest.mark.parametrize("scope", ["root_delay", "nested_delay", "box_duration"])
-@pytest.mark.parametrize("case", ["negative_sub", "negative_add", "zero", "positive"])
-def test_calibrated_routing_checks_the_sign_of_mixed_literal_ticks(
-    scope: str, case: str
+@pytest.mark.parametrize(
+    ("case", "ticks"),
+    [
+        ("negative_sub", -1),
+        ("negative_add", -1),
+        ("negative_grouped", -1),
+        ("negative_scaled", -2),
+        ("zero", 0),
+        ("grouped_zero", 0),
+        ("positive", 1),
+        ("grouped_positive", 5),
+    ],
+)
+def test_calibrated_routing_checks_the_sign_of_mixed_clock_durations(
+    scope: str, case: str, ticks: int
 ) -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import BoxOp, Delay, Duration, Parameter
@@ -9695,6 +9707,15 @@ def test_calibrated_routing_checks_the_sign_of_mixed_literal_ticks(
         duration = expr.sub(Duration.ns(1), Duration.dt(1))
     elif case == "negative_add":
         duration = expr.add(Duration.dt(2), Duration.ns(-3))
+    elif case == "negative_scaled":
+        duration = expr.mul(expr.sub(Duration.dt(2), Duration.ns(3)), 2.0)
+    elif case == "grouped_zero":
+        duration = expr.add(Duration.dt(1), expr.sub(Duration.ns(1), Duration.ns(2)))
+    elif case in {"negative_grouped", "grouped_positive"}:
+        left, right = (1, 4) if case == "negative_grouped" else (4, 1)
+        duration = expr.add(
+            Duration.dt(2), expr.sub(Duration.ns(left), Duration.ns(right))
+        )
     else:
         duration = expr.sub(
             Duration.dt(2), Duration.ns(3 if case == "negative_sub" else 1)
@@ -9714,7 +9735,7 @@ def test_calibrated_routing_checks_the_sign_of_mixed_literal_ticks(
     target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
     target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
     target.add_instruction(BoxOp, name="box")
-    if case.startswith("negative"):
+    if ticks < 0:
         with pytest.raises(TranspilerError, match="resolves to a negative duration"):
             _route_keeping_order(
                 circuit, target=target, optimization_level=0, seed_transpiler=0
@@ -9727,7 +9748,7 @@ def test_calibrated_routing_checks_the_sign_of_mixed_literal_ticks(
     timed = routed.data[0].operation
     if scope == "root_delay":
         assert isinstance(timed, Delay)
-        assert (timed.duration, timed.unit) == (0 if case == "zero" else 1, "dt")
+        assert (timed.duration, timed.unit) == (ticks, "dt")
     else:
         assert isinstance(timed, BoxOp)
         if scope == "nested_delay":

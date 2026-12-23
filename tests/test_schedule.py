@@ -6,6 +6,7 @@
 
 import json
 from math import ulp
+from pathlib import Path
 
 import pytest
 
@@ -1248,6 +1249,135 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     for estimate in _all_estimators():
         summary = estimate(circuit, arch, model)  # type: ignore[operator]
         assert summary.makespan == model.oneq
+
+
+@pytest.mark.parametrize(
+    ("width", "residue", "makespan"),
+    [(1027, 0, 0.0), (1027, 1, 20.0), (1024, 0, 20.0)],
+)
+def test_wide_uint_duration_arithmetic_preserves_exact_zero(
+    width: int, residue: int, makespan: float
+) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    uint = types.Uint(width)
+    operand = expr.Value(1 << 512, uint)
+    product = expr.mul(operand, operand)
+    scalar = expr.sub(expr.add(product, expr.Value(residue, uint)), product)
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(expr.mul(Duration.ns(1), scalar)), [0])
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=20.0)
+    for estimate in _all_estimators():
+        summary = estimate(circuit, arch, model)  # type: ignore[operator]
+        assert summary.makespan == makespan
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert len(topology.layers) == int(makespan > 0)
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
+    if makespan == 0.0:
+        from quport.compiler import compile_distributed
+
+        compiled = compile_distributed(circuit, arch.cfg, model, seed=0)
+        assert compiled.schedule_plan == topology
+
+
+@pytest.mark.parametrize(
+    ("form", "magnitude", "clock"),
+    [
+        ("implicit-cancellation", 0, "s"),
+        ("cast-cancellation", 0, "s"),
+        ("ratio-cancellation", 0, "s"),
+        ("implicit-zero", 0, "s"),
+        ("ratio-si", 4, "s"),
+        ("ratio-dt", 4, "dt"),
+    ],
+)
+def test_recover_duration_after_converting_wide_uint_to_float(
+    tmp_path: Path, form: str, magnitude: int, clock: str
+) -> None:
+    from fractions import Fraction
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.schedule import _DURATION_SI_DIVISORS, _constant_duration_value
+
+    operand = expr.Value(1 << 512, types.Uint(1027))
+    product = expr.mul(operand, operand)
+    as_float = expr.cast(product, types.Float())
+    scaled = expr.mul(Duration.ns(1), product)
+    cast_scaled = expr.mul(Duration.ns(1), as_float)
+    ratio = expr.div(as_float, as_float)
+    duration = {
+        "implicit-cancellation": expr.sub(scaled, scaled),
+        "cast-cancellation": expr.sub(cast_scaled, cast_scaled),
+        "ratio-cancellation": expr.mul(Duration.ns(1), expr.sub(ratio, 1.0)),
+        "implicit-zero": expr.mul(Duration.ns(0), product),
+        "ratio-si": expr.mul(Duration.ns(4), ratio),
+        "ratio-dt": expr.div(Duration.dt(4), ratio),
+    }[form]
+    expected = Fraction(magnitude, 10**9 if clock == "s" else 1)
+    assert _constant_duration_value(duration) == (expected, None, clock)
+
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(duration), [0])
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    model = LatencyModel(oneq=20.0)
+    compiled = compile_distributed(circuit, cfg, model, seed=0)
+    assert compiled.schedule.makespan == (20.0 if magnitude else 0.0)
+    assert compiled.physical_circuit.data[0].operation.duration == duration
+
+    destination = tmp_path / "wide_uint_timing.qasm"
+    source = qasm3_text(compiled.physical_circuit)
+    assert str(1 << 512) not in source
+    destination.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(destination).data[0].operation
+    if isinstance(reloaded.duration, expr.Expr):
+        proof = _constant_duration_value(reloaded.duration)
+        assert proof is not None and proof[1] is not None
+        assert (proof[0], proof[2]) == (expected, clock)
+    elif clock == "dt":
+        assert (reloaded.duration, reloaded.unit) == (magnitude, "dt")
+    else:
+        assert Fraction(reloaded.duration) / _DURATION_SI_DIVISORS[reloaded.unit] == (
+            expected
+        )
+
+
+@pytest.mark.parametrize("invalid_literal", [False, True])
+def test_duration_recovery_keeps_literal_and_divisor_errors(
+    invalid_literal: bool,
+) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+
+    if invalid_literal:
+        scalar = expr.Value(float("inf"), types.Float())
+        duration = expr.mul(Duration.ns(0), scalar)
+        message = "must have finite duration literals"
+    else:
+        operand = expr.Value(1 << 512, types.Uint(1027))
+        scalar = expr.cast(expr.mul(operand, operand), types.Float())
+        duration = expr.div(Duration.ns(1), expr.sub(scalar, scalar))
+        message = "exact zero divisor"
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(duration), [0])
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    with pytest.raises(TranspilerError, match=message):
+        compile_distributed(circuit, cfg, seed=0)
 
 
 def test_exact_duration_survives_a_divisor_that_rounds_to_zero() -> None:

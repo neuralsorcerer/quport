@@ -77,7 +77,11 @@ from quport._qiskit_compat import (
     _legacy_mcx_synthesis,
     _restore_imported_unused_uint_declarations,
 )
-from quport.distributed import _QASM_GATE_MATH_COMMENT, _repair_qasm_duration_divisors
+from quport.distributed import (
+    _QASM_GATE_MATH_COMMENT,
+    _remember_qasm_gate_template,
+    _repair_qasm_duration_divisors,
+)
 
 if TYPE_CHECKING:
     from quport.distributed import _QasmPhaseDivisorSource
@@ -91,10 +95,12 @@ _COMPARISONS = {
     ">=": expr.greater_equal,
 }
 _LOGICAL_BINARIES = {"&&": expr.logic_and, "||": expr.logic_or}
-_VALUE_BINARIES = {
+_BITWISE_BINARIES = {
     "&": expr.bit_and,
     "|": expr.bit_or,
     "^": expr.bit_xor,
+}
+_VALUE_BINARIES = _BITWISE_BINARIES | {
     "<<": expr.shift_left,
     ">>": expr.shift_right,
     "+": expr.add,
@@ -108,7 +114,7 @@ _UNSIGNED_ARITHMETIC = ("+", "-", "*", "/")
 _WIRE_INDEX_PROOF_BITS = 1024
 _COMPOUND_ASSIGNMENTS = {
     ast.AssignmentOperator[operator + "="]: operator
-    for operator in ("&", "|", "^", "<<", ">>", *_UNSIGNED_ARITHMETIC)
+    for operator in (*_BITWISE_BINARIES, "<<", ">>", *_UNSIGNED_ARITHMETIC)
 }
 _DURATION_BINARIES = _VALUE_BINARIES | _COMPARISONS | _LOGICAL_BINARIES
 _DURATION_UNITS = {
@@ -799,22 +805,34 @@ def _unsigned_literal(value: int, width: int) -> expr.Expr:
     return terms[0]
 
 
+def _is_boolean_operand(value: object) -> bool:
+    return isinstance(value, (Clbit, bool)) or (
+        isinstance(value, expr.Expr) and value.type.kind is types.Bool
+    )
+
+
 def _classical_value_binary(operator: str, left: object, right: object) -> expr.Expr:
     shift = operator in ("<<", ">>")
-    scalar_bit = shift and (
-        isinstance(left, (Clbit, bool))
-        or isinstance(left, expr.Expr)
-        and left.type.kind is types.Bool
-    )
+    scalar_bit = shift and _is_boolean_operand(left)
     if scalar_bit:
         # Qiskit shifts unsigned integers. A scalar bit uses one bit of
         # storage, and its shifted result is still a scalar bit.
         left = expr.cast(left, types.Uint(1))
     operands = [left, right]
     for position, value in enumerate(operands):
-        if type(value) is not int or value < 0 or value.bit_length() <= _WORD_BITS:
+        if type(value) is not int or value < 0:
             continue
         other = operands[1 - position]
+        if (
+            operator in _BITWISE_BINARIES
+            and value in (0, 1)
+            and _is_boolean_operand(other)
+        ):
+            # Scalar bit literals use the same Bool type as the other operand.
+            operands[position] = bool(value)
+            continue
+        if value.bit_length() <= _WORD_BITS:
+            continue
         if shift:
             if position == 0:
                 continue
@@ -845,6 +863,66 @@ def _sized_signed_cast(node: ast.Expression) -> ast.Cast | None:
     ):
         return node
     return None
+
+
+def _is_integer_collection(node: ast.Expression, context: State) -> bool:
+    """Distinguish integer expressions from bit arrays in the source."""
+    if isinstance(node, ast.Identifier):
+        symbol = context.symbol_table.get(node.name, node)
+        return symbol is not None and isinstance(
+            symbol.type, (import_types.Int, import_types.Uint)
+        )
+    if isinstance(node, ast.Cast):
+        return isinstance(node.type, (ast.IntType, ast.UintType)) and (
+            node.type.size is not None
+        )
+    if isinstance(node, ast.IntegerLiteral):
+        return True
+    if isinstance(node, ast.UnaryExpression):
+        return node.op.name in ("~", "-") and _is_integer_collection(
+            node.expression, context
+        )
+    if isinstance(node, ast.BinaryExpression) and node.op.name in _VALUE_BINARIES:
+        # Shifts retain the left operand's type. For other operators require
+        # integer sources on both sides to keep mixed bit arrays distinct.
+        return _is_integer_collection(node.lhs, context) and (
+            node.op.name in ("<<", ">>") or _is_integer_collection(node.rhs, context)
+        )
+    return False
+
+
+def _is_bit_array_source(node: ast.Expression, context: State) -> bool:
+    """Recover source bit-array types erased by the SDK's Bool and Uint carriers."""
+    if isinstance(node, ast.Identifier):
+        symbol = context.symbol_table.get(node.name, node)
+        return symbol is not None and isinstance(symbol.type, import_types.BitArray)
+    if isinstance(node, ast.BitstringLiteral):
+        return True
+    if isinstance(node, ast.Cast):
+        return isinstance(node.type, ast.BitType) and node.type.size is not None
+    if isinstance(node, ast.IndexExpression):
+        return _is_bit_view(node) or (
+            _single_index_operand(node) is not None
+            and _is_integer_collection(node.collection, context)
+        )
+    if isinstance(node, ast.UnaryExpression) and node.op.name == "~":
+        return _is_bit_array_source(node.expression, context)
+    if isinstance(node, ast.BinaryExpression):
+        operator = node.op.name
+        if operator in ("<<", ">>"):
+            return _is_bit_array_source(node.lhs, context)
+        if operator in _BITWISE_BINARIES:
+            left = _is_bit_array_source(node.lhs, context)
+            right = _is_bit_array_source(node.rhs, context)
+            if left and right:
+                return True
+            literal = node.rhs if left else node.lhs
+            return (
+                (left or right)
+                and isinstance(literal, ast.IntegerLiteral)
+                and literal.value in (0, 1)
+            )
+    return False
 
 
 def _classical_identifiers(node: ast.Expression) -> Iterator[str]:
@@ -1915,6 +1993,7 @@ class _CompatibilityConverter(ConvertVisitor):
         context: State,
     ) -> State:
         has_phase = False
+        literal_phase_source = False
         copy_control_flow = False
         if isinstance(definition, GateBuilder) and isinstance(
             definer, ast.QuantumGateDefinition
@@ -1930,6 +2009,14 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
                 self.gate_order_repaired = True
             has_phase = self._contains_authored_phase(definer.body)
+            literal_phase_source = all(
+                not isinstance(statement, ast.QuantumPhase)
+                or not statement.modifiers
+                and not statement.qubits
+                and finite_phase_angle(_signed_phase_literal(statement.argument))
+                is not None
+                for statement in definer.body
+            )
             if has_phase:
                 self._phase_gates.add(name)
             copy_control_flow = bool(formals) and any(
@@ -1963,12 +2050,12 @@ class _CompatibilityConverter(ConvertVisitor):
                 phases is not None
                 or has_phase
                 or copy_control_flow
-                or len(definition._order) > 1
+                or definition._order
             ):
                 stock_builder = definition
 
                 def instantiate(*arguments: float | ParameterExpression) -> Gate:
-                    gate = self._bind_gate_arguments(
+                    gate, template, formals = self._bind_gate_arguments(
                         stock_builder, arguments, copy_control_flow=copy_control_flow
                     )
                     if phases is not None:
@@ -1981,6 +2068,13 @@ class _CompatibilityConverter(ConvertVisitor):
                         if repaired is not None:
                             gate.definition = repaired
                             self.phase_repaired = True
+                    if _remember_qasm_gate_template(
+                        gate,
+                        template,
+                        formals,
+                        literal_phase_source=literal_phase_source,
+                    ):
+                        self.gate_binding_repaired = True
                     return gate
 
                 definition = instantiate
@@ -1997,12 +2091,12 @@ class _CompatibilityConverter(ConvertVisitor):
         arguments: tuple[float | ParameterExpression, ...],
         *,
         copy_control_flow: bool,
-    ) -> Gate:
+    ) -> tuple[Gate, QuantumCircuit, tuple[Parameter, ...]]:
         formals = builder._order
-        if not formals or len(formals) != len(arguments):
-            return builder(*arguments)
-
         template = builder._definition
+        if not formals or len(formals) != len(arguments):
+            return builder(*arguments), template, formals
+
         if len(formals) > 1:
             formal_names = {parameter.name: parameter for parameter in formals}
             actual_names = {
@@ -2042,11 +2136,10 @@ class _CompatibilityConverter(ConvertVisitor):
                 copy_gate_definitions=True,
             )
             self.gate_binding_repaired = True
-            return gate
+            return gate, template, formals
         if template is not builder._definition:
             builder = GateBuilder(builder._name, template, formals)
-        bound: Gate = builder(*arguments)
-        return bound
+        return builder(*arguments), template, formals
 
     @classmethod
     def _separate_gate_phases(
@@ -3948,7 +4041,7 @@ class _CompatibilityConverter(ConvertVisitor):
         first = literal(values[0] if values else 0)
         cursor = None
         if isinstance(values, range):
-            if values and first != values[-1]:
+            if values and values[0] != values[-1]:
                 cursor = expr.Var.new(
                     self._fresh_local_binding_name(context), variable.type
                 )
@@ -4109,7 +4202,7 @@ class _CompatibilityConverter(ConvertVisitor):
             declared = super().visit_ClassicalDeclaration(declaration, context)
             target = expr.lift(self._resolve_operand(node.identifier, declared))
             declared.circuit.store(
-                target, self._coerce_store_value(initializer, rhs, target)
+                target, self._coerce_store_value(initializer, rhs, target, context)
             )
             self.classical_storage_repaired = True
             return declared
@@ -4144,7 +4237,10 @@ class _CompatibilityConverter(ConvertVisitor):
             value = None
             if isinstance(initializer, ast.Expression):
                 value = self._coerce_store_value(
-                    initializer, self._resolve_operand(initializer, context), variable
+                    initializer,
+                    self._resolve_operand(initializer, context),
+                    variable,
+                    context,
                 )
             elif initializer is not None:
                 raise_from_node(
@@ -4207,7 +4303,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 node.lvalue, "an arithmetic assignment needs an unsigned variable"
             )
         value = self._coerce_store_value(
-            node.rvalue, self._resolve_operand(node.rvalue, context), lvalue, operator
+            node.rvalue,
+            self._resolve_operand(node.rvalue, context),
+            lvalue,
+            context,
+            operator,
         )
         context.circuit.store(lvalue, value)
         self.classical_storage_repaired = True
@@ -4218,15 +4318,24 @@ class _CompatibilityConverter(ConvertVisitor):
         node: ast.Expression,
         value: object,
         lvalue: expr.Expr,
+        context: State,
         operator: str | None = None,
     ) -> Clbit | ClassicalRegister | expr.Expr | bool | int:
-        is_bit = lvalue.type.kind is types.Bool
-        shift = operator in ("<<", ">>")
-        if is_bit and not shift and type(value) is int and value in (0, 1):
-            value = bool(value)
+        if (
+            (operator is None or operator in _BITWISE_BINARIES)
+            and isinstance(lvalue, expr.Var)
+            and isinstance(lvalue.var, ClassicalRegister)
+            and lvalue.type == types.Uint(1)
+            and _is_boolean_operand(value)
+            and _is_bit_array_source(node, context)
+        ):
+            # The SDK uses Bool for individual reads from integer values.
+            value = expr.cast(value, lvalue.type)
         if operator is not None:
             # Both sides of the update address the same original storage.
             value = _classical_value_binary(operator, lvalue, value)
+        elif lvalue.type.kind is types.Bool and type(value) is int and value in (0, 1):
+            value = bool(value)
         if (
             isinstance(lvalue, expr.Var)
             and lvalue.standalone
@@ -4683,6 +4792,17 @@ class _CompatibilityConverter(ConvertVisitor):
                         raise_from_node(
                             node, "a shifted literal needs an unsigned width"
                         )
+                    if (
+                        operator in _BITWISE_BINARIES
+                        and _is_boolean_operand(left) != _is_boolean_operand(right)
+                        and _is_bit_array_source(node.lhs, context)
+                        and _is_bit_array_source(node.rhs, context)
+                    ):
+                        # Bit arrays of length one can have either SDK representation.
+                        if expr.lift(left).type == types.Uint(1):
+                            right = expr.cast(right, types.Uint(1))
+                        elif expr.lift(right).type == types.Uint(1):
+                            left = expr.cast(left, types.Uint(1))
                     return _classical_value_binary(operator, left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BitType):
             return self._resolve_bit_cast(node, context)
@@ -4743,6 +4863,24 @@ class _CompatibilityConverter(ConvertVisitor):
             for value in values
         ):
             raise_from_node(node, "a comparison operand must be a bit or integer")
+        is_scalar_bit = any(
+            isinstance(value, (Clbit, expr.Index))
+            or (
+                isinstance(operand, ast.Cast)
+                and isinstance(operand.type, ast.BitType)
+                and operand.type.size is None
+            )
+            for operand, value in zip(operands, values, strict=True)
+        )
+        if is_scalar_bit and all(
+            _is_boolean_operand(value) or (type(value) is int and value in (0, 1))
+            for value in values
+        ):
+            # Scalar bits have unsigned order, while Qiskit stores them as Bool.
+            values = [bool(value) if type(value) is int else value for value in values]
+            if node.op.name not in ("==", "!="):
+                values = [expr.cast(value, types.Uint(1)) for value in values]
+            return _COMPARISONS[node.op.name](*values)
         left, right = values
         if type(left) is int and type(right) is int:
             # Translating both constants preserves their relative order and
@@ -4919,12 +5057,7 @@ def load_compatible_qasm3(
         unused_legacy_indices = unused
     has_phases = "gphase" in source
     has_gate_binding_candidate = any(
-        isinstance(statement, ast.QuantumGateDefinition)
-        and statement.arguments
-        and (
-            len(statement.arguments) > 1
-            or any(isinstance(item, ast.Box) for item in statement.body)
-        )
+        isinstance(statement, ast.QuantumGateDefinition) and statement.arguments
         for statement in program.statements
     )
     preserve_phases = has_phases and _loses_small_symbolic_phases()

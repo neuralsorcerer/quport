@@ -51,7 +51,9 @@ from quport.distributed import (
     _attach_qasm_routing_layout,
     _local_routing_permutation,
     _preflight_bundle_output,
+    _read_qasm_staged_inputs,
     _render_remote_ops_json,
+    _restore_qasm_staged_inputs,
     _write_bundle_files,
     is_bundle_file,
     qasm3_text,
@@ -481,7 +483,7 @@ def _load_qasm_circuit(
             include_files.extend(includes.values())
         return circuit
 
-    def parse_qasm3() -> QuantumCircuit:
+    def parse_qasm3(source: str) -> QuantumCircuit:
         # Keep the source prefilter broad enough for comments between tokens.
         # The converter checks the parsed operands before replacing any view.
         may_have_wire_ranges = "[" in source and ":" in source
@@ -630,7 +632,9 @@ def _load_qasm_circuit(
 
     if version == 3:
         try:
-            circuit = _validate_qasm_numbers(parse_qasm3())
+            staged_source, staged = _read_qasm_staged_inputs(source)
+            circuit = _restore_qasm_staged_inputs(parse_qasm3(staged_source), staged)
+            circuit = _validate_qasm_numbers(circuit)
             circuit = _attach_coordinated_qasm_inputs(circuit, source)
             return _attach_qasm_routing_layout(circuit, source)
         except MissingOptionalLibraryError as exc:
@@ -644,7 +648,7 @@ def _load_qasm_circuit(
             ) from exc
 
     try:
-        return _validate_qasm_numbers(parse_qasm3())
+        return _validate_qasm_numbers(parse_qasm3(source))
     except MissingOptionalLibraryError:
         try:
             return parse_qasm2()

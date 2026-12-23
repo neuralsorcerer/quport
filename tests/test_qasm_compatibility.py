@@ -7,7 +7,23 @@
 from cmath import exp
 from collections.abc import Callable
 from math import pi, sin, sqrt
-from operator import add, eq, floordiv, lshift, lt, mul, or_, rshift, sub, xor
+from operator import (
+    add,
+    and_,
+    eq,
+    floordiv,
+    ge,
+    gt,
+    le,
+    lshift,
+    lt,
+    mul,
+    ne,
+    or_,
+    rshift,
+    sub,
+    xor,
+)
 from pathlib import Path
 
 import numpy as np
@@ -523,6 +539,54 @@ def test_bit_assignments_accept_binary_integer_literals(tmp_path: Path) -> None:
         assert indexed.rvalue == expr.lift(True)
 
 
+def test_scalar_bit_comparisons_keep_unsigned_order_on_reload(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "ordered_bits.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'bit low = 0; bit high = 1; bit[3] data = "100"; uint[2] i = 1; '
+        "if (low < high) { rx(0.125) q; } "
+        "if (data[i] <= low) { rx(0.25) q; } i = 2; "
+        "if (data[i] <= low) { rx(4) q; } "
+        "if (bit(high) > bit(low)) { rx(0.375) q; } "
+        "if (high >= 1) { rx(0.5) q; } if (0 < high) { rx(0.625) q; } "
+        "if (bool(low == 0)) { rx(0.75) q; } if (bool(high != 0)) { rx(0.875) q; } "
+        "bit relation = low < high; if (bool(relation)) { rx(1) q; }",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1],
+        )
+
+
+@pytest.mark.parametrize(
+    ("declarations", "comparison"),
+    [
+        ("bool a = true; bool b = false;", "a < b"),
+        ("bit a;", "a >= -1"),
+        ("bit a;", "a != 2"),
+        ("bit a;", "a < 0.5"),
+    ],
+)
+def test_scalar_bit_comparisons_preserve_unsupported_operand_diagnostics(
+    tmp_path: Path, declarations: str, comparison: str
+) -> None:
+    path = tmp_path / "invalid_ordered_bits.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit q; {declarations} if ({comparison}) {{ reset q; }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
 @pytest.mark.parametrize(
     "destination",
     ["flags[4:-1:0][uint[2](2)]", "flags[{4,2,3}][int[2](-2)]"],
@@ -635,6 +699,38 @@ def test_explicit_bit_casts_preserve_the_signal_and_bit_pattern(
         assert _run_typed_loop(circuit) == (None, [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75])
 
 
+def test_integer_indices_can_initialize_and_write_one_bit_registers(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "single_bit_register_from_integer.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        "uint[4] word = 8; uint[2] offset = 0; bit[1] selected = word[-1]; "
+        "if ((selected ^ 0) == 1) { rx(0.125) q; } "
+        "selected = word[offset]; if ((selected ^ 0) == 1) { rx(4) q; } "
+        "offset = 3; selected = word[offset]; if ((selected ^ 0) == 1) { rx(0.25) q; } "
+        "selected = (word ^ 0)[3]; if ((selected ^ 0) == 1) { rx(0.3125) q; } "
+        "selected = (~word)[3]; if ((selected ^ 0) == 1) { rx(4) q; } "
+        "bit[1] complement = (~word)[0]; if ((complement ^ 0) == 1) { rx(0.34375) q; } "
+        "bit[1] sign = int[4](word)[-1]; if ((sign ^ 0) == 1) { rx(0.375) q; } "
+        "bit scalar = word[0]; if (bool(scalar)) { rx(8) q; } "
+        "bit[4] packed; packed[3] = true; bit[1] view = int[4](packed[3:-1:0])[0]; "
+        "if ((view ^ 0) == 1) { rx(0.5) q; }",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.3125, 0.34375, 0.375, 0.5],
+        )
+
+
 @pytest.mark.parametrize(
     "statement",
     [
@@ -647,6 +743,11 @@ def test_explicit_bit_casts_preserve_the_signal_and_bit_pattern(
         "bit[3] data = bit[3](true);",
         "bit[3] data = bit[3](uint[4](5));",
         "bit[3] data = bit[3](int[2](-1));",
+        "uint[4] word = 8; bit[2] part = word[3];",
+        'bit[4] word = "1000"; bit[1] part = word[3];',
+        'bit[4] word = "1000"; uint[2] i = 3; bit[1] part = word[i];',
+        'bit[4] bits = "1000"; bit[1] part = (bits ^ 0)[3];',
+        'bit[4] bits = "1000"; bit[1] part = (~bits)[0];',
     ],
 )
 def test_global_bit_initializers_require_a_compatible_value(
@@ -737,6 +838,118 @@ def test_bitwise_compound_assignments_update_the_original_typed_storage(
 
     assert loaded == expected
     assert _load_qasm_circuit(path) == expected
+
+
+def test_scalar_bitwise_binary_literals_match_compound_assignments(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    common = (
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[3] flags; '
+        "flags[2] = true; let selected = flags[2]; "
+        "selected {keep}; if (0 | flags[2]) {{ rx(0.125) q; }} "
+        "flags[2] {flip}; if (selected | 0) {{ rx(4) q; }} "
+        "selected {set}; if (1 & selected) {{ rx(0.25) q; }} "
+        "bit copied = 0 ^ flags[2]; if (bool(copied)) {{ rx(0.5) q; }}"
+    )
+    path = tmp_path / "scalar_bitwise_literals.qasm"
+    path.write_text(
+        common.format(keep="&= 1", flip="^= 1", set="|= 1"), encoding="utf-8"
+    )
+    compound = _load_qasm_circuit(path)
+    path.write_text(
+        common.format(
+            keep="= selected & 1", flip="= flags[2] ^ 1", set="= selected | 1"
+        ),
+        encoding="utf-8",
+    )
+    ordinary = _load_qasm_circuit(path)
+    assert qasm3_text(ordinary) == qasm3_text(compound)
+
+    compiled = _translate_to_basis(ordinary, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+    for circuit in (ordinary, compound, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.5])
+
+
+def test_one_bit_register_bitwise_operations_preserve_indexed_integer_values(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    common = (
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'uint[4] word = 9; uint[2] offset = 3; bit[1] selected = "1"; '
+        "selected {keep}; if (bool(selected)) {{ rx(0.125) q; }} "
+        "selected {flip}; if (bool(selected)) {{ rx(4) q; }} "
+        "selected {set}; if (bool(selected)) {{ rx(0.25) q; }} "
+        "selected = int[4](word)[-1] & selected; "
+        "if (bool(selected)) {{ rx(0.375) q; }} "
+        "selected = word[offset] ^ (word[0] | 0); if (bool(selected)) {{ rx(4) q; }} "
+        'selected = ("1" & word[0]) >> uint[1](word[1]); '
+        "if (bool(selected)) {{ rx(0.5) q; }} "
+        "if (bool(bit[1](true) ^ word[0])) {{ rx(4) q; }} "
+        "bit scalar = word[0] & word[offset]; if (bool(scalar)) {{ rx(0.625) q; }}"
+    )
+    path = tmp_path / "one_bit_register_bitwise.qasm"
+    path.write_text(
+        common.format(keep="&= word[offset]", flip="^= word[0]", set="|= (~word)[1]"),
+        encoding="utf-8",
+    )
+    compound = _load_qasm_circuit(path)
+    path.write_text(
+        common.format(
+            keep="= selected & word[offset]",
+            flip="= selected ^ word[0]",
+            set="= selected | (~word)[1]",
+        ),
+        encoding="utf-8",
+    )
+    ordinary = _load_qasm_circuit(path)
+    assert qasm3_text(ordinary) == qasm3_text(compound)
+
+    compiled = _translate_to_basis(ordinary, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+    for circuit in (ordinary, compound, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375, 0.5, 0.625])
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "wide |= word[0];",
+        "wide = word[0] ^ word[1];",
+        "selected ^= wide[0];",
+        "selected = word[0] ^ wide[0];",
+        "selected = scalar | word[0];",
+        "selected = word[0] ^ 2;",
+        "selected <<= word[0];",
+        "selected = selected >> word[0];",
+    ],
+)
+def test_one_bit_register_bitwise_operations_require_compatible_operands(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "invalid_one_bit_register_bitwise.qasm"
+    path.write_text(
+        "OPENQASM 3.1; uint[4] word = 9; bit[1] selected; bit[2] wide; bit scalar; "
+        + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize("value", ["flag & 2", "-1 | flag", "flag ^ 0.5"])
+def test_scalar_bitwise_binary_literals_reject_non_bit_operands(
+    tmp_path: Path, value: str
+) -> None:
+    path = tmp_path / "invalid_scalar_bitwise_literal.qasm"
+    path.write_text(f"OPENQASM 3.1; bit flag; bit copied = {value};", encoding="utf-8")
+
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
 
 
 def test_scalar_bit_shift_round_trips_with_aliases_and_a_typed_loop(
@@ -904,7 +1117,12 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
         expr.Binary.Op.MUL: mul,
         expr.Binary.Op.DIV: floordiv,
         expr.Binary.Op.EQUAL: eq,
+        expr.Binary.Op.NOT_EQUAL: ne,
         expr.Binary.Op.LESS: lt,
+        expr.Binary.Op.LESS_EQUAL: le,
+        expr.Binary.Op.GREATER: gt,
+        expr.Binary.Op.GREATER_EQUAL: ge,
+        expr.Binary.Op.BIT_AND: and_,
         expr.Binary.Op.BIT_OR: or_,
         expr.Binary.Op.BIT_XOR: xor,
         expr.Binary.Op.SHIFT_LEFT: lshift,
@@ -920,6 +1138,10 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
             return (value(node.target) >> value(node.index)) & 1
         if isinstance(node, expr.Cast):
             raw = value(node.operand)
+        elif isinstance(node, expr.Unary):
+            assert node.op is expr.Unary.Op.BIT_NOT
+            operand = value(node.operand)
+            raw = operand ^ 1 if isinstance(node.type, types.Bool) else ~operand
         else:
             assert isinstance(node, expr.Binary)
             raw = operators[node.op](value(node.left), value(node.right))
@@ -1309,6 +1531,30 @@ def test_captured_typed_loop_keeps_large_and_empty_ranges_compact(
         values, _, body = circuit.data[-1].operation.params
         assert isinstance(values, range) and len(values) == count
         assert len(body.data) == body_size
+
+
+@pytest.mark.parametrize(("start", "step", "end"), [(1, 1000000, 2), (3, -1000000, 1)])
+def test_captured_singleton_typed_range_does_not_use_an_out_of_width_stride(
+    tmp_path: Path, start: int, step: int, end: int
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "captured_singleton_range.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; uint[2] total = 0; '
+        f"for uint[2] i in [{start}:{step}:{end}] {{ total = i; rx(i * 0.125) q; }}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        assert tuple(var.name for var in circuit.iter_declared_vars()) == ("total",)
+        indexset, _, _ = circuit.data[-1].operation.params
+        assert isinstance(indexset, range) and indexset.step == step
+        assert tuple(indexset) == (start,)
+        assert _run_typed_loop(circuit) == (start, [start * 0.125])
 
 
 def test_assignments_keep_execution_order_around_a_conditional_break(
