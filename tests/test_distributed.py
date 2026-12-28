@@ -9,6 +9,7 @@ from math import pi
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import pytest
 
 pytest.importorskip("qiskit")
@@ -19837,6 +19838,15 @@ def _mapped_with_tagged(arch: MultiQPUArchitecture, param: Any) -> QuantumCircui
     return mapped
 
 
+def _manifest_array_dtype(dtype: str) -> np.dtype:
+    try:
+        return np.dtype(dtype)
+    except TypeError:
+        if dtype == "timedelta64[0D]":
+            pytest.skip("this NumPy version rejects zero-multiplier timedelta dtypes")
+        raise
+
+
 @pytest.mark.parametrize(
     ("first_dtype", "first_value", "other_dtype", "other"),
     [
@@ -19862,13 +19872,11 @@ def test_a_live_manifest_naming_different_mixed_dtype_array_values_is_refused(
 ) -> None:
     from dataclasses import replace
 
-    import numpy as np
-
     from quport.distributed import reassemble_distributed_program
 
     arch = _wide_gate_arch(2, 2)
-    first = np.array([first_value], dtype=first_dtype)
-    second = np.array([other], dtype=other_dtype)
+    first = np.array([first_value], dtype=_manifest_array_dtype(first_dtype))
+    second = np.array([other], dtype=_manifest_array_dtype(other_dtype))
     for actual, named in ((first, second), (second, first)):
         mapped = _mapped_with_tagged(arch, actual)
         program = split_into_qpus(mapped, arch)
@@ -19926,14 +19934,13 @@ def test_a_live_manifest_accepts_equivalent_temporal_array_units(
 ) -> None:
     from dataclasses import replace
 
-    import numpy as np
-
     from quport.distributed import reassemble_distributed_program
 
     arch = _wide_gate_arch(2, 2)
     arrays = []
-    for dtype, count in ((left_dtype, left_count), (right_dtype, right_count)):
-        raw_dtype = np.dtype("int64").newbyteorder(np.dtype(dtype).byteorder)
+    for name, count in ((left_dtype, left_count), (right_dtype, right_count)):
+        dtype = _manifest_array_dtype(name)
+        raw_dtype = np.dtype("int64").newbyteorder(dtype.byteorder)
         arrays.append(np.array([count, -(2**63)], dtype=raw_dtype).view(dtype))
     first, other = arrays
     mapped = _mapped_with_tagged(arch, first)

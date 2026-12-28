@@ -1867,6 +1867,7 @@ def test_compilation_keeps_explicit_phases_in_instruction_definitions(
     nested: bool, cancellation: bool
 ) -> None:
     from cmath import exp
+    from fractions import Fraction
 
     from qiskit import QuantumCircuit
     from qiskit.circuit.library import GlobalPhaseGate
@@ -1899,9 +1900,20 @@ def test_compilation_keeps_explicit_phases_in_instruction_definitions(
     ):
         actual = Operator(compiled).data[1, 0]
         assert actual.real == pytest.approx(expected.real, rel=0, abs=1e-15)
-        assert actual.imag == pytest.approx(
-            expected.imag, rel=0, abs=1e-20 if cancellation else 1e-15
-        )
+        if cancellation:
+            # Test the tiny residual without roundoff from multiplying the
+            # cancelling complex phases in Operator.
+            phase = sum(
+                (
+                    Fraction(item.operation.params[0])
+                    for item in compiled.data
+                    if type(item.operation) is GlobalPhaseGate
+                ),
+                Fraction(compiled.global_phase),
+            )
+            assert phase == Fraction(angle)
+        else:
+            assert actual.imag == pytest.approx(expected.imag, rel=0, abs=1e-15)
 
 
 def test_instruction_definition_phase_stays_after_an_early_loop_exit() -> None:
