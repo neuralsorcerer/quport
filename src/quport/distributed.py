@@ -742,6 +742,10 @@ def _qasm_declaration_positions(
     return positions
 
 
+def _has_overlapping_cregs(circuit: QuantumCircuit) -> bool:
+    return any(len(circuit.find_bit(bit).registers) > 1 for bit in circuit.clbits)
+
+
 def _scope_qasm3_block(
     circuit: QuantumCircuit, *, nested: bool
 ) -> tuple[QuantumCircuit, set[Qubit]]:
@@ -1289,6 +1293,7 @@ def _packed_control_parameters(params: Sequence[object]) -> tuple[object, ...]:
 
 
 _QASM_STAGED_INPUT_COMMENT = "// quport: staged gate binding"
+_QASM_CLASSICAL_BACKING_COMMENT = "// quport: classical bit backing"
 _QASM_STAGED_INPUT = re.compile(
     r"^const float\[64\] (quport_bound_gate_[0-9]+(?:_[0-9]+)*)"
     r" = ([+-]?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?); "
@@ -1360,6 +1365,7 @@ def qasm3_text(
     Write loose qubits and disjoint contiguous registers in circuit order.
     Refuse interleaved registers whose declarations would reorder qubits.
     Preserve classical bit positions when existing register order permits it.
+    Use a backing array and indexed aliases for overlapping classical registers.
     Use portable names for declarations and emit phases in the program,
     control-flow blocks, and exported gate definitions. Preserve symbolic
     phase powers for reload by QuPort and write numeric gate angles with their
@@ -1372,11 +1378,8 @@ def qasm3_text(
     original width. Preserve unsigned widths in classical value expressions
     and verified unused loop declarations.
 
-    Classical registers that share bits -- a ``let`` alias in an OpenQASM 3
-    input, or a register built over another's bits -- can only be written as
-    aliases, and Qiskit writes those in a form OpenQASM 3 parsers, its own
-    included, cannot read back. Such a circuit is refused with ``ValueError``
-    rather than written unreadable.
+    The backing-array annotation lets QuPort reload the original classical
+    register list with the same bits and alias order.
     """
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
@@ -1396,51 +1399,42 @@ def qasm3_text(
                 for parameter in free_inputs
                 if parameter.name in claims
             }
-    try:
-        staged, bindings = _stage_qasm_gate_bindings(restored)
-        safe_inputs, originals = _qasm_safe_inputs(staged)
-        aliases: dict[Parameter, str] = {}
-        origins: dict[Parameter, str] = {}
-        tracked = (
-            [
-                parameter
-                for parameter in _qasm_free_parameters(safe_inputs)
-                if originals.get(parameter, parameter) not in bindings
-            ]
-            if _input_names is not None or inherited_origins
-            else []
-        )
-        for parameter in tracked:
-            original = originals.get(parameter, parameter)
-            origins[parameter] = inherited_origins.get(original, original.name)
-            if _input_names is not None:
-                if original not in _input_names:
-                    raise ValueError(
-                        f"the mapped program has no OpenQASM input name for {original.name!r}"
-                    )
-                aliases[parameter] = _input_names[original]
-            elif original in inherited_origins:
-                aliases[parameter] = original.name
-        if len(set(aliases.values())) != len(aliases):
-            raise ValueError("coordinated OpenQASM input names must be unique")
-        if len(set(origins.values())) != len(origins):
-            raise ValueError("coordinated OpenQASM input origins must be unique")
-        source, declared_inputs = _qasm3_dumps_with_phase(
-            _scope_qasm3_wires(
-                _qasm_export_view(safe_inputs, input_names=aliases.values())
-            ),
-            input_names=aliases,
-            tracked_inputs=(*tracked, *bindings),
-            inherited_aliases={parameter.name for parameter in inherited_origins},
-        )
-    except QASM3ExporterError as exc:
-        if "classical registers" not in str(exc) or "alias" not in str(exc):
-            raise
-        raise ValueError(
-            "the circuit's classical registers share bits, which OpenQASM 3 can "
-            "express only as aliases, and Qiskit writes those in a form "
-            "OpenQASM 3 parsers cannot read back; give each bit to one register"
-        ) from exc
+    staged, bindings = _stage_qasm_gate_bindings(restored)
+    safe_inputs, originals = _qasm_safe_inputs(staged)
+    aliases: dict[Parameter, str] = {}
+    origins: dict[Parameter, str] = {}
+    tracked = (
+        [
+            parameter
+            for parameter in _qasm_free_parameters(safe_inputs)
+            if originals.get(parameter, parameter) not in bindings
+        ]
+        if _input_names is not None or inherited_origins
+        else []
+    )
+    for parameter in tracked:
+        original = originals.get(parameter, parameter)
+        origins[parameter] = inherited_origins.get(original, original.name)
+        if _input_names is not None:
+            if original not in _input_names:
+                raise ValueError(
+                    f"the mapped program has no OpenQASM input name for {original.name!r}"
+                )
+            aliases[parameter] = _input_names[original]
+        elif original in inherited_origins:
+            aliases[parameter] = original.name
+    if len(set(aliases.values())) != len(aliases):
+        raise ValueError("coordinated OpenQASM input names must be unique")
+    if len(set(origins.values())) != len(origins):
+        raise ValueError("coordinated OpenQASM input origins must be unique")
+    source, declared_inputs = _qasm3_dumps_with_phase(
+        _scope_qasm3_wires(
+            _qasm_export_view(safe_inputs, input_names=aliases.values())
+        ),
+        input_names=aliases,
+        tracked_inputs=(*tracked, *bindings),
+        inherited_aliases={parameter.name for parameter in inherited_origins},
+    )
 
     if aliases and (
         not aliases.items() <= declared_inputs.items()
@@ -2622,6 +2616,7 @@ def _qasm3_dumps_with_phase(
     active_definitions: set[int] = set()
     switch_assignments: set[int] = set()
     inherited_alias_reservation = object()
+    classical_backing_name: str | None = None
 
     @contextmanager
     def visiting_definition(gate: Gate) -> Iterator[None]:
@@ -2826,6 +2821,11 @@ def _qasm3_dumps_with_phase(
             context.user_gate_idents = self.user_gate_idents
             return context
 
+        def can_shadow_symbol(self, name: str) -> bool:
+            return name != classical_backing_name and bool(
+                super().can_shadow_symbol(name)
+            )
+
         def escaped_declarable_name(
             self, name: str, *, allow_rename: bool, unique: bool = False
         ) -> str:
@@ -2916,6 +2916,9 @@ def _qasm3_dumps_with_phase(
         ) -> None:
             self.terms = tuple(terms)
             self.controls = controls
+
+    class ClassicalBitBacking(ast.ClassicalDeclaration):
+        pass
 
     class UnsignedForLoop(ast.ForLoopStatement):
         def __init__(self, statement: ast.ForLoopStatement, width: int) -> None:
@@ -3121,10 +3124,54 @@ def _qasm3_dumps_with_phase(
             return self._ordered_bit_declarations(declarations, positions)
 
         def hoist_classical_register_declarations(self) -> None:
+            nonlocal classical_backing_name
+            circuit = self.scope.circuit
             declarations = self._global_classical_forward_declarations
+            if _has_overlapping_cregs(circuit):
+                if any(not len(register) for register in circuit.cregs):
+                    raise ValueError("OpenQASM cannot export an empty classical alias")
+                aliases = [
+                    self.symbols.register_variable(
+                        register.name, register, allow_rename=True
+                    )
+                    for register in circuit.cregs
+                ]
+                taken = set(self.symbols.variables[0])
+                for scope in _routing_scopes(circuit):
+                    taken.update(_qasm3_resource_stems(scope))
+                    for item in scope.data:
+                        loop = item.operation
+                        if isinstance(loop, ForLoopOp) and loop.params[1] is not None:
+                            taken.update(_qasm3_name_stems(loop.params[1].name))
+                name = _fresh_register_name("quport_classical_bits", taken)
+                backing = self.symbols.register_variable(
+                    name, object(), allow_rename=False
+                )
+                classical_backing_name = backing.string
+                declarations.append(
+                    ClassicalBitBacking(ast.BitArrayType(circuit.num_clbits), backing)
+                )
+                bit_positions = {bit: index for index, bit in enumerate(circuit.clbits)}
+                for bit, index in bit_positions.items():
+                    self.symbols.set_object_ident(
+                        ast.SubscriptedIdentifier(
+                            backing.string, ast.IntegerLiteral(index)
+                        ),
+                        bit,
+                    )
+                for alias, register in zip(aliases, circuit.cregs, strict=True):
+                    selected = ast.IndexSet(
+                        [ast.IntegerLiteral(bit_positions[bit]) for bit in register]
+                    )
+                    declarations.append(
+                        ast.AliasStatement(
+                            alias, ast.SubscriptedIdentifier(backing.string, selected)
+                        )
+                    )
+                return
             start = len(declarations)
             super().hoist_classical_register_declarations()
-            positions = _qasm_declaration_positions(self.scope.circuit, classical=True)
+            positions = _qasm_declaration_positions(circuit, classical=True)
             if positions is not None:
                 declarations[start:] = self._ordered_bit_declarations(
                     declarations[start:], positions
@@ -3493,6 +3540,11 @@ def _qasm3_dumps_with_phase(
             return statement
 
     class PhasePrinter(BasicPrinter):
+        def _visit_ClassicalBitBacking(self, node: ClassicalBitBacking) -> None:
+            self._start_line()
+            self.stream.write(_QASM_CLASSICAL_BACKING_COMMENT + "\n")
+            super()._visit_ClassicalDeclaration(node)
+
         def _visit_QuantumGateCall(self, node: ast.QuantumGateCall) -> None:
             if any(
                 isinstance(parameter, ast.StringifyAndPray)
@@ -7047,6 +7099,11 @@ def _stage_qasm_gate_bindings(
             staged = _verified_qasm_staged_gate(operation)
             if staged is None:
                 continue
+            if not bindings:
+                # A lexical loop index need not appear in circuit.parameters.
+                # Reserve its name before adding inputs to any loop body.
+                _, loop_indices = _qasm_parameter_scopes(circuit)
+                taken.update(parameter.name for parameter in loop_indices)
             aliases = {}
             for parameter, value in staged.bindings:
                 # Separate call placeholders keep the SDK's binding order
@@ -9414,13 +9471,13 @@ def _has_store(operation: object, *, executed_only: bool = False) -> bool:
     )
 
 
-def _qasm_clbit_declarations(circuit: QuantumCircuit) -> dict[Clbit, int] | None:
-    """Number loose bits then registered bits in the manifest's canonical order."""
+def _qasm_clbit_declarations(circuit: QuantumCircuit) -> dict[Clbit, int]:
+    """Number classical bits in the manifest's canonical declaration order."""
     registered = [bit for register in circuit.cregs for bit in register]
     registered_set = set(registered)
     if len(registered) != len(registered_set):
-        # The writer cannot round-trip overlapping registers.
-        return None
+        # The backing declaration numbers every wire before defining aliases.
+        return {bit: position for position, bit in enumerate(circuit.clbits)}
     loose = [bit for bit in circuit.clbits if bit not in registered_set]
     return {bit: position for position, bit in enumerate(loose + registered)}
 
@@ -9441,6 +9498,26 @@ def _rebind_qasm_clbits(
     circuit: QuantumCircuit, mapped: QuantumCircuit
 ) -> QuantumCircuit:
     """Recover classical bit identities from the writer's declaration order."""
+    if _has_overlapping_cregs(circuit) or _has_overlapping_cregs(mapped):
+
+        def layout(program: QuantumCircuit) -> tuple[tuple[int, ...], ...]:
+            return tuple(
+                tuple(program.find_bit(bit).index for bit in register)
+                for register in program.cregs
+            )
+
+        if circuit.num_clbits != mapped.num_clbits or layout(circuit) != layout(mapped):
+            raise ValueError("a per-QPU program has different classical alias wires")
+        rebound = _new_local_circuit(mapped, circuit.num_qubits)
+        _inline_scope(
+            rebound,
+            circuit,
+            rebound.qubits,
+            rebound.clbits,
+            registers=dict(zip(circuit.cregs, mapped.cregs, strict=True)),
+        )
+        return rebound
+
     local_loose = [bit for bit in circuit.clbits if not circuit.find_bit(bit).registers]
     mapped_loose = [bit for bit in mapped.clbits if not mapped.find_bit(bit).registers]
     local_registered = set(circuit.clbits) - set(local_loose)
@@ -9456,11 +9533,7 @@ def _rebind_qasm_clbits(
     if local_registered != mapped_registered:
         local_sizes = tuple(map(len, circuit.cregs))
         mapped_sizes = tuple(map(len, mapped.cregs))
-        if local_sizes != mapped_sizes or any(
-            len(program.find_bit(bit).registers) > 1
-            for program in (circuit, mapped)
-            for bit in program.clbits
-        ):
+        if local_sizes != mapped_sizes:
             raise ValueError(
                 "a per-QPU program uses classical bits the mapped circuit does not have"
             )
@@ -12005,7 +12078,7 @@ def split_into_qpus(
         instruction: CircuitInstruction, wires: list[tuple[int, int]] | None
     ) -> dict[str, Any] | None:
         operation = instruction.operation
-        if declarations is None or not isinstance(operation, ControlFlowOp):
+        if not isinstance(operation, ControlFlowOp):
             return _control_record(
                 operation, cindex, wires=wires, phase_names=phase_names
             )

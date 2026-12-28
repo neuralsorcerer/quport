@@ -867,9 +867,10 @@ A program an earlier bundle left there -- a `qpu_<id>.qasm` for a QPU this one d
 not write, or a routed `qpu_<id>_routed.qasm` -- is removed, and so are the
 `layout.json` and schedule summaries a CLI run left, which describe its manifest; the
 directory holds one bundle: a consumer finds the programs by name. A circuit whose
-classical registers share bits is refused with `ValueError` before anything is
-written: OpenQASM 3 expresses such registers only as aliases, which Qiskit writes in
-a form OpenQASM 3 parsers cannot read back.
+classical registers share bits is written with one backing bit array and an ordered
+OpenQASM alias for each original register. QuPort reloads the register layout,
+member order, and loose bits. A write through an alias updates the same bits seen
+through any other alias. Each exported alias must contain at least one bit.
 Publication checks for destination changes before moving existing files or
 installing replacements. Before discarding backups, it checks the installed
 artifacts and detects unexpected entries with recognized bundle names.
@@ -879,12 +880,13 @@ and restores the other recoverable entries.
 
 For a local program without a routing layout, the writer declares loose qubits
 and disjoint contiguous registers in physical index order. Interleaved or
-overlapping registers cannot be declared in the order required by the manifest,
-so the writer rejects them before publication.
+overlapping quantum registers cannot be declared in the order required by the
+manifest, so the writer rejects them before publication.
 Classical declarations follow circuit bit order when their registers are
-disjoint and contiguous and can keep their relative register order. Manifests
-continue to number loose classical bits before registered bits for compatibility
-with existing bundles.
+disjoint and contiguous and can keep their relative register order. For disjoint
+classical registers, manifests continue to number loose bits before registered
+bits for compatibility with existing bundles. For overlapping classical registers,
+manifests use the backing array's order, which matches the circuit's bit order.
 
 The writer preserves `for` loop iteration values, including descending ranges
 and empty index sets. It gives loop indices distinct names whenever their

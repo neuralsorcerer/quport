@@ -33,7 +33,7 @@ import typer
 pytest.importorskip("qiskit_qasm3_import")
 
 from qiskit import ClassicalRegister, QuantumCircuit
-from qiskit.circuit import Duration, Parameter, ParameterExpression
+from qiskit.circuit import Clbit, Duration, Parameter, ParameterExpression
 from qiskit.circuit.classical import expr, types
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.quantum_info import Operator
@@ -1107,8 +1107,9 @@ def test_loop_ranges_and_sets_fold_typed_constant_operands(
 
 
 def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
-    """Execute the classical and angle operations used in the capture fixtures."""
+    """Execute the classical and angle operations in the test circuits."""
     state: dict[expr.Var, int] = {}
+    bits = dict.fromkeys(circuit.clbits, 0)
     parameters: dict[Parameter, int] = {}
     angles: list[float] = []
     operators = {
@@ -1131,6 +1132,10 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
 
     def value(node: expr.Expr) -> int:
         if isinstance(node, expr.Var):
+            if isinstance(node.var, Clbit):
+                return bits[node.var]
+            if isinstance(node.var, ClassicalRegister):
+                return sum(bits[bit] << i for i, bit in enumerate(node.var))
             return state[node]
         if isinstance(node, expr.Value):
             return int(node.value)
@@ -1149,12 +1154,27 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
             return raw % (1 << node.type.width)
         return int(bool(raw))
 
+    def write(target: expr.Expr, data: int) -> None:
+        if isinstance(target, expr.Index):
+            index = value(target.index)
+            mask = 1 << index
+            write(target.target, (value(target.target) & ~mask) | (data << index))
+            return
+        assert isinstance(target, expr.Var)
+        if isinstance(target.var, Clbit):
+            bits[target.var] = data
+        elif isinstance(target.var, ClassicalRegister):
+            for index, bit in enumerate(target.var):
+                bits[bit] = (data >> index) & 1
+        else:
+            state[target] = data
+
     def execute(block: QuantumCircuit) -> str | None:
         for item in block.data:
             operation = item.operation
             match operation.name:
                 case "store":
-                    state[operation.lvalue] = value(operation.rvalue)
+                    write(operation.lvalue, value(operation.rvalue))
                 case "for_loop":
                     indices, binder, body = operation.params
                     for index in indices:
@@ -1166,9 +1186,13 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
                             break
                 case "if_else":
                     assert len(operation.blocks) == 1
-                    if value(operation.condition) and (
-                        jump := execute(operation.blocks[0])
-                    ):
+                    condition = operation.condition
+                    enabled = (
+                        value(expr.lift(condition[0])) == condition[1]
+                        if isinstance(condition, tuple)
+                        else bool(value(condition))
+                    )
+                    if enabled and (jump := execute(operation.blocks[0])):
                         return jump
                 case "switch_case":
                     selector = value(expr.lift(operation.target))
@@ -1882,6 +1906,148 @@ def test_concatenated_scalar_aliases_keep_source_wire_order(tmp_path: Path) -> N
         circuit.clbits[1],
         circuit.clbits[3],
     ]
+
+
+def test_classical_array_aliases_keep_shared_storage_through_mapping_and_reload(
+    tmp_path: Path,
+) -> None:
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import map_and_transpile
+
+    path = tmp_path / "shared_classical_bits.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[2] q; '
+        'bit gate_on = 1; bit[3] data = "100"; uint[1] index = 0; '
+        "if (gate_on) { let forward = data[{1, 2}]; let reverse = data[{2, 1}]; "
+        "forward = reverse; if (data == 2) { rx(0.25) q[0]; } "
+        "reverse[index] = bool(forward[0]); if (data == 6) { rx(0.5) q[1]; } }",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("rx", "cx"),
+        optimization_level=0,
+    )
+    mapped = map_and_transpile(loaded, config, seed=0).mapped_circuit
+
+    for original in (loaded, mapped):
+        path.write_text(qasm3_text(original), encoding="utf-8")
+        replayed = _load_qasm_circuit(path)
+        for circuit in (original, replayed):
+            assert _run_typed_loop(circuit) == (None, [0.25, 0.5])
+            assert circuit.num_clbits == 4
+            data, forward, reverse = circuit.cregs
+            assert list(data) == circuit.clbits[1:]
+            assert list(forward) == [data[1], data[2]]
+            assert list(reverse) == [data[2], data[1]]
+            (body,) = circuit.data[-1].operation.blocks
+            swap = body.data[0].operation
+            assert swap.name == "store"
+            assert swap.lvalue == expr.lift(forward)
+            assert swap.rvalue == expr.lift(reverse)
+
+
+@pytest.mark.parametrize(
+    "marked, whole_store", [(False, False), (True, False), (True, True)]
+)
+def test_generated_backing_marker_keeps_only_original_register_views(
+    tmp_path: Path, marked: bool, whole_store: bool
+) -> None:
+    path = tmp_path / "generated_backing.qasm"
+    marker = "// quport: classical bit backing\n" if marked else ""
+    assignment = 'quport_classical_bits_2 = "001";\n' if whole_store else ""
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit[1] q;\n'
+        f"{marker}bit[3] quport_classical_bits_2;\n"
+        "let view = quport_classical_bits_2[{2}];\n"
+        f"{assignment}view = measure q;",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+    assert [register.name for register in circuit.cregs] == (
+        ["view"] if marked and not whole_store else ["quport_classical_bits_2", "view"]
+    )
+    assert circuit.num_clbits == 3
+    assert list(circuit.cregs[-1]) == [circuit.clbits[2]]
+    assert circuit.data[-1].clbits == (circuit.clbits[2],)
+    if whole_store:
+        store = circuit.data[0].operation
+        assert store.name == "store" and store.lvalue == expr.lift(circuit.cregs[0])
+
+
+def test_qubit_array_aliases_round_trip_as_ordered_views(tmp_path: Path) -> None:
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import map_and_transpile
+
+    path = tmp_path / "qubit_array_aliases.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[2] a; qubit[3] b; '
+        "bit[4] result; let front = b[2:-1:1]; let tail = a[{1, 0}]; "
+        "let joined = front ++ tail; let selected = joined[{3, 0, 2, 1}]; "
+        "x selected; cx selected[0:1], selected[2:3]; result = measure selected;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+    replayed = _load_qasm_circuit(path)
+
+    order = [0, 4, 1, 3]
+    controls = {(0, 1), (4, 3)}
+
+    def operands(circuit: QuantumCircuit, name: str) -> list[tuple[int, ...]]:
+        return [
+            tuple(circuit.find_bit(bit).index for bit in (*item.qubits, *item.clbits))
+            for item in circuit.data
+            if item.operation.name == name
+        ]
+
+    for circuit in (loaded, replayed):
+        assert [register.name for register in circuit.qregs] == ["a", "b"]
+        assert operands(circuit, "x") == [(wire,) for wire in order]
+        assert operands(circuit, "cx") == [(0, 1), (4, 3)]
+        assert operands(circuit, "measure") == list(zip(order, range(4), strict=True))
+
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=5,
+        comm_qubits_per_qpu=0,
+        basis_gates=("x", "cx"),
+        optimization_level=0,
+    )
+    mapped = map_and_transpile(loaded, config, seed=0).mapped_circuit
+    assert mapped.layout is not None
+    physical = mapped.layout.final_index_layout()
+    path.write_text(qasm3_text(mapped), encoding="utf-8")
+
+    for circuit in (mapped, _load_qasm_circuit(path)):
+        assert sorted(operands(circuit, "x")) == sorted(
+            (physical[wire],) for wire in order
+        )
+        assert set(operands(circuit, "cx")) == {
+            (physical[control], physical[target]) for control, target in controls
+        }
+        assert sorted(operands(circuit, "measure"), key=lambda pair: pair[1]) == [
+            (physical[wire], index) for index, wire in enumerate(order)
+        ]
+
+
+@pytest.mark.parametrize("view", ["q[{1, 1}]", "q[0:1] ++ q[1:2]"])
+def test_qubit_array_alias_still_rejects_duplicate_wires(
+    tmp_path: Path, view: str
+) -> None:
+    path = tmp_path / "repeated_qubits.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[3] q; let duplicate = {view};",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        typer.BadParameter, match="Register bits must not be duplicated"
+    ):
+        _load_qasm_circuit(path)
 
 
 @pytest.mark.parametrize("condition", ["c > -1", "-1 != c"])

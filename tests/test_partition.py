@@ -1998,6 +1998,31 @@ def test_refinement_detaches_a_numpy_view_with_overlapping_elements() -> None:
     assert part.tolist() == [0, 0] and loads == [2, 0]
 
 
+@pytest.mark.parametrize("view", ["readonly", "overlapping_elements"])
+def test_refinement_protects_loads_aliased_by_a_writable_placement(view: str) -> None:
+    from quport.partition import refine_local_moves
+
+    if view == "readonly":
+        part = np.array([1, 2, 1, 0])
+        loads = part.view()
+        loads.setflags(write=False)
+        neighbors = [[], [(3, 1.0)], [], []]
+        expected = [1, 0, 1, 0]
+    else:
+        part = np.array([1, 0])
+        loads = np.ndarray((2,), dtype=part.dtype, buffer=part, strides=(0,))
+        neighbors = [[(1, 1.0)], []]
+        expected = [0, 0]
+    original_part, original_loads = part.tolist(), loads.tolist()
+
+    refined, counts = refine_local_moves(part, loads, neighbors, 2, seed=0)
+
+    assert refined is not part and list(refined) == expected
+    assert counts is not loads
+    assert counts == [expected.count(qpu) for qpu in range(len(loads))]
+    assert part.tolist() == original_part and loads.tolist() == original_loads
+
+
 @pytest.mark.parametrize("overflow", [False, True])
 def test_refinement_preserves_inputs_if_loads_exceed_array_dtype(
     overflow: bool,

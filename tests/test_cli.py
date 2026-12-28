@@ -4908,22 +4908,25 @@ def test_qasm_loader_keeps_inclusive_classical_alias_endpoints(
         encoding="utf-8",
     )
     circuit = _load_qasm_circuit(path)
-    base, view = circuit.cregs
-    assert list(view) == [base[index] for index in indices]
-    operation = circuit.data[0].operation
-    if form == "if":
-        assert operation.condition == (view, 1)
-    elif form == "switch":
-        assert operation.target == view
-    else:
-        assert operation.condition == expr.lift(base[indices[-1]])
-    with pytest.raises(ValueError, match="classical registers share bits"):
-        qasm3_text(circuit)
+    exported = qasm3_text(circuit)
+    path.write_text(exported, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    for current in (circuit, reloaded):
+        base, view = current.cregs
+        assert list(view) == [base[index] for index in indices]
+        operation = current.data[0].operation
+        if form == "if":
+            assert operation.condition == (view, 1)
+        elif form == "switch":
+            assert operation.target == view
+        else:
+            bit = base[indices[-1]]
+            assert operation.condition in (expr.lift(bit), (bit, True))
+    assert qasm3_text(reloaded) == exported
 
 
 def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> None:
     pytest.importorskip("qiskit_qasm3_import")
-    from qiskit.qasm3.exceptions import QASM3ExporterError
 
     from quport.distributed import qasm3_text
 
@@ -4934,16 +4937,79 @@ def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> Non
     )
     path.write_text(source, encoding="utf-8")
     circuit = _load_qasm_circuit(path)
-    base, view = circuit.qregs
-    assert list(view) == [base[3], base[1]]
+    (base,) = circuit.qregs
     assert circuit.data[0].qubits == (base[3], base[1])
-    with pytest.raises(QASM3ExporterError, match="quantum registers.*overlap"):
-        qasm3_text(circuit)
+    path.write_text(qasm3_text(circuit), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    (base,) = reloaded.qregs
+    assert reloaded.data[0].qubits == (base[3], base[1])
 
     path.write_text(source.replace("view[1]", "view[2]"), encoding="utf-8")
     with pytest.raises(typer.BadParameter, match="index out of range") as error:
         _load_qasm_circuit(path)
     assert isinstance(error.value.__cause__, IndexError)
+
+
+def test_compile_dist_publishes_overlapping_classical_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+
+    input_path = tmp_path / "classical-aliases.qasm"
+    input_path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; '
+        "bit spare; bit[3] flags; let selected = flags[{2}]; "
+        "let view = flags[{2, 0}]; selected[0] = measure q[1]; "
+        "if (view == 1) { cx q[0], q[2]; x q[3]; }",
+        encoding="utf-8",
+    )
+    config = tmp_path / "cfg.json"
+    config.write_text(
+        json.dumps(
+            {
+                "n_qpus": 2,
+                "compute_qubits_per_qpu": 1,
+                "comm_qubits_per_qpu": 1,
+                "optimization_level": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "bundle"
+    _run(
+        [
+            "compile-dist",
+            "--input-qasm",
+            str(input_path),
+            "--config",
+            str(config),
+            "--strategy",
+            "balanced",
+            "--out-dir",
+            str(bundle),
+        ]
+    )
+
+    (record,) = json.loads((bundle / "remote_ops.json").read_text(encoding="utf-8"))
+    assert record["name"] == "if_else"
+    assert record["control"]["classical_accesses"] == [1, 3]
+    measured = []
+    for qpu in (0, 1):
+        circuit = _load_qasm_circuit(bundle / f"qpu_{qpu}_routed.qasm")
+        assert circuit.num_clbits == 4
+        assert [register.name for register in circuit.cregs] == [
+            "flags",
+            "selected",
+            "view",
+        ]
+        assert [
+            [circuit.find_bit(bit).index for bit in register]
+            for register in circuit.cregs
+        ] == [[1, 2, 3], [3], [3, 1]]
+        measured.extend(
+            circuit.find_bit(item.clbits[0]).index
+            for item in circuit.data
+            if item.operation.name == "measure"
+        )
+    assert measured == [3]
 
 
 @pytest.mark.parametrize(
@@ -8354,9 +8420,9 @@ def test_routed_bundle_restores_physical_layout_from_files(tmp_path: Path) -> No
         )
 
 
-def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:
-    """Writing a circuit whose registers share bits raised Qiskit's exporter
-    error as a traceback."""
+def test_a_circuit_with_an_empty_classical_alias_exits_with_a_message(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from qiskit import QuantumRegister
     from qiskit.circuit import ClassicalRegister, Clbit
 
@@ -8367,12 +8433,14 @@ def test_a_circuit_the_cli_cannot_write_exits_with_a_message() -> None:
         QuantumRegister(1, "q"),
         ClassicalRegister(bits=bits, name="c"),
         ClassicalRegister(bits=bits[:1], name="first"),
+        ClassicalRegister(0, "empty"),
     )
     circuit.measure(0, bits[0])
 
     with pytest.raises(typer.Exit) as raised:
         _qasm3_or_exit(circuit)
     assert raised.value.exit_code == 1
+    assert "Cannot write OpenQASM 3" in capsys.readouterr().out
 
 
 def test_a_circuit_with_a_qiskit_export_error_exits_with_a_message(

@@ -594,9 +594,7 @@ def refine_local_moves(
     )
     part_limit = _refinement_dtype_limit(part)
     load_limit = None if shared else _refinement_dtype_limit(loads)
-    detach = _refinement_needs_output_copy(part) or (
-        not shared and _refinement_needs_output_copy(loads)
-    )
+    detach = _refinement_needs_output_copy(part) or _refinement_needs_output_copy(loads)
     stage = max_passes > 0 and (
         detach
         or (part_limit is not None and n_qpus - 1 > part_limit)

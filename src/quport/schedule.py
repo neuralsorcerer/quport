@@ -3477,6 +3477,7 @@ class _GateWork:
     block_shared_port_work: list[tuple[int, int]]
     port_overlap_windows: list[tuple[int, int, int]]
     block_starts: list[tuple[int, int]]
+    block_preparation: list[tuple[int, int]]
     block_returns: list[tuple[int, int]]
     block_local_tails: list[tuple[int, int]]
     global_barriers: list[int]
@@ -3588,6 +3589,7 @@ def _gate_work(
         port_capacities=port_capacities if track_ports else (),
     )
     block_starts = [(0, 0)] * len(blocks)
+    block_preparation = [(0, 0)] * len(blocks)
     block_returns = [(0, 0)] * len(blocks)
     block_release_loads: list[tuple[int, tuple[int, int]]] = []
     synchronization_loads: list[tuple[int, dict[int, tuple[int, int]]]] = []
@@ -3720,6 +3722,14 @@ def _gate_work(
         for root, copy, setup in copy_starts.get(index, ()):
             ordinal = copy - mapped.num_qubits
             block_starts[ordinal] = ready[root], steps
+            if phase_loads:
+                # Keep only local work after the last synchronization on the
+                # root. Absolute readiness may include work before a cut.
+                _, previous_load, previous_steps = phase_loads[root]
+                block_preparation[ordinal] = (
+                    load[root] - previous_load,
+                    load_steps[root] - previous_steps,
+                )
             steps += _SETUP_ROUNDING_STEPS * int(setup > 0)
             host_hold_chains.establish(index, root, copy, setup, block_times[ordinal])
             ready[root] += setup
@@ -3844,6 +3854,7 @@ def _gate_work(
         shared_port_work,
         port_overlaps,
         block_starts,
+        block_preparation,
         block_returns,
         block_local_tails,
         global_barriers,
@@ -4448,6 +4459,7 @@ class _ScopedTransfer:
     index: int
     duration: int
     route: tuple[QpuEdge, ...]
+    preparation: tuple[int, int]
     root_tail: tuple[int, int]
     host_cut: int
     host_tail: tuple[int, int]
@@ -4480,7 +4492,9 @@ def _scoped_phase_floors(
                 )
 
     by_root: dict[int, list[_ScopedTransfer]] = {}
-    for block, times in zip(blocks, block_times):
+    for block, times, preparation in zip(
+        blocks, block_times, gate_work.block_preparation
+    ):
         if times is None or not (times.distribution and times.edges):
             continue
         route = tuple(sorted(times.edges))
@@ -4500,6 +4514,7 @@ def _scoped_phase_floors(
                 block.start_index,
                 duration,
                 route,
+                preparation,
                 (setup + first_gate, steps + int(first_gate > 0)),
                 host_cut,
                 (setup + host_gate, steps + int(host_gate > 0)),
@@ -4512,6 +4527,7 @@ def _scoped_phase_floors(
                     block.end_index,
                     duration,
                     route,
+                    (0, 0),
                     (tail, _RETURN_ROUNDING_STEPS * int(tail > 0)),
                     finish,
                     (0, 0),
@@ -4536,13 +4552,16 @@ def _scoped_phase_floors(
         after: {before: {}} for before, after in pairwise(global_bounds)
     }
     host_segments: dict[int, dict[int, dict[tuple[QpuEdge, ...], Counter[int]]]] = {}
-    interval_tails: dict[tuple[int, int], tuple[int, int]] = {}
+    interval_timing: dict[tuple[int, int], _ResourceTiming] = {}
 
-    def record_tail(interval: tuple[int, int], tail: tuple[int, int]) -> None:
-        # The final transfer still needs at least this much time before its
-        # cut. All other transfers' tails may overlap with earlier work.
-        elapsed, steps = interval_tails.get(interval, tail)
-        interval_tails[interval] = min(elapsed, tail[0]), max(steps, tail[1])
+    def record_timing(
+        interval: tuple[int, int], preparation: tuple[int, int], tail: tuple[int, int]
+    ) -> None:
+        # The first transfer must leave time for preparation and the last
+        # transfer for follow-up. Other preparation and tails can overlap.
+        timing = _ResourceTiming(*preparation, *tail)
+        previous = interval_timing.get(interval, timing)
+        interval_timing[interval] = previous.combined_with(timing)
 
     for index, _ in barriers:
         phase = bisect_left(global_barriers, index)
@@ -4567,7 +4586,7 @@ def _scoped_phase_floors(
             windows = segments[after].setdefault(before, {})
             windows.setdefault(route, Counter())[duration] += 1
             if after < global_end:
-                record_tail((before, after), transfer.root_tail)
+                record_timing((before, after), transfer.preparation, transfer.root_tail)
             host_cut = transfer.host_cut
             if host_cut < global_end and host_cut != after:
                 # A gate consumes the outward transfer before its physical
@@ -4576,7 +4595,9 @@ def _scoped_phase_floors(
                 # so a path can count at most one placement of this transfer.
                 arrivals = host_segments.setdefault(host_cut, {}).setdefault(before, {})
                 arrivals.setdefault(route, Counter())[duration] += 1
-                record_tail((before, host_cut), transfer.host_tail)
+                record_timing(
+                    (before, host_cut), transfer.preparation, transfer.host_tail
+                )
     local_work = gate_work.local_phase_work
 
     def link_work(
@@ -4609,6 +4630,14 @@ def _scoped_phase_floors(
         route_bound, _ = _conflicting_route_floors(rounded_routes, capacity, clock)
         return max(single_link, route_bound)
 
+    def phase_work(before: int, after: int, work: int, steps: int) -> tuple[int, int]:
+        timing = interval_timing.get((before, after))
+        if timing is None:
+            return work, steps
+        return work + timing.start + timing.followup, (
+            steps + timing.start_steps + timing.followup_steps
+        )
+
     link_ready = {origin: (0, 0)}
     combined_ready = link_ready.copy()
     for after in sorted(segments.keys() | local_work.keys()):
@@ -4617,21 +4646,17 @@ def _scoped_phase_floors(
             work, steps = link_work(windows)
             prior, prior_steps = link_ready[before]
             link_bound = max(link_bound, (prior + work, prior_steps + steps))
+            work, steps = phase_work(before, after, work, steps)
             prior, prior_steps = combined_ready[before]
-            tail, tail_steps = interval_tails.get((before, after), (0, 0))
-            combined_bound = max(
-                combined_bound, (prior + work + tail, prior_steps + steps + tail_steps)
-            )
+            combined_bound = max(combined_bound, (prior + work, prior_steps + steps))
         for before, arrivals in host_segments.get(after, {}).items():
             windows = arrivals.copy()
             for route, counts in segments[after].get(before, {}).items():
                 windows[route] = windows.get(route, Counter()) + counts
             work, steps = link_work(windows)
-            tail, tail_steps = interval_tails[before, after]
+            work, steps = phase_work(before, after, work, steps)
             prior, prior_steps = combined_ready[before]
-            combined_bound = max(
-                combined_bound, (prior + work + tail, prior_steps + steps + tail_steps)
-            )
+            combined_bound = max(combined_bound, (prior + work, prior_steps + steps))
         # Local operations can join wires between two cuts. A path chooses one
         # incoming bound at each node, so intervals that can overlap are never
         # added, even when link and local work share the same endpoints.

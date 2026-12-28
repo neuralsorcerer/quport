@@ -13661,43 +13661,108 @@ def test_manifest_params_with_no_json_form_are_compared_by_type() -> None:
         reassemble_distributed_program(mapped, program.local_circuits, retyped, arch)
 
 
-def test_a_circuit_whose_registers_share_bits_is_refused_before_writing(
-    tmp_path: Path,
-) -> None:
-    """Registers sharing bits can only be written as aliases, and Qiskit writes
-    those in a form OpenQASM 3 parsers, its own included, cannot read back. The
-    exporter's own error escaped as a traceback; writing the aliases anyway
-    made files nobody could load. Refuse clearly, leaving the old bundle."""
+def test_saved_overlapping_classical_aliases_keep_wire_identity(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
     from qiskit import qasm3
     from qiskit.circuit import Clbit
+    from qiskit.circuit.classical import expr, types
 
-    from quport.distributed import qasm3_text, write_distributed_program
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
 
     arch = MultiQPUArchitecture(
         MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
     )
-    bits = [Clbit() for _ in range(2)]
-    mapped = QuantumCircuit(
-        QuantumRegister(arch.n_phys, "q"),
-        ClassicalRegister(bits=bits, name="c"),
-        ClassicalRegister(bits=bits[:1], name="first"),
-    )
-    mapped.h(0)
-    mapped.cx(0, 3)
-    mapped.measure(0, bits[0])
-    mapped.measure(3, bits[1])
-    earlier = tmp_path / "remote_ops.json"
-    earlier.write_text("[]\n", encoding="utf-8")
+    bits = [Clbit() for _ in range(4)]
+    forward = ClassicalRegister(bits=[bits[1], bits[3]], name="forward")
+    reverse = ClassicalRegister(bits=[bits[3], bits[1]], name="reverse")
+    first = ClassicalRegister(bits=[bits[3]], name="first")
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.add_bits(bits)
+    mapped.add_register(forward, reverse, first)
+    mapped.measure(0, bits[2])
+    mapped.store(forward, reverse)
+    mapped.store(expr.index(reverse, expr.cast(bits[2], types.Uint(1))), bits[3])
+    with mapped.if_test((first, 1)):
+        mapped.cx(0, 3)
+        mapped.store(reverse, forward)
 
-    with pytest.raises(ValueError, match="registers share bits"):
-        write_distributed_program(split_into_qpus(mapped, arch), tmp_path)
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["remote_ops.json"]
-    assert earlier.read_text(encoding="utf-8") == "[]\n"
+    program = split_into_qpus(mapped, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (manifest,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    remote = replace(
+        program.remote_ops[0],
+        params=tuple(manifest["params"]),
+        control=manifest["control"],
+    )
+    local = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in (0, 1)}
+    exported = qasm3_text(mapped)
+    assert "bit[4] quport_classical_bits;" in exported
+    assert "let forward = quport_classical_bits[{1, 3}];" in exported
+    assert "let reverse = quport_classical_bits[{3, 1}];" in exported
+    assert "let first = quport_classical_bits[{3}];" in exported
+
+    path = tmp_path / "mapped.qasm"
+    path.write_text(exported, encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    for reference in (mapped, loaded):
+        recovered = reassemble_distributed_program(reference, local, [remote], arch)
+        assert recovered.num_clbits == 4
+        assert [
+            (reg.name, [recovered.find_bit(bit).index for bit in reg])
+            for reg in recovered.cregs
+        ] == [("forward", [1, 3]), ("reverse", [3, 1]), ("first", [3])]
+        assert qasm3_text(recovered) == exported
+    assert qasm3_text(loaded) == exported
+
+    local_path = files["qpu_0"]
+    local_path.write_text(
+        local_path.read_text(encoding="utf-8").replace(
+            "let reverse = quport_classical_bits[{3, 1}];",
+            "let reverse = quport_classical_bits[{1, 3}];",
+        ),
+        encoding="utf-8",
+    )
+    local[0] = _load_qasm_circuit(local_path)
+    with pytest.raises(ValueError, match="different classical alias wires"):
+        reassemble_distributed_program(loaded, local, [remote], arch)
 
     plain = QuantumCircuit(2, 2)
     plain.h(0)
     plain.measure([0, 1], [0, 1])
     assert qasm3_text(plain) == qasm3.dumps(plain)
+
+
+def test_classical_alias_backing_does_not_shadow_lexical_storage(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "shadowed.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; '
+        'bit[3] data = "010"; let reversed = data[{2, 1, 0}]; qubit q; '
+        "if (reversed[1]) { uint[2] quport_classical_bits = 2; "
+        "if (data[1]) { uint[2] quport_classical_bits_0 = 0; "
+        "data[2] = quport_classical_bits[1] | quport_classical_bits_0[0]; "
+        "if (data == 6) { x q; } } }",
+        encoding="utf-8",
+    )
+    exported = qasm3_text(_load_qasm_circuit(path))
+    assert "bit[3] quport_classical_bits_1;" in exported
+    assert "uint[2] quport_classical_bits;" in exported
+    assert "uint[2] quport_classical_bits_0;" in exported
+    path.write_text(exported, encoding="utf-8")
+    assert qasm3_text(_load_qasm_circuit(path)) == exported
 
 
 def test_qasm3_text_preserves_symbolic_phase_before_an_early_loop_exit() -> None:
@@ -16342,6 +16407,49 @@ def test_partially_bound_compound_gate_replays_the_original_numeric_stage(
     path.write_text(changed, encoding="utf-8")
     with pytest.raises(ValueError, match="different gate definition"):
         reassemble_distributed_program(_load_qasm_circuit(path), local, remotes, arch)
+
+
+def test_staged_gate_export_avoids_a_lexical_loop_index_name(tmp_path: Path) -> None:
+    from numpy.testing import assert_allclose
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _read_qasm_staged_inputs, qasm3_text
+
+    path = tmp_path / "staged_loop.qasm"
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; '
+        "input float[64] theta; input float[64] axis; input float[64] gain; "
+        "gate pair(a,b) l,r { rz(a+b) l; cx l,r; rx(a-b) r; } "
+        "qubit[2] q; pair((theta+axis)*gain,theta/8+gain) q[0],q[1];",
+        encoding="utf-8",
+    )
+    body = _load_qasm_circuit(path).assign_parameters({"theta": 0.1875})
+    index = Parameter("quport_bound_gate_00000000")
+    body.rz(index, 0)
+    circuit = QuantumCircuit(2)
+    circuit.for_loop(range(2), index, body, circuit.qubits, [])
+
+    exported = qasm3_text(circuit)
+    _, staged = _read_qasm_staged_inputs(exported)
+    assert list(staged.values()) == [0.1875]
+    assert index.name not in staged
+    path.write_text(exported, encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    indexset, loaded_index, loaded_body = loaded.data[0].operation.params
+    assert {
+        parameter.name for parameter in loaded.parameters if parameter != loaded_index
+    } == {"axis", "gain"}
+    assert tuple(indexset) == (0, 1)
+    values = {"axis": 1e-16, "gain": 1e16}
+    for iteration in indexset:
+        expected = body.assign_parameters({**values, index: iteration})
+        actual = loaded_body.assign_parameters({**values, loaded_index: iteration})
+        assert_allclose(
+            Operator(actual).data, Operator(expected).data, rtol=0, atol=1e-15
+        )
 
 
 @pytest.mark.parametrize("name", ["phantom", "angle"])
@@ -19655,11 +19763,12 @@ def test_a_refused_write_creates_no_directory(tmp_path: Path) -> None:
         QuantumRegister(arch.n_phys, "q"),
         ClassicalRegister(bits=bits, name="c"),
         ClassicalRegister(bits=bits[:1], name="first"),
+        ClassicalRegister(0, "empty"),
     )
     mapped.measure(0, bits[0])
     target = tmp_path / "bundle"
 
-    with pytest.raises(ValueError, match="registers share bits"):
+    with pytest.raises(ValueError, match="empty classical alias"):
         write_distributed_program(split_into_qpus(mapped, arch), target)
     assert not target.exists()
 

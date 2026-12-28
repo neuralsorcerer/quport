@@ -78,6 +78,7 @@ from quport._qiskit_compat import (
     _restore_imported_unused_uint_declarations,
 )
 from quport.distributed import (
+    _QASM_CLASSICAL_BACKING_COMMENT,
     _QASM_GATE_MATH_COMMENT,
     _remember_qasm_gate_template,
     _repair_qasm_duration_divisors,
@@ -1276,6 +1277,65 @@ class _ExportedSwitches:
     selectors: dict[int, _SwitchSelector]
 
 
+def _classical_backing_declaration(
+    program: ast.Program, source: str
+) -> ast.ClassicalDeclaration | None:
+    """Recognize a generated storage array whose registers are defined by aliases."""
+    if _QASM_CLASSICAL_BACKING_COMMENT not in source:
+        return None
+    lines = source.splitlines()
+    candidates = [
+        node
+        for node in program.statements
+        if isinstance(node, ast.ClassicalDeclaration)
+        and isinstance(node.type, ast.BitType)
+        and isinstance(node.type.size, ast.IntegerLiteral)
+        and node.type.size.value > 0
+        and node.init_expression is None
+        and not node.annotations
+        and re.fullmatch(r"quport_classical_bits(?:_[0-9]+)?", node.identifier.name)
+        and (span := node.span) is not None
+        and span.start_line >= 2
+        and lines[span.start_line - 2].strip() == _QASM_CLASSICAL_BACKING_COMMENT
+        and not lines[span.start_line - 1][: span.start_column].strip()
+    ]
+    if len(candidates) != 1:
+        return None
+    (declaration,) = candidates
+    backing = declaration.identifier
+
+    def indexed_uses_only(node: object) -> bool:
+        if isinstance(node, ast.Identifier):
+            return node is backing or node.name != backing.name
+        if (
+            isinstance(node, ast.IndexExpression)
+            and isinstance(node.collection, ast.Identifier)
+            and node.collection.name == backing.name
+        ):
+            return indexed_uses_only(node.index)
+        if isinstance(node, ast.IndexedIdentifier) and node.name.name == backing.name:
+            return indexed_uses_only(node.indices)
+        if isinstance(node, ast.QASMNode):
+            return all(map(indexed_uses_only, vars(node).values()))
+        if isinstance(node, (list, tuple)):
+            return all(map(indexed_uses_only, node))
+        return True
+
+    for node in program.statements:
+        if (
+            isinstance(node, ast.AliasStatement)
+            and isinstance(selection := node.value, ast.IndexExpression)
+            and isinstance(selection.collection, ast.Identifier)
+            and selection.collection.name == backing.name
+            and isinstance(selection.index, ast.DiscreteSet)
+            and selection.index.values
+        ):
+            # The writer accesses individual backing bits via indices. Whole
+            # array operands must retain their ordinary storage semantics.
+            return declaration if indexed_uses_only(program) else None
+    return None
+
+
 def _exported_switches(program: ast.Program) -> _ExportedSwitches:
     """Recognize the single-use selector temporaries emitted by Qiskit and QuPort."""
     switch_type = getattr(ast, "SwitchStatement", None)
@@ -1825,6 +1885,7 @@ class _CompatibilityConverter(ConvertVisitor):
         switches: _ExportedSwitches,
         *,
         register_view_operands: set[int],
+        classical_backing: ast.ClassicalDeclaration | None,
         unused_legacy_indices: set[int],
         unused_typed_indices: set[int],
         materialized_indices: set[int],
@@ -1843,6 +1904,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._compound_conditions = compound_conditions
         self._switches = switches
         self._register_view_operands = register_view_operands
+        self._classical_backing = classical_backing
         self._unused_legacy_indices = unused_legacy_indices
         self._unused_typed_indices = unused_typed_indices
         self._materialized_indices = materialized_indices
@@ -3901,10 +3963,9 @@ class _CompatibilityConverter(ConvertVisitor):
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
-        value = None
-        if isinstance(reference, ast.Identifier):
-            value, _ = self._resolve_generic(reference, context, strict=True)
-        elif (
+        value: Any = None
+        source_type = None
+        if (
             isinstance(reference, ast.IndexExpression)
             and (index := _single_index_operand(reference)) is not None
         ):
@@ -3917,18 +3978,29 @@ class _CompatibilityConverter(ConvertVisitor):
                 if not -len(collection) <= position < len(collection):
                     raise_from_node(index, "an alias index is outside its bit array")
                 value = collection[position]
+        else:
+            value, source_type = self._resolve_generic(reference, context, strict=True)
+        kind: import_types.Type
         if isinstance(value, (Clbit, Qubit)):
             # A scalar alias refers to the same wire in this lexical scope.
             kind = (
                 import_types.Bit() if isinstance(value, Clbit) else import_types.Qubit()
             )
-            context.symbol_table.insert(
-                Symbol(node.target.name, value, kind, context.scope, node)
-            )
-            self.register_view_repaired = True
-            return context
-        converted: State = super().visit_AliasStatement(node, context)
-        return converted
+        elif isinstance(source_type, import_types.QubitArray):
+            # Keep aliases as ordered views. Adding another QuantumRegister
+            # for these same wires prevents portable OpenQASM export.
+            value = list(value)
+            if len(value) != len(set(value)):
+                raise CircuitError("Register bits must not be duplicated.")
+            kind = source_type
+        else:
+            converted: State = super().visit_AliasStatement(node, context)
+            return converted
+        context.symbol_table.insert(
+            Symbol(node.target.name, value, kind, context.scope, node)
+        )
+        self.register_view_repaired = True
+        return context
 
     def visit_ForInLoop(self, node: ast.ForInLoop, context: State) -> State:
         if (
@@ -4179,6 +4251,23 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.ClassicalDeclaration, context: State
     ) -> State:
         if id(node) in self._switches.ignored:
+            return context
+        if self._classical_backing is not None and node is self._classical_backing:
+            assert isinstance(node.type, ast.BitType)
+            assert isinstance(node.type.size, ast.IntegerLiteral)
+            width = node.type.size.value
+            bits = [Clbit() for _ in range(width)]
+            context.circuit.add_bits(bits)
+            context.symbol_table.insert(
+                Symbol(
+                    node.identifier.name,
+                    bits,
+                    import_types.BitArray(width),
+                    context.scope,
+                    node,
+                )
+            )
+            self.register_view_repaired = True
             return context
         initializer = node.init_expression
         if isinstance(node.type, ast.BitType) and isinstance(
@@ -5030,6 +5119,7 @@ def load_compatible_qasm3(
         program = openqasm3.parse(source)
     except QASM3ParsingError:
         return None
+    classical_backing = _classical_backing_declaration(program, source)
     switches = (
         _exported_switches(program)
         if required_comparisons and "switch" in source
@@ -5072,6 +5162,7 @@ def load_compatible_qasm3(
         and not compound_conditions
         and not switches.selectors
         and not collector.register_view_operands
+        and classical_backing is None
         and not collector.sized_integer_loops
         and not collector.duration_repaired
         and not collector.compound_durations
@@ -5100,6 +5191,7 @@ def load_compatible_qasm3(
         compound_conditions,
         switches,
         register_view_operands=collector.register_view_operands,
+        classical_backing=classical_backing,
         unused_legacy_indices=unused_legacy_indices,
         unused_typed_indices=retry_unused_indices,
         materialized_indices=materialized_indices,

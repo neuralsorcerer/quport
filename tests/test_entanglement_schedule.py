@@ -1439,6 +1439,108 @@ def test_audit_allows_legacy_rounding_before_a_teleport_source_deadline() -> Non
     assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("case", "makespan", "claim"),
+    [
+        ("host", 100.0, 95.0),
+        ("mixed", 100.0, 95.0),
+        ("overhead", 105.0, 100.0),
+        ("split-preparation", 100.0, 95.0),
+        ("preceding-transfer", 120.0, 115.0),
+        ("multihop", 200.0, 195.0),
+        ("fractional", 1.0, 0.95),
+        ("one-root", 90.0, None),
+        ("prepare-hosts", 80.0, None),
+        ("prepare-before-cut", 100.0, None),
+    ],
+)
+def test_audit_counts_root_preparation_before_link_work_in_scoped_intervals(
+    case: str, makespan: float, claim: float | None
+) -> None:
+    from dataclasses import replace
+
+    from quport.schedule import audit_entanglement_schedule
+
+    multihop = case == "multihop"
+    arch = _arch(
+        n_qpus=9 if multihop else 5,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=2,
+        link_capacity=1,
+        inter_topology="ring" if multihop else "switch",
+    )
+    compute = [block.compute for block in arch.all_blocks()]
+    if multihop:
+        roots = [compute[qpu][0] for qpu in (0, 3, 6)]
+        hosts = [compute[qpu][0] for qpu in (4, 7, 1)]
+        worker = compute[8][0]
+    else:
+        roots, hosts, (worker, spare), earlier_roots, earlier_hosts = compute
+    epr = 0.1 if case == "fractional" else 10.0
+    model = LatencyModel(
+        oneq=epr,
+        twoq=0.0,
+        epr_gen=epr,
+        classical_rtt=0.0,
+        remote_gate_overhead=epr / 2 if case == "overhead" else 0.0,
+    )
+    mapped = QuantumCircuit(arch.n_phys)
+
+    def prepare(wires: list[int], operations: int) -> None:
+        for wire in wires:
+            for _ in range(operations):
+                mapped.h(wire)
+
+    if case == "preceding-transfer":
+        for root, target in zip(earlier_roots, earlier_hosts, strict=True):
+            mapped.cx(root, target)
+        mapped.barrier(*earlier_roots, *roots)
+
+    if case == "split-preparation":
+        prepare(roots, 2)
+        mapped.barrier(*roots, spare)
+        prepare(roots, 2)
+    elif case == "prepare-hosts":
+        prepare(hosts, 4)
+    else:
+        prepare(roots[:1] if case == "one-root" else roots, 4)
+    if case == "prepare-before-cut":
+        mapped.barrier(*roots, spare)
+
+    pairs = list(zip(roots, hosts, strict=True))
+    for root, host in reversed(pairs) if case == "one-root" else pairs:
+        mapped.cx(root, host)
+    if case == "mixed":
+        mapped.barrier(roots[0], hosts[1], worker)
+    else:
+        mapped.barrier(*hosts, worker)
+    prepare([worker], 4)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if case == "preceding-transfer":
+        assert summary.link_busy_time == (((0, 1), 20.0), ((3, 4), 20.0))
+    if multihop:
+        # The three four-hop routes conflict on different links. No single
+        # link can establish their full 120 ticks of serialized transfers.
+        assert max(dict(summary.link_busy_time).values()) == 80.0
+        assert summary.entanglement_time == 480.0
+    if claim is not None:
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {makespan}",
+        )
+    if case == "fractional":
+        accumulated = 0.0
+        for _ in range(10):
+            accumulated += epr
+        legacy = replace(summary, makespan=accumulated)
+        assert legacy.makespan == 0.9999999999999999 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
 @pytest.mark.parametrize("barrier", ["full", "empty", "scoped"])
 @pytest.mark.parametrize(
     ("gate", "phase_time", "claim", "link_floor"),
