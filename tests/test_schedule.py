@@ -1157,6 +1157,8 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
         "symbolic",
         "mixed",
         "mixed_clock_rounded_zero",
+        "mixed_clock_rounded_residue",
+        "mixed_clock_interleaved_residue",
         "subtick",
         "lossy_nonzero_cast",
         "rounded_zero",
@@ -1192,6 +1194,16 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
         delay = Delay(expr.add(Duration.dt(1), Duration.ns(1)))
     elif form == "mixed_clock_rounded_zero":
         delay = Delay(expr.add(Duration.dt(0), Duration.ns(ulp(0.0))))
+    elif form in {"mixed_clock_rounded_residue", "mixed_clock_interleaved_residue"}:
+        tick, large, small = Duration.dt(3), Duration.s(2.0**60), Duration.s(1)
+        if form == "mixed_clock_rounded_residue":
+            lost = expr.sub(expr.add(large, small), large)
+            residue = expr.sub(small, lost)
+            duration = expr.sub(expr.add(tick, residue), tick)
+        else:
+            lost = expr.sub(expr.add(expr.add(large, tick), small), large)
+            duration = expr.sub(expr.add(tick, small), lost)
+        delay = Delay(duration)
     elif form == "subtick":
         delay = Delay(expr.mul(Duration.dt(1), 0.25))
     elif form == "lossy_nonzero_cast":
@@ -1409,10 +1421,199 @@ def test_exact_duration_survives_a_divisor_that_rounds_to_zero() -> None:
         None,
         None,
     )
-    assert _constant_duration_value(expr.cast(quotient, types.Uint(8))) is None
+    assert _constant_duration_value(expr.cast(quotient, types.Uint(8))) == (
+        2,
+        None,
+        None,
+    )
+    assert _constant_duration_value(expr.cast(quotient, types.Uint(1))) is None
     assert _constant_duration_value(expr.div(Duration.dt(4), 2.0)) == (2, 2, "dt")
     with pytest.raises(_ExactDurationZeroDivisor):
         _constant_duration_value(expr.div(Duration.dt(4), expr.sub(quotient, quotient)))
+
+
+@pytest.mark.parametrize("unit", ["dt", "s", "mixed"])
+@pytest.mark.parametrize(
+    "clock_source", ["dt", "backend", "dt-over-backend", "target", "loop"]
+)
+def test_calibrated_timing_recovery_uses_the_effective_clock(
+    clock_source: str, unit: str
+) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.providers.fake_provider import GenericBackendV2
+
+    from quport.distributed import _route_keeping_order
+
+    clock = 0.25
+    basis = ["cx", "delay"]
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    tick = Duration.dt(1) if unit == "dt" else Duration.s(clock)
+    half = expr.div(tick, expr.mul(2.0, divisor))
+    offset = expr.div(Duration.dt(1) if unit == "mixed" else tick, float(2**54))
+    source = QuantumCircuit(2)
+    source.delay(expr.add(half, offset), 0)
+    source.cx(0, 1)
+    options: dict[str, object] = {}
+    if clock_source == "loop":
+        with source.for_loop(range(1)):
+            source.break_loop()
+        options.update(dt=clock, basis_gates=basis)
+    elif clock_source == "backend":
+        options["backend"] = GenericBackendV2(2, dt=clock, basis_gates=basis)
+    else:
+        options["dt"] = clock
+        if clock_source != "dt":
+            options["backend"] = GenericBackendV2(2, dt=2 * clock, basis_gates=basis)
+        if clock_source == "target":
+            options["dt"] = 2 * clock
+            options["target"] = GenericBackendV2(2, dt=clock, basis_gates=basis).target
+
+    result = _route_keeping_order(
+        source, optimization_level=0, seed_transpiler=0, **options
+    )
+    (delay,) = (item.operation for item in result.data if type(item.operation) is Delay)
+    assert (delay.duration, delay.unit) == (1, "dt")
+
+
+@pytest.mark.parametrize(
+    ("form", "clock", "ticks"),
+    [
+        ("integer", 1.0, 2**53 + 1),
+        ("quotient", 1.0, 2**53 + 1),
+        ("tie", 1.0, 2**54 + 2),
+        ("si", 1.0, 2**53 + 1),
+        ("mixed", 1.0, 2**53 + 1),
+        ("literal", 0.3, 15_011_998_757_901_657),
+        ("signed-limit", 1.0, 2**63 - 1),
+    ],
+)
+def test_calibrated_wide_delays_keep_exact_ticks(
+    tmp_path: Path, form: str, clock: float, ticks: int
+) -> None:
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler import Target
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+
+    if form == "literal":
+        delay = Delay(float(2**52 + 1), unit="s")
+    else:
+        duration = {
+            "integer": expr.add(Duration.dt(2**53), Duration.dt(1)),
+            "quotient": expr.div(Duration.dt(2**53 + 1), 1.0),
+            "tie": expr.add(Duration.dt(2**54 + 1), expr.div(Duration.dt(1), 2.0)),
+            "si": expr.add(Duration.s(float(2**53)), Duration.s(1.0)),
+            "mixed": expr.add(Duration.dt(2**53), Duration.s(1.0)),
+            "signed-limit": expr.div(Duration.dt(2**63 - 1), 1.0),
+        }[form]
+        delay = Delay(duration)
+    source = QuantumCircuit(1)
+    source.append(delay, [0])
+    target = Target(num_qubits=1, dt=clock)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    routed = _route_keeping_order(source, target=target, optimization_level=0)
+    operation = routed.data[0].operation
+    assert (operation.duration, operation.unit) == (ticks, "dt")
+    pytest.importorskip("qiskit_qasm3_import")
+    destination = tmp_path / "wide_ticks.qasm"
+    destination.write_text(qasm3_text(routed), encoding="utf-8")
+    operation = _load_qasm_circuit(destination).data[0].operation
+    assert (operation.duration, operation.unit) == (ticks, "dt")
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_calibrated_delays_reject_counts_outside_signed_tick_range(
+    literal: bool,
+) -> None:
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler import Target, TranspilerError
+
+    from quport.distributed import _route_keeping_order
+
+    delay = (
+        Delay(float(2**63), unit="s")
+        if literal
+        else Delay(expr.add(Duration.dt(2**63 - 1), Duration.dt(1)))
+    )
+    source = QuantumCircuit(1)
+    source.append(delay, [0])
+    target = Target(num_qubits=1, dt=1.0)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    with pytest.raises(
+        TranspilerError, match="cannot be represented for native timing"
+    ):
+        _route_keeping_order(source, target=target, optimization_level=0)
+
+
+@pytest.mark.parametrize(
+    ("operand", "ticks"),
+    [
+        ("uint[3](2.5)", 20),
+        ("uint[3](7.75)", 70),
+        ("uint[3](0.5)", 0),
+        ("uint[3](-0.5)", 0),
+        ("float[64](bool(-2.5))", 10),
+        ("(float[64](bool(2.5)) - 1.0)", 0),
+    ],
+)
+def test_float_cast_durations_round_trip_with_their_typed_values(
+    tmp_path: Path, operand: str, ticks: int
+) -> None:
+    from qiskit.circuit import Delay, Parameter
+    from qiskit.transpiler import Target
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+
+    pytest.importorskip("qiskit_qasm3_import")
+    path = tmp_path / "cast-duration.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[2] q; delay[10dt * {operand}] q[0];",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+    portable = qasm3_text(circuit)
+    assert f"delay[{ticks}dt] q[0];" in portable
+    path.write_text(portable, encoding="utf-8")
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=20.0)
+    target = Target(num_qubits=2, dt=1.0)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    expected_makespan = model.oneq if ticks else 0.0
+    for source in (circuit, _load_qasm_circuit(path)):
+        for estimate in _all_estimators():
+            assert estimate(source, arch, model).makespan == expected_makespan
+        routed = _route_keeping_order(source, target=target, optimization_level=0)
+        operation = routed.data[0].operation
+        assert (operation.duration, operation.unit) == (ticks, "dt")
+
+
+@pytest.mark.parametrize("cast", ["boolean", "unsigned"])
+def test_float_timing_casts_track_rounded_and_exact_inputs_separately(
+    cast: str,
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.schedule import _constant_duration_value, _is_zero_delay
+
+    large = float(2**53)
+    rounded_away = expr.sub(expr.add(large, 1.0), large)
+    scalar = expr.cast(expr.sub(1.0, rounded_away), types.Float())
+    numeric = expr.cast(scalar, types.Bool() if cast == "boolean" else types.Uint(2))
+    duration = expr.mul(Duration.dt(10), expr.cast(numeric, types.Float()))
+    assert _constant_duration_value(duration) == (Fraction(0), 10, "dt")
+    assert not _is_zero_delay(Delay(duration))
 
 
 def test_an_exact_zero_with_no_native_result_is_a_schedule_noop() -> None:

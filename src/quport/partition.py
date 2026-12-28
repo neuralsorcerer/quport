@@ -11,7 +11,7 @@ import math
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Context, Decimal
+from decimal import Decimal
 from fractions import Fraction
 from itertools import combinations
 from sys import float_info
@@ -25,6 +25,7 @@ import numpy as np
 # validated once at the public partitioner boundary instead.
 from quport._validation import (
     _coerce_binary_weight,
+    _decimal_work_context,
     _is_integral_index,
     _is_negative_number,
     _precise_unit_endpoint,
@@ -1577,7 +1578,9 @@ def _accept_uphill_move(exponent: Fraction, draw: float) -> bool:
     # Near a seeded draw, use correctly rounded logarithms to enclose the
     # boundary. Increase precision only when it overlaps the exact exponent.
     exact_draw = Decimal.from_float(draw)
-    context = Context(prec=40)
+    # The logarithm is generally inexact. Keep its working range and traps
+    # independent of the application's decimal defaults.
+    context = _decimal_work_context(40)
     while True:
         cutoff_decimal = context.ln(exact_draw)
         if exponent <= Fraction(context.next_minus(cutoff_decimal)):

@@ -292,11 +292,13 @@ _DURATION_UINT_BITWISE = {
 }
 
 
-def _constant_duration_uint(node: expr.Expr) -> int | None:
+def _constant_duration_uint(
+    node: expr.Expr, *, clock_period: Fraction | None
+) -> int | None:
     """Find an unsigned integer agreed on by exact and rounded evaluation."""
     if not isinstance(node.type, types.Uint):
         return None
-    value = _constant_duration_value(node)
+    value = _constant_duration_value(node, clock_period=clock_period)
     if value is None:
         return None
     exact, rounded, unit = value
@@ -312,21 +314,21 @@ def _constant_duration_uint(node: expr.Expr) -> int | None:
 
 
 def _constant_duration_bitwise(
-    node: expr.Binary | expr.Unary, width: int
+    node: expr.Binary | expr.Unary, width: int, *, clock_period: Fraction | None
 ) -> int | None:
     """Evaluate fixed-width bit operations without materializing huge integers."""
     if isinstance(node, expr.Unary):
         if node.operand.type != node.type:
             return None
-        operand = _constant_duration_uint(node.operand)
+        operand = _constant_duration_uint(node.operand, clock_period=clock_period)
         if operand is None or width > max(float_info.max_exp, operand.bit_length()):
             return None
         return ((1 << width) - 1) ^ operand
 
     if node.left.type != node.type:
         return None
-    left = _constant_duration_uint(node.left)
-    right = _constant_duration_uint(node.right)
+    left = _constant_duration_uint(node.left, clock_period=clock_period)
+    right = _constant_duration_uint(node.right, clock_period=clock_period)
     if left is None or right is None:
         return None
     if node.op is expr.Binary.Op.SHIFT_LEFT:
@@ -363,7 +365,9 @@ def _short_circuits_duration_logic(
     return False
 
 
-def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
+def _require_nonzero_duration_divisors(
+    node: expr.Expr, *, clock_period: Fraction | None
+) -> None:
     """Validate scalar and duration divisors independently of the numerator."""
     pending = [node]
     while pending:
@@ -374,7 +378,9 @@ def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
                 expr.Binary.Op.LOGIC_OR,
             ):
                 try:
-                    left = _constant_duration_value(current.left)
+                    left = _constant_duration_value(
+                        current.left, clock_period=clock_period
+                    )
                 except (ArithmeticError, ValueError, RecursionError):
                     left = None
                 if _short_circuits_duration_logic(current.op, left):
@@ -385,7 +391,9 @@ def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
                 and current.left.type.kind is types.Duration
             ):
                 try:
-                    divisor = _constant_duration_value(current.right)
+                    divisor = _constant_duration_value(
+                        current.right, clock_period=clock_period
+                    )
                 except _ExactDurationZeroDivisor:
                     raise
                 except (ArithmeticError, ValueError, RecursionError):
@@ -394,7 +402,11 @@ def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
                     zero = divisor[0] == 0
                 elif current.right.type.kind is types.Duration:
                     totals = _mixed_duration_clock_totals(current.right)
-                    zero = totals is not None and not any(totals.values())
+                    zero = totals is not None and (
+                        not any(totals.values())
+                        if clock_period is None
+                        else totals["dt"] + totals["s"] / clock_period == 0
+                    )
                 else:
                     zero = False
                 if zero:
@@ -409,16 +421,20 @@ def _require_nonzero_duration_divisors(node: expr.Expr) -> None:
 
 
 def _constant_duration_value(
-    node: expr.Expr, *, check_zero_divisors: bool = False
+    node: expr.Expr,
+    *,
+    check_zero_divisors: bool = False,
+    clock_period: Fraction | None = None,
 ) -> _DurationValue | None:
     """Evaluate a constant exactly and track its unit and native calculation.
 
     The native result is unavailable after floating-point overflow or when a
     nonzero exact divisor rounds to zero. Enclosing expressions still track the
-    exact arithmetic when their native inputs are unavailable.
+    exact arithmetic when their native inputs are unavailable. With a calibrated
+    clock period in seconds, both clock units are evaluated in device ticks.
     """
     if check_zero_divisors:
-        _require_nonzero_duration_divisors(node)
+        _require_nonzero_duration_divisors(node, clock_period=clock_period)
     if isinstance(node, expr.Value):
         value = node.value
         if node.type.kind is types.Bool:
@@ -438,7 +454,16 @@ def _constant_duration_value(
             divisor = _DURATION_SI_DIVISORS.get(unit)
             if divisor is None:
                 return None
-            return Fraction(magnitude) / divisor, magnitude / divisor, "s"
+            exact = Fraction(magnitude) / divisor
+            rounded = magnitude / divisor
+            if clock_period is not None:
+                native_ticks = rounded / float(clock_period)
+                return (
+                    exact / clock_period,
+                    native_ticks if math.isfinite(native_ticks) else None,
+                    "dt",
+                )
+            return exact, rounded, "s"
         if _is_integral_index(value):
             literal = int(value)
             # Explicit Float literals can store integer payloads even though
@@ -457,7 +482,7 @@ def _constant_duration_value(
         kind = types.cast_kind(node.operand.type, node.type)
         if kind is types.CastKind.NONE:
             return None
-        operand = _constant_duration_value(node.operand)
+        operand = _constant_duration_value(node.operand, clock_period=clock_period)
         if operand is None:
             return None
         exact, rounded, unit = operand
@@ -471,15 +496,24 @@ def _constant_duration_value(
             return exact, converted, unit
         if kind in {types.CastKind.EQUAL, types.CastKind.LOSSLESS}:
             return operand
-        if node.type.kind is types.Bool and (
-            node.operand.type.kind is types.Uint
-            or (unit is None and _is_proven_duration_zero(operand))
-        ):
+        if node.type.kind is types.Bool:
             return (
                 Fraction(bool(exact)),
                 (int(bool(rounded)) if rounded is not None else None),
                 None,
             )
+        if isinstance(node.type, types.Uint) and node.operand.type.kind is types.Float:
+            # Truncate before testing the range, including fractions that
+            # approach zero from below. Track the binary64 path separately.
+            truncated = int(exact)
+            if truncated < 0 or truncated.bit_length() > node.type.width:
+                return None
+            rounded_integer = int(rounded) if rounded is not None else None
+            if rounded_integer is not None and (
+                rounded_integer < 0 or rounded_integer.bit_length() > node.type.width
+            ):
+                rounded_integer = None
+            return Fraction(truncated), rounded_integer, None
         if (
             isinstance(node.type, types.Uint)
             and exact == rounded
@@ -494,10 +528,12 @@ def _constant_duration_value(
         (isinstance(node, expr.Unary) and node.op is expr.Unary.Op.BIT_NOT)
         or (isinstance(node, expr.Binary) and node.op in _DURATION_UINT_BITWISE)
     ):
-        integer = _constant_duration_bitwise(node, node.type.width)
+        integer = _constant_duration_bitwise(
+            node, node.type.width, clock_period=clock_period
+        )
         return None if integer is None else (Fraction(integer), integer, None)
     if isinstance(node, expr.Unary) and node.op.name == "NEGATE":
-        operand = _constant_duration_value(node.operand)
+        operand = _constant_duration_value(node.operand, clock_period=clock_period)
         if operand is not None:
             exact, rounded, unit = operand
             return -exact, -rounded if rounded is not None else None, unit
@@ -507,7 +543,7 @@ def _constant_duration_value(
         and node.type.kind is types.Bool
         and node.operand.type.kind is types.Bool
     ):
-        operand = _constant_duration_value(node.operand)
+        operand = _constant_duration_value(node.operand, clock_period=clock_period)
         if operand is not None:
             exact, rounded, _ = operand
             return (
@@ -525,10 +561,10 @@ def _constant_duration_value(
             logic = _DURATION_BOOLEAN_LOGIC.get(node.op)
     if arithmetic is None and comparison is None and logic is None:
         return None
-    left = _constant_duration_value(node.left)
+    left = _constant_duration_value(node.left, clock_period=clock_period)
     if logic is not None and _short_circuits_duration_logic(node.op, left):
         return left
-    right = _constant_duration_value(node.right)
+    right = _constant_duration_value(node.right, clock_period=clock_period)
     if left is None or right is None:
         if node.type.kind is not types.Duration:
             return None
@@ -695,6 +731,31 @@ def _mixed_duration_clock_totals(duration: expr.Expr) -> dict[str, Fraction] | N
     return totals if len(totals) == 2 else None
 
 
+def _duration_on_clock(node: expr.Expr, clock: str) -> expr.Expr:
+    """Isolate one clock in a linear duration without regrouping its terms."""
+    if node.type.kind is not types.Duration:
+        return node
+    if isinstance(node, expr.Value) and isinstance(node.value, Duration):
+        source = "dt" if node.value.unit() == "dt" else "s"
+        if source != clock:
+            zero = Duration.dt(0) if clock == "dt" else Duration.s(0)
+            return expr.Value(zero, node.type)
+    elif isinstance(node, expr.Binary):
+        return expr.Binary(
+            node.op,
+            _duration_on_clock(node.left, clock),
+            _duration_on_clock(node.right, clock),
+            node.type,
+        )
+    elif isinstance(node, expr.Unary):
+        return expr.Unary(node.op, _duration_on_clock(node.operand, clock), node.type)
+    elif isinstance(node, expr.Cast):
+        return expr.Cast(
+            _duration_on_clock(node.operand, clock), node.type, implicit=node.implicit
+        )
+    return node
+
+
 def _is_zero_delay(operation: object) -> bool:
     """Recognize an idle-wire reference that consumes no modeled time."""
     if not isinstance(operation, Delay):
@@ -707,14 +768,23 @@ def _is_zero_delay(operation: object) -> bool:
     if isinstance(duration, expr.Expr):
         try:
             result = _constant_duration_value(duration)
+            # A rounded zero can hide a positive duration, and rounded arithmetic
+            # can leave a residue in an expression that cancels exactly.
+            if result is not None:
+                return _is_proven_duration_zero(result)
+            totals = _mixed_duration_clock_totals(duration)
+            if totals is None or any(totals.values()):
+                return False
+            # Exact clock totals lose the authored grouping. Check each clock
+            # separately so a rounded residue cannot disappear in that sum.
+            return all(
+                (value := _constant_duration_value(_duration_on_clock(duration, clock)))
+                is not None
+                and _is_proven_duration_zero(value)
+                for clock in totals
+            )
         except (ArithmeticError, ValueError, RecursionError):
             return False
-        # A rounded zero can hide a positive duration, and rounded arithmetic
-        # can leave a residue in an expression that cancels exactly.
-        if result is not None:
-            return _is_proven_duration_zero(result)
-        totals = _mixed_duration_clock_totals(duration)
-        return totals is not None and not any(totals.values())
     return isinstance(duration, Real) and duration == 0
 
 

@@ -152,10 +152,10 @@ def _written_scope_vars(
 
 
 def _rename_shadowing_scope_identifiers(
-    block: QuantumCircuit, variables: tuple[expr.Var, ...]
+    block: QuantumCircuit, outer: tuple[expr.Var | expr.Stretch, ...]
 ) -> QuantumCircuit:
-    """Make room to capture an outer variable without changing local references."""
-    names = {var.name for var in variables}
+    """Avoid collisions with outer declarations without changing local references."""
+    names = {identifier.name for identifier in outer}
     shadows = [
         identifier
         for identifier in (
@@ -500,23 +500,32 @@ def _transpile_preserving_unused_uint_declarations(
     return result
 
 
-def _needs_duration_expression_guard(duration: expr.Expr) -> bool:
+def _needs_duration_expression_guard(
+    duration: expr.Expr, *, calibrated: bool = False
+) -> bool:
     """Find operands that Qiskit's unit converter rejects before evaluation."""
     units: set[str] = set()
     pending = [duration]
     while pending:
         operand = pending.pop()
-        if operand.type.kind in (types.Uint, types.Bool) or (
-            isinstance(operand, expr.Value) and isinstance(operand.value, int)
+        if (
+            operand.type.kind in (types.Uint, types.Bool)
+            or isinstance(operand, expr.Unary)
+            or isinstance(operand, expr.Value)
+            and isinstance(operand.value, int)
         ):
             return True
-        if isinstance(operand, expr.Value) and isinstance(operand.value, Duration):
+        if (
+            not calibrated
+            and isinstance(operand, expr.Value)
+            and isinstance(operand.value, Duration)
+        ):
             units.add("dt" if operand.value.unit() == "dt" else "s")
             if len(units) > 1:
                 return True
         elif isinstance(operand, expr.Binary):
             pending.extend((operand.left, operand.right))
-        elif isinstance(operand, expr.Cast | expr.Unary):
+        elif isinstance(operand, expr.Cast):
             pending.append(operand.operand)
     return False
 
@@ -525,28 +534,76 @@ def _duration_has_stretch(duration: expr.Expr) -> bool:
     return any(isinstance(var, expr.Stretch) for var in expr.iter_identifiers(duration))
 
 
-def _is_negative_target_duration(duration: expr.Expr, dt: float) -> bool:
-    """Recognize constant mixed-clock timing that the target rounds below zero."""
+def _native_duration_operand(
+    exact: Fraction, clock: str | None
+) -> tuple[int | float | expr.Expr, str] | None:
+    """Represent an exact duration using operands the native evaluator supports."""
+    from .distributed import _exact_qasm_duration_literal, _exact_qasm_duration_quotient
+
+    if (literal := _exact_qasm_duration_literal(exact, clock)) is not None:
+        return literal
+    if (quotient := _exact_qasm_duration_quotient(exact, clock)) is not None:
+        return quotient, "expr"
+    return None
+
+
+def _exact_device_ticks(exact: Fraction, *, label: str) -> tuple[int, str]:
+    """Round a proved duration once, within the SDK's signed tick range."""
+    ticks = round(exact)
+    if 0 <= ticks < 2**63:
+        return ticks, "dt"
+    raise TranspilerError(f"{label} cannot be represented for native timing.")
+
+
+def _recover_calibrated_duration(
+    duration: expr.Expr, dt: float, *, label: str, finalize_ticks: bool
+) -> tuple[int, str] | None:
+    """Recover a constant duration in ticks when native timing cannot use it."""
     from qiskit.transpiler.passes.scheduling.time_unit_conversion import (
         _EvalDurationImpl,
     )
 
-    from .schedule import _mixed_duration_clock_totals
+    from .schedule import _constant_duration_value, _ExactDurationZeroDivisor
 
-    totals = _mixed_duration_clock_totals(duration)
-    if totals is None or totals["dt"] + totals["s"] / Fraction(dt) >= 0:
-        return False
-    # Use the same grouping and unit conversion as the native timing pass.
-    # Its final whole-tick rounding can make near-zero results valid.
+    clock_period = Fraction(dt)
     try:
-        native = duration.accept(_EvalDurationImpl(dt))
-    except (ArithmeticError, ValueError, RecursionError, TranspilerError):
-        return False
-    return isfinite(native) and round(native) < 0
+        value = _constant_duration_value(
+            duration, check_zero_divisors=True, clock_period=clock_period
+        )
+    except _ExactDurationZeroDivisor as error:
+        raise TranspilerError(f"{label} has an exact zero divisor.") from error
+    except (ArithmeticError, ValueError, RecursionError):
+        return None
+    if value is None or _duration_has_stretch(duration):
+        return None
+    exact = value[0]
+    if not _needs_duration_expression_guard(duration, calibrated=True):
+        try:
+            native = duration.accept(_EvalDurationImpl(dt))
+        except ArithmeticError:
+            native = None
+        except (ValueError, RecursionError, TranspilerError):
+            return None
+        if (
+            native is not None
+            and isfinite(native)
+            and round(native) >= 0
+            and (not finalize_ticks or max(exact, native) < 2**53)
+        ):
+            # Keep native rounding while binary64 can represent consecutive
+            # tick counts. The outer timing pass divides even integer results
+            # by a float and can lose ticks above this range.
+            return None
+    if exact < 0:
+        raise TranspilerError(f"{label} resolves to a negative duration.")
+
+    # Round the exact ticks once. Passing a fractional replacement through
+    # the SDK could round it to a half-tick before the integer rounding.
+    return _exact_device_ticks(exact, label=label)
 
 
 def _check_constant_duration(
-    duration: object, *, label: str, target_dt: float | None = None
+    duration: object, *, label: str
 ) -> tuple[Fraction, int | float | None, str | None] | None:
     """Check authored timing literals and return any exact expression proof."""
     from .distributed import _require_finite_qasm_number
@@ -577,28 +634,65 @@ def _check_constant_duration(
         raise TranspilerError(f"{label} has an exact zero divisor.") from error
     except (ArithmeticError, ValueError, RecursionError):
         return None
-    negative = (
-        value[0] < 0
-        if value is not None
-        else target_dt is not None
-        and 0 < target_dt <= float_info.max
-        and _is_negative_target_duration(duration, target_dt)
-    )
-    if negative:
+    if value is not None and value[0] < 0:
         raise TranspilerError(f"{label} resolves to a negative duration.")
     return value
 
 
 def _recover_native_duration(
-    duration: object, *, label: str, target_dt: float | None
+    duration: object,
+    *,
+    label: str,
+    target_dt: float | None,
+    authored_unit: str | None = None,
+    finalize_ticks: bool = False,
 ) -> tuple[int | float | expr.Expr, str] | None:
     """Give native timing an exact operand it can evaluate."""
-    value = _check_constant_duration(duration, label=label, target_dt=target_dt)
-    if value is None or value[1] is not None:
+    value = _check_constant_duration(duration, label=label)
+    dt = (
+        target_dt if target_dt is not None and 0 < target_dt <= float_info.max else None
+    )
+    if value is None:
+        if dt is not None:
+            if isinstance(duration, expr.Expr):
+                return _recover_calibrated_duration(
+                    duration, dt, label=label, finalize_ticks=finalize_ticks
+                )
+            if (
+                finalize_ticks
+                and authored_unit is not None
+                and isinstance(duration, (int, float))
+            ):
+                from .schedule import _DURATION_SI_DIVISORS
+
+                if (divisor := _DURATION_SI_DIVISORS.get(authored_unit)) is not None:
+                    exact = Fraction(duration) / (divisor * Fraction(dt))
+                    if exact >= 2**53:
+                        return _exact_device_ticks(exact, label=label)
         return None
+    assert isinstance(duration, expr.Expr)
+    if value[1] is not None:
+        if _duration_has_stretch(duration):
+            return None
+        if dt is not None:
+            # Conversion can round each SI literal before evaluating the
+            # expression, even when its uncalibrated result is nonnegative.
+            return _recover_calibrated_duration(
+                duration, dt, label=label, finalize_ticks=finalize_ticks
+            )
+        if value[1] >= 0 and not _needs_duration_expression_guard(duration):
+            return None
+        if (operand := _native_duration_operand(value[0], value[2])) is not None:
+            return operand
+        raise TranspilerError(f"{label} cannot be represented for native timing.")
+    if finalize_ticks and dt is not None and value[2] in ("dt", "s"):
+        # The calibrated pass will turn this outer delay into ticks. Avoid
+        # sending the exact repair through a second binary64 evaluation.
+        exact = value[0] / Fraction(dt) if value[2] == "s" else value[0]
+        return _exact_device_ticks(exact, label=label)
     from qiskit.qasm3.exceptions import QASM3ExporterError
 
-    from .distributed import _exact_qasm_duration_quotient, _qasm_duration_parts
+    from .distributed import _qasm_duration_parts
 
     try:
         normalized, unit = _qasm_duration_parts(duration, "expr")
@@ -611,9 +705,9 @@ def _recover_native_duration(
     ):
         # The OpenQASM operand can still use types rejected by the SDK's
         # timing visitor. A quotient of a duration and a float is supported.
-        normalized = _exact_qasm_duration_quotient(value[0], value[2])
-        if normalized is None:
-            raise TranspilerError(f"{label} cannot be represented for native timing.")
+        if (operand := _native_duration_operand(value[0], value[2])) is not None:
+            return operand
+        raise TranspilerError(f"{label} cannot be represented for native timing.")
     return normalized, unit
 
 
@@ -648,12 +742,10 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
         exact, rounded, unit = result
         if unit not in {"dt", "s"} or exact < 0:
             return None
-        if rounded is None:
-            # The exact duration is defined even though the SDK's staged
-            # binary64 arithmetic could not evaluate it.
+        if rounded is None or rounded < 0:
+            # Preserve a proved nonnegative duration when the SDK's staged
+            # binary64 calculation fails or leaves a negative residue.
             return delay, unit
-        if rounded < 0:
-            return None
         if unit == "s":
             try:
                 exact_seconds = float(exact)
@@ -794,7 +886,7 @@ def _transpile_preserving_delay_precision(
 
     def transform(
         source: QuantumCircuit,
-        transform_delay: Callable[[Delay, str | None], Delay],
+        transform_delay: Callable[[Delay, str | None, bool], Delay],
         *,
         prepare_timing: bool = False,
     ) -> QuantumCircuit:
@@ -814,7 +906,9 @@ def _transpile_preserving_delay_precision(
         for index, item in enumerate(items):
             operation = item.operation
             if type(operation) is Delay:
-                replacement = transform_delay(operation, overrides.get(index))
+                replacement = transform_delay(
+                    operation, overrides.get(index), source is circuit
+                )
             elif isinstance(operation, ControlFlowOp):
                 recovered = None
                 if prepare_timing and isinstance(operation, BoxOp):
@@ -855,9 +949,13 @@ def _transpile_preserving_delay_precision(
             out.append(updates.get(index, item))
         return out
 
-    def prepare_native(delay: Delay, _: str | None) -> Delay:
+    def prepare_native(delay: Delay, _: str | None, outer_scope: bool) -> Delay:
         recovered = _recover_native_duration(
-            delay.duration, label="A delay expression", target_dt=target_dt
+            delay.duration,
+            label="A delay expression",
+            target_dt=target_dt,
+            authored_unit=delay.unit,
+            finalize_ticks=outer_scope,
         )
         if recovered is None:
             return delay
@@ -868,7 +966,7 @@ def _transpile_preserving_delay_precision(
     if native_timing:
         return run(transform(circuit, prepare_native, prepare_timing=True))
 
-    def prepare(delay: Delay, clock_override: str | None) -> Delay:
+    def prepare(delay: Delay, clock_override: str | None, _: bool) -> Delay:
         plan = (
             _delay_precision_plan(delay)
             if clock_override is None
@@ -896,7 +994,7 @@ def _transpile_preserving_delay_precision(
         # and the SDK has no unit arithmetic to perform on its parameter.
         return Delay(token, unit=plan[1])
 
-    def restore(delay: Delay, _: str | None) -> Delay:
+    def restore(delay: Delay, _: str | None, _outer_scope: bool) -> Delay:
         duration = delay.duration
         if not isinstance(duration, Parameter) or duration not in protected:
             return delay

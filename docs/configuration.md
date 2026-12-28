@@ -49,7 +49,8 @@ fabrics), `link_capacity`, and the transpiler settings: `layout_method` and
 `routing_method` must name installed Qiskit plugins, and every `basis_gates`
 entry must be a standard Qiskit gate on one or two qubits (so not
 `global_phase`, which Qiskit refuses next to a coupling map) or a control-flow
-operation such as `if_else`.
+operation such as `if_else`. Circuits with classical stores that would otherwise
+use `lookahead` routing use the basic router to preserve those stores.
 
 `MultiQPUConfig` stores any integral value of an integer field -- a NumPy
 integer, an `int` subclass -- as a plain `int`, so such a config works

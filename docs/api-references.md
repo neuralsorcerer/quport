@@ -253,9 +253,19 @@ These checks also apply when a calibrated target supplies the clock. Constant
 grouped and scaled mixed-clock durations inside delays and boxes are checked
 using the target's whole-tick rounding. When a nonzero divisor rounds to zero
 in binary64 or an intermediate result overflows, compilation uses exact
-arithmetic to establish the duration. OpenQASM export
-preserves the exact result when it can express the duration as a literal or
-equivalent arithmetic.
+arithmetic to establish the duration, using the target's clock when needed.
+When the native timing pass cannot evaluate a constant typed expression,
+calibrated compilation converts its exact duration directly to whole ticks.
+Recovered top-level delays round once using the effective clock supplied by the
+target, an explicit `dt`, or the backend.
+Calibrated top-level delays beyond binary64's consecutive integer range round
+directly to signed device ticks to preserve the exact tick count.
+OpenQASM reload recovers the written integer when parser rounding would move a
+valid device-tick literal out of that range.
+In timing expressions, an unsigned cast of a floating-point value truncates
+toward zero when the result fits. A Boolean cast tests for a nonzero value.
+OpenQASM export preserves the exact result when it can express the duration as
+a literal or equivalent arithmetic.
 In a duration expression, a Boolean operand that is decisive under both
 exact and rounded evaluation short-circuits `&&` and `||`. Divisors in an
 unevaluated branch do not affect the duration.
@@ -268,7 +278,9 @@ parser.
 Classical registers retain their source names through layout and routing.
 When a classical register is named `q`, QuPort gives the physical quantum
 register a distinct name. This also applies to registers referenced inside
-control-flow blocks.
+control-flow blocks. Inlining a custom instruction also retains captures of
+the caller's existing variables and stretches. Classical aliases created
+during inlining keep operand order and receive fresh names when needed.
 
 With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
@@ -314,7 +326,8 @@ supported delay and box duration expressions. Export preserves a box's stretch
 expression when the SDK leaves its unit unspecified.
 If a declaration shadows a name already captured by the current block, the
 loader gives the new declaration a fresh internal name and preserves the
-binding of each earlier reference.
+binding of each earlier reference. Export also protects uses of outer wires
+and input parameters from declarations brought to the start of a block.
 Export and bundle reassembly preserve explicitly widened unsigned operands in
 arithmetic, comparisons, bitwise operations, Boolean expressions, and shifts,
 including nested expressions. Value expressions retain implicit conversions
@@ -333,14 +346,27 @@ A discrete bit selection uses the written order in predicates and switch
 targets, including when it reads the same source bit more than once.
 A constant index into a reordered slice reads just its selected source bit.
 A lossless unsigned cast of a constant index also reads only the selected bit.
+A runtime index into a slice or a discrete selection of distinct classical bits
+can serve as a single-bit assignment target. It uses the selection's written order.
 An alias declared with `let` can name a single classical bit selected by a
 constant index, including from a reordered view. Measurements and controls
 through the alias use that bit in its original register.
 Measurement targets and classical views also accept fixed indices and range
 endpoints written as sized integer casts, such as `c[uint[2](2)]`.
+An index may add, subtract, or multiply same-width signed constants when
+each intermediate result fits that width. Constant signed negation also
+requires its result to fit. Gates, resets, and explicit barrier
+operands must select at least one qubit. An operandless barrier still applies
+to its current scope. A measurement between two empty views adds no operations.
 A runtime index over a supported unsigned view uses the view's declared order.
 Boolean casts test signed views for a nonzero value. A same-width unsigned cast
 of a signed view preserves its bit pattern and bit order.
+Casting a Boolean to a signed type yields zero or one when the value fits.
+Casting an unsigned integer to a wider signed type preserves its value.
+Widening a signed value preserves its sign. A repeated same-width signed cast
+keeps the selected bits and their order.
+Comparing signed operands of different widths sign-extends the narrower
+operand to the wider type.
 A signed one-bit cast such as `int[1](c[2])` reads a set bit as `-1` in
 comparisons and switch cases.
 Indexing into a sized signed value reads its bit pattern. A fixed index into
@@ -747,7 +773,8 @@ Field meanings:
   local program. When a gate argument reduces exactly to a literal or one
   parameter, the manifest keeps the value or name that OpenQASM writes.
   Symbolic arguments retain only the input aliases that appear in the emitted
-  expression.
+  expression. For a partially bound gate, verified aliases restore the source
+  input order used to record its gate definition.
 - `qpu0_marker`, `qpu1_marker`: position of the operation's synchronization
   barrier among all barriers of each QPU's program (see `split_into_qpus` above);
 - `operands`: every operand as a `(qpu, phys)` pair, in operand order;
@@ -904,9 +931,10 @@ boxes and delays when one portable literal preserves the exact duration and
 the scheduler's zero classification. It also uses exact literals or equivalent
 arithmetic for durations with rounded-zero divisors or overflowing intermediate
 results. The loader reconstructs supported constant duration expressions
-that need to retain their arithmetic, including
-exact integer literals in device cycles. Export spells out implicit scalar
-casts in timing expressions so reloading keeps their widths and rounding.
+that need to retain their arithmetic, including exact integer literals in
+device cycles and scalar integer operands wider than 64 bits. Export spells
+out implicit scalar casts in timing expressions so reloading keeps their
+widths and rounding.
 Bind numeric delay parameters before exporting the circuit.
 Picosecond values whose nanosecond spelling would lose precision use an
 equivalent duration quotient, including positive values below the smallest
@@ -928,8 +956,8 @@ declared width even when it exceeds the binary64 range. If
 binary64 evaluation fails because a nonzero divisor rounds to zero or an
 intermediate result overflows, the exact result determines whether the delay
 is zero. The check also includes a stretch subtracted from itself or multiplied
-by a constant zero. A constant delay that cancels both of its clock components
-also contributes no modeled work.
+by a constant zero. A constant delay that cancels both clock components also
+contributes no modeled work when each available rounded result agrees.
 QuPort can use these delays to preserve otherwise idle qubit references in
 OpenQASM.
 In an entanglement schedule, a nonzero delay on a root waits for earlier work

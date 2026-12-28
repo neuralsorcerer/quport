@@ -3695,8 +3695,14 @@ def test_qasm_loader_rejects_unproven_signed_switch_encodings(
             "c[1] && ((uint[2](c[3]) | uint[2](c[2]) << 1) ^ 2) >= 1",
             (1, 2, 3),
         ),
+        (
+            "int[4](c) < int[3](d[2:-1:0])",
+            "(c ^ 8) < (uint[4](uint[3](d[0]) << 2 | (uint[3](d[2]) | uint[3](d[1]) << 1))"
+            " - (uint[4]((uint[3](d[0]) << 2 | (uint[3](d[2]) | uint[3](d[1]) << 1))[2]) << 3) ^ 8)",
+            tuple(range(7)),
+        ),
     ],
-    ids=["sign", "registers", "literal-first", "equality", "compound-slice"],
+    ids=["sign", "registers", "literal-first", "equality", "compound-slice", "widened"],
 )
 def test_persisted_qasm_controls_keep_signed_comparisons(
     tmp_path: Path, predicate: str, lowered: str, accesses: tuple[int, ...]
@@ -3748,7 +3754,7 @@ def test_persisted_qasm_controls_keep_signed_comparisons(
         "int[3](c) < 0",
         "int[4](c) < 8",
         "int[4](c) < uint[4](d)",
-        "int[4](c) < int[3](d[2:-1:0])",
+        "int[4](c) < int[4](d[2:-1:0])",
         "int[2](c[2]) < 0",
         "int[1](bool(c[2])) < 0",
     ],
@@ -4948,6 +4954,67 @@ def test_qasm_loader_resolves_descending_qubit_alias_uses(tmp_path: Path) -> Non
     with pytest.raises(typer.BadParameter, match="index out of range") as error:
         _load_qasm_circuit(path)
     assert isinstance(error.value.__cause__, IndexError)
+
+
+@pytest.mark.parametrize(
+    ("declaration", "operand", "local", "wire"),
+    [
+        ("qubit[2] data;", "data[1]", "data", 1),
+        ("qubit data;", "data", "_qubit0", 0),
+    ],
+)
+def test_qasm_export_preserves_quantum_wires_before_a_local_declaration(
+    tmp_path: Path, declaration: str, operand: str, local: str, wire: int
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "shadowed_wire.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; '
+        f"{declaration} bit flag; if (flag) {{ x {operand}; uint[2] {local} = 1; }}",
+        encoding="utf-8",
+    )
+
+    source = qasm3_text(_load_qasm_circuit(path))
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+
+    (branch,) = reloaded.data
+    (body,) = branch.operation.blocks
+    gate, store = body.data
+    assert gate.operation.name == "x"
+    assert branch.qubits[body.find_bit(gate.qubits[0]).index] == reloaded.qubits[wire]
+    assert store.operation.lvalue.standalone and store.operation.rvalue.value == 1
+    assert qasm3_text(reloaded) == source
+
+
+def test_qasm_export_preserves_gate_inputs_before_a_local_declaration(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.distributed import qasm3_text
+
+    path = tmp_path / "shadowed_input.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; input float[64] angle_input; '
+        "qubit data; bit flag; if (flag) { rz(angle_input) data; "
+        "uint[2] angle_input = 1; }",
+        encoding="utf-8",
+    )
+
+    source = qasm3_text(_load_qasm_circuit(path))
+    path.write_text(source, encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+
+    (angle,) = reloaded.parameters
+    (branch,) = reloaded.data
+    (body,) = branch.operation.blocks
+    gate, store = body.data
+    assert angle.name == "angle_input"
+    assert gate.operation.name == "rz" and gate.operation.params == [angle]
+    assert store.operation.lvalue.standalone and store.operation.rvalue.value == 1
+    assert qasm3_text(reloaded) == source
 
 
 def test_compile_dist_publishes_overlapping_classical_aliases(tmp_path: Path) -> None:

@@ -2687,11 +2687,12 @@ def test_annealing_rounds_the_geometric_midpoint_before_acceptance() -> None:
     assert anneal.best_objective == 43 * coefficient
 
 
+@pytest.mark.parametrize("strict_decimal_defaults", [False, True])
 @pytest.mark.parametrize("accept_first", [False, True])
 def test_annealing_keeps_an_uphill_probability_above_the_seeded_draw(
-    accept_first: bool,
+    accept_first: bool, strict_decimal_defaults: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from decimal import Context, Decimal
+    from decimal import Context, Decimal, DefaultContext, Inexact
     from fractions import Fraction
 
     paths = all_pairs_shortest_paths([[1, 2], [0, 2], [0, 1]])
@@ -2717,6 +2718,8 @@ def test_annealing_keeps_an_uphill_probability_above_the_seeded_draw(
     draw = float.fromhex("0x1.9ea70df588b3cp-2")
     threshold = Fraction(Context(prec=80).ln(Decimal.from_float(draw)))
     assert (-4 / Fraction(temperature) > threshold) == accept_first
+    if strict_decimal_defaults:
+        monkeypatch.setitem(DefaultContext.traps, Inexact, True)
 
     result, _, anneal = tpccap_sa_partition(
         6,

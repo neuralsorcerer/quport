@@ -328,6 +328,67 @@ def test_duration_round_trip_when_nonzero_divisor_rounds_to_zero(
 
 
 @pytest.mark.parametrize(
+    "operands",
+    [
+        "uint[65]({high}) - uint[65]({low})",
+        "uint[65]({high}) - {low}",
+        "{high} - uint[65]({low})",
+        "{high} - {low}",
+    ],
+)
+def test_wide_timing_operands_keep_adjacent_integer_values(
+    tmp_path: Path, operands: str
+) -> None:
+    from fractions import Fraction
+
+    from quport.pipeline import _translate_to_basis
+    from quport.schedule import _constant_duration_value
+
+    low = 1 << 64
+    divisor = operands.format(high=low + 1, low=low)
+    path = tmp_path / "wide_timing_divisor.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; delay[4ns / ({divisor})] q;",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("u", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled):
+        duration = circuit.data[0].operation.duration
+        assert isinstance(duration, expr.Expr)
+        assert _constant_duration_value(duration) == (Fraction(4, 10**9), 4e-9, "s")
+
+    delay = _load_qasm_circuit(path).data[0].operation
+    assert (delay.duration, delay.unit) == (4, "ns")
+
+
+def test_wide_timing_float_casts_retain_an_exact_and_a_rounded_result(
+    tmp_path: Path,
+) -> None:
+    from fractions import Fraction
+
+    from quport.schedule import _constant_duration_value
+
+    low = 1 << 64
+    path = tmp_path / "wide_float_timing_cast.qasm"
+    path.write_text(
+        "OPENQASM 3.0; qubit q; "
+        f"delay[4ns * (float[64]({low + 1}) / float[64]({low}))] q;",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    expected = Fraction(4 * (low + 1), low * 10**9)
+    for circuit in (original, _load_qasm_circuit(path)):
+        duration = circuit.data[0].operation.duration
+        assert isinstance(duration, expr.Expr)
+        assert _constant_duration_value(duration) == (expected, 4e-9, "s")
+
+
+@pytest.mark.parametrize(
     "expression",
     [
         "4ns / ((9007199254740992.0 + 0.0) - 9007199254740992.0)",
@@ -335,6 +396,7 @@ def test_duration_round_trip_when_nonzero_divisor_rounds_to_zero(
         "4ns / (9007199254740992.0 - (9007199254740992.0 + 1.0))",
         "4ns * (1.0 / (9007199254740992.0 - (9007199254740992.0 + 1.0)))",
         "4ns / (1.0 - ((9007199254740992.0 + 1.0) - 9007199254740992.0))",
+        "4ns / (uint[65](18446744073709551617) - 18446744073709551617)",
     ],
 )
 def test_duration_recovery_rejects_true_zero_divisors_and_negative_time(
@@ -478,6 +540,9 @@ def test_exported_switch_can_reload_a_declared_selector_in_its_scope(
     [
         ("mode", "uint[2](3) + uint[2](2)", 1),
         ("int[2](mode)", "int[2](uint[2](2) + uint[2](1))", 3),
+        ("int[2](mode)", "int[2](-2) + int[2](1)", 3),
+        ("int[2](mode)", "int[2](int[3](-2) + int[3](1))", 3),
+        ("mode", "-int[3](-1)", 1),
     ],
 )
 def test_authored_switch_labels_fold_typed_arithmetic_before_encoding(
@@ -499,6 +564,73 @@ def test_authored_switch_labels_fold_typed_arithmetic_before_encoding(
         ((labels, block),) = switch.cases_specifier()
         assert labels == (encoded_label,)
         assert block.data[0].operation.name == "x"
+
+
+def test_signed_switch_case_requires_representable_intermediate_results(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "overflowing_case_label.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; uint[2] mode = 1; '
+        "switch (int[2](mode)) { "
+        "case (int[2](1) + int[2](1)) - int[2](1) { x q; } }",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    "selector, width",
+    [
+        ("int[3](-2) + int[3](1)", 3),
+        ("-int[3](1)", 3),
+        ("int[65](-2) + int[65](1)", 65),
+    ],
+)
+def test_signed_constant_switch_selectors_keep_their_width_and_case(
+    tmp_path: Path, selector: str, width: int
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "signed_switch_selector.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        f"switch ({selector}) {{ case -1 {{ rx(0.25) q; }} case 0 {{ rx(2) q; }} }}",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        switch = circuit.data[0].operation
+        assert switch.target.type == types.Uint(width)
+        assert [labels for labels, _ in switch.cases_specifier()] == [
+            ((1 << width) - 1,),
+            (0,),
+        ]
+        assert _run_typed_loop(circuit) == (None, [0.25])
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "switch (int[2](1) + int[2](1)) { case -2 { x q; } }",
+        "switch (int[3](-2) + int[3](1)) { case 7 { x q; } }",
+        "if ((int[2](1) + int[2](1)) - int[2](1) == int[2](1)) { x q; }",
+    ],
+)
+def test_signed_constant_control_expressions_require_proven_widths(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "unproven_signed_control.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; ' + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
 
 
 def test_bit_and_register_assignments_round_trip_without_typed_syntax(
@@ -613,11 +745,49 @@ def test_assignment_to_one_bit_of_a_view_uses_original_storage(
         assert _run_typed_loop(circuit) == (None, [0.25])
 
 
+@pytest.mark.parametrize("selection", ["{3, 1}", "3:-2:1"])
+@pytest.mark.parametrize("index, result", [(0, 12), (1, 6)])
+def test_runtime_assignment_into_a_view_keeps_its_wire_order(
+    tmp_path: Path, selection: str, index: int, result: int
+) -> None:
+    from quport.config import MultiQPUConfig
+    from quport.pipeline import map_and_transpile
+
+    path = tmp_path / "runtime_view_assignment.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags = "0100"; '
+        f"uint[1] index = {index}; "
+        f"if (flags[2]) {{ flags[{selection}][index] ^= flags[2]; }} "
+        f"if (flags == {result}) {{ rx(0.25) q; }}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=0,
+        basis_gates=("rx", "cx"),
+        optimization_level=0,
+    )
+    mapped = map_and_transpile(loaded, config, seed=0).mapped_circuit
+
+    for original in (loaded, mapped):
+        path.write_text(qasm3_text(original), encoding="utf-8")
+        for circuit in (original, _load_qasm_circuit(path)):
+            flags, view = circuit.cregs
+            assert list(view) == [flags[3], flags[1]]
+            (binder,) = circuit.iter_declared_vars()
+            (body,) = circuit.data[2].operation.blocks
+            (assignment,) = body.data
+            assert assignment.operation.lvalue == expr.index(view, binder)
+            assert _run_typed_loop(circuit) == (None, [0.25])
+
+
 @pytest.mark.parametrize(
     "assignment",
     [
         'flags[0:2][0:1] = "01";',
-        "flags[0:2][i] = true;",
+        "flags[{0, 0}][i] = true;",
         "flags[0:2][3] = true;",
     ],
 )
@@ -1126,6 +1296,7 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
         expr.Binary.Op.BIT_AND: and_,
         expr.Binary.Op.BIT_OR: or_,
         expr.Binary.Op.BIT_XOR: xor,
+        expr.Binary.Op.LOGIC_AND: and_,
         expr.Binary.Op.SHIFT_LEFT: lshift,
         expr.Binary.Op.SHIFT_RIGHT: rshift,
     }
@@ -1144,8 +1315,10 @@ def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
         if isinstance(node, expr.Cast):
             raw = value(node.operand)
         elif isinstance(node, expr.Unary):
-            assert node.op is expr.Unary.Op.BIT_NOT
             operand = value(node.operand)
+            if node.op is expr.Unary.Op.LOGIC_NOT:
+                return int(not operand)
+            assert node.op is expr.Unary.Op.BIT_NOT
             raw = operand ^ 1 if isinstance(node.type, types.Bool) else ~operand
         else:
             assert isinstance(node, expr.Binary)
@@ -1712,13 +1885,23 @@ def test_direct_quantum_operands_preserve_sized_indices(
     ("statement", "qubits", "clbits"),
     [
         ("x q[uint[2](3) + uint[2](1)];", [0], []),
+        ("x q[int[3](-1) * int[3](2) + int[3](1)];", [3], []),
+        ("x q[-(int[3](2) - int[3](1))];", [3], []),
+        ("x q[int[3](true)];", [1], []),
+        ("x q[int[1](false)];", [0], []),
+        ("x q[int[3](uint[2](1) < uint[2](2))];", [1], []),
+        ("x q[int[3](0.125 - 1.75)];", [3], []),
+        ("x q[int[3](-4.9)];", [0], []),
+        ("x q[uint[2](-0.9)];", [0], []),
         ("x q[-uint[4](15)];", [1], []),
         ("x q[(uint[65](1) << 64) >> 64];", [1], []),
         ("x q[int[2]((uint[65](1) << 64) >> 64)];", [1], []),
         ("x q[int[2](uint[2](2) + uint[2](1))];", [3], []),
         ("let wire = q[uint[2](3) + uint[2](2)]; x wire;", [1], []),
         ("c[uint[2](0) - uint[2](1)] = measure q[1];", [1], [3]),
+        ("c[int[3](1) - int[3](3)] = measure q[int[2](-1) + int[2](1)];", [0], [2]),
         ("c[uint[2](2.0)] = measure q[uint[2](1.0)];", [1], [2]),
+        ("c[uint[3](2.9)] = measure q[int[3](-1.9)];", [3], [2]),
         ("x q[{uint[2](3) + uint[2](1), uint[2](2.0)}];", [0, 2], []),
         ("x q[uint[2](3) + uint[2](1):uint[2](1) + uint[2](1):3];", [0, 2], []),
     ],
@@ -1744,13 +1927,14 @@ def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
 
 
 @pytest.mark.parametrize("modifier", ["ctrl", "negctrl"])
-def test_typed_control_counts_wrap_before_selecting_operand_roles(
-    tmp_path: Path, modifier: str
+@pytest.mark.parametrize("count", ["uint[2](3) + uint[2](2)", "int[3](2) - int[3](1)"])
+def test_typed_control_counts_are_evaluated_before_selecting_operand_roles(
+    tmp_path: Path, modifier: str, count: str
 ) -> None:
     path = tmp_path / "typed_control_count.qasm"
     path.write_text(
         'OPENQASM 3.1; include "stdgates.inc"; qubit[3] q; '
-        f"{modifier}(uint[2](3) + uint[2](2)) @ x q[2], q[0];",
+        f"{modifier}({count}) @ x q[2], q[0];",
         encoding="utf-8",
     )
     loaded = _load_qasm_circuit(path)
@@ -1768,6 +1952,7 @@ def test_typed_control_counts_wrap_before_selecting_operand_roles(
     "statement",
     [
         "ctrl(uint[2](3) + uint[2](1)) @ x q[0];",
+        "ctrl(int[3](1) - int[3](1)) @ x q[0];",
         "negctrl(uint[2](c)) @ x q[0], q[1];",
     ],
 )
@@ -1788,6 +1973,7 @@ def test_typed_control_counts_require_a_positive_compile_time_integer(
     ("statement", "diagonal"),
     [
         ("pow(int[2](uint[2](3))) @ s q[0];", [1, -1j, 1, -1j]),
+        ("pow(int[3](-2) + int[3](1)) @ s q[0];", [1, -1j, 1, -1j]),
         (
             "pow(uint[2](3) + uint[2](3)) @ gphase(0.125);",
             [exp(0.25j)] * 4,
@@ -1837,6 +2023,314 @@ def test_wire_ranges_reject_endpoints_outside_the_register(
     )
 
     with pytest.raises(typer.BadParameter, match="outside its register"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "x q[2:0];",
+        "reset q[0:-1:2];",
+        "barrier q[2:0];",
+    ],
+)
+def test_direct_quantum_operand_rejects_empty_view(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "empty_quantum_operand.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[3] q; bit[3] c; ' + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="must select at least one wire"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize("target, operand", [("2:0", "0:1"), ("0:1", "2:0")])
+def test_measurement_with_only_one_empty_view_is_rejected(
+    tmp_path: Path, target: str, operand: str
+) -> None:
+    path = tmp_path / "mismatched_empty_measurement.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; qubit[3] q; bit[3] c; c[{target}] = measure q[{operand}];",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="register size error"):
+        _load_qasm_circuit(path)
+
+
+def test_operandless_barrier_still_covers_the_register(tmp_path: Path) -> None:
+    path = tmp_path / "operandless_barrier.qasm"
+    path.write_text("OPENQASM 3.1; qubit[3] q; barrier;", encoding="utf-8")
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        (barrier,) = circuit.data
+        assert barrier.operation.name == "barrier"
+        assert barrier.qubits == tuple(circuit.qubits)
+
+
+@pytest.mark.parametrize("write_index", ["int[3](1) - int[3](2)", "-int[3](1)"])
+def test_signed_constant_indices_use_the_order_of_a_classical_alias(
+    tmp_path: Path, write_index: str
+) -> None:
+    path = tmp_path / "signed_alias_indices.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags = "1000"; '
+        "let view = flags[{3, 1}]; "
+        f"view[{write_index}] = true; "
+        "if (view[int[2](-1) + int[2](1)]) { rx(0.25) q; } "
+        "if (flags == 10) { rx(0.5) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        assert circuit.data[1].operation.lvalue == expr.lift(circuit.clbits[1])
+        assert _run_typed_loop(circuit) == (None, [0.25, 0.5])
+
+
+def test_unsigned_loop_values_widen_for_signed_comparison_and_indexing(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "widened_signed_loop.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags = "0000"; '
+        "for uint[2] index in [0:3] { "
+        "if (int[4](index) > int[4](1)) { rx(index * 0.25) q; } "
+        "if (int[2](index) < int[2](0)) { rx(index * 0.5) q; } "
+        "if (int[4](index) < int[4](2)) { flags[{3,1}][int[8](index)] = true; } } "
+        "if (flags == 10) { rx(1.75) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        flags, view = circuit.cregs
+        assert list(view) == [flags[3], flags[1]]
+        assert _run_typed_loop(circuit) == (None, [0.5, 1.0, 0.75, 1.5, 1.75])
+
+
+def test_nested_same_width_signed_cast_keeps_a_live_alias_pattern(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "nested_runtime_signed_cast.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[3] flags = "001"; '
+        "let view = flags[{2,1,0}]; "
+        "if (int[3](int[3](view)) == int[3](-4)) { rx(0.25) q; } "
+        "if (int[3](int[3](view)) > int[3](0)) { rx(4) q; } "
+        "if (bit(int[1](int[1](view[2])))) { rx(0.5) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.25, 0.5])
+
+
+def test_signed_widening_preserves_negative_runtime_values_and_indices(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "signed_widening.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags; '
+        'for uint[2] raw in [0:3] { flags = "0000"; '
+        "if (int[5](int[3](int[2](raw))) < int[5](0)) { rx(raw * 0.25) q; } "
+        "flags[{3,1}][int[8](int[2](raw))] = true; "
+        "if (flags == 8) { rx(1.25) q; } if (flags == 2) { rx(1.5) q; } }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        flags, view = circuit.cregs
+        assert list(view) == [flags[3], flags[1]]
+        assert _run_typed_loop(circuit) == (None, [1.25, 1.5, 0.5, 1.25, 0.75, 1.5])
+
+
+def test_mixed_width_signed_comparisons_preserve_order_and_equality(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "mixed_width_signed_comparisons.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'bit[2] small = "01"; bit[4] large = "0000"; '
+        "let view = small[{1,0}]; "
+        "if (int[2](view) == int[65](-2)) { rx(0.125) q; } "
+        "if (int[2](view) < int[4](large)) { rx(0.25) q; } "
+        "if (int[4](large) > int[2](view)) { rx(0.375) q; } "
+        "if (int[2](view) >= int[4](large)) { rx(8) q; } "
+        'large = "1110"; '
+        "if (int[4](large) == int[2](view)) { rx(0.5) q; } "
+        'small = "10"; '
+        "if (int[2](view) >= int[4](large)) { rx(0.625) q; } "
+        "if (int[2](view) != int[4](large)) { rx(0.75) q; } "
+        "if (int[4](large) <= int[2](view)) { rx(0.875) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875],
+        )
+
+
+def test_signed_constants_from_arithmetic_compare_with_live_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "signed_arithmetic_comparisons.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[3] flags = "111"; '
+        "if (-(int[3](2) - int[3](1)) == int[3](flags)) { rx(0.125) q; } "
+        "if (int[3](-2) + int[3](1) < int[4](1) * int[4](2)) { rx(0.25) q; } "
+        "if (int[3](-2) + int[3](1) == int[5](-1)) { rx(0.375) q; } "
+        "if (int[3](-1) * int[3](-1) < int[4](-1)) { rx(8) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(original), encoding="utf-8")
+
+    for circuit in (original, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375])
+
+
+def test_boolean_to_signed_cast_preserves_comparisons_and_alias_indices(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "boolean_signed_casts.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'bool enabled = false; bit[4] flags = "0000"; let view = flags[{3,1}]; '
+        "view[int[8](enabled)] = true; "
+        "if (int[3](!enabled) == int[3](1)) { rx(0.125) q; } "
+        "if (view[int[5](bool(enabled))]) { rx(0.25) q; } "
+        "enabled = true; flags[{3,1}][int[8](enabled && !false)] = true; "
+        "if (int[3](enabled) == int[3](1)) { rx(0.375) q; } "
+        "if (flags == 10) { rx(0.5) q; } "
+        "if (int[4](enabled) <= int[3](0)) { rx(8) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375, 0.5])
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "x q[int[1](true)];",
+        "bool enabled = true; if (int[1](enabled) == int[1](0)) { x q[0]; }",
+        "bit enabled = true; if (int[3](enabled) == int[3](1)) { x q[0]; }",
+        "bit[2] flags; if (int[3](flags[0]) == int[3](1)) { x q[0]; }",
+    ],
+)
+def test_signed_cast_requires_a_representable_boolean_or_width_matching_bit(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "invalid_boolean_signed_cast.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[2] q; ' + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+def test_float_to_integer_casts_preserve_classical_indices_and_case_labels(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "float_integer_casts.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags; '
+        "let view = flags[{3,0,2,1}]; "
+        "flags[{3,0,2,1}][uint[3](2.9)] = true; "
+        "view[int[3](-1.9)] = true; "
+        "if (view[uint[3](2.9)]) { rx(0.125) q; } "
+        "if (int[3](-1.9) == int[3](-1)) { rx(0.25) q; } "
+        "switch (int[4](flags)) { case int[4](6.9) { rx(0.5) q; } }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        stores = [
+            item.operation for item in circuit.data if item.operation.name == "store"
+        ]
+        assert len(stores) == 2
+        assert {store.lvalue for store in stores} == {
+            expr.lift(circuit.clbits[1]),
+            expr.lift(circuit.clbits[2]),
+        }
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.5])
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "x q[uint[2](5.0)];",
+        "x q[int[3](-5.1)];",
+        "x q[int[3](1e400)];",
+        "if (flags[uint[2](5.0)]) { x q[0]; }",
+    ],
+)
+def test_float_to_integer_index_cast_requires_a_finite_in_range_result(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "invalid_float_integer_cast.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit[4] q; bit[4] flags; ' + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        "int[2](1) + int[2](1)",
+        "-int[2](-2)",
+        "int[2](1) + int[3](1)",
+        "int[2](selector) + int[2](0)",
+    ],
+)
+def test_signed_index_arithmetic_requires_proven_equal_width_constants(
+    tmp_path: Path, index: str
+) -> None:
+    path = tmp_path / "unproven_signed_index.qasm"
+    path.write_text(
+        "OPENQASM 3.1; qubit q; bit[4] flags; uint[2] selector = 0; "
+        f"let view = flags[{{3, 1}}]; view[{index}] = true;",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
         _load_qasm_circuit(path)
 
 
@@ -2047,6 +2541,20 @@ def test_qubit_array_alias_still_rejects_duplicate_wires(
     with pytest.raises(
         typer.BadParameter, match="Register bits must not be duplicated"
     ):
+        _load_qasm_circuit(path)
+
+
+@pytest.mark.parametrize("kind", ["bit", "qubit"])
+@pytest.mark.parametrize("view", ["2:0", "0:-1:2"])
+def test_register_alias_rejects_empty_slice(
+    tmp_path: Path, kind: str, view: str
+) -> None:
+    path = tmp_path / "empty_register_alias.qasm"
+    path.write_text(
+        f"OPENQASM 3.1; {kind}[3] source; let empty = source[{view}];",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="must select at least one wire"):
         _load_qasm_circuit(path)
 
 

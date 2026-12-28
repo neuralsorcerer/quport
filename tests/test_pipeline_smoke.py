@@ -1810,6 +1810,100 @@ def test_compilation_preserves_phase_after_numeric_gate_cancellation(
         )
 
 
+@pytest.mark.parametrize("as_instruction", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_compilation_preserves_authored_subclass_definition_phases(
+    as_instruction: bool, nested: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate, Instruction
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    def body(phase: float) -> QuantumCircuit:
+        definition = QuantumCircuit(1, global_phase=phase)
+        definition.x(0)
+        definition.x(0)
+        return definition
+
+    class AuthoredGate(Gate):
+        def __init__(self, name: str, phase: float) -> None:
+            super().__init__(name, 1, [])
+            self.definition = body(phase)
+
+    class AuthoredInstruction(Instruction):
+        def __init__(self, name: str, phase: float) -> None:
+            super().__init__(name, 1, 0, [])
+            self.definition = body(phase)
+
+    instruction_type = AuthoredInstruction if as_instruction else AuthoredGate
+    phaseful = QuantumCircuit(1, global_phase=1.0)
+    phaseful.append(instruction_type("tiny_phase", 1e-17), [0])
+    phaseful.append(instruction_type("cancel_phase", -1.0), [0])
+    if nested:
+        source = QuantumCircuit(1)
+        source.append(phaseful.to_instruction(), [0])
+    else:
+        source = phaseful
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    distributed = compile_distributed(source, cfg, seed=0)
+
+    for compiled in (
+        distributed.basis_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        assert Operator(compiled).data[0, 0].imag == pytest.approx(
+            1e-17, rel=0, abs=1e-20
+        )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("cancellation", [False, True])
+def test_compilation_keeps_explicit_phases_in_instruction_definitions(
+    nested: bool, cancellation: bool
+) -> None:
+    from cmath import exp
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    angle = 1e-17 if cancellation else 1e16
+    definition = QuantumCircuit(1, global_phase=1.0 if cancellation else 0.0)
+    definition.append(GlobalPhaseGate(angle), [])
+    if cancellation:
+        definition.append(GlobalPhaseGate(-1.0), [])
+    definition.x(0)
+    source = QuantumCircuit(1)
+    source.append(definition.to_instruction(), [0])
+    if nested:
+        outer = QuantumCircuit(1)
+        outer.append(source.to_instruction(), [0])
+        source = outer
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    result = compile_distributed(source, cfg, seed=0)
+    expected = exp(1j * angle)
+    for compiled in (
+        result.basis_circuit,
+        result.local_routed[0],
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+    ):
+        actual = Operator(compiled).data[1, 0]
+        assert actual.real == pytest.approx(expected.real, rel=0, abs=1e-15)
+        assert actual.imag == pytest.approx(
+            expected.imag, rel=0, abs=1e-20 if cancellation else 1e-15
+        )
+
+
 def test_instruction_definition_phase_stays_after_an_early_loop_exit() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit.library import GlobalPhaseGate
@@ -4006,6 +4100,37 @@ def test_dense_large_pauli_evolution_matches_the_exact_commuting_product(
     np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
     assert type(evolution.synthesis) is MatrixExponential
     assert evolution.time == time
+
+
+def test_large_angle_reduction_uses_its_own_decimal_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import ROUND_DOWN, DefaultContext, Inexact
+    from math import cos, sin
+
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import Operator, SparsePauliOp
+
+    from quport import pipeline
+
+    angle = float(2**200)
+    circuit = QuantumCircuit(1)
+    circuit.append(PauliEvolutionGate(SparsePauliOp("X"), time=angle), [0])
+    monkeypatch.setattr(
+        pipeline, "_decimal_full_turn", pipeline._decimal_full_turn.__wrapped__
+    )
+    monkeypatch.setattr(DefaultContext, "Emax", 0)
+    monkeypatch.setattr(DefaultContext, "Emin", 0)
+    monkeypatch.setattr(DefaultContext, "clamp", 1)
+    monkeypatch.setattr(DefaultContext, "rounding", ROUND_DOWN)
+    monkeypatch.setitem(DefaultContext.traps, Inexact, True)
+
+    translated = pipeline._translate_to_basis(circuit, ("u", "cx"), seed=0)
+
+    expected = [[cos(angle), -1j * sin(angle)], [-1j * sin(angle), cos(angle)]]
+    np.testing.assert_allclose(Operator(translated).data, expected, rtol=0, atol=1e-14)
 
 
 @pytest.mark.parametrize("ctrl_state", [0, 1])
@@ -7950,6 +8075,190 @@ def test_inlining_custom_instructions_remaps_classical_conditions(
         assert mapped_condition == (target, 1)
 
 
+@pytest.mark.parametrize("conditioned", [False, True])
+def test_custom_instruction_inlining_avoids_register_alias_name_collisions(
+    conditioned: bool,
+) -> None:
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit import IfElseOp, Instruction, Store
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    prefix = ClassicalRegister.prefix
+    last = int(ClassicalRegister(1).name.removeprefix(prefix))
+    occupied = [
+        ClassicalRegister(3, f"{prefix}{number}")
+        for number in range(last + 1, last + 5)
+    ]
+    source = QuantumCircuit(QuantumRegister(2, "program"), *occupied)
+    definition = QuantumCircuit(1, 2)
+    if conditioned:
+        with definition.if_test((definition.cregs[0], 1)):
+            definition.x(0)
+    else:
+        definition.store(definition.cregs[0], 1)
+    wrapper = Instruction("aliased_register_call", 1, 2, [])
+    wrapper.definition = definition
+    source.append(wrapper, [1], [2, 0])
+    cfg = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    for circuit in (
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        compile_distributed(source, cfg, seed=0).basis_circuit,
+    ):
+        assert circuit.num_clbits == source.num_clbits
+        assert all(register in circuit.cregs for register in occupied)
+        (instruction,) = circuit.data
+        operation = instruction.operation
+        if conditioned:
+            assert isinstance(operation, IfElseOp)
+            alias, value = operation.condition
+        else:
+            assert isinstance(operation, Store)
+            alias, value = operation.lvalue.var, operation.rvalue.value
+        assert alias in circuit.cregs and alias not in occupied
+        assert tuple(alias) == (circuit.clbits[2], circuit.clbits[0])
+        assert value == 1
+
+
+def test_reused_custom_instruction_keeps_its_local_variables_independent() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp, Instruction, Store
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(1, 2)
+    local = definition.add_var("flag", expr.lift(definition.clbits[0]))
+    with definition.if_test(local):
+        definition.x(0)
+        definition.store(definition.clbits[1], local)
+    wrapper = Instruction("conditional_copy", 1, 2, [])
+    wrapper.definition = definition
+
+    source = QuantumCircuit(2, 3)
+    outer = source.add_var("flag", False)
+    source.store(source.clbits[1], outer)
+    source.x(0)
+    source.measure(0, 2)
+    source.append(wrapper, [1], [2, 0])
+    source.append(wrapper, [0], [1, 2])
+    cfg = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    for compile_circuit in (transpile_baseline, map_and_transpile):
+        mapped = compile_circuit(source, cfg, seed=0).mapped_circuit
+        declarations = tuple(mapped.iter_declared_vars())
+        assert len(declarations) == len(set(declarations)) == 3
+        assert len({var.name for var in declarations}) == 3
+        assert outer in declarations and local not in declarations
+        initializers = {
+            operation.lvalue: operation.rvalue
+            for item in mapped.data
+            if isinstance(operation := item.operation, Store)
+        }
+        assert initializers[outer] == expr.lift(False)
+
+        outputs = {}
+        for item in mapped.data:
+            operation = item.operation
+            if not isinstance(operation, IfElseOp):
+                continue
+            variable = operation.condition
+            assert variable in declarations and variable != outer
+            (block,) = operation.blocks
+            assert tuple(block.iter_captured_vars()) == (variable,)
+            (store,) = [
+                child.operation
+                for child in block.data
+                if isinstance(child.operation, Store)
+            ]
+            assert store.rvalue == variable
+            destination = item.clbits[block.find_bit(store.lvalue.var).index]
+            outputs[destination] = initializers[variable]
+        assert outputs == {
+            mapped.clbits[0]: expr.lift(mapped.clbits[2]),
+            mapped.clbits[2]: expr.lift(mapped.clbits[1]),
+        }
+
+    assert tuple(definition.iter_declared_vars()) == (local,)
+    assert definition.data[1].operation.condition == local
+    assert tuple(source.iter_declared_vars()) == (outer,)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_custom_instruction_inlining_reuses_caller_captures(nested: bool) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, IfElseOp, Instruction, Store
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2, 3)
+    flag = source.add_var("flag", False)
+    wait = source.add_stretch("wait")
+    definition = QuantumCircuit(1, 2, captures=(flag, wait))
+
+    def payload() -> None:
+        definition.store(flag, definition.clbits[1])
+        definition.delay(wait, 0)
+
+    if nested:
+        with definition.if_test((definition.clbits[0], True)):
+            payload()
+    else:
+        payload()
+    wrapper = Instruction("update_captured_flag", 1, 2, [])
+    wrapper.definition = definition
+    source.append(wrapper, [1], [2, 0])
+    with source.if_test(flag):
+        source.x(0)
+    cfg = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    for compile_circuit in (transpile_baseline, map_and_transpile):
+        mapped = compile_circuit(source, cfg, seed=0).mapped_circuit
+        assert tuple(mapped.iter_declared_vars()) == (flag,)
+        assert tuple(mapped.iter_declared_stretches()) == (wait,)
+        assert not tuple(mapped.iter_captures())
+        branches = [
+            item for item in mapped.data if isinstance(item.operation, IfElseOp)
+        ]
+        assert branches[-1].operation.condition == flag
+        if nested:
+            writer, _ = branches
+            assert writer.operation.condition == (mapped.clbits[2], True)
+            (scope,) = writer.operation.blocks
+            outer_bits = writer.clbits
+            assert tuple(scope.iter_captured_vars()) == (flag,)
+            assert tuple(scope.iter_captured_stretches()) == (wait,)
+        else:
+            assert len(branches) == 1
+            scope = mapped
+            outer_bits = scope.clbits
+
+        (store,) = [
+            item.operation
+            for item in scope.data
+            if isinstance(item.operation, Store)
+            and isinstance(item.operation.rvalue, expr.Var)
+        ]
+        assert store.lvalue == flag
+        assert outer_bits[scope.find_bit(store.rvalue.var).index] == mapped.clbits[0]
+        (delay,) = [
+            item.operation for item in scope.data if isinstance(item.operation, Delay)
+        ]
+        assert delay.duration == wait
+
+    assert tuple(definition.iter_captures()) == (flag, wait)
+
+
 def test_composite_nested_conditions_keep_their_classical_bit_positions() -> None:
     from qiskit import QuantumCircuit
     from qiskit.circuit import IfElseOp, Instruction
@@ -7988,6 +8297,66 @@ def test_composite_nested_conditions_keep_their_classical_bit_positions() -> Non
         assert outer.clbits[body.find_bit(target).index] == circuit.clbits[1]
         assert expected == 0
         assert circuit.global_phase == 0.125
+
+
+@pytest.mark.parametrize(
+    ("routing_method", "nested"),
+    [("sabre", False), ("lookahead", False), ("sabre", True)],
+)
+def test_routing_preserves_measurement_before_an_overlapping_store(
+    routing_method: str, nested: bool
+) -> None:
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit import Clbit, IfElseOp, Store
+    from qiskit.circuit.classical import expr, types
+
+    bits = [Clbit() for _ in range(3)]
+    keep = ClassicalRegister(bits=bits[:2], name="keep")
+    reverse = ClassicalRegister(bits=bits[:2][::-1], name="reverse")
+    source = QuantumCircuit(4)
+    source.add_bits(bits)
+    source.add_register(keep, reverse)
+
+    def measure_and_overwrite() -> None:
+        source.x(0)
+        source.measure(0, bits[0])
+        store = Store(expr.lift(reverse), expr.lift(0, types.Uint(2)))
+        source.append(store, [])
+        source.cx(1, 3)
+
+    if nested:
+        with source.if_test((bits[2], False)):
+            measure_and_overwrite()
+    else:
+        measure_and_overwrite()
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=1,
+        intra_topology="line",
+        optimization_level=0,
+        routing_method=routing_method,
+    )
+    routed = map_and_transpile(source, cfg, seed=0).mapped_circuit
+    assert routed.layout is not None
+    scope = routed
+    if nested:
+        (condition,) = [
+            item.operation
+            for item in routed.data
+            if isinstance(item.operation, IfElseOp)
+        ]
+        scope = condition.blocks[0]
+    classical = [
+        item for item in scope.data if item.operation.name in ("measure", "store")
+    ]
+    assert [item.operation.name for item in classical] == ["measure", "store"]
+    measurement, overwrite = classical
+    assert tuple(overwrite.operation.lvalue.var) == (bits[1], measurement.clbits[0])
+    assert overwrite.operation.rvalue.value == 0
+    assert overwrite.clbits == () and overwrite.operation.num_clbits == 0
+    assert overwrite.operation.label is None
 
 
 @pytest.mark.parametrize(
@@ -9757,6 +10126,228 @@ def test_calibrated_routing_checks_the_sign_of_mixed_clock_durations(
         assert (timed.duration, timed.unit) == (duration, "expr")
 
 
+@pytest.mark.parametrize("scope", ["root_delay", "nested_delay", "box_duration"])
+@pytest.mark.parametrize(
+    "case", ["rounded_divisor", "calibrated_zero", "rounded_negative"]
+)
+def test_calibrated_routing_recovers_mixed_clock_rounding(
+    scope: str, case: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.distributed import _route_keeping_order
+
+    half = Duration.s(0.5)
+    if case == "rounded_negative":
+        large, tick = Duration.s(2.0**60), Duration.dt(3)
+        duration = expr.sub(expr.sub(expr.add(large, tick), large), tick)
+        expected = 0
+    else:
+        large_ticks = Duration.dt(2**53)
+        divisor = (
+            expr.sub(Duration.s(1), Duration.dt(1))
+            if case == "calibrated_zero"
+            else expr.sub(expr.add(large_ticks, half), large_ticks)
+        )
+        duration = expr.mul(Duration.dt(4), expr.div(half, divisor))
+        expected = 4
+
+    circuit = QuantumCircuit(2)
+    if scope == "box_duration":
+        with circuit.box(duration=duration, unit="expr"):
+            circuit.cx(0, 1)
+    elif scope == "nested_delay":
+        with circuit.box():
+            circuit.delay(duration, 0)
+            circuit.cx(0, 1)
+    else:
+        circuit.delay(duration, 0)
+        circuit.cx(0, 1)
+    target = Target(num_qubits=2, dt=1.0)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+    target.add_instruction(BoxOp, name="box")
+    if case == "calibrated_zero":
+        with pytest.raises(TranspilerError, match="exact zero divisor"):
+            _route_keeping_order(
+                circuit, target=target, optimization_level=0, seed_transpiler=0
+            )
+        return
+
+    result = _route_keeping_order(
+        circuit, target=target, optimization_level=0, seed_transpiler=0
+    )
+    operation = result.data[0].operation
+    if scope == "nested_delay":
+        operation = operation.blocks[0].data[0].operation
+    assert (operation.duration, operation.unit) == (expected, "dt")
+
+
+@pytest.mark.parametrize("scope", ["root_delay", "nested_delay", "box_duration"])
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [("uint", 6), ("boolean", 3), ("mixed_uint", 9), ("above_half_tick", 1)],
+)
+def test_calibrated_routing_converts_typed_durations(
+    scope: str, case: str, expected: int
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+
+    from quport.distributed import _route_keeping_order
+
+    uint = expr.Value(3, types.Uint(8))
+    predicate = expr.cast(expr.logic_not(expr.equal(1, 2)), types.Float())
+    # The exact extra time is positive even though it rounds away in binary64.
+    above_half = expr.add(expr.div(Duration.dt(1), 2.0), Duration.s(1e-30))
+    duration = {
+        "uint": expr.mul(Duration.ns(2), uint),
+        "boolean": expr.mul(Duration.ns(3), predicate),
+        "mixed_uint": expr.mul(expr.add(Duration.ns(2), Duration.dt(1)), uint),
+        "above_half_tick": expr.mul(above_half, expr.Value(1, types.Uint(8))),
+    }[case]
+
+    circuit = QuantumCircuit(2)
+    if scope == "box_duration":
+        with circuit.box(duration=duration, unit="expr"):
+            circuit.cx(0, 1)
+    elif scope == "nested_delay":
+        with circuit.box():
+            circuit.delay(duration, 0)
+            circuit.cx(0, 1)
+    else:
+        circuit.delay(duration, 0)
+        circuit.cx(0, 1)
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+    target.add_instruction(BoxOp, name="box")
+
+    result = _route_keeping_order(
+        circuit, target=target, optimization_level=0, seed_transpiler=0
+    )
+    operation = result.data[0].operation
+    if scope == "nested_delay":
+        operation = operation.blocks[0].data[0].operation
+    assert (operation.duration, operation.unit) == (expected, "dt")
+
+
+@pytest.mark.parametrize(("extra", "clock"), [(0, 1.0), (1, 1.0), (0, 0.35)])
+def test_calibrated_routing_recovers_negative_rounding_residue(
+    extra: int, clock: float
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+
+    from quport.distributed import _route_keeping_order
+
+    large, small = (
+        (Duration.s(2.0**60), Duration.s(3))
+        if clock == 1.0
+        else (Duration.s(2.0**52), Duration.s(1))
+    )
+    cancelled = expr.sub(expr.sub(expr.add(large, small), large), small)
+    duration = expr.add(cancelled, Duration.s(extra))
+    source = QuantumCircuit(2)
+    source.delay(duration, 0)
+    source.cx(0, 1)
+    target = Target(num_qubits=2, dt=clock)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+
+    result = _route_keeping_order(
+        source, target=target, optimization_level=0, seed_transpiler=0
+    )
+    operation = result.data[0].operation
+    assert (operation.duration, operation.unit) == (extra, "dt")
+
+
+@pytest.mark.parametrize("unit", ["dt", "s"])
+@pytest.mark.parametrize(("direction", "ticks"), [(-1, 0), (0, 0), (1, 1)])
+def test_calibrated_routing_rounds_recovered_delays_once(
+    unit: str, direction: int, ticks: int
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+
+    from quport.distributed import _route_keeping_order
+
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    tick = Duration.dt(1) if unit == "dt" else Duration.s(0.25)
+    half = expr.div(tick, expr.mul(2.0, divisor))
+    offset = expr.div(tick, float(2**54))
+    if direction < 0:
+        duration = expr.sub(half, offset)
+    elif direction > 0:
+        duration = expr.add(half, offset)
+    else:
+        duration = half
+    source = QuantumCircuit(2)
+    source.delay(duration, 0)
+    source.cx(0, 1)
+    target = Target(num_qubits=2, dt=0.25)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
+
+    result = _route_keeping_order(
+        source, target=target, optimization_level=0, seed_transpiler=0
+    )
+    operation = result.data[0].operation
+    assert (operation.duration, operation.unit) == (ticks, "dt")
+
+
+def test_uncalibrated_compilation_preserves_negative_rounding_residue(
+    tmp_path: Path,
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    large, small = Duration.s(2.0**60), Duration.s(3)
+    duration = expr.sub(expr.sub(expr.add(large, small), large), small)
+    source = QuantumCircuit(2)
+    source.delay(duration, 0)
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=2,
+        comm_qubits_per_qpu=0,
+        basis_gates=("u", "cx"),
+    )
+    for circuit in (
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+        compile_distributed(source, config, seed=0).local_routed[0],
+    ):
+        operation = circuit.data[0].operation
+        assert isinstance(operation, Delay) and operation.duration == duration
+        path = tmp_path / "negative_residue.qasm"
+        path.write_text(qasm3_text(circuit), encoding="utf-8")
+        restored = _load_qasm_circuit(path).data[0].operation
+        assert _constant_duration_value(restored.duration) == (0, -3.0, "s")
+
+
 @pytest.mark.parametrize(
     ("case", "literal"),
     [
@@ -10804,6 +11395,146 @@ def test_basis_preparation_materializes_zero_operand_global_barriers() -> None:
     assert len(qc.data) == 3
     assert not qc.data[1].qubits
     assert qc.global_phase == 0.125
+
+
+@pytest.mark.parametrize(
+    ("shape", "store"),
+    [
+        ("direct", False),
+        ("direct", True),
+        ("nested", False),
+        ("nested", True),
+        ("annotated", False),
+    ],
+)
+def test_inlining_zero_qubit_definitions_does_not_add_caller_barriers(
+    shape: str, store: bool
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier, Instruction, Store
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    definition = QuantumCircuit(0, int(store))
+    definition.append(Barrier(0, label="empty_scope"), [])
+    if store:
+        definition.store(definition.clbits[0], True)
+    call = Instruction("empty_scope", 0, definition.num_clbits, [])
+    call.definition = definition
+
+    source = QuantumCircuit(4, definition.num_clbits)
+    source.x(0)
+    if shape == "nested":
+        outer = QuantumCircuit(1, definition.num_clbits)
+        outer.append(call, [], outer.clbits)
+        source.append(outer.to_instruction(), [0], source.clbits)
+    elif shape == "annotated":
+        source.append(call.inverse(annotated=True), [], [])
+    else:
+        source.append(call, [], source.clbits)
+    source.x(3)
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    distributed = compile_distributed(source, cfg, seed=0)
+    for circuit in (
+        transpile_baseline(source, cfg, seed=0).mapped_circuit,
+        map_and_transpile(source, cfg, seed=0).mapped_circuit,
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+    ):
+        assert not any(isinstance(item.operation, Barrier) for item in circuit.data)
+        assert "barrier" not in qasm3_text(circuit)
+        stores = [
+            item.operation for item in circuit.data if isinstance(item.operation, Store)
+        ]
+        assert len(stores) == int(store)
+        if store:
+            assert stores[0].lvalue.var == circuit.clbits[0]
+            assert stores[0].rvalue.value == 1
+    assert all(
+        not isinstance(item.operation, Barrier)
+        for circuit in distributed.local_routed.values()
+        for item in circuit.data
+    )
+    assert isinstance(definition.data[0].operation, Barrier)
+
+
+@pytest.mark.parametrize("scope", ["if", "box", "loop"])
+def test_compilation_exports_zero_qubit_control_bodies_with_empty_barriers(
+    tmp_path: Path, scope: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Barrier, ControlFlowOp, Store
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import (
+        DistributedProgram,
+        qasm3_text,
+        write_distributed_program,
+    )
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(4, 2)
+    source.x(0)
+    context = {
+        "if": lambda: source.if_test((source.clbits[0], False)),
+        "box": source.box,
+        "loop": lambda: source.for_loop(range(2)),
+    }[scope]
+    with context():
+        source.append(Barrier(0, label="wireless"), [])
+        source.store(source.clbits[1], True)
+    source.x(3)
+    cfg = MultiQPUConfig(
+        n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    def verify_store(circuit: QuantumCircuit) -> None:
+        (control,) = [
+            item for item in circuit.data if isinstance(item.operation, ControlFlowOp)
+        ]
+        assert not control.qubits
+        (body,) = control.operation.blocks
+        (item,) = body.data
+        store = item.operation
+        assert isinstance(store, Store)
+        assert (
+            control.clbits[body.find_bit(store.lvalue.var).index] == circuit.clbits[1]
+        )
+        assert store.rvalue.value == 1
+
+    compiled = compile_distributed(source, cfg, seed=0)
+    for index, output in enumerate(
+        (
+            transpile_baseline(source, cfg, seed=0).mapped_circuit,
+            map_and_transpile(source, cfg, seed=0).mapped_circuit,
+            compiled.physical_circuit,
+        )
+    ):
+        path = tmp_path / f"compiled-{index}.qasm"
+        path.write_text(qasm3_text(output), encoding="utf-8")
+        verify_store(_load_qasm_circuit(path))
+
+    written = write_distributed_program(
+        DistributedProgram(compiled.local_routed, compiled.routed_remote_ops),
+        tmp_path / "bundle",
+    )
+    reloaded = [
+        _load_qasm_circuit(written[f"qpu_{qpu}"]) for qpu in compiled.local_routed
+    ]
+    (classical_owner,) = [
+        circuit
+        for circuit in reloaded
+        if any(isinstance(item.operation, ControlFlowOp) for item in circuit.data)
+    ]
+    verify_store(classical_owner)
+    assert isinstance(source.data[1].operation.blocks[0].data[0].operation, Barrier)
 
 
 def test_basis_preparation_scopes_empty_barriers_to_their_containing_circuit() -> None:

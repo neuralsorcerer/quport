@@ -41,6 +41,7 @@ from qiskit.circuit import (
     Gate,
     Parameter,
     ParameterExpression,
+    QuantumRegister,
     Qubit,
 )
 from qiskit.circuit.classical import expr, types
@@ -110,6 +111,11 @@ _VALUE_BINARIES = _BITWISE_BINARIES | {
     "/": expr.div,
 }
 _UNSIGNED_ARITHMETIC = ("+", "-", "*", "/")
+_SIGNED_CONSTANT_ARITHMETIC = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+}
 # Wire selectors can use wider temporary integers than Qiskit stores in one
 # literal. Bound the import proof independently of the authored type width.
 _WIRE_INDEX_PROOF_BITS = 1024
@@ -892,6 +898,22 @@ def _is_integer_collection(node: ast.Expression, context: State) -> bool:
     return False
 
 
+def _is_boolean_source(node: ast.Expression, context: State) -> bool:
+    """Distinguish OpenQASM Boolean values from scalar bits."""
+    if isinstance(node, ast.Identifier):
+        symbol = context.symbol_table.get(node.name, node)
+        return symbol is not None and isinstance(symbol.type, import_types.Bool)
+    if isinstance(node, ast.BooleanLiteral):
+        return True
+    if isinstance(node, ast.Cast):
+        return isinstance(node.type, ast.BoolType)
+    if isinstance(node, ast.UnaryExpression):
+        return bool(node.op.name == "!")
+    return isinstance(node, ast.BinaryExpression) and (
+        node.op.name in _COMPARISONS or node.op.name in _LOGICAL_BINARIES
+    )
+
+
 def _is_bit_array_source(node: ast.Expression, context: State) -> bool:
     """Recover source bit-array types erased by the SDK's Bool and Uint carriers."""
     if isinstance(node, ast.Identifier):
@@ -1433,6 +1455,22 @@ def _signed_bits(value: int, width: int) -> int:
     return value if value >= 0 else value + (1 << width)
 
 
+def _widen_signed_bits(
+    source: ClassicalRegister | expr.Expr, source_width: int, width: int
+) -> ClassicalRegister | expr.Expr:
+    if source_width == width:
+        return source
+    unsigned = types.Uint(width)
+    encoded = (
+        expr.cast(source, types.Uint(source_width))
+        if isinstance(source, ClassicalRegister)
+        else source
+    )
+    sign = expr.cast(expr.index(encoded, source_width - 1), unsigned)
+    # Subtract the old signed modulus for negative values.
+    return expr.sub(expr.cast(encoded, unsigned), expr.shift_left(sign, source_width))
+
+
 @dataclass(frozen=True)
 class _LegacyGatePhases:
     """Remember symbolic phases grouped in a custom gate definition."""
@@ -1772,7 +1810,14 @@ def _compound_duration_node(
                 return None
             magnitude = int(magnitude)
         return expr.lift(_DURATION_UNITS[unit](magnitude))
-    if isinstance(node, ast.IntegerLiteral | ast.BooleanLiteral):
+    if isinstance(node, ast.IntegerLiteral):
+        width = node.value.bit_length()
+        return (
+            _unsigned_literal(node.value, width)
+            if width > _WORD_BITS
+            else expr.lift(node.value)
+        )
+    if isinstance(node, ast.BooleanLiteral):
         return expr.lift(node.value)
     if isinstance(node, ast.FloatLiteral):
         return expr.lift(node.value) if math.isfinite(node.value) else None
@@ -1780,16 +1825,18 @@ def _compound_duration_node(
         operator = _DURATION_BINARIES.get(node.op.name)
         if operator is None:
             return None
-        # Let Qiskit infer the width of a bare integer from the typed operand.
-        # Lifting it first would insert an extra cast from its minimal width.
+        # Let Qiskit infer the width of a word-sized literal from the typed
+        # operand. Wider literals need exact construction before that step.
         left = (
             node.lhs.value
             if isinstance(node.lhs, ast.IntegerLiteral)
+            and node.lhs.value.bit_length() <= _WORD_BITS
             else _compound_duration_node(node.lhs, resolve_stretch)
         )
         right = (
             node.rhs.value
             if isinstance(node.rhs, ast.IntegerLiteral)
+            and node.rhs.value.bit_length() <= _WORD_BITS
             else _compound_duration_node(node.rhs, resolve_stretch)
         )
         return None if left is None or right is None else operator(left, right)
@@ -3925,6 +3972,18 @@ class _CompatibilityConverter(ConvertVisitor):
             ),
         )
 
+    def _resolve_qarg(
+        self, node: ast.Expression, context: State, *, allow_empty: bool = False
+    ) -> Qubit | QuantumRegister | list[Qubit]:
+        qubits: Qubit | QuantumRegister | list[Qubit] = super()._resolve_qarg(
+            node, context
+        )
+        if not allow_empty and not isinstance(qubits, Qubit) and not qubits:
+            raise QASM3ImporterError(
+                "a quantum operand view must select at least one wire"
+            )
+        return qubits
+
     def _resolve_modifier_integer(
         self, modifier: ast.QuantumGateModifier, context: State
     ) -> int:
@@ -3954,12 +4013,64 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
             except ConversionError:
                 pass
+        elif isinstance(node, (ast.BinaryExpression, ast.UnaryExpression)):
+            signed = self._resolve_signed_constant_arithmetic(
+                node, context, index_proof_bits=index_proof_bits
+            )
+            if signed is not None:
+                return signed
         value = self._resolve_operand(node, context)
         if isinstance(value, expr.Expr) and isinstance(value.type, types.Uint):
             constant = _constant_index_value(value, index_proof_bits)
             if constant is not None:
                 return constant, import_types.Uint(const=True, size=value.type.width)
         raise ConversionError("required a constant integer", node)
+
+    def _resolve_signed_constant_arithmetic(
+        self, node: ast.Expression, context: State, *, index_proof_bits: int
+    ) -> tuple[int, import_types.Int] | None:
+        if _sized_signed_cast(node) is not None:
+            try:
+                value, dtype = self._resolve_integer_constant(
+                    node, context, index_proof_bits=index_proof_bits
+                )
+            except ConversionError:
+                return None
+            assert isinstance(dtype, import_types.Int)
+            return value, dtype
+        if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+            operand = self._resolve_signed_constant_arithmetic(
+                node.expression, context, index_proof_bits=index_proof_bits
+            )
+            if operand is None:
+                return None
+            value, dtype = operand
+            width = dtype.size
+            return (
+                (-value, dtype)
+                if width is not None and _fits_int(-value, width)
+                else None
+            )
+        if (
+            not isinstance(node, ast.BinaryExpression)
+            or (operation := _SIGNED_CONSTANT_ARITHMETIC.get(node.op.name)) is None
+        ):
+            return None
+        left = self._resolve_signed_constant_arithmetic(
+            node.lhs, context, index_proof_bits=index_proof_bits
+        )
+        if left is None:
+            return None
+        right = self._resolve_signed_constant_arithmetic(
+            node.rhs, context, index_proof_bits=index_proof_bits
+        )
+        width = left[1].size
+        if right is None or width is None or right[1].size != width:
+            return None
+        # Keep the native rejection for arithmetic without a proven,
+        # representable signed result at every intermediate step.
+        value = operation(left[0], right[0])
+        return (value, left[1]) if _fits_int(value, width) else None
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -3980,6 +4091,10 @@ class _CompatibilityConverter(ConvertVisitor):
                 value = collection[position]
         else:
             value, source_type = self._resolve_generic(reference, context, strict=True)
+        if isinstance(
+            source_type, (import_types.BitArray, import_types.QubitArray)
+        ) and (not value):
+            raise QASM3ImporterError("a register alias must select at least one wire")
         kind: import_types.Type
         if isinstance(value, (Clbit, Qubit)):
             # A scalar alias refers to the same wire in this lexical scope.
@@ -4220,7 +4335,9 @@ class _CompatibilityConverter(ConvertVisitor):
         target: ast.Expression,
         context: State,
     ) -> State:
-        qubits = self._resolve_qarg(measurement.qubit, context)
+        # Paired empty views are a no-op. The size check still rejects a
+        # nonempty partner.
+        qubits = self._resolve_qarg(measurement.qubit, context, allow_empty=True)
         bits = self._resolve_carg(target, context)
         # Qiskit can broadcast a single qubit across unrelated classical bits.
         # OpenQASM pairs scalars or equal-sized arrays in their authored order.
@@ -4370,7 +4487,7 @@ class _CompatibilityConverter(ConvertVisitor):
             target = indexed
         else:
             raise_from_node(node.lvalue, "an assignment index must select one bit")
-        storage = self._resolve_operand(target, context)
+        storage = self._resolve_operand(target, context, writable=True)
         if not isinstance(storage, (Clbit, ClassicalRegister, expr.Var, expr.Index)):
             raise_from_node(
                 node.lvalue, "an assignment needs writable classical storage"
@@ -4451,7 +4568,12 @@ class _CompatibilityConverter(ConvertVisitor):
         raise ConversionError("an assignment needs a compatible classical value", node)
 
     def _resolve_integer_constant(
-        self, node: ast.Expression, context: State, *, index_proof_bits: int = 0
+        self,
+        node: ast.Expression,
+        context: State,
+        *,
+        index_proof_bits: int = 0,
+        truncate_float: bool = False,
     ) -> tuple[int, import_types.Int | import_types.Uint]:
         if (
             isinstance(node, ast.Cast)
@@ -4461,17 +4583,36 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an integer cast width must be positive")
-            value, source_type = self._resolve_constant_integer_expression(
-                node.argument, context, index_proof_bits=index_proof_bits
-            )
             signed = isinstance(node.type, ast.IntType)
-            if source_type.size == width:
-                # Same-width signed and unsigned casts keep the bit pattern.
-                if signed and isinstance(source_type, import_types.Uint):
-                    if value.bit_length() == width:
-                        value -= 1 << width
-                elif not signed and value < 0:
-                    value += 1 << width
+            if signed and _is_boolean_source(node.argument, context):
+                operand = self._resolve_operand(node.argument, context)
+                if (
+                    not _is_boolean_operand(operand)
+                    or (
+                        constant := _constant_index_value(
+                            expr.lift(operand), index_proof_bits
+                        )
+                    )
+                    is None
+                ):
+                    raise ConversionError("required a constant Boolean", node.argument)
+                value = constant
+            else:
+                if _has_explicit_cast(node.argument):
+                    value, source_type = self._resolve_constant_integer_expression(
+                        node.argument, context, index_proof_bits=index_proof_bits
+                    )
+                else:
+                    value, source_type = self._resolve_integer_constant(
+                        node.argument, context, truncate_float=True
+                    )
+                if source_type.size == width:
+                    # Same-width signed and unsigned casts keep the bit pattern.
+                    if signed and isinstance(source_type, import_types.Uint):
+                        if value.bit_length() == width:
+                            value -= 1 << width
+                    elif not signed and value < 0:
+                        value += 1 << width
             fits = _fits_int if signed else _fits_uint
             if not fits(value, width):
                 raise_from_node(node, "a constant must fit its integer cast width")
@@ -4484,11 +4625,29 @@ class _CompatibilityConverter(ConvertVisitor):
             # would recover its inclusive bounds.
             raise ConversionError("required a constant integer", node) from exc
         if (
+            truncate_float
+            and type(value) is float
+            and isinstance(value_type, import_types.Float)
+            and value_type.const
+        ):
+            # OpenQASM integer casts discard the fractional part.
+            return int(value), import_types.Int(const=True, size=None)
+        if (
             not isinstance(value_type, (import_types.Int, import_types.Uint))
             or not value_type.const
         ):
             raise_from_node(node, "required a constant integer")
         return value, value_type
+
+    def _skip_signed_widening(
+        self, node: ast.Cast, context: State, width: int
+    ) -> ast.Cast:
+        while (inner := _sized_signed_cast(node.argument)) is not None:
+            inner_width = self._resolve_constant_int(inner.type.size, context)
+            if not 0 < inner_width <= width:
+                break
+            node, width = inner, inner_width
+        return node
 
     def _resolve_signed_cast_bits(
         self, node: ast.Cast, context: State
@@ -4499,6 +4658,10 @@ class _CompatibilityConverter(ConvertVisitor):
         try:
             value, _ = self._resolve_integer_constant(node, context)
         except ConversionError:
+            inner = self._skip_signed_widening(node, context, width)
+            if inner is not node:
+                source, source_width = self._resolve_signed_cast_bits(inner, context)
+                return _widen_signed_bits(source, source_width, width), width
             view = self._resolve_bit_view(node.argument, context, width)
             operand = (
                 self._resolve_operand(node.argument, context) if view is None else view
@@ -4509,12 +4672,42 @@ class _CompatibilityConverter(ConvertVisitor):
             ):
                 # A single bit is the entire two's-complement representation.
                 return expr.cast(operand, types.Uint(1)), width
+            if (
+                width > 1
+                and _is_boolean_operand(operand)
+                and _is_boolean_source(node.argument, context)
+            ):
+                # Widen the 0/1 value so the signed index proof sees a clear sign bit.
+                numeric = expr.cast(operand, types.Uint(1))
+                return expr.cast(numeric, types.Uint(width)), width
             if isinstance(operand, (ClassicalRegister, expr.Expr)):
                 operand_type = expr.lift(operand).type
-                if isinstance(operand_type, types.Uint) and operand_type.width == width:
-                    return operand, width
+                if isinstance(operand_type, types.Uint):
+                    if operand_type.width == width:
+                        return operand, width
+                    if operand_type.width < width and _is_integer_collection(
+                        node.argument, context
+                    ):
+                        # Every source value fits in the wider signed type.
+                        return expr.cast(operand, types.Uint(width)), width
             raise_from_node(node, "a signed cast must preserve the operand's bit width")
         return _unsigned_literal(_signed_bits(value, width), width), width
+
+    def _resolve_signed_value(
+        self, node: ast.Expression, context: State
+    ) -> tuple[ClassicalRegister | expr.Expr, int] | None:
+        if (signed := _sized_signed_cast(node)) is not None:
+            return self._resolve_signed_cast_bits(signed, context)
+        if isinstance(node, (ast.BinaryExpression, ast.UnaryExpression)):
+            constant = self._resolve_signed_constant_arithmetic(
+                node, context, index_proof_bits=0
+            )
+            if constant is not None:
+                value, dtype = constant
+                width = dtype.size
+                assert width is not None
+                return _unsigned_literal(_signed_bits(value, width), width), width
+        return None
 
     def visit_SwitchStatement(self, node: ast.SwitchStatement, context: State) -> State:
         switch_selector = self._switches.selectors.get(id(node))
@@ -4526,10 +4719,14 @@ class _CompatibilityConverter(ConvertVisitor):
         selector = switch_selector.expression
         width = switch_selector.unsigned_width
         signed_width = None
-        signed_cast = switch_selector.signed_cast
+        signed = (
+            None
+            if switch_selector.temporary
+            else self._resolve_signed_value(selector, context)
+        )
         target: object
-        if signed_cast is not None:
-            target, signed_width = self._resolve_signed_cast_bits(signed_cast, context)
+        if signed is not None:
+            target, signed_width = signed
         else:
             try:
                 target = self._resolve_operand(selector, context)
@@ -4696,7 +4893,19 @@ class _CompatibilityConverter(ConvertVisitor):
                 node, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
             )
         except ConversionError:
+            width = self._resolve_constant_int(node.type.size, context)
+            inner = self._skip_signed_widening(node, context, width)
+            if inner is not node:
+                # Widening a signed value does not change its index range.
+                return self._resolve_signed_bit_index(inner, context, size)
             bits, width = self._resolve_signed_cast_bits(node, context)
+            if (
+                isinstance(bits, expr.Cast)
+                and isinstance(bits.operand.type, types.Uint)
+                and bits.operand.type.width < width
+            ):
+                # A widened unsigned source cannot set the sign bit.
+                return bits.operand
             if width > size.bit_length():
                 raise_from_node(node, "a signed index can fall outside its bit array")
             result_width = max(width, (size - 1).bit_length())
@@ -4727,6 +4936,12 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> object:
         if (signed := _sized_signed_cast(node)) is not None:
             return self._resolve_signed_bit_index(signed, context, size)
+        if isinstance(node, (ast.BinaryExpression, ast.UnaryExpression)):
+            constant = self._resolve_signed_constant_arithmetic(
+                node, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
+            )
+            if constant is not None:
+                return constant[0]
         offset = self._resolve_operand(node, context)
         if isinstance(offset, expr.Expr):
             value: int | None
@@ -4775,7 +4990,9 @@ class _CompatibilityConverter(ConvertVisitor):
             return expr.cast(bits, types.Uint(1))
         return bits
 
-    def _resolve_operand(self, node: ast.Expression, context: State) -> object:
+    def _resolve_operand(
+        self, node: ast.Expression, context: State, *, writable: bool = False
+    ) -> object:
         if isinstance(node, ast.BitstringLiteral):
             # Leading zeroes determine the width of bit operations and indices.
             if node.value.bit_length() > _WORD_BITS:
@@ -4797,6 +5014,19 @@ class _CompatibilityConverter(ConvertVisitor):
                             index, context, len(target), fold_constant=True
                         )
                         if type(offset) is not int:
+                            if writable:
+                                wires = [
+                                    bit for bit in target if isinstance(bit, Clbit)
+                                ]
+                                if len(wires) == len(target) == len(set(wires)):
+                                    # A runtime address needs a writable view
+                                    # of the original wires in selection order.
+                                    register = ClassicalRegister(
+                                        name=self._fresh_local_binding_name(context),
+                                        bits=wires,
+                                    )
+                                    context.circuit.add_register(register)
+                                    return expr.index(register, offset)
                             return expr.index(self._pack_view_bits(target), offset)
                         constant_offset = offset
                     if not -len(target) <= constant_offset < len(target):
@@ -4932,6 +5162,9 @@ class _CompatibilityConverter(ConvertVisitor):
             if view is not None:
                 return view
             argument = self._resolve_operand(node.argument, context)
+            if type(argument) is float:
+                # Validate the literal while retaining the runtime cast expression.
+                self._resolve_integer_constant(node, context)
             if type(argument) is int and argument >= 0:
                 bits = argument.bit_length()
                 if bits > _WORD_BITS:
@@ -4943,9 +5176,11 @@ class _CompatibilityConverter(ConvertVisitor):
         self, node: ast.BinaryExpression, context: State
     ) -> expr.Expr:
         operands = (node.lhs, node.rhs)
-        signed_casts = tuple(_sized_signed_cast(operand) for operand in operands)
-        if any(cast is not None for cast in signed_casts):
-            return self._resolve_signed_comparison(node, signed_casts, context)
+        signed = tuple(
+            self._resolve_signed_value(operand, context) for operand in operands
+        )
+        if any(value is not None for value in signed):
+            return self._resolve_signed_comparison(node, signed, context)
         values = [self._resolve_operand(operand, context) for operand in operands]
         if not all(
             isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
@@ -5017,22 +5252,15 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_signed_comparison(
         self,
         node: ast.BinaryExpression,
-        signed_casts: tuple[ast.Cast | None, ...],
+        resolved: tuple[tuple[ClassicalRegister | expr.Expr, int] | None, ...],
         context: State,
     ) -> expr.Expr:
-        resolved = tuple(
-            self._resolve_signed_cast_bits(cast, context) if cast is not None else None
-            for cast in signed_casts
-        )
-        width = next(entry[1] for entry in resolved if entry is not None)
+        width = max(entry[1] for entry in resolved if entry is not None)
         values: list[ClassicalRegister | expr.Expr] = []
         for operand, entry in zip((node.lhs, node.rhs), resolved, strict=True):
             if entry is not None:
-                value, operand_width = entry
-                if operand_width != width:
-                    raise_from_node(
-                        node, "signed comparison operands need the same width"
-                    )
+                bits, operand_width = entry
+                value = _widen_signed_bits(bits, operand_width, width)
             else:
                 constant, integer_type = self._resolve_integer_constant(
                     operand, context

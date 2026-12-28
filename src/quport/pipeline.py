@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import cache, partial
 from math import atan2, cos, frexp, fsum, isfinite, ldexp, prod, sin, sqrt, tau, ulp
@@ -113,12 +113,13 @@ from quport._qiskit_compat import (
     _is_rust_panic,
     _legacy_mcx_synthesis,
     _may_exit_control_scope,
+    _rename_shadowing_scope_identifiers,
     _transpile_preserving_delay_precision,
     _transpile_preserving_unused_uint_declarations,
     _widen_control_scope_exit,
     _written_scope_vars,
 )
-from quport._validation import validate_nonnegative_integral
+from quport._validation import _decimal_work_context, validate_nonnegative_integral
 from quport.architecture import MultiQPUArchitecture
 from quport.config import InterTopology, IntraTopology, LatencyModel, MultiQPUConfig
 from quport.cost import CostBreakdown, estimate_cost
@@ -633,6 +634,7 @@ def _normalize_basis_input(
     circuit: QuantumCircuit,
     *,
     basis_gates: Sequence[str] = ("u", "cx"),
+    in_definition: bool = False,
     in_control_flow: bool = False,
     phase_terms: list[float] | None = None,
 ) -> QuantumCircuit:
@@ -645,10 +647,11 @@ def _normalize_basis_input(
     first keeps what the circuit says; an OpenQASM 2 program that defines its
     own ``swap`` loads as exactly such a gate. A zero-operand barrier needs
     explicit wires for Qiskit's dependency graph and physical-address QASM,
-    so it names every wire of its containing circuit. A scope containing no
-    quantum wires needs no barrier expansion. Inlining defined custom
-    instructions in control blocks also covers Qiskit releases that leave
-    those definitions intact and keeps their phases at the call site.
+    so it names every wire of its containing circuit. Omit barriers from
+    zero-wire control bodies and inlined definitions so they cannot become
+    barriers on the caller's wires. Inlining defined custom instructions in
+    control blocks also covers Qiskit releases that leave those definitions
+    intact and keeps their phases at the call site.
     When an unconditional scope would lose definition phases during unrolling,
     collect their numeric terms before native translation folds them.
     """
@@ -658,7 +661,7 @@ def _normalize_basis_input(
     if owns_phase_terms:
         phase_terms = []
     if phase_terms is None and not _needs_basis_normalization(
-        circuit, in_control_flow=in_control_flow
+        circuit, in_definition=in_definition, in_control_flow=in_control_flow
     ):
         return circuit
     out = circuit.copy_empty_like()
@@ -666,6 +669,12 @@ def _normalize_basis_input(
         phase_terms.append(out.global_phase)
         out.global_phase = 0.0
     for instruction in circuit.data:
+        if (
+            (in_definition or in_control_flow)
+            and not circuit.num_qubits
+            and isinstance(instruction.operation, Barrier)
+        ):
+            continue
         _append_expanded(
             out,
             instruction.operation,
@@ -687,6 +696,29 @@ def _normalize_basis_input(
     return out
 
 
+def _has_unconditional_definition(operation: Any) -> bool:
+    """Recognize authored instruction families that execute their definition."""
+    kind = type(operation)
+    return kind in _UNCONDITIONAL_DEFINITIONS or (
+        isinstance(operation, Instruction)
+        and not (kind.__module__ or "").startswith("qiskit.")
+        and not isinstance(
+            operation,
+            (
+                ControlFlowOp,
+                ControlledGate,
+                HamiltonianGate,
+                LinearFunction,
+                PauliEvolutionGate,
+                _DeferredControlledPhaseGate,
+                _DeferredScalarPhaseGate,
+            ),
+        )
+        and not is_standard_gate(operation)
+        and not _reads_custom_matrix(operation, bare=False)
+    )
+
+
 def _scope_phase_terms(
     circuit: QuantumCircuit, active: frozenset[int] = frozenset()
 ) -> Iterator[float | ParameterExpression]:
@@ -698,7 +730,7 @@ def _scope_phase_terms(
     active = active | {id(circuit)}
     for instruction in circuit.data:
         operation = instruction.operation
-        if type(operation) in _UNCONDITIONAL_DEFINITIONS:
+        if _has_unconditional_definition(operation):
             definition = _user_definition(operation)
             if definition is not None and id(definition) not in active:
                 yield from _scope_phase_terms(definition, active)
@@ -745,7 +777,7 @@ def _needs_basis_normalization(
         (
             isinstance(instruction.operation, Barrier)
             and not instruction.qubits
-            and circuit.num_qubits > 0
+            and (circuit.num_qubits > 0 or in_definition or in_control_flow)
         )
         or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
         or (
@@ -877,16 +909,25 @@ def _needs_operation_expansion(
 
         matrix = _linear_definition_matrix(definition, operation.num_qubits)
         return matrix is None or not np.array_equal(matrix, operation.linear)
+    unconditional = _has_unconditional_definition(operation)
+    if unconditional and any(
+        type(item.operation) is GlobalPhaseGate
+        and finite_phase_angle(item.operation.params[0]) is not None
+        for item in definition.data
+    ):
+        # Expose explicit scalar steps before native unrolling can fold them
+        # into a rounded circuit header. The scoped phase pass keeps them raw.
+        return True
     if (
         collect_definition_phases
-        and type(operation) in _UNCONDITIONAL_DEFINITIONS
+        and unconditional
         and any(
             isinstance(phase, (int, float)) and phase
             for phase in _scope_phase_terms(definition)
         )
     ):
         return True
-    if type(operation) in (Gate, Instruction, ControlledGate):
+    if unconditional or type(operation) is ControlledGate:
         phase = definition.global_phase
         if (
             in_control_flow
@@ -2151,9 +2192,10 @@ def _append_expanded(
         definition = _normalize_basis_input(
             _definition_to_expand(operation),
             basis_gates=basis_gates,
+            in_definition=True,
             in_control_flow=in_control_flow,
             phase_terms=(
-                phase_terms if type(operation) in _UNCONDITIONAL_DEFINITIONS else None
+                phase_terms if _has_unconditional_definition(operation) else None
             ),
         )
     elif (
@@ -2183,6 +2225,12 @@ def _append_expanded(
     elif _loses_numeric_phase(current, phase):
         out.append(GlobalPhaseGate(current), [])
         out.global_phase = 0.0
+    if out.num_vars or out.num_stretches:
+        # Custom instructions own their declarations. Inlining a definition
+        # must preserve that isolation even when the caller uses its name.
+        definition = _rename_shadowing_scope_identifiers(
+            definition, (*out.iter_vars(), *out.iter_stretches())
+        )
     _inline_definition(out, definition, qubits, clbits)
 
 
@@ -2624,7 +2672,7 @@ def _local_exponential_angles(
 @cache
 def _decimal_full_turn(precision: int) -> Decimal:
     """Compute 2π with guard digits for reducing large Decimal angles."""
-    with localcontext(Context(prec=precision + 8)):
+    with localcontext(_decimal_work_context(precision + 8)):
 
         def arctangent(inverse: int) -> Decimal:
             term = Decimal(1) / inverse
@@ -2656,7 +2704,7 @@ def _decimal_exponential_angles(
         digits = len(str(peak.numerator)) - len(str(peak.denominator))
         precision = ((max(64, digits + 48) + 31) // 32) * 32
     turn = _decimal_full_turn(precision)
-    with localcontext(Context(prec=precision)):
+    with localcontext(_decimal_work_context(precision)):
         phase = -Decimal(scalar.numerator) / Decimal(scalar.denominator)
         axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
         yield float(phase.remainder_near(turn)), axes, turn
@@ -3479,9 +3527,9 @@ def _without_namesakes(operation: Any) -> Any:
             _without_namesakes(operation.base_op), operation.modifiers
         )
     # A copy: the expansion hands back a definition with nothing to expand.
-    expanded = _normalize_basis_input(_definition_to_expand(operation)).copy(
-        name=f"{operation.name}_expanded"
-    )
+    expanded = _normalize_basis_input(
+        _definition_to_expand(operation), in_definition=True
+    ).copy(name=f"{operation.name}_expanded")
     if isinstance(operation, Gate):
         return expanded.to_gate()
     return expanded.to_instruction()
@@ -3924,7 +3972,7 @@ def _fractionally_powered_pauli_components(
     terms = {} if projectors is None else dict(projectors)
     bound = abs(scalar) + sum(map(abs, vector)) + sum(map(abs, terms.values()))
     peak = max(Fraction(8), bound) * amplification
-    with localcontext(Context(prec=_principal_phase_precision(peak))):
+    with localcontext(_decimal_work_context(_principal_phase_precision(peak))):
         axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
         for component in components:
             if len(component) == 1:
@@ -4351,7 +4399,7 @@ def _fractionally_powered_pauli_evolution(
 
     peak = max(Fraction(8), abs(scalar) + sum(map(abs, vector))) * amplification
     precision = _principal_phase_precision(peak)
-    with localcontext(Context(prec=precision)):
+    with localcontext(_decimal_work_context(precision)):
         axes = tuple(Decimal(value.numerator) / value.denominator for value in vector)
         pivot, norm, rotations = _anticommuting_axis(paulis, axes, components[0])
     # A lone word retains its exact signed coefficient. For a larger

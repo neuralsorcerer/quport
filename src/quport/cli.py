@@ -541,6 +541,7 @@ def _load_qasm_circuit(
             TypeError,
             ValueError,
             IndexError,
+            OverflowError,
             ZeroDivisionError,
         ) as exc:
             # Qiskit can pass a real-time loop offset to a register's Python
@@ -600,6 +601,13 @@ def _load_qasm_circuit(
                 "gphase" in source
                 or re.search(r"\b(?:box|delay)\b", source) is not None
             )
+            # The native duration parser can round a valid wide tick literal
+            # outside the circuit's signed integer range before appending it.
+            timing_overflow = (
+                isinstance(exc, OverflowError)
+                and "dt" in source
+                and re.search(r"\b(?:box|delay)\b", source) is not None
+            )
             if not (
                 isinstance(exc, QASM3ImporterError)
                 or typed_index_error
@@ -610,6 +618,7 @@ def _load_qasm_circuit(
                 or gate_binding_conflict
                 or phase_integer_scale
                 or literal_division
+                or timing_overflow
             ):
                 raise
             if not has_compatible_modifier:
