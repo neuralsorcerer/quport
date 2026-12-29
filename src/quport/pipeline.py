@@ -23,6 +23,7 @@ from pathlib import Path
 from sys import float_info
 from typing import Any, Literal, TypeAlias, TypeVar, cast, get_args
 
+import qiskit
 from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
@@ -773,6 +774,9 @@ def _needs_basis_normalization(
     in_definition: bool = False,
     in_control_flow: bool = False,
 ) -> bool:
+    if in_definition and circuit.num_stretches:
+        # Native unrolling does not carry stretch declarations into the caller.
+        return True
     return any(
         (
             isinstance(instruction.operation, Barrier)
@@ -780,10 +784,7 @@ def _needs_basis_normalization(
             and (circuit.num_qubits > 0 or in_definition or in_control_flow)
         )
         or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
-        or (
-            in_control_flow
-            and _requires_scoped_control_unrolling(instruction.operation)
-        )
+        or (in_control_flow and _requires_scoped_synthesis(instruction.operation))
         or (
             not isinstance(instruction.operation, PauliEvolutionGate)
             and _reads_custom_matrix(instruction.operation, bare=False)
@@ -963,14 +964,25 @@ def _user_definition(operation: Any) -> QuantumCircuit | None:
     return definition if isinstance(definition, QuantumCircuit) else None
 
 
-def _requires_scoped_control_unrolling(operation: Any) -> bool:
-    """Recognize gates the older recursive basis pass cannot unroll in scope."""
+def _requires_scoped_synthesis(operation: Any) -> bool:
+    """Recognize operations that need synthesis before recursive translation."""
     if _uses_stored_unitary(operation):
         return True
-    if not isinstance(operation, ControlledGate):
-        return False
-    return operation.ctrl_state != (1 << operation.num_ctrl_qubits) - 1 or (
-        operation.num_qubits > 2 and not SessionEquivalenceLibrary.has_entry(operation)
+    if isinstance(operation, ControlledGate) and (
+        operation.ctrl_state != (1 << operation.num_ctrl_qubits) - 1
+        or (
+            operation.num_qubits > 2
+            and not SessionEquivalenceLibrary.has_entry(operation)
+        )
+    ):
+        return True
+    # Qiskit 2.0 can skip high-level synthesis inside control-flow blocks.
+    return str(qiskit.__version__).startswith("2.0.") and (
+        isinstance(operation, (Clifford, Pauli))
+        or (
+            (type(operation).__module__ or "").startswith("qiskit.circuit.library")
+            and not is_standard_gate(operation)
+        )
     )
 
 
@@ -2202,7 +2214,7 @@ def _append_expanded(
         definition is None
         and in_control_flow
         and operation.name not in basis_gates
-        and _requires_scoped_control_unrolling(operation)
+        and _requires_scoped_synthesis(operation)
     ):
         definition = _synthesize_scoped_operation(operation, basis_gates)
         if len(definition.data) != 1 or definition.data[0].operation != operation:

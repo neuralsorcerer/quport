@@ -2371,6 +2371,92 @@ def test_scoped_controlled_gates_keep_the_configured_basis(
 
 
 @pytest.mark.parametrize(
+    ("scope", "kind"),
+    [
+        ("if", "initialize"),
+        ("box", "permutation"),
+        ("loop", "clifford"),
+        ("if", "pauli"),
+    ],
+)
+def test_scoped_library_operations_compile_into_the_configured_basis(
+    scope: str, kind: str
+) -> None:
+    import numpy as np
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp, ForLoopOp, IfElseOp
+    from qiskit.circuit.library import Initialize, PermutationGate
+    from qiskit.quantum_info import Clifford, DensityMatrix, Operator, Pauli
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    width = 1 if kind == "initialize" else 2
+    expected = QuantumCircuit(width)
+    if kind == "initialize":
+        expected.reset(0)
+        expected.x(0)
+        operation = Initialize([0, 1])
+    elif kind == "permutation":
+        expected.swap(0, 1)
+        operation = PermutationGate([1, 0])
+    elif kind == "clifford":
+        expected.h(0)
+        expected.cx(0, 1)
+        operation = Clifford(expected)
+    else:
+        expected.y(0)
+        expected.x(1)
+        operation = Pauli("XY")
+
+    circuit = QuantumCircuit(width, 1)
+    body = QuantumCircuit(width, 1 if scope == "if" else 0)
+    body.append(operation, body.qubits)
+    if scope == "if":
+        region = IfElseOp((circuit.clbits[0], 0), body)
+    elif scope == "box":
+        region = BoxOp(body)
+    else:
+        region = ForLoopOp(range(2), None, body)
+    circuit.append(region, circuit.qubits, circuit.clbits[: body.num_clbits])
+    cfg = MultiQPUConfig(
+        n_qpus=1,
+        compute_qubits_per_qpu=width,
+        comm_qubits_per_qpu=0,
+        optimization_level=0,
+    )
+
+    distributed = compile_distributed(circuit, cfg, seed=0)
+    for result in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(circuit, cfg, seed=0).mapped_circuit,
+        transpile_baseline(circuit, cfg, seed=0).mapped_circuit,
+    ):
+        (conditional,) = result.data
+        (branch,) = conditional.operation.blocks
+        assert set(branch.count_ops()) <= set(cfg.basis_gates) | {
+            "global_phase",
+            "reset",
+        }
+        program = result.copy_empty_like()
+        program.compose(branch, conditional.qubits, conditional.clbits, inplace=True)
+        program._layout = result.layout
+        if kind == "initialize":
+            for state in ("0", "1"):
+                initial = DensityMatrix.from_label(state)
+                np.testing.assert_allclose(
+                    initial.evolve(program).data,
+                    initial.evolve(expected).data,
+                    rtol=0,
+                    atol=1e-12,
+                )
+        else:
+            assert Operator.from_circuit(program).equiv(Operator(expected))
+
+
+@pytest.mark.parametrize(
     "form",
     [
         "phase",
@@ -8269,6 +8355,60 @@ def test_custom_instruction_inlining_reuses_caller_captures(nested: bool) -> Non
         assert delay.duration == wait
 
     assert tuple(definition.iter_captures()) == (flag, wait)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_custom_instruction_keeps_distinct_local_delay_stretches(nested: bool) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    source = QuantumCircuit(2)
+    outer = source.add_stretch("wait")
+    source.delay(outer, 0)
+    definition = QuantumCircuit(1)
+    local = definition.add_stretch("wait")
+    delay = expr.add(local, Duration.dt(2))
+    definition.delay(delay, 0)
+    instruction = Instruction("local_wait", 1, 0, [])
+    instruction.definition = definition
+    if nested:
+        wrapper = QuantumCircuit(1)
+        wrapper.append(instruction, [0])
+        instruction = wrapper.to_instruction()
+    source.append(instruction, [1])
+    source.append(instruction, [0])
+    config = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+
+    for compile_circuit in (transpile_baseline, map_and_transpile):
+        mapped = compile_circuit(source, config, seed=0).mapped_circuit
+        stretches = set(mapped.iter_declared_stretches())
+        assert len(stretches) == len({stretch.name for stretch in stretches}) == 3
+        assert outer in stretches and local not in stretches
+        assert not tuple(mapped.iter_captures())
+        assert mapped.layout is not None
+        wire0, wire1 = mapped.layout.final_index_layout()
+        delays = [item for item in mapped.data if isinstance(item.operation, Delay)]
+        (outer_call,) = [item for item in delays if item.operation.duration == outer]
+        local_calls = [item for item in delays if item.operation.duration != outer]
+        assert outer_call.qubits == (mapped.qubits[wire0],)
+        assert {item.qubits for item in local_calls} == {
+            (mapped.qubits[wire0],),
+            (mapped.qubits[wire1],),
+        }
+        assert len(local_calls) == 2
+        for stretch in stretches - {outer}:
+            expected = expr.add(stretch, Duration.dt(2))
+            assert sum(item.operation.duration == expected for item in local_calls) == 1
+        assert qasm3_text(mapped).count("stretch ") == 3
+
+    assert tuple(definition.iter_declared_stretches()) == (local,)
+    assert definition.data[0].operation.duration == delay
 
 
 def test_composite_nested_conditions_keep_their_classical_bit_positions() -> None:

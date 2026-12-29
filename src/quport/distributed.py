@@ -11972,7 +11972,7 @@ def _ordered_scope_accesses(
     for child in body.data:
         operation = child.operation
         if nested_scopes and (
-            type(operation) is BoxOp
+            type(operation) in (BoxOp, SwitchCaseOp, WhileLoopOp)
             or type(operation) is IfElseOp
             and _has_classical_branch_work(operation)
         ):
@@ -12014,19 +12014,52 @@ def _ordered_loop_period(
 def _ordered_retained_scope(
     instruction: CircuitInstruction, positions: Mapping[Clbit, int]
 ) -> _OrderedScopeAccesses | None:
-    """Prove classical events in a box or separately in each conditional arm."""
+    """Prove classical accesses in retained boxes, branches and while loops."""
     operation = instruction.operation
     if isinstance(operation, BoxOp):
         return _ordered_scope_accesses(
             operation.blocks[0], instruction.clbits, positions, nested_scopes=True
         )
-    if (
-        not isinstance(operation, IfElseOp)
-        or not _has_classical_branch_work(operation)
-        or not condition_resources(operation.condition).clbits
-    ):
+    if isinstance(operation, (IfElseOp, WhileLoopOp)):
+        if (
+            isinstance(operation, IfElseOp)
+            and not _has_classical_branch_work(operation)
+            or not condition_resources(operation.condition).clbits
+        ):
+            return None
+        selector = _ordered_condition_record(operation.condition, positions)
+        if isinstance(operation, IfElseOp):
+            name = "if_else"
+            cases: list[list[int | None]] = [[1], [0]]
+        else:
+            name = "while_loop"
+            cases = [[1]]
+    elif isinstance(operation, SwitchCaseOp):
+        name = "switch_case"
+        target = expr.lift(operation.target)
+        if not any(_expression_classical_bits(target)):
+            return None
+        try:
+            record = _classical_expression_record(target, positions, ())
+            layouts = {
+                tuple(positions[bit] for bit in variable.var)
+                for variable in expr.iter_vars(target)
+                if isinstance(variable.var, ClassicalRegister)
+            }
+        except (KeyError, ValueError):
+            return None
+        selector = _canonical_selector_record(record, layouts, set())
+        normalized = _canonical_switch_cases(
+            [
+                [None if label is CASE_DEFAULT else int(label) for label in labels]
+                for labels, _ in operation.cases_specifier()
+            ],
+            selector,
+        )
+        assert isinstance(normalized, list)
+        cases = normalized
+    else:
         return None
-    selector = _ordered_condition_record(operation.condition, positions)
     if selector is None:
         return None
     branches = []
@@ -12037,17 +12070,28 @@ def _ordered_retained_scope(
         if branch is None:
             return None
         branches.append(branch)
-    if len(branches) == 1:
+    if isinstance(operation, IfElseOp) and len(branches) == 1:
         branches.append(_OrderedScopeAccesses({}, False, False))
-    true_branch, false_branch = branches
+    # Switch cases are selected by label, irrespective of their grouped spelling
+    # or the order in which disjoint cases are declared.
+    arms = sorted(
+        (
+            (label, branch)
+            for group, branch in zip(cases, branches, strict=True)
+            for label in group
+        ),
+        key=lambda arm: (arm[0] is None, arm[0] or 0),
+    )
     events: dict[int, list[_OrderedClassicalEvent]] = {
         bit: [
             (
-                "if_else",
+                name,
                 (
                     selector,
-                    tuple(true_branch.events.get(bit, ())),
-                    tuple(false_branch.events.get(bit, ())),
+                    tuple(
+                        (label, tuple(branch.events.get(bit, ())))
+                        for label, branch in arms
+                    ),
                 ),
             )
         ]
@@ -12072,7 +12116,11 @@ def _routed_ordered_scope_accesses(
         return None
     queues = [unmatched.get(bit) for bit in expected.events]
     first = queues[0]
-    kind = BoxOp if isinstance(instruction.operation, BoxOp) else IfElseOp
+    kind = next(
+        control
+        for control in (BoxOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
+        if isinstance(instruction.operation, control)
+    )
     if not (
         first
         and all(queue and queue[0] == first[0] for queue in queues)
@@ -12149,7 +12197,7 @@ def _routed_structured_accesses(
 ) -> tuple[list[int], Counter[int]] | None:
     """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
-    if isinstance(operation, IfElseOp):
+    if isinstance(operation, (IfElseOp, SwitchCaseOp, WhileLoopOp)):
         return _routed_ordered_scope_accesses(instruction, positions, routed, unmatched)
     if not isinstance(operation, (ForLoopOp, BoxOp)):
         return None

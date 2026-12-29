@@ -541,6 +541,7 @@ def test_exported_switch_can_reload_a_declared_selector_in_its_scope(
         ("mode", "uint[2](3) + uint[2](2)", 1),
         ("int[2](mode)", "int[2](uint[2](2) + uint[2](1))", 3),
         ("int[2](mode)", "int[2](-2) + int[2](1)", 3),
+        ("int[2](mode)", "int[2](-2) + int[3](1)", 3),
         ("int[2](mode)", "int[2](int[3](-2) + int[3](1))", 3),
         ("mode", "-int[3](-1)", 1),
     ],
@@ -586,6 +587,7 @@ def test_signed_switch_case_requires_representable_intermediate_results(
         ("int[3](-2) + int[3](1)", 3),
         ("-int[3](1)", 3),
         ("int[65](-2) + int[65](1)", 65),
+        ("int[2](-2) + int[65](1)", 65),
     ],
 )
 def test_signed_constant_switch_selectors_keep_their_width_and_case(
@@ -1252,6 +1254,7 @@ def test_typed_loop_indices_remain_bound_in_assignment_operands(
             "{uint[2](3) + uint[2](2), uint[2](2), uint[2](3) + uint[2](1)}",
             [1, 2, 0],
         ),
+        ("uint[2]", "[int[2](-1) + int[3](2):int[2](1) + int[3](2)]", [1, 2, 3]),
     ],
 )
 def test_loop_ranges_and_sets_fold_typed_constant_operands(
@@ -1887,6 +1890,9 @@ def test_direct_quantum_operands_preserve_sized_indices(
         ("x q[uint[2](3) + uint[2](1)];", [0], []),
         ("x q[int[3](-1) * int[3](2) + int[3](1)];", [3], []),
         ("x q[-(int[3](2) - int[3](1))];", [3], []),
+        ("x q[int[2](1) + int[3](1)];", [2], []),
+        ("x q[int[3](2) + int[2](1)];", [3], []),
+        ("x q[int[2](-2) * int[3](2)];", [0], []),
         ("x q[int[3](true)];", [1], []),
         ("x q[int[1](false)];", [0], []),
         ("x q[int[3](uint[2](1) < uint[2](2))];", [1], []),
@@ -1927,7 +1933,10 @@ def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
 
 
 @pytest.mark.parametrize("modifier", ["ctrl", "negctrl"])
-@pytest.mark.parametrize("count", ["uint[2](3) + uint[2](2)", "int[3](2) - int[3](1)"])
+@pytest.mark.parametrize(
+    "count",
+    ["uint[2](3) + uint[2](2)", "int[3](2) - int[3](1)", "int[3](2) - int[2](1)"],
+)
 def test_typed_control_counts_are_evaluated_before_selecting_operand_roles(
     tmp_path: Path, modifier: str, count: str
 ) -> None:
@@ -2071,7 +2080,9 @@ def test_operandless_barrier_still_covers_the_register(tmp_path: Path) -> None:
         assert barrier.qubits == tuple(circuit.qubits)
 
 
-@pytest.mark.parametrize("write_index", ["int[3](1) - int[3](2)", "-int[3](1)"])
+@pytest.mark.parametrize(
+    "write_index", ["int[3](1) - int[3](2)", "-int[3](1)", "int[2](0) - int[3](1)"]
+)
 def test_signed_constant_indices_use_the_order_of_a_classical_alias(
     tmp_path: Path, write_index: str
 ) -> None:
@@ -2212,6 +2223,51 @@ def test_signed_constants_from_arithmetic_compare_with_live_values(
         assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375])
 
 
+def test_wider_signed_comparisons_promote_narrow_unsigned_values(
+    tmp_path: Path,
+) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "signed_unsigned_comparisons.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'bit[4] flags = "1111"; let view = flags[{3,2,1,0}]; uint[3] narrow = 7; '
+        "if (int[4](view) < narrow) { rx(0.125) q; } "
+        "if (narrow > int[4](view)) { rx(0.25) q; } "
+        "if (int[4](view) >= narrow) { rx(8) q; } "
+        'flags = "1110"; '
+        "if (int[4](view) == uint[3](7)) { rx(0.375) q; } "
+        "if (narrow != int[4](view)) { rx(8) q; } "
+        "if (int[4](view) > (narrow ^ uint[3](2))) { rx(0.5) q; } "
+        "if ((narrow ^ uint[3](2)) <= int[4](view)) { rx(0.625) q; } "
+        "if (int[65](-2) + int[65](1) < narrow) { rx(0.75) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.375, 0.5, 0.625, 0.75],
+        )
+
+
+@pytest.mark.parametrize("other", ["uint[5](7)", "bits"])
+def test_signed_comparison_requires_a_losslessly_promotable_unsigned_operand(
+    tmp_path: Path, other: str
+) -> None:
+    path = tmp_path / "signed_unsigned_unproven.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; bit[4] flags; bit[3] bits; '
+        f"if (int[4](flags) < {other}) {{ x q; }}",
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
 def test_boolean_to_signed_cast_preserves_comparisons_and_alias_indices(
     tmp_path: Path,
 ) -> None:
@@ -2317,17 +2373,18 @@ def test_float_to_integer_index_cast_requires_a_finite_in_range_result(
     [
         "int[2](1) + int[2](1)",
         "-int[2](-2)",
-        "int[2](1) + int[3](1)",
+        "int[2](1) + int[3](3)",
+        "(int[2](1) + int[2](1)) + int[3](-1)",
         "int[2](selector) + int[2](0)",
     ],
 )
-def test_signed_index_arithmetic_requires_proven_equal_width_constants(
+def test_signed_index_arithmetic_checks_each_intermediate_width(
     tmp_path: Path, index: str
 ) -> None:
     path = tmp_path / "unproven_signed_index.qasm"
     path.write_text(
-        "OPENQASM 3.1; qubit q; bit[4] flags; uint[2] selector = 0; "
-        f"let view = flags[{{3, 1}}]; view[{index}] = true;",
+        "OPENQASM 3.1; qubit q; bit[8] flags; uint[2] selector = 0; "
+        f"let view = flags[7:-1:0]; view[{index}] = true;",
         encoding="utf-8",
     )
     with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):

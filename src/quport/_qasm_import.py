@@ -4064,13 +4064,14 @@ class _CompatibilityConverter(ConvertVisitor):
         right = self._resolve_signed_constant_arithmetic(
             node.rhs, context, index_proof_bits=index_proof_bits
         )
-        width = left[1].size
-        if right is None or width is None or right[1].size != width:
+        if right is None or left[1].size is None or right[1].size is None:
             return None
-        # Keep the native rejection for arithmetic without a proven,
-        # representable signed result at every intermediate step.
+        # Each intermediate result uses the wider signed operand type.
+        width = max(left[1].size, right[1].size)
         value = operation(left[0], right[0])
-        return (value, left[1]) if _fits_int(value, width) else None
+        if not _fits_int(value, width):
+            return None
+        return value, import_types.Int(const=True, size=width)
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -5261,6 +5262,16 @@ class _CompatibilityConverter(ConvertVisitor):
             if entry is not None:
                 bits, operand_width = entry
                 value = _widen_signed_bits(bits, operand_width, width)
+            elif (
+                _is_integer_collection(operand, context)
+                and isinstance(
+                    unsigned := self._resolve_operand(operand, context), expr.Expr
+                )
+                and isinstance(unsigned.type, types.Uint)
+                and unsigned.type.width < width
+            ):
+                # The wider signed type represents every value of this Uint.
+                value = expr.cast(unsigned, types.Uint(width))
             else:
                 constant, integer_type = self._resolve_integer_constant(
                     operand, context

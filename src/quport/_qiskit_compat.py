@@ -588,11 +588,12 @@ def _recover_calibrated_duration(
             native is not None
             and isfinite(native)
             and round(native) >= 0
+            and round(exact) >= 0
             and (not finalize_ticks or max(exact, native) < 2**53)
         ):
             # Keep native rounding while binary64 can represent consecutive
-            # tick counts. The outer timing pass divides even integer results
-            # by a float and can lose ticks above this range.
+            # ticks and agrees on the sign after rounding. The outer timing
+            # pass divides even integer results by a float.
             return None
     if exact < 0:
         raise TranspilerError(f"{label} resolves to a negative duration.")
@@ -918,6 +919,16 @@ def _transpile_preserving_delay_precision(
                         )
                     else:
                         _check_constant_duration(operation.duration, label="A box")
+                    amount, unit = recovered or (operation.duration, operation.unit)
+                    if (
+                        unit == "dt"
+                        and isinstance(amount, int)
+                        and 0 <= amount < 2**63
+                        and float(amount) != amount
+                    ):
+                        # A pass can pack a numeric box header through
+                        # binary64. A typed duration carries the exact ticks.
+                        recovered = expr.lift(Duration.dt(amount)), "expr"
                 blocks = operation.blocks
                 updated = tuple(
                     transform(

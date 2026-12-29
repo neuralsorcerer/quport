@@ -1477,6 +1477,60 @@ def test_calibrated_timing_recovery_uses_the_effective_clock(
     assert (delay.duration, delay.unit) == (1, "dt")
 
 
+@pytest.mark.parametrize("scope", ["delay", "boxed_delay", "box_duration"])
+@pytest.mark.parametrize(
+    ("offset", "divisor", "negative"),
+    [(0, 1.0, True), (1, 1.0, True), (0, 4.0, False)],
+)
+def test_calibrated_timing_checks_negative_ticks_before_native_rounding(
+    scope: str, offset: int, divisor: float, negative: bool
+) -> None:
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import Target, TranspilerError
+
+    from quport.distributed import _route_keeping_order
+
+    clock = 0.125
+    large = Duration.s(2.0**51)
+    # Native arithmetic drops the two ticks when converting the larger SI
+    # term. The exact result can be negative even if the native count is zero.
+    lost_ticks = expr.sub(expr.add(large, Duration.dt(2)), large)
+    duration = expr.sub(Duration.dt(offset), expr.div(lost_ticks, divisor))
+    circuit = QuantumCircuit(1)
+    if scope == "delay":
+        circuit.delay(duration, 0)
+    elif scope == "boxed_delay":
+        with circuit.box():
+            circuit.delay(duration, 0)
+    else:
+        with circuit.box(duration=duration, unit="expr"):
+            circuit.x(0)
+
+    target = Target(num_qubits=1, dt=clock)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(BoxOp, name="box")
+    if negative:
+        with pytest.raises(TranspilerError, match="resolves to a negative duration"):
+            _route_keeping_order(
+                circuit, target=target, optimization_level=0, seed_transpiler=0
+            )
+        return
+
+    routed = _route_keeping_order(
+        circuit, target=target, optimization_level=0, seed_transpiler=0
+    )
+    operation = routed.data[0].operation
+    if scope == "delay":
+        assert (operation.duration, operation.unit) == (0, "dt")
+    else:
+        if scope == "boxed_delay":
+            operation = operation.body.data[0].operation
+        assert (operation.duration, operation.unit) == (duration, "expr")
+
+
 @pytest.mark.parametrize(
     ("form", "clock", "ticks"),
     [
@@ -1523,6 +1577,71 @@ def test_calibrated_wide_delays_keep_exact_ticks(
     destination.write_text(qasm3_text(routed), encoding="utf-8")
     operation = _load_qasm_circuit(destination).data[0].operation
     assert (operation.duration, operation.unit) == (ticks, "dt")
+
+
+@pytest.mark.parametrize("ticks", [2**53 + 1, 2**62 + 1, 2**63 - 1])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_routing_and_openqasm_preserve_wide_box_ticks(
+    tmp_path: Path, ticks: int, nested: bool, recover: bool
+) -> None:
+    from qiskit.circuit import BoxOp, Duration, ForLoopOp
+    from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import Target
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+    from quport.pipeline import transpile_baseline
+
+    box_body = QuantumCircuit(1)
+    box_body.x(0)
+    if recover:
+        scalar = expr.cast(True, types.Uint(1))
+        box = BoxOp(
+            box_body, duration=expr.mul(Duration.dt(ticks), scalar), unit="expr"
+        )
+    else:
+        box = BoxOp(box_body, duration=ticks, unit="dt")
+
+    circuit = QuantumCircuit(1)
+    if nested:
+        body = QuantumCircuit(1)
+        body.append(box, [0])
+        circuit.append(ForLoopOp(range(2), None, body), [0])
+    else:
+        circuit.append(box, [0])
+    if recover:
+        target = Target(num_qubits=1, dt=1.0)
+        target.add_instruction(XGate(), {(0,): None})
+        target.add_instruction(BoxOp, name="box")
+        target.add_instruction(ForLoopOp, name="for_loop")
+        routed = _route_keeping_order(circuit, target=target, optimization_level=0)
+    else:
+        config = MultiQPUConfig(
+            n_qpus=1,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=0,
+            optimization_level=0,
+        )
+        routed = transpile_baseline(circuit, config, seed=0).mapped_circuit
+
+    pytest.importorskip("qiskit_qasm3_import")
+    rendered = qasm3_text(routed)
+    assert f"box[{ticks}dt]" in rendered
+    path = tmp_path / "box_ticks.qasm"
+    path.write_text(rendered, encoding="utf-8")
+    for result in (routed, _load_qasm_circuit(path)):
+        box = result.data[0].operation
+        if nested:
+            box = box.blocks[0].data[0].operation
+        assert isinstance(box, BoxOp)
+        if isinstance(box.duration, expr.Value):
+            literal = box.duration.value
+            assert isinstance(literal, Duration)
+            assert (literal.value(), literal.unit()) == (ticks, "dt")
+        else:
+            assert (box.duration, box.unit) == (ticks, "dt")
 
 
 @pytest.mark.parametrize("literal", [False, True])

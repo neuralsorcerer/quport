@@ -9402,6 +9402,154 @@ def test_saved_local_conditional_keeps_measurement_in_its_branch(
             )
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_saved_local_switch_keeps_measurement_in_its_case(
+    tmp_path: Path, boxed: bool, grouped: bool
+) -> None:
+    import json
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    key = ClassicalRegister(2, "key")
+    reported = ClassicalRegister(1, "reported")
+    source = QuantumCircuit(QuantumRegister(arch.n_phys, "q"), key, reported)
+    source.x(2)
+    source.measure(2, key[0])
+    with source.box(duration=8, unit="ns") if boxed else nullcontext():
+        with source.switch(key if grouped else key[0]) as case:
+            with case(*((1, 3) if grouped else (1,))):
+                source.x(0)
+                source.measure(0, reported[0])
+            with case(*((0, case.DEFAULT) if grouped else (case.DEFAULT,))):
+                source.x(0)
+    with source.if_test((reported[0], True)):
+        source.cx(0, 2)
+
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(source), encoding="utf-8")
+    mapped = _load_qasm_circuit(mapped_path)
+    local = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in (0, 1)}
+    restored = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(restored) == qasm3_text(mapped)
+
+    path = files["qpu_0"]
+    exported = path.read_text(encoding="utf-8")
+    indent = "    " if boxed else "  "
+    measurement = f"{indent}  reported[0] = measure q[0];\n"
+    default = f"{indent}default {{\n"
+    assert measurement in exported and default in exported
+
+    if grouped:
+        body = f"{indent}  x q[0];\n{measurement}{indent}}}\n"
+        grouped_case = f"{indent}case 1, 3 {{\n{body}"
+        assert grouped_case in exported
+        path.write_text(
+            exported.replace(
+                grouped_case,
+                "".join(f"{indent}case {label} {{\n{body}" for label in (3, 1)),
+            ),
+            encoding="utf-8",
+        )
+        reassemble_distributed_program(
+            mapped, {**local, 0: _load_qasm_circuit(path)}, [manifest], arch
+        )
+
+    edits = (
+        exported.replace(measurement, f"{indent}  if (reported[0]) {{ x q[0]; }}\n"),
+        exported.replace(measurement, "").replace(default, default + measurement),
+    )
+    scope = "box" if boxed else "switch_case"
+    for edited in edits:
+        path.write_text(edited, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match=f"routed local {scope} has different classical accesses"
+        ):
+            reassemble_distributed_program(
+                mapped, {**local, 0: _load_qasm_circuit(path)}, [manifest], arch
+            )
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+def test_saved_local_while_preserves_writes_and_the_guard(
+    tmp_path: Path, boxed: bool
+) -> None:
+    import json
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    source = QuantumCircuit(arch.n_phys, 2)
+    source.x(2)
+    source.measure(2, 0)
+    with source.box(duration=8, unit="ns") if boxed else nullcontext():
+        with source.while_loop((source.clbits[0], True)):
+            source.x(0)
+            source.measure(0, 1)
+            source.measure(1, 0)
+    with source.if_test((source.clbits[1], True)):
+        source.cx(0, 2)
+
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(source), encoding="utf-8")
+    mapped = _load_qasm_circuit(mapped_path)
+    local = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in (0, 1)}
+    restored = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert qasm3_text(restored) == qasm3_text(mapped)
+
+    path = files["qpu_0"]
+    exported = path.read_text(encoding="utf-8")
+    measurement = "c[1] = measure q[0];"
+    guard = "while (c[0])"
+    assert measurement in exported and guard in exported
+    edits = (
+        exported.replace(measurement, "if (c[1]) { x q[0]; }"),
+        exported.replace(guard, "while (!c[0])"),
+    )
+    scope = "box" if boxed else "while_loop"
+    for edited in edits:
+        path.write_text(edited, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match=f"routed local {scope} has different classical accesses"
+        ):
+            reassemble_distributed_program(
+                mapped, {**local, 0: _load_qasm_circuit(path)}, [manifest], arch
+            )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 

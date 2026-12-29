@@ -251,15 +251,19 @@ provably zero divisors in delays and boxes, including a zero duration used
 as the divisor of a ratio between durations.
 These checks also apply when a calibrated target supplies the clock. Constant
 grouped and scaled mixed-clock durations inside delays and boxes are checked
-using the target's whole-tick rounding. When a nonzero divisor rounds to zero
-in binary64 or an intermediate result overflows, compilation uses exact
-arithmetic to establish the duration, using the target's clock when needed.
+using the target's whole-tick rounding. A duration that resolves to a negative
+number of ticks is rejected even if intermediate rounding hides its sign.
+When a nonzero divisor rounds to zero in binary64 or an intermediate result
+overflows, compilation uses exact arithmetic to establish the duration, using
+the target's clock when needed.
 When the native timing pass cannot evaluate a constant typed expression,
 calibrated compilation converts its exact duration directly to whole ticks.
 Recovered top-level delays round once using the effective clock supplied by the
 target, an explicit `dt`, or the backend.
 Calibrated top-level delays beyond binary64's consecutive integer range round
 directly to signed device ticks to preserve the exact tick count.
+Timed boxes preserve exact wide tick counts through routing, including when
+calibration recovers their duration from a typed expression.
 OpenQASM reload recovers the written integer when parser rounding would move a
 valid device-tick literal out of that range.
 In timing expressions, an unsigned cast of a floating-point value truncates
