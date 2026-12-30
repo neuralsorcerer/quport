@@ -943,6 +943,8 @@ Bind numeric delay parameters before exporting the circuit.
 Picosecond values whose nanosecond spelling would lose precision use an
 equivalent duration quotient, including positive values below the smallest
 representable nanosecond literal.
+The loader preserves integral SI durations beyond binary64 integer precision.
+The writer can spell those durations as sums of exactly representable terms.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process

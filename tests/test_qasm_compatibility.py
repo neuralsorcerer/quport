@@ -2223,6 +2223,60 @@ def test_signed_constants_from_arithmetic_compare_with_live_values(
         assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375])
 
 
+def test_casts_preserve_signed_constant_arithmetic_results(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "cast_signed_arithmetic.qasm"
+    negative = "int[3](1) - int[4](4)"
+    exact_wide = f"int[65](-{2**64}) + int[2](1)"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        f"bool enabled = bool({negative}); "
+        "bit scalar = bit(int[1](0) + int[1](-1)); "
+        f"bit[4] pattern = bit[4]({negative}); "
+        f"uint[4] encoded = uint[4]({negative}); "
+        "uint[5] widened = uint[5](int[3](2) * int[4](3)); "
+        f"uint[65] wide = uint[65]({exact_wide}); "
+        "if (enabled) { rx(0.125) q; } if (scalar) { rx(0.25) q; } "
+        "if (bool(int[3](1) - int[4](1))) { rx(8) q; } "
+        'if (pattern == "1101") { rx(0.375) q; } '
+        "if (encoded == 13) { rx(0.5) q; } if (widened == 6) { rx(0.625) q; } "
+        f"if (wide == {2**64+1}) {{ rx(0.75) q; }}",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.375, 0.5, 0.625, 0.75],
+        )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "bit[3] out = bit[3](int[3](1) - int[4](4));",
+        "uint[5] out = uint[5](int[3](1) - int[4](4));",
+        "uint[2] out = uint[2](int[3](1) + int[4](3));",
+        "if (bool((int[2](1) + int[2](1)) + int[4](-1))) { x q; }",
+        "bit[3] flags; if (bool(int[3](flags) + int[3](1))) { x q; }",
+    ],
+)
+def test_casts_of_signed_arithmetic_check_width_and_constness(
+    tmp_path: Path, statement: str
+) -> None:
+    path = tmp_path / "unproven_cast_signed_arithmetic.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; ' + statement,
+        encoding="utf-8",
+    )
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
 def test_wider_signed_comparisons_promote_narrow_unsigned_values(
     tmp_path: Path,
 ) -> None:

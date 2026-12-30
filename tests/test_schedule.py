@@ -1538,6 +1538,7 @@ def test_calibrated_timing_checks_negative_ticks_before_native_rounding(
         ("quotient", 1.0, 2**53 + 1),
         ("tie", 1.0, 2**54 + 2),
         ("si", 1.0, 2**53 + 1),
+        ("si", float(2**54), 1),
         ("mixed", 1.0, 2**53 + 1),
         ("literal", 0.3, 15_011_998_757_901_657),
         ("signed-limit", 1.0, 2**63 - 1),
@@ -1642,6 +1643,149 @@ def test_routing_and_openqasm_preserve_wide_box_ticks(
             assert (literal.value(), literal.unit()) == (ticks, "dt")
         else:
             assert (box.duration, box.unit) == (ticks, "dt")
+
+
+@pytest.mark.parametrize(
+    ("spelling", "divisor"), [("s", 1), ("ns", 10**9), ("µs", 10**6)]
+)
+@pytest.mark.parametrize("magnitude", [2**53 + 1, 2**70 + 1, 2**109 + 2**55 + 1])
+def test_wide_si_literals_preserve_exact_delays_and_box_durations(
+    tmp_path: Path, spelling: str, divisor: int, magnitude: int
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import BoxOp, Delay, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import Target
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+    from quport.schedule import _DURATION_SI_DIVISORS, _constant_duration_value
+
+    pytest.importorskip("qiskit_qasm3_import")
+    exact = Fraction(magnitude, divisor)
+    digits = str(magnitude)
+    exponent_spelling = f"{digits[0]}.{digits[1:]}e{len(digits) - 1}"
+    path = tmp_path / "wide_si.qasm"
+    path.write_text(
+        "OPENQASM 3.0;\n"
+        'include "stdgates.inc";\n'
+        "qubit q;\n"
+        f"delay[{magnitude}{spelling}] q;\n"
+        f"box[{exponent_spelling}{spelling}] {{ x q; }}\n"
+        f"delay[{magnitude}{spelling} - {magnitude - 1}{spelling}] q;\n",
+        encoding="utf-8",
+    )
+    circuit = _load_qasm_circuit(path)
+    target = Target(num_qubits=1)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(BoxOp, name="box")
+
+    def values(source: QuantumCircuit) -> list[Fraction]:
+        exact_values = []
+        for instruction in source.data:
+            operation = instruction.operation
+            assert isinstance(operation, (Delay, BoxOp))
+            if isinstance(operation.duration, expr.Expr):
+                result = _constant_duration_value(operation.duration)
+                assert result is not None and result[2] == "s"
+                exact_values.append(result[0])
+            else:
+                exact_values.append(
+                    Fraction(operation.duration) / _DURATION_SI_DIVISORS[operation.unit]
+                )
+        return exact_values
+
+    routed = _route_keeping_order(circuit, target=target, optimization_level=0)
+    path.write_text(qasm3_text(routed), encoding="utf-8")
+    for result in (circuit, routed, _load_qasm_circuit(path)):
+        assert values(result) == [exact, exact, Fraction(1, divisor)]
+
+
+@pytest.mark.parametrize(("unit", "divisor"), [("ns", 10**9), ("ps", 10**12)])
+def test_wide_native_si_durations_keep_the_input_count(
+    tmp_path: Path, unit: str, divisor: int
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit.classical import expr
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+    from quport.pipeline import transpile_baseline
+    from quport.schedule import _constant_duration_value
+
+    pytest.importorskip("qiskit_qasm3_import")
+    magnitude = 2**53 + 1
+    circuit = QuantumCircuit(1)
+    circuit.delay(magnitude, 0, unit=unit)
+    with circuit.box(duration=magnitude, unit=unit):
+        circuit.x(0)
+    if any(item.operation.duration != magnitude for item in circuit.data):
+        pytest.skip("This SDK rounds native numeric SI durations at construction")
+
+    config = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    routed = transpile_baseline(circuit, config, seed=0).mapped_circuit
+    assert [(item.operation.duration, item.operation.unit) for item in routed.data] == [
+        (magnitude, unit),
+        (magnitude, unit),
+    ]
+    path = tmp_path / "native_si.qasm"
+    path.write_text(qasm3_text(routed), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    for instruction in loaded.data:
+        assert isinstance(instruction.operation.duration, expr.Expr)
+        result = _constant_duration_value(instruction.operation.duration)
+        assert result is not None and result[2] == "s"
+        assert result[0] == Fraction(magnitude, divisor)
+
+
+def test_saved_wide_si_box_matches_legacy_integer_timing(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from fractions import Fraction
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import reassemble_distributed_program, split_into_qpus
+    from quport.schedule import _constant_duration_value
+
+    pytest.importorskip("qiskit_qasm3_import")
+    magnitude = 2**53 + 1
+    source = tmp_path / "legacy_wide_si.qasm"
+    source.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; '
+        f"box[{magnitude}ns] {{ cx q[0], q[1]; }}",
+        encoding="utf-8",
+    )
+    mapped = _load_qasm_circuit(source)
+    architecture = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    program = split_into_qpus(mapped, architecture)
+    (remote,) = program.remote_ops
+    assert remote.control is not None
+    legacy = replace(
+        remote,
+        control={**remote.control, "box_duration": {"value": magnitude, "unit": "ns"}},
+    )
+    restored = reassemble_distributed_program(
+        mapped, program.local_circuits, [legacy], architecture
+    )
+    result = _constant_duration_value(restored.data[0].operation.duration)
+    assert result is not None and result[0] == Fraction(magnitude, 10**9)
+
+    changed = replace(
+        remote,
+        control={
+            **remote.control,
+            "box_duration": {"value": magnitude + 2, "unit": "ns"},
+        },
+    )
+    with pytest.raises(ValueError, match="box duration"):
+        reassemble_distributed_program(
+            mapped, program.local_circuits, [changed], architecture
+        )
 
 
 @pytest.mark.parametrize("literal", [False, True])

@@ -652,7 +652,8 @@ def _normalize_basis_input(
     zero-wire control bodies and inlined definitions so they cannot become
     barriers on the caller's wires. Inlining defined custom instructions in
     control blocks also covers Qiskit releases that leave those definitions
-    intact and keeps their phases at the call site.
+    intact and keeps their phases at the call site. Inlining timed definitions
+    exposes their delays to the duration guard before native conversion.
     When an unconditional scope would lose definition phases during unrolling,
     collect their numeric terms before native translation folds them.
     """
@@ -783,7 +784,10 @@ def _needs_basis_normalization(
             and not instruction.qubits
             and (circuit.num_qubits > 0 or in_definition or in_control_flow)
         )
-        or (in_definition and isinstance(instruction.operation, (ControlFlowOp, Store)))
+        or (
+            in_definition
+            and isinstance(instruction.operation, (ControlFlowOp, Delay, Store))
+        )
         or (in_control_flow and _requires_scoped_synthesis(instruction.operation))
         or (
             not isinstance(instruction.operation, PauliEvolutionGate)

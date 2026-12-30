@@ -134,6 +134,7 @@ from quport._qiskit_compat import (
     _report_legacy_sabre_scope_failure,
     _transpile_preserving_delay_precision,
     _transpile_preserving_unused_uint_declarations,
+    _wide_si_duration,
 )
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture
@@ -2539,6 +2540,9 @@ def _qasm_duration_parts(
             # Older Qiskit versions leave a box's unit unset for expressions.
             return repaired, "expr"
         duration, unit = folded
+    if unit != "ps" or not legacy_picoseconds:
+        if (wide := _wide_si_duration(duration, unit)) is not None:
+            return _qasm_constant_duration(wide) or (wide, "expr")
     if duration is not None and unit == "ps":
         # OpenQASM spells picoseconds in nanoseconds. Older Qiskit exporters
         # used the inverse conversion for this unit.
@@ -3554,6 +3558,19 @@ def _qasm3_dumps_with_phase(
             return statement
 
     class PhasePrinter(BasicPrinter):
+        def _visit_DurationLiteral(self, node: ast.DurationLiteral) -> None:
+            value = node.value
+            if (
+                node.unit is not ast.DurationUnit.SAMPLE
+                and isinstance(value, (float, np.floating))
+                and math.isfinite(value)
+                and abs(value) >= 2**53
+            ):
+                # The shortest floating-point spelling can denote a different
+                # exact integer when the OpenQASM loader reads it back.
+                node = ast.DurationLiteral(int(value), node.unit)
+            super()._visit_DurationLiteral(node)
+
         def _visit_ClassicalBitBacking(self, node: ClassicalBitBacking) -> None:
             self._start_line()
             self.stream.write(_QASM_CLASSICAL_BACKING_COMMENT + "\n")
@@ -7901,12 +7918,24 @@ def _control_duration(
     if duration is None:
         return None
     if isinstance(duration, expr.Expr):
-        return _control_compound_duration(duration) if duration.const else None
-    # Qiskit versions and OpenQASM parsers can represent the same integral
-    # duration as either an integer or a float.
-    if isinstance(duration, (float, np.floating)) and duration.is_integer():
-        duration = int(duration)
-    return {"value": duration, "unit": unit}
+        record = _control_compound_duration(duration) if duration.const else None
+    else:
+        # Qiskit versions and OpenQASM parsers can represent the same integral
+        # duration as either an integer or a float.
+        if isinstance(duration, (float, np.floating)) and duration.is_integer():
+            duration = int(duration)
+        record = {"value": duration, "unit": unit}
+    if (
+        record is not None
+        and isinstance(written, Mapping)
+        and isinstance(written_unit := written.get("unit"), str)
+        and (wide := _wide_si_duration(written.get("value"), written_unit)) is not None
+        and _control_duration(wide, "expr") == record
+    ):
+        # Older manifests recorded the integer directly. Match its exact
+        # duration after the OpenQASM loader reconstructs it as an expression.
+        return {"value": written["value"], "unit": written_unit}
+    return record
 
 
 def _control_record(
@@ -9667,8 +9696,11 @@ def _inline_definition(
 ) -> None:
     """Append a circuit, remapping resources only in its outer scope."""
     # The caller-aware alias allocator handles both conditions and Stores.
+    # Native compose also drops labels from Delay operations.
     if not any(
-        isinstance(item.operation, (ControlFlowOp, Store)) for item in definition.data
+        isinstance(item.operation, (ControlFlowOp, Store))
+        or (isinstance(item.operation, Delay) and item.operation.label is not None)
+        for item in definition.data
     ) and not any(out.has_identifier(item) for item in definition.iter_captures()):
         out.compose(definition, qubits=qubits, clbits=clbits, inplace=True)
         return
@@ -12014,11 +12046,42 @@ def _ordered_loop_period(
 def _ordered_retained_scope(
     instruction: CircuitInstruction, positions: Mapping[Clbit, int]
 ) -> _OrderedScopeAccesses | None:
-    """Prove classical accesses in retained boxes, branches and while loops."""
+    """Prove classical accesses in retained boxes, branches and loops."""
     operation = instruction.operation
     if isinstance(operation, BoxOp):
         return _ordered_scope_accesses(
             operation.blocks[0], instruction.clbits, positions, nested_scopes=True
+        )
+    if isinstance(operation, ForLoopOp):
+        index_set = operation.params[0]
+        if not index_set:
+            return None
+        period = _ordered_scope_accesses(
+            operation.blocks[0], instruction.clbits, positions, nested_scopes=True
+        )
+        if period is None:
+            return None
+        if not isinstance(index_set, range):
+            try:
+                index_set = tuple(map(operator.index, index_set))
+            except TypeError:
+                return None
+            if len(index_set) > 1:
+                start = index_set[0]
+                step = index_set[1] - start
+                if step and all(
+                    value == start + offset * step
+                    for offset, value in enumerate(index_set)
+                ):
+                    index_set = range(start, start + len(index_set) * step, step)
+        values = _loop_values(index_set)
+        return _OrderedScopeAccesses(
+            {
+                bit: [("for_loop", (values, tuple(events)))]
+                for bit, events in period.events.items()
+            },
+            period.reads,
+            period.writes,
         )
     if isinstance(operation, (IfElseOp, WhileLoopOp)):
         if (
@@ -12118,9 +12181,15 @@ def _routed_ordered_scope_accesses(
     first = queues[0]
     kind = next(
         control
-        for control in (BoxOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
+        for control in (BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
         if isinstance(instruction.operation, control)
     )
+    if kind is ForLoopOp and not any(
+        queue and isinstance(routed[queue[0]].operation, ForLoopOp) for queue in queues
+    ):
+        # A compiler can unroll a loop with structured effects. This proof
+        # compares retained scopes, so the usual unrolled replay still applies.
+        return None
     if not (
         first
         and all(queue and queue[0] == first[0] for queue in queues)
@@ -12145,7 +12214,7 @@ def _routed_ordered_loop_accesses(
     """Match a retained loop or its ordered reads and writes, bit by bit."""
     expected = _ordered_loop_period(instruction, positions)
     if expected is None:
-        return None
+        return _routed_ordered_scope_accesses(instruction, positions, routed, unmatched)
     iterations, period = expected
     queues = [unmatched.get(bit) for bit in period]
     first = queues[0]

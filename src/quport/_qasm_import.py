@@ -75,8 +75,10 @@ from quport._phase import (
 )
 from quport._qiskit_compat import (
     _assign_parameters_copy,
+    _is_wide_si_integer,
     _legacy_mcx_synthesis,
     _restore_imported_unused_uint_declarations,
+    _wide_si_duration,
 )
 from quport.distributed import (
     _QASM_CLASSICAL_BACKING_COMMENT,
@@ -131,9 +133,9 @@ _DURATION_UNITS = {
     "ms": Duration.ms,
     "s": Duration.s,
 }
-_TICK_LITERAL = re.compile(
+_TIMING_LITERAL = re.compile(
     r"((?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)"
-    r"(?:[Ee][+-]?[0-9][0-9_]*)?)[ \t]*dt"
+    r"(?:[Ee][+-]?[0-9][0-9_]*)?)[ \t]*(dt|ns|us|µs|ms|s)\b"
 )
 _LOCAL_BINDING_PREFIX = "quport_local"
 _PREDICATE_BINARY_OPERATORS = (
@@ -1170,8 +1172,8 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_Box(self, node: ast.Box) -> None:
         if isinstance(node.duration, ast.DurationLiteral):
             rounded = node.duration.value
-            self._restore_tick_literal(node.duration, allow_fractional=True)
-            if node.duration.value != rounded:
+            self._restore_duration_literal(node.duration, allow_fractional_ticks=True)
+            if node.duration.unit.name == "dt" and node.duration.value != rounded:
                 self.exact_box_durations.add(id(node.duration))
         elif node.duration is not None:
             if isinstance(node.duration, ast.BinaryExpression | ast.UnaryExpression):
@@ -1185,24 +1187,25 @@ class _ControlFlowUsage(QASMVisitor):
         self.generic_visit(node)
 
     def visit_DurationLiteral(self, node: ast.DurationLiteral) -> None:
-        self._restore_tick_literal(node, allow_fractional=False)
+        self._restore_duration_literal(node, allow_fractional_ticks=False)
 
-    def _restore_tick_literal(
-        self, node: ast.DurationLiteral, *, allow_fractional: bool
+    def _restore_duration_literal(
+        self, node: ast.DurationLiteral, *, allow_fractional_ticks: bool
     ) -> None:
         span = node.span
+        ticks = node.unit.name == "dt"
         if (
-            node.unit.name != "dt"
-            or span is None
+            span is None
             or not isfinite(node.value)
             or node.value != int(node.value)
+            or (not ticks and node.value < 2**53)
         ):
             return
-        # The parser stores duration literals as floats. Recover the exact
-        # device-cycle count from its written decimal value.
+        # The parser stores duration literals as floats. Recover exact integer
+        # counts from the decimal spelling before building Qiskit durations.
         # A literal inside an expression can have a span covering only the
         # first character of its token. A whole duration can include brackets.
-        match = _TICK_LITERAL.match(
+        match = _TIMING_LITERAL.match(
             self._lines[span.start_line - 1][span.start_column :]
         )
         if match is None:
@@ -1210,7 +1213,7 @@ class _ControlFlowUsage(QASMVisitor):
             lines[-1] = lines[-1][: span.end_column + 1]
             lines[0] = lines[0][span.start_column :]
             spelling = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", "\n".join(lines), flags=re.S)
-            match = _TICK_LITERAL.fullmatch(spelling.strip("[]() \t\r\n"))
+            match = _TIMING_LITERAL.fullmatch(spelling.strip("[]() \t\r\n"))
         if match is None:
             return
         spelling = match[1]
@@ -1218,14 +1221,14 @@ class _ControlFlowUsage(QASMVisitor):
             exact = Decimal(spelling)
             if exact == exact.to_integral_value():
                 value = int(exact)
-                if value != node.value:
+                if value != node.value and (ticks or _is_wide_si_integer(value)):
                     node.value = value
                     self.duration_repaired = True
                 return
         elif not spelling.lower().partition("e")[0].strip("0_."):
             # A zero significand stays zero regardless of exponent size.
             return
-        if not allow_fractional:
+        if ticks and not allow_fractional_ticks:
             raise QASM3ImporterError("Integer duration is expected for 'dt' unit.")
 
     def visit_CompoundStatement(self, node: ast.CompoundStatement) -> None:
@@ -1809,6 +1812,8 @@ def _compound_duration_node(
             if magnitude != int(magnitude):
                 return None
             magnitude = int(magnitude)
+        elif (wide := _wide_si_duration(magnitude, unit)) is not None:
+            return wide
         return expr.lift(_DURATION_UNITS[unit](magnitude))
     if isinstance(node, ast.IntegerLiteral):
         width = node.value.bit_length()
@@ -2026,6 +2031,11 @@ class _CompatibilityConverter(ConvertVisitor):
     def _resolve_constant_duration(
         self, node: ast.Expression, context: State
     ) -> tuple[Any, str]:
+        if (
+            isinstance(node, ast.DurationLiteral)
+            and (wide := _wide_si_duration(node.value, node.unit.name)) is not None
+        ):
+            return wide, "expr"
         try:
             duration, unit = super()._resolve_constant_duration(node, context)
         except (ConversionError, ZeroDivisionError) as error:
@@ -4965,10 +4975,8 @@ class _CompatibilityConverter(ConvertVisitor):
         if width <= 0:
             raise_from_node(node, "a bit register cast width must be positive")
         bits = None
-        if (signed := _sized_signed_cast(node.argument)) is not None:
-            operand_bits, operand_width = self._resolve_signed_cast_bits(
-                signed, context
-            )
+        if (signed := self._resolve_signed_value(node.argument, context)) is not None:
+            operand_bits, operand_width = signed
             if width == operand_width:
                 bits = expr.lift(operand_bits)
         else:
@@ -5127,8 +5135,10 @@ class _CompatibilityConverter(ConvertVisitor):
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BitType):
             return self._resolve_bit_cast(node, context)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
-            if (signed := _sized_signed_cast(node.argument)) is not None:
-                bits, _ = self._resolve_signed_cast_bits(signed, context)
+            if (
+                signed := self._resolve_signed_value(node.argument, context)
+            ) is not None:
+                bits, _ = signed
                 # The encoded value is zero exactly when the signed value is zero.
                 return expr.cast(bits, types.Bool())
             argument = self._resolve_operand(node.argument, context)
@@ -5147,11 +5157,13 @@ class _CompatibilityConverter(ConvertVisitor):
             width = self._resolve_constant_int(node.type.size, context)
             if width <= 0:
                 raise_from_node(node, "an unsigned cast width must be positive")
-            if (signed := _sized_signed_cast(node.argument)) is not None:
+            if (
+                signed := self._resolve_signed_value(node.argument, context)
+            ) is not None:
                 try:
                     value, _ = self._resolve_integer_constant(node, context)
                 except ConversionError:
-                    bits, signed_width = self._resolve_signed_cast_bits(signed, context)
+                    bits, signed_width = signed
                     if width != signed_width:
                         raise_from_node(
                             node,

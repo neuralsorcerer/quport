@@ -10914,6 +10914,64 @@ def test_compilation_preserves_exact_integer_delay_expressions(
         assert not mapped.parameters
 
 
+@pytest.mark.parametrize("kind", ["wide_ticks", "subnormal_si", "cancelled_si"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_compilation_preserves_delays_in_custom_instruction_definitions(
+    kind: str, nested: bool
+) -> None:
+    from math import ulp
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, Duration, Instruction
+    from qiskit.circuit.classical import expr
+
+    from quport.compiler import compile_distributed
+    from quport.pipeline import transpile_baseline
+
+    if kind == "wide_ticks":
+        delay = Delay(expr.add(Duration.dt(2**53), Duration.dt(1)))
+        expected = (2**53 + 1, "dt")
+    elif kind == "subnormal_si":
+        delay = Delay(ulp(0.0), unit="ns")
+        expected = (delay.duration, delay.unit)
+    else:
+        neutral = expr.sub(Duration.ns(7), Duration.ns(7))
+        delay = Delay(expr.add(Duration.dt(7), neutral))
+        expected = (delay.duration, delay.unit)
+    delay.label = "authored wait"
+    definition = QuantumCircuit(1)
+    definition.append(delay, [0])
+    call = Instruction("local_wait", 1, 0, [])
+    call.definition = definition
+    if nested:
+        wrapper = QuantumCircuit(1)
+        wrapper.append(call, [0])
+        call = Instruction("wrapped_wait", 1, 0, [])
+        call.definition = wrapper
+
+    source = QuantumCircuit(2)
+    source.x(0)
+    source.append(call, [1])
+    source.cx(0, 1)
+    config = MultiQPUConfig(
+        n_qpus=1, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0, optimization_level=0
+    )
+    distributed = compile_distributed(source, config, seed=0)
+    for mapped in (
+        distributed.basis_circuit,
+        distributed.physical_circuit,
+        distributed.local_routed[0],
+        map_and_transpile(source, config, seed=0).mapped_circuit,
+        transpile_baseline(source, config, seed=0).mapped_circuit,
+    ):
+        (item,) = [item for item in mapped.data if isinstance(item.operation, Delay)]
+        assert (item.operation.duration, item.operation.unit) == expected
+        assert item.operation.label == delay.label
+        wire = 1 if mapped.layout is None else mapped.layout.final_index_layout()[1]
+        assert item.qubits == (mapped.qubits[wire],)
+        assert not mapped.parameters
+
+
 @pytest.mark.parametrize("optimization_level", [0, 3])
 @pytest.mark.parametrize(
     ("magnitude", "unit", "divisor", "emitted"),

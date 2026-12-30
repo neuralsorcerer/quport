@@ -14,6 +14,7 @@ from math import isfinite
 from numbers import Real
 from sys import float_info
 from traceback import walk_tb
+from typing import TypeGuard
 
 import qiskit
 from qiskit import QuantumCircuit
@@ -555,6 +556,16 @@ def _exact_device_ticks(exact: Fraction, *, label: str) -> tuple[int, str]:
     raise TranspilerError(f"{label} cannot be represented for native timing.")
 
 
+def _is_wide_si_duration(seconds: Fraction) -> bool:
+    from .schedule import _DURATION_SI_DIVISORS
+
+    return any(
+        (amount := seconds * divisor).denominator == 1
+        and _is_wide_si_integer(amount.numerator)
+        for divisor in _DURATION_SI_DIVISORS.values()
+    )
+
+
 def _recover_calibrated_duration(
     duration: expr.Expr, dt: float, *, label: str, finalize_ticks: bool
 ) -> tuple[int, str] | None:
@@ -577,6 +588,10 @@ def _recover_calibrated_duration(
     if value is None or _duration_has_stretch(duration):
         return None
     exact = value[0]
+    if finalize_ticks and _is_wide_si_duration(exact * clock_period):
+        # Losing the low bits before calibration can move a wait across a
+        # rounding boundary even when the elapsed tick count is small.
+        return _exact_device_ticks(exact, label=label)
     if not _needs_duration_expression_guard(duration, calibrated=True):
         try:
             native = duration.accept(_EvalDurationImpl(dt))
@@ -668,7 +683,7 @@ def _recover_native_duration(
 
                 if (divisor := _DURATION_SI_DIVISORS.get(authored_unit)) is not None:
                     exact = Fraction(duration) / (divisor * Fraction(dt))
-                    if exact >= 2**53:
+                    if exact >= 2**53 or _is_wide_si_integer(duration):
                         return _exact_device_ticks(exact, label=label)
         return None
     assert isinstance(duration, expr.Expr)
@@ -712,6 +727,35 @@ def _recover_native_duration(
     return normalized, unit
 
 
+def _is_wide_si_integer(amount: object) -> TypeGuard[int]:
+    return (
+        isinstance(amount, int)
+        and 2**53 < amount <= float_info.max
+        and float(amount) != amount
+    )
+
+
+def _wide_si_duration(amount: object, unit: str) -> expr.Expr | None:
+    """Represent a wide integral SI magnitude with exact binary64 terms."""
+    from .schedule import _DURATION_SI_DIVISORS
+
+    if not _is_wide_si_integer(amount) or unit not in _DURATION_SI_DIVISORS:
+        return None
+    literal = getattr(Duration, "s" if unit == "ps" else unit)
+    duration = None
+    while amount:
+        # Take the 53 most significant bits for each exactly representable term.
+        shift = max(0, amount.bit_length() - 53)
+        chunk = (amount >> shift) << shift
+        term = expr.lift(literal(float(chunk)))
+        duration = term if duration is None else expr.add(duration, term)
+        amount -= chunk
+    assert duration is not None
+    if unit == "ps":
+        return expr.div(duration, _DURATION_SI_DIVISORS[unit])
+    return duration
+
+
 def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
     """Select an authored duration that cannot survive native unit conversion."""
     from .schedule import _DURATION_SI_DIVISORS, _constant_duration_value
@@ -730,6 +774,8 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
     if delay.label is not None and isinstance(duration, (int, float)):
         # The SDK's conversion loses Delay labels even when the time is exact.
         return delay, "s" if unit in _DURATION_SI_DIVISORS else unit
+    if unit in _DURATION_SI_DIVISORS and _is_wide_si_integer(duration):
+        return delay, "s"
     if isinstance(duration, expr.Expr):
         if _duration_has_stretch(duration):
             # Qiskit already keeps stretches out of ordinary unit conversion.
@@ -755,6 +801,10 @@ def _delay_precision_plan(delay: Delay) -> tuple[Delay, str] | None:
             if exact_seconds != rounded:
                 # Native evaluation rounds each operand and intermediate
                 # result. Cancellation can then change the remaining wait.
+                return delay, unit
+            if exact != rounded and _is_wide_si_duration(exact):
+                # Keep the low bits of a wide integral SI count even when
+                # both ways of evaluating it give the same rounded seconds.
                 return delay, unit
         else:
             if max(exact, rounded) >= 2**63:

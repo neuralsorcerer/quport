@@ -9550,6 +9550,97 @@ def test_saved_local_while_preserves_writes_and_the_guard(
             )
 
 
+def test_saved_local_for_keeps_its_nested_conditional_write(tmp_path: Path) -> None:
+    import json
+    import re
+    from dataclasses import replace
+
+    pytest.importorskip("qiskit_qasm3_import")
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import (
+        qasm3_text,
+        reassemble_distributed_program,
+        write_distributed_program,
+    )
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=0)
+    )
+    source = QuantumCircuit(arch.n_phys, 2)
+    source.x(2)
+    source.measure(2, 0)
+    with source.for_loop(range(1, 4, 2)) as index:
+        with source.if_test((source.clbits[0], True)):
+            source.reset(0)
+            source.rx(np.pi * index, 0)
+            source.measure(0, 1)
+    with source.if_test((source.clbits[1], True)):
+        source.cx(0, 2)
+
+    program = split_into_qpus(source, arch)
+    files = write_distributed_program(program, tmp_path / "bundle")
+    (record,) = json.loads(files["remote_ops"].read_text(encoding="utf-8"))
+    manifest = replace(
+        program.remote_ops[0], params=tuple(record["params"]), control=record["control"]
+    )
+    mapped_path = tmp_path / "mapped.qasm"
+    mapped_path.write_text(qasm3_text(source), encoding="utf-8")
+    mapped = _load_qasm_circuit(mapped_path)
+    local = {qpu: _load_qasm_circuit(files[f"qpu_{qpu}"]) for qpu in (0, 1)}
+    restored = reassemble_distributed_program(mapped, local, [manifest], arch)
+    assert re.sub(r"\b_loop_i_\d+\b", "iteration", qasm3_text(restored)) == re.sub(
+        r"\b_loop_i_\d+\b", "iteration", qasm3_text(mapped)
+    )
+
+    # Genuine unrolling still preserves the two conditional writes before the
+    # remote read, even though there is no retained for-loop event to compare.
+    expanded = local[0].copy_empty_like()
+    for item in local[0].data:
+        if item.operation.name != "for_loop":
+            expanded.append(item)
+            continue
+        for value in item.operation.params[0]:
+            with expanded.if_test((expanded.clbits[0], True)):
+                expanded.reset(0)
+                expanded.rx(np.pi * value, 0)
+                expanded.measure(0, 1)
+    unrolled = reassemble_distributed_program(
+        mapped, {**local, 0: expanded}, [manifest], arch
+    )
+    conditional = [item for item in unrolled.data if item.operation.name == "if_else"]
+    assert [
+        [child.operation.name for child in item.operation.blocks[0].data]
+        for item in conditional
+    ] == [
+        ["reset", "rx", "measure"],
+        ["reset", "rx", "measure"],
+        ["cx"],
+    ]
+
+    path = files["qpu_0"]
+    exported = path.read_text(encoding="utf-8")
+    measurement = "c[1] = measure q[0];"
+    index_set = "[1:2:3]"
+    assert measurement in exported and index_set in exported
+    path.write_text(exported.replace(index_set, "{1, 3}"), encoding="utf-8")
+    reassemble_distributed_program(
+        mapped, {**local, 0: _load_qasm_circuit(path)}, [manifest], arch
+    )
+
+    edits = (
+        exported.replace(measurement, "if (c[1]) { x q[0]; }"),
+        exported.replace(index_set, "[0:2:2]"),
+    )
+    for edited in edits:
+        path.write_text(edited, encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="routed local for_loop has different classical accesses"
+        ):
+            reassemble_distributed_program(
+                mapped, {**local, 0: _load_qasm_circuit(path)}, [manifest], arch
+            )
+
+
 def test_reassembly_orders_remote_operations_by_their_classical_bits() -> None:
     """A conditioned remote gate must sit between the accesses around it.
 
