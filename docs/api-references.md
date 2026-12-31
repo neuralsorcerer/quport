@@ -48,6 +48,8 @@ can be checked locally in `__post_init__`, while topology-specific validation oc
 when graph/coupling-map builders are invoked.
 Hardware counts and physical or QPU indices require integer scalars that
 support indexing, including NumPy integers.
+JSON and YAML config round trips preserve exact integral switch
+reconfiguration delays, including large floating-point values.
 
 ### `LatencyModel`
 
@@ -300,6 +302,8 @@ their declared widths for implicit comparisons. The loader preserves large
 integer literals in unsigned expressions and signed comparisons. Quoted
 bitstrings retain their declared width and exact bits through stores, indexing,
 and comparisons, including values wider than 64 bits.
+One-bit values read from integers can be compared with `bit[1]` registers,
+literals, and expressions of the same width.
 Export and remote manifests record legacy bit-register equality values as exact
 integers.
 Direct assignments to declared bits, bit registers, and writable indexed bits
@@ -945,6 +949,8 @@ equivalent duration quotient, including positive values below the smallest
 representable nanosecond literal.
 The loader preserves integral SI durations beyond binary64 integer precision.
 The writer can spell those durations as sums of exactly representable terms.
+For a calibrated top-level delay, QuPort rounds the proved duration once when
+intermediate binary64 arithmetic would select a different device tick count.
 
 `write_distributed_program` returns a mapping of artifact labels to `Path` objects.
 Keys are stable (`qpu_<id>` and `remote_ops`) so callers can report or post-process

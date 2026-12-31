@@ -13,7 +13,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from inspect import getattr_static
 from itertools import combinations
+from mmap import mmap
 from sys import float_info
 from typing import Literal, SupportsFloat, SupportsIndex, TypeVar, cast
 
@@ -555,7 +557,8 @@ def refine_local_moves(
     no affinity. The starting placement must fit and agree with its QPU loads.
     The pass budget is a nonnegative integer, and zero keeps the placement.
     For a shared list or overlapping NumPy views, the placement receives the
-    refined assignments and the returned QPU loads use a separate list.
+    refined assignments and the returned QPU loads use a separate list. Arrays
+    backed by independent memory mappings are treated as potentially overlapping.
     Read-only arrays, arrays with overlapping elements, and results exceeding
     a NumPy integer dtype use separate lists for both outputs.
     """
@@ -588,11 +591,7 @@ def refine_local_moves(
                 weighted_edges.append((vertex, other, _coerce_binary_weight(weight)))
     _, edges = _distance_weight_units(weighted_edges)
     exact_nbrs = _build_weighted_adjacency(n, edges)
-    shared = part is loads or (
-        isinstance(part, np.ndarray)
-        and isinstance(loads, np.ndarray)
-        and np.shares_memory(part, loads)
-    )
+    shared = part is loads or _refinement_arrays_share_storage(part, loads)
     part_limit = _refinement_dtype_limit(part)
     load_limit = None if shared else _refinement_dtype_limit(loads)
     detach = _refinement_needs_output_copy(part) or _refinement_needs_output_copy(loads)
@@ -624,6 +623,39 @@ def refine_local_moves(
         loads[:] = counts
         counts = loads
     return part, counts
+
+
+def _refinement_arrays_share_storage(part: object, loads: object) -> bool:
+    """Check for overlapping virtual memory or potentially shared mapped bytes."""
+    if not isinstance(part, np.ndarray) or not isinstance(loads, np.ndarray):
+        return False
+    if np.shares_memory(part, loads):
+        return True
+    part_mapping = _refinement_memory_mapping(part)
+    loads_mapping = _refinement_memory_mapping(loads)
+    # Distinct mappings can alias the same file bytes at different addresses.
+    return (
+        part_mapping is not None
+        and loads_mapping is not None
+        and part_mapping is not loads_mapping
+    )
+
+
+def _refinement_memory_mapping(values: object) -> mmap | None:
+    """Find the memory mapping behind an array or buffer view."""
+    seen: set[int] = set()
+    while values is not None and id(values) not in seen:
+        if isinstance(values, mmap):
+            return values
+        seen.add(id(values))
+        if isinstance(values, np.ndarray):
+            values = values.base
+        elif isinstance(values, memoryview):
+            values = values.obj
+        else:
+            # NumPy stride views may keep a plain owner with a base link.
+            values = getattr_static(values, "base", None)
+    return None
 
 
 def _refinement_dtype_limit(values: object) -> int | None:
@@ -1879,11 +1911,11 @@ def tpccap_sa_partition(
             idx += 1
         return free_qpus[idx]
 
-    log_start, log_end = math.log(temp0), math.log(temp_end)
-    log_min, log_max = min(log_start, log_end), max(log_start, log_end)
     temp_min, temp_max = min(temp0, temp_end), max(temp0, temp_end)
     start_significand, start_exponent = math.frexp(temp0)
     end_significand, end_exponent = math.frexp(temp_end)
+    start_log_significand = math.log2(start_significand)
+    end_log_significand = math.log2(end_significand)
     exponent_delta = end_exponent - start_exponent
     intervals = steps - 1
     start_exact, end_exact = Fraction(temp0), Fraction(temp_end)
@@ -1895,8 +1927,6 @@ def tpccap_sa_partition(
         end_exact - start_exact
     ) ** 2 * intervals < 2 * min(start_exact, end_exact) * Fraction(math.ulp(temp_min))
     for step in range(steps):
-        # Interpolate the logarithms: the ratio of two positive finite
-        # temperatures can still overflow or underflow.
         if step == intervals:
             temp = temp_end
         elif step == 0 or temp0 == temp_end:
@@ -1916,11 +1946,24 @@ def tpccap_sa_partition(
         elif 2 * step == intervals:
             temp = _geometric_midpoint(start_exact, end_exact)
         else:
-            fraction = step / intervals
-            log_temp = log_start + fraction * (log_end - log_start)
-            temp = math.exp(min(log_max, max(log_min, log_temp)))
-            # Exponentiating a rounded endpoint logarithm can move outside
-            # the requested temperature range even after bounding the log.
+            # Interpolate whole binary exponents exactly. The remaining
+            # logarithms stay small even for widely separated temperatures.
+            shift, remainder = divmod(step * exponent_delta, intervals)
+            log_significand = math.fsum(
+                (
+                    start_log_significand * ((intervals - step) / intervals),
+                    end_log_significand * (step / intervals),
+                    remainder / intervals,
+                )
+            )
+            significand, carry = math.frexp(math.exp2(log_significand))
+            binary_exponent = start_exponent + shift + carry
+            # A rounded significand can carry into an exponent past max float.
+            temp = (
+                temp_max
+                if binary_exponent > float_info.max_exp
+                else math.ldexp(significand, binary_exponent)
+            )
             temp = min(temp_max, max(temp_min, temp))
 
         proposal_swap = rng.random() < p_swap

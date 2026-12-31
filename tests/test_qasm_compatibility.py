@@ -6,7 +6,7 @@
 
 from cmath import exp
 from collections.abc import Callable
-from math import pi, sin, sqrt
+from math import pi, sin, sqrt, ulp
 from operator import (
     add,
     and_,
@@ -364,18 +364,19 @@ def test_wide_timing_operands_keep_adjacent_integer_values(
     assert (delay.duration, delay.unit) == (4, "ns")
 
 
-def test_wide_timing_float_casts_retain_an_exact_and_a_rounded_result(
-    tmp_path: Path,
+@pytest.mark.parametrize("numerator", ["{value}", "float[64]({value})"])
+def test_wide_timing_float_conversions_retain_exact_and_rounded_results(
+    tmp_path: Path, numerator: str
 ) -> None:
     from fractions import Fraction
 
     from quport.schedule import _constant_duration_value
 
     low = 1 << 64
+    converted = numerator.format(value=low + 1)
     path = tmp_path / "wide_float_timing_cast.qasm"
     path.write_text(
-        "OPENQASM 3.0; qubit q; "
-        f"delay[4ns * (float[64]({low + 1}) / float[64]({low}))] q;",
+        f"OPENQASM 3.0; qubit q; delay[4ns * ({converted} / float[64]({low}))] q;",
         encoding="utf-8",
     )
     original = _load_qasm_circuit(path)
@@ -389,6 +390,56 @@ def test_wide_timing_float_casts_retain_an_exact_and_a_rounded_result(
 
 
 @pytest.mark.parametrize(
+    ("duration", "unit", "count"),
+    [
+        ("3ns + -(1ns + 1ns)", "s", 1),
+        ("-(1ns + 1ns) + 3ns", "s", 1),
+        ("3dt + -(1dt + 1dt)", "dt", 1),
+        ("3ns + 1ns * -(0.5 + 1.5)", "s", 1),
+        ("3dt + 1dt * -2", "dt", 1),
+        ("1dt * (1 + 1)", "dt", 2),
+        ("4ns / (1 + 1)", "s", 2),
+        ("1dt * (2 * 2)", "dt", 4),
+        ("3dt + 1dt * -(1 + 1)", "dt", 1),
+        ("3ns + 1ns * (1 - 3)", "s", 1),
+        ("4ns * ((3 - 1) + uint[5](3))", "s", 20),
+        ("5dt * (1.0 + 1)", "dt", 10),
+        ("2ns * (1 / 2.0)", "s", 1),
+        ("(3.5 - 1) * 2dt", "dt", 5),
+        ("(uint[2](3) + 0.5) * 2dt", "dt", 7),
+        ("1dt * uint[1](uint[4](3) < 3.5)", "dt", 1),
+        ("1dt * uint[1](3.5 < uint[4](3))", "dt", 0),
+    ],
+)
+def test_duration_arithmetic_round_trips_across_qiskit_versions(
+    tmp_path: Path, duration: str, unit: str, count: int
+) -> None:
+    from fractions import Fraction
+
+    from quport.pipeline import _translate_to_basis
+    from quport.schedule import _DURATION_SI_DIVISORS, _constant_duration_value
+
+    path = tmp_path / "negated_timing.qasm"
+    path.write_text(f"OPENQASM 3.0; qubit q; delay[{duration}] q;", encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("u", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+    expected = Fraction(count, 10**9) if unit == "s" else Fraction(count)
+
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        (item,) = circuit.data
+        delay = item.operation
+        if isinstance(delay.duration, expr.Expr):
+            proof = _constant_duration_value(delay.duration)
+            assert proof is not None
+            assert (proof[0], proof[2]) == (expected, unit)
+        else:
+            assert ("s" if delay.unit in _DURATION_SI_DIVISORS else delay.unit) == unit
+            divisor = _DURATION_SI_DIVISORS.get(delay.unit, 1)
+            assert Fraction(delay.duration) / divisor == expected
+
+
+@pytest.mark.parametrize(
     "expression",
     [
         "4ns / ((9007199254740992.0 + 0.0) - 9007199254740992.0)",
@@ -397,6 +448,8 @@ def test_wide_timing_float_casts_retain_an_exact_and_a_rounded_result(
         "4ns * (1.0 / (9007199254740992.0 - (9007199254740992.0 + 1.0)))",
         "4ns / (1.0 - ((9007199254740992.0 + 1.0) - 9007199254740992.0))",
         "4ns / (uint[65](18446744073709551617) - 18446744073709551617)",
+        "-(1ns + 1ns)",
+        "1ns * (1 - 3)",
     ],
 )
 def test_duration_recovery_rejects_true_zero_divisors_and_negative_time(
@@ -469,16 +522,56 @@ def test_stretch_scale_recovers_after_native_scalar_zero_division(
         assert _constant_duration_value(box.left) == (1, 1, None)
 
 
+@pytest.mark.parametrize("stretched", [False, True])
+def test_compound_timing_recovers_a_leading_scale_with_rounded_zero_divisor(
+    tmp_path: Path, stretched: bool
+) -> None:
+    from quport.schedule import _constant_duration_value
+
+    divisor = "((9007199254740992.0 + 1.0) - 9007199254740992.0)"
+    path = tmp_path / "compound_timing_scale.qasm"
+    declaration = "stretch gap; " if stretched else ""
+    duration = "gap + 2ns" if stretched else "1ns + 1dt"
+    scaled = f"(1.0 / {divisor}) * ({duration})"
+    path.write_text(
+        f"OPENQASM 3.0; {declaration}qubit q; "
+        f"delay[3ns + {scaled}] q; box[{scaled}] {{ reset q; }}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        delay, box = (item.operation for item in circuit.data)
+        if stretched:
+            (gap,) = circuit.iter_declared_stretches()
+            duration_expr = expr.add(gap, Duration.ns(2))
+        else:
+            duration_expr = expr.add(Duration.ns(1), Duration.dt(1))
+        assert isinstance(delay.duration, expr.Binary)
+        assert delay.duration.op is expr.Binary.Op.ADD
+        assert delay.duration.left == expr.lift(Duration.ns(3))
+        for product in (delay.duration.right, box.duration):
+            assert isinstance(product, expr.Binary) and product.op is expr.Binary.Op.MUL
+            assert product.right == duration_expr
+            assert _constant_duration_value(product.left) == (1, 1, None)
+
+
 @pytest.mark.parametrize(
     ("declaration", "expression"),
     [
         ("stretch gap; ", "(gap + 1ns) / 0.0"),
         ("stretch gap; ", "1ns + (gap / 0.0)"),
         ("stretch gap; ", "gap * (1.0 / 0.0)"),
+        ("stretch gap; ", "(1.0 / 0.0) * (gap + 1ns)"),
+        (
+            "stretch gap; ",
+            "(1.0 / (9007199254740992.0 - (9007199254740992.0 + 1.0))) * (gap + 1ns)",
+        ),
         ("", "(1ns + 1dt) / 0.0"),
     ],
 )
-def test_timing_import_rejects_proven_zero_divisor_with_unknown_numerator(
+def test_timing_import_rejects_invalid_divisor_or_recovered_negative_scale(
     tmp_path: Path, declaration: str, expression: str
 ) -> None:
     path = tmp_path / "invalid_unresolved_timing_divisor.qasm"
@@ -700,13 +793,94 @@ def test_scalar_bit_comparisons_keep_unsigned_order_on_reload(tmp_path: Path) ->
         )
 
 
+def test_computed_scalar_bit_comparisons_keep_unsigned_order(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "ordered_computed_bits.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'bit low = 0; bit high = 1; bit[3] flags = "100"; uint[2] i = 2; '
+        "let selected = flags[2]; "
+        "if (~high < ~low) { rx(0.125) q; } "
+        "if ((low & high) < (low | high)) { rx(0.25) q; } "
+        "if ((high ^ 1) < (0 ^ high)) { rx(0.375) q; } "
+        "if ((high << 1) < (high >> 0)) { rx(0.5) q; } "
+        "if ((selected & low) <= ~(bit(high) | low)) { rx(0.625) q; } "
+        "if ((flags[i] << 1) >= (flags[i] >> 0)) { rx(8) q; } "
+        "bit relation = ((~flags[i]) | low) < ((0 | selected) & high); "
+        "if (relation) { rx(0.75) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (
+            None,
+            [0.125, 0.25, 0.375, 0.5, 0.625, 0.75],
+        )
+
+
+def test_computed_integer_bit_reads_keep_unsigned_order(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "ordered_integer_bit_reads.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'uint[3] word = 4; uint[2] pos = 2; bit[2] low = "01"; bit[2] high = "10"; '
+        "if (~word[pos] < ~word[0]) { rx(0.125) q; } "
+        "if ((word[2] & word[0]) < (word[2] | word[0])) { rx(0.25) q; } "
+        "if ((word[2] << 1) < (word[pos] >> 0)) { rx(0.375) q; } "
+        "if ((~word[0]) < (~word[pos])) { rx(8) q; } "
+        "if ((~high) < (~low)) { rx(0.5) q; }",
+        encoding="utf-8",
+    )
+    original = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(original, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375, 0.5])
+
+
+def test_integer_bit_reads_compare_with_single_bit_arrays(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    path = tmp_path / "mixed_one_bit_comparisons.qasm"
+    path.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; qubit q; '
+        'uint[3] word = 4; uint[2] pos = 2; bit[1] low = "0"; bit[1] high = "1"; '
+        "if (word[0] < high) { rx(0.125) q; } "
+        "if (~word[pos] < ~low) { rx(0.25) q; } "
+        "if (high > ((word[2] | word[0]) << 1)) { rx(0.375) q; } "
+        'if ((word[2] & word[0]) == "0") { rx(0.5) q; } '
+        'if (bit[1]("1") <= word[pos]) { rx(0.625) q; } '
+        "if (word[pos] < high) { rx(8) q; }",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375, 0.5, 0.625])
+
+
 @pytest.mark.parametrize(
     ("declarations", "comparison"),
     [
         ("bool a = true; bool b = false;", "a < b"),
+        ("bit a; bit b;", "!a < !b"),
         ("bit a;", "a >= -1"),
         ("bit a;", "a != 2"),
         ("bit a;", "a < 0.5"),
+        ("bit a;", "(a & 1) < 2"),
+        ("bit a;", "~a >= -1"),
+        ("uint[3] a = 4;", "~a[2] < 2"),
+        ("uint[3] a = 4;", "bool(a[2]) < bool(a[0])"),
+        ("uint[3] a = 4;", '~a[2] < "01"'),
+        ('uint[3] a = 4; bit[1] b = "1";', "bool(a[2]) < b"),
     ],
 )
 def test_scalar_bit_comparisons_preserve_unsupported_operand_diagnostics(
@@ -1255,6 +1429,7 @@ def test_typed_loop_indices_remain_bound_in_assignment_operands(
             [1, 2, 0],
         ),
         ("uint[2]", "[int[2](-1) + int[3](2):int[2](1) + int[3](2)]", [1, 2, 3]),
+        ("uint[2]", "[int[3](-1) + uint[2](2):uint[2](2) + int[3](1)]", [1, 2, 3]),
     ],
 )
 def test_loop_ranges_and_sets_fold_typed_constant_operands(
@@ -1574,7 +1749,51 @@ def test_negation_of_unsigned_arithmetic_wraps_before_assignment(
 
 
 @pytest.mark.parametrize(
-    "operand", ["data", "data[0]", "data[0:2]", '"101"', "(-data)"]
+    ("operand", "expected"),
+    [
+        ("{source} >> 2", 13),
+        ("{source} << 1", 8),
+        ("{source} ^ uint[4](15)", 13),
+        ("{source} & uint[4](7)", 12),
+        ("{source} | uint[4](1)", 3),
+        ("~{source}", 13),
+        ("data + {source}", 2),
+        ("-(data + {source})", 14),
+    ],
+)
+def test_unsigned_negation_of_computed_values_retains_its_width(
+    tmp_path: Path, operand: str, expected: int
+) -> None:
+    path = tmp_path / "negated_uint_bitwise.qasm"
+    ordinary = operand.format(source="seed")
+    loop = operand.format(source="item")
+    path.write_text(
+        'OPENQASM 3.0; include "stdgates.inc"; qubit q; uint[4] seed = 12; '
+        'bit[4] data = "0010"; '
+        f"uint[5] total = -({ordinary}); if (total == {expected}) {{ rx(0.25) q; }} "
+        f"for uint[4] item in {{12}} {{ total = -({loop}); "
+        f"if (total == {expected}) {{ rx(0.5) q; }} }}",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        assert _run_typed_loop(circuit) == (expected, [0.25, 0.5])
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "data",
+        "data[0]",
+        "data[0:2]",
+        '"101"',
+        "(-data)",
+        "data >> 1",
+        'data ^ "101"',
+        "~data",
+    ],
 )
 def test_unsigned_negation_keeps_bit_arrays_distinct(
     tmp_path: Path, operand: str
@@ -1893,6 +2112,9 @@ def test_direct_quantum_operands_preserve_sized_indices(
         ("x q[int[2](1) + int[3](1)];", [2], []),
         ("x q[int[3](2) + int[2](1)];", [3], []),
         ("x q[int[2](-2) * int[3](2)];", [0], []),
+        ("x q[int[3](-1) + uint[2](2)];", [1], []),
+        ("x q[uint[2](0) - int[3](1)];", [3], []),
+        ("x q[(uint[2](3) + uint[2](2)) * int[4](-2)];", [2], []),
         ("x q[int[3](true)];", [1], []),
         ("x q[int[1](false)];", [0], []),
         ("x q[int[3](uint[2](1) < uint[2](2))];", [1], []),
@@ -1935,7 +2157,12 @@ def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
 @pytest.mark.parametrize("modifier", ["ctrl", "negctrl"])
 @pytest.mark.parametrize(
     "count",
-    ["uint[2](3) + uint[2](2)", "int[3](2) - int[3](1)", "int[3](2) - int[2](1)"],
+    [
+        "uint[2](3) + uint[2](2)",
+        "int[3](2) - int[3](1)",
+        "int[3](2) - int[2](1)",
+        "uint[2](2) - int[3](1)",
+    ],
 )
 def test_typed_control_counts_are_evaluated_before_selecting_operand_roles(
     tmp_path: Path, modifier: str, count: str
@@ -1963,6 +2190,7 @@ def test_typed_control_counts_are_evaluated_before_selecting_operand_roles(
         "ctrl(uint[2](3) + uint[2](1)) @ x q[0];",
         "ctrl(int[3](1) - int[3](1)) @ x q[0];",
         "negctrl(uint[2](c)) @ x q[0], q[1];",
+        "ctrl(float[64](1.0)) @ x q[0], q[1];",
     ],
 )
 def test_typed_control_counts_require_a_positive_compile_time_integer(
@@ -1991,6 +2219,31 @@ def test_typed_control_counts_require_a_positive_compile_time_integer(
             "negctrl(uint[2](3) + uint[2](2)) @ ctrl(int[3](1)) @ "
             "pow(uint[2](3) + uint[2](3)) @ gphase(0.125) q[1], q[0];",
             [1, exp(0.25j), 1, 1],
+        ),
+        (
+            "pow(float[64](0.5)) @ s q[0];",
+            [1, exp(0.25j * pi), 1, exp(0.25j * pi)],
+        ),
+        (
+            "pow(float[64](int[4](-2))) @ s q[0];",
+            [1, -1, 1, -1],
+        ),
+        (
+            "pow(float[64](float[64](1.0 / 3.0))) @ gphase(pi/2);",
+            [exp(1j * pi / 6)] * 4,
+        ),
+        ("negctrl @ pow(float[64](0.5)) @ gphase(pi) q[0];", [1j, 1, 1j, 1]),
+        (
+            "pow((uint[2](3) + uint[2](3)) / float[64](4)) @ s q[0];",
+            [1, exp(0.25j * pi), 1, exp(0.25j * pi)],
+        ),
+        (
+            "negctrl @ pow(1.0 - float[64](0.25)) @ gphase(pi) q[0];",
+            [exp(0.75j * pi), 1, exp(0.75j * pi), 1],
+        ),
+        (
+            "pow(-(float[64](0.25) - 1.0)) @ gphase(pi/2);",
+            [exp(0.375j * pi)] * 4,
         ),
     ],
 )
@@ -2081,7 +2334,13 @@ def test_operandless_barrier_still_covers_the_register(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "write_index", ["int[3](1) - int[3](2)", "-int[3](1)", "int[2](0) - int[3](1)"]
+    "write_index",
+    [
+        "int[3](1) - int[3](2)",
+        "-int[3](1)",
+        "int[2](0) - int[3](1)",
+        "int[3](-1) * (uint[2](3) + uint[2](2))",
+    ],
 )
 def test_signed_constant_indices_use_the_order_of_a_classical_alias(
     tmp_path: Path, write_index: str
@@ -2213,6 +2472,8 @@ def test_signed_constants_from_arithmetic_compare_with_live_values(
         "if (-(int[3](2) - int[3](1)) == int[3](flags)) { rx(0.125) q; } "
         "if (int[3](-2) + int[3](1) < int[4](1) * int[4](2)) { rx(0.25) q; } "
         "if (int[3](-2) + int[3](1) == int[5](-1)) { rx(0.375) q; } "
+        "if (int[3](-3) + uint[2](2) == int[3](flags)) { rx(0.5) q; } "
+        "if (uint[2](1) - int[4](3) < int[3](flags)) { rx(0.625) q; } "
         "if (int[3](-1) * int[3](-1) < int[4](-1)) { rx(8) q; }",
         encoding="utf-8",
     )
@@ -2220,7 +2481,7 @@ def test_signed_constants_from_arithmetic_compare_with_live_values(
     path.write_text(qasm3_text(original), encoding="utf-8")
 
     for circuit in (original, _load_qasm_circuit(path)):
-        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375])
+        assert _run_typed_loop(circuit) == (None, [0.125, 0.25, 0.375, 0.5, 0.625])
 
 
 def test_casts_preserve_signed_constant_arithmetic_results(tmp_path: Path) -> None:
@@ -2430,6 +2691,11 @@ def test_float_to_integer_index_cast_requires_a_finite_in_range_result(
         "int[2](1) + int[3](3)",
         "(int[2](1) + int[2](1)) + int[3](-1)",
         "int[2](selector) + int[2](0)",
+        "int[3](3) + uint[2](3)",
+        "(int[3](3) + uint[2](2)) + int[6](-4)",
+        "int[3](0) + selector",
+        "int[3](-1) + uint[3](2)",
+        "uint[4](2) + int[3](-1)",
     ],
 )
 def test_signed_index_arithmetic_checks_each_intermediate_width(
@@ -3057,6 +3323,38 @@ def test_large_named_turns_are_reduced_before_rounding(
 
     for circuit in (loaded, _load_qasm_circuit(path)):
         assert Operator(circuit).data[0, 0] == pytest.approx(expected, rel=0, abs=1e-15)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("kind", ["constant", "symbolic", "controlled"])
+def test_phase_powers_beyond_float_range_round_trip(
+    tmp_path: Path, kind: str, sign: int
+) -> None:
+    exponent = sign * ((1 << 1024) + 1)
+    power = str(exponent) if sign > 0 else f"int[1026]({exponent})"
+    symbolic = kind != "constant"
+    controlled = kind == "controlled"
+    declaration = "input float[64] theta; " if symbolic else ""
+    angle = "theta" if symbolic else "pi/2"
+    control, operand = ("negctrl @ ", " q") if controlled else ("", "")
+    path = tmp_path / "wide_integer_phase_power.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; {declaration}qubit q; "
+        f"pow({power}) @ {control}gphase({angle}){operand};",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    # The low bit determines the wrapped quarter-turn. When binding a tiny
+    # angle the high bit gives a finite scale even though the power is too wide.
+    expected = exp(sign * 2.0**-50 * 1j) if symbolic else sign * 1j
+    matrix = np.diag([expected, 1 if controlled else expected])
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        bound = circuit.assign_parameters({"theta": ulp(0.0)}) if symbolic else circuit
+        assert Operator(bound).data == pytest.approx(
+            matrix, rel=0, abs=1e-30 if symbolic else 1e-15
+        )
 
 
 @pytest.mark.parametrize(

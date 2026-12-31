@@ -28,6 +28,7 @@ from io import StringIO
 from itertools import accumulate, groupby, islice
 from keyword import iskeyword
 from pathlib import Path
+from sys import float_info
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -80,16 +81,22 @@ from qiskit.circuit.library import (
     MCPhaseGate,
     MCXGate,
     PauliGate,
+    PermutationGate,
     PhaseGate,
     RC3XGate,
     RXGate,
     RYGate,
     RZGate,
+    SwapGate,
     UCRZGate,
     UnitaryGate,
 )
+from qiskit.dagcircuit import DAGCircuit
 from qiskit.quantum_info import Clifford
 from qiskit.transpiler import CouplingMap, Layout, Target, TranspileLayout
+from qiskit.transpiler.basepasses import TransformationPass
+from qiskit.transpiler.exceptions import TranspilerError
+from qiskit.transpiler.passes.utils.control_flow import map_blocks
 
 from quport._artifacts import (
     _same_output_entry,
@@ -439,6 +446,19 @@ class RemoteOp:
                 and matrix.shape == (4, 4)
             ):
                 arguments = (matrix.tolist(),)
+        elif (
+            self.name == "permutation"
+            and len(arguments) == 1
+            and isinstance(array := arguments[0], np.ndarray)
+            and array.ndim == 1
+            and (pattern := _saved_permutation_pattern(arguments, len(array)))
+            is not None
+        ):
+            # Keep the historical ndarray record but write every index, even
+            # when NumPy's global display options abbreviate or format arrays.
+            arguments = (
+                {"type": "ndarray", "repr": f"[{' '.join(map(str, pattern))}]"},
+            )
         params = _json_safe_sequence(
             tuple(map(_gate_argument_manifest_value, arguments)), set(), _WRITTEN
         )
@@ -3368,7 +3388,22 @@ def _qasm3_dumps_with_phase(
                         "cannot identify OpenQASM store assignments"
                     )
                 for store, statement in zip(stores, assignments, strict=True):
-                    statement.rvalue = self._build_value(store.rvalue)
+                    value = store.rvalue
+                    if (
+                        isinstance(value, expr.Value)
+                        and isinstance(value.type, types.Uint)
+                        and type(value.value) is float
+                    ):
+                        # Some SDKs store a wide Uint literal as binary64.
+                        # Print the exact integer actually held by that value.
+                        integer = _stored_uint_literal(value.value, value.type.width)
+                        if integer is None:
+                            raise QASM3ExporterError(
+                                "a classical store requires an unsigned integer value"
+                            )
+                        statement.rvalue = ast.IntegerLiteral(integer)
+                    else:
+                        statement.rvalue = self._build_value(value)
                     if isinstance(store.lvalue, expr.Index) and isinstance(
                         statement.lvalue, ast.Index
                     ):
@@ -3510,6 +3545,12 @@ def _qasm3_dumps_with_phase(
             if isinstance(operation, UnitaryGate):
                 operation = unitary_for_export(instruction, operation)
                 instruction = instruction.replace(operation=operation)
+            if type(operation) is PermutationGate:
+                # Pass the parameterless SWAP decomposition as the instruction
+                # itself. Qiskit 2.2 otherwise reads the call's angle arguments
+                # from the original instruction's packed permutation array.
+                operation = operation._qasm_decomposition()
+                instruction = instruction.replace(operation=operation)
             if isinstance(operation, _DeferredControlledPhaseGate):
                 return QuantumGlobalPhase(
                     [self._deferred_phase_term(operation)],
@@ -3618,12 +3659,11 @@ def _qasm3_dumps_with_phase(
                     )
                     self.stream.write(" @ ")
                 for factor in reversed(factors):
-                    rounded = float(factor)
-                    exponent = (
-                        repr(rounded)
-                        if abs(factor) >= 10**16 and int(rounded) == factor
-                        else str(factor)
-                    )
+                    exponent = str(factor)
+                    if 10**16 <= abs(factor) <= float_info.max:
+                        rounded = float(factor)
+                        if rounded == factor:
+                            exponent = repr(rounded)
                     self.stream.write(f"pow({exponent}) @ ")
                 self.stream.write("gphase(")
                 self.visit(expression)
@@ -4086,6 +4126,35 @@ def _positioned_barriers(
         position += _barrier_statements(instruction.operation)
 
 
+def _legacy_three_qpu_markers(
+    operation: RemoteOp, labeled: Mapping[int, Sequence[int]]
+) -> bool:
+    """Check whether the labels establish a missing third marker's order."""
+    if (
+        operation.operands
+        or operation.markers
+        or operation.control is not None
+        or operation.definition_sha256 is not None
+        or operation.params
+        or operation.clbits
+        or len(labeled) != 3
+        or operation.qpu0 not in labeled
+        or operation.qpu1 not in labeled
+        or any(len(positions) != 1 for positions in labeled.values())
+    ):
+        return False
+
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    gate = get_standard_gate_name_mapping().get(operation.name)
+    return (
+        isinstance(gate, Gate)
+        and is_standard_gate(gate)
+        and gate.num_qubits == 3
+        and not gate.params
+    )
+
+
 def _check_bundle_markers(
     circuits: Mapping[int, QuantumCircuit], remote_ops: Sequence[RemoteOp]
 ) -> dict[int, dict[int, int]]:
@@ -4135,13 +4204,17 @@ def _check_bundle_markers(
         involved = list(
             dict.fromkeys([*qubits, *(qpu for qpu, _ in operation.markers)])
         )
-        marker_at = _manifest_marker_positions(ordinal, operation, involved)
         labeled = labels.get(ordinal, {})
+        legacy_third = None
         if extra := labeled.keys() - involved:
-            raise ValueError(
-                f"remote operation {ordinal} has marker labels on unlisted "
-                f"QPUs {sorted(extra)}; record all operands and markers"
-            )
+            if len(extra) != 1 or not _legacy_three_qpu_markers(operation, labeled):
+                raise ValueError(
+                    f"remote operation {ordinal} has marker labels on unlisted "
+                    f"QPUs {sorted(extra)}; record all operands and markers"
+                )
+            (legacy_third,) = extra
+            involved.append(legacy_third)
+        marker_at = _manifest_marker_positions(ordinal, operation, involved)
         inferred = False
         for qpu in involved:
             circuit = circuits.get(qpu)
@@ -4186,6 +4259,11 @@ def _check_bundle_markers(
                 not actual
                 or actual[: len(expected)] != expected
                 or (operation.operands and len(actual) > len(expected) + 1)
+                or (legacy_third is not None and len(actual) > 2)
+                or (
+                    qpu == legacy_third
+                    and actual[0] in (operation.q0_phys, operation.q1_phys)
+                )
             ):
                 raise ValueError(
                     f"barrier {position} on QPU {qpu} does not mark the operands "
@@ -4935,6 +5013,7 @@ def reassemble_distributed_program(
     measurement_accesses: dict[int, dict[int, int | None]] = {}
     verified_loop_accesses: set[tuple[int, int]] = set()
     other_source_accesses: set[tuple[int, int]] = set()
+    differing_guards: list[tuple[int, list[int]]] = []
     register_layouts = (
         {tuple(clbit_at[bit] for bit in register) for register in mapped.cregs}
         if local_stores
@@ -5206,6 +5285,10 @@ def reassemble_distributed_program(
                         f"of instruction {position} containing a classical store"
                     )
                 local_stores.remove((qpu, head[0]))
+            if isinstance(operation, IfElseOp) and _different_retained_local_guard(
+                instruction, clbit_at, routed, pending_local
+            ):
+                differing_guards.append((qpu, accesses))
             replayed = _routed_structured_accesses(
                 instruction, clbit_at, routed, pending_local
             )
@@ -5227,6 +5310,25 @@ def reassemble_distributed_program(
             owner = ("remote", ordinal)
         for bit in accesses:
             clbit_owners[bit].append(owner)
+    if differing_guards:
+        source_access_counts = {
+            bit: Counter(clbit_owners[bit])
+            for bit in {bit for _, accesses in differing_guards for bit in accesses}
+        }
+        for qpu, accesses in differing_guards:
+            # A head can also come from an earlier opaque unroll or a later
+            # conditional left after optimization. Require one non-measurement
+            # occurrence on both sides before attributing a changed guard.
+            if all(
+                source_access_counts[bit]["local", qpu]
+                == len(clbit_queues[qpu][bit])
+                == source_measurements[qpu, bit] + 1
+                == local_measurements[qpu, bit] + 1
+                for bit in accesses
+            ):
+                raise ValueError(
+                    "a routed local if_else has a different classical guard"
+                )
     if local_stores:
         qpu, _ = min(local_stores)
         raise ValueError(f"program for QPU {qpu} has an unexpected classical store")
@@ -5483,6 +5585,8 @@ def _is_multiwire_operation(item: CircuitInstruction) -> bool:
 
 def _is_loop_exit_tail_leaf(item: CircuitInstruction) -> bool:
     """Recognize ordinary leaf work allowed in a direct loop exit's dead tail."""
+    if isinstance(item.operation, Measure):
+        return len(item.qubits) == len(item.clbits) == 1
     return isinstance(item.operation, Store) or (
         isinstance(item.operation, Gate | Barrier) and bool(item.qubits)
     )
@@ -5896,6 +6000,15 @@ def _canonical_uint_literal(record: object) -> object:
     return dict(record) | {"width": minimum}
 
 
+def _stored_uint_literal(value: object, width: int) -> int | None:
+    """Read the exact unsigned integer stored by a native literal."""
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is int and value >= 0 and value.bit_length() <= width:
+        return value
+    return None
+
+
 def _canonical_uint_literal_cast(record: object, width: object) -> object:
     """Use the cast spelling of a literal in fixed-width arithmetic."""
     if (
@@ -6211,6 +6324,120 @@ def _canonical_selector_record(
     return result
 
 
+def _wide_literal_words(value: Mapping[str, Any], width: int) -> dict[int, int] | None:
+    """Read wide literals and their OpenQASM word assembly without large shifts."""
+    if value.keys() == {"kind", "type", "width", "value"} and value["kind"] == "value":
+        integer = _stored_uint_literal(value["value"], width)
+        if integer is None:
+            return None
+        raw = integer.to_bytes((integer.bit_length() + 7) // 8, "little")
+        word_bytes = _WORD_BITS // 8
+        return {
+            offset * 8: word
+            for offset in range(0, len(raw), word_bytes)
+            if (word := int.from_bytes(raw[offset : offset + word_bytes], "little"))
+        }
+
+    words: dict[int, int] = {}
+    pending: list[object] = [value]
+    while pending:
+        part = pending.pop()
+        if not isinstance(part, Mapping) or _record_index_width(part) != width:
+            return None
+        offset = 0
+        if part.keys() == {"kind", "type", "width", "operator", "left", "right"} and (
+            part["kind"] == "binary"
+        ):
+            if part["operator"] == "BIT_OR":
+                pending.extend((part["left"], part["right"]))
+                continue
+            if part["operator"] != "SHIFT_LEFT":
+                return None
+            right = part["right"]
+            if not _record_index_width(right):
+                return None
+            distance = _constant_index_value(right, _WORD_BITS)
+            if distance is None or distance % _WORD_BITS:
+                return None
+            offset = distance
+            part = part["left"]
+        if not (
+            isinstance(part, Mapping)
+            and _record_index_width(part) == width
+            and part.get("kind") in ("value", "cast")
+            and (literal_word := _constant_index_value(part, _WORD_BITS)) is not None
+            and literal_word.bit_length() <= _WORD_BITS
+            and offset + literal_word.bit_length() <= width
+            and offset not in words
+        ):
+            return None
+        words[offset] = literal_word
+    return words
+
+
+def _canonical_store_value(target: object, value: object) -> object:
+    """Compare wide integer literals and their exact OpenQASM word assembly."""
+    if not (
+        isinstance(target, Mapping)
+        and (width := _record_index_width(target)) is not None
+        and width > _WORD_BITS
+        and isinstance(value, Mapping)
+        and _record_index_width(value) == width
+    ):
+        return value
+    if target.get("kind") == "local-var":
+        words = _wide_literal_words(value, width)
+        if words is None:
+            return value
+        # A lexical type can be wider than its stored value. Keep the
+        # canonical form in words even when a shift is very far from zero.
+        dtype: dict[str, Any] = {"type": "Uint", "width": width}
+        terms: deque[dict[str, Any]] = deque()
+        for offset, word in sorted(words.items()):
+            if not word:
+                continue
+            term = dtype | {"kind": "value", "value": word}
+            if offset:
+                term = dtype | {
+                    "kind": "binary",
+                    "operator": "SHIFT_LEFT",
+                    "left": term,
+                    "right": {
+                        "kind": "value",
+                        "type": "Uint",
+                        "width": offset.bit_length(),
+                        "value": offset,
+                    },
+                }
+            terms.append(term)
+        while len(terms) > 1:
+            terms.append(
+                dtype
+                | {
+                    "kind": "binary",
+                    "operator": "BIT_OR",
+                    "left": terms.popleft(),
+                    "right": terms.popleft(),
+                }
+            )
+        return terms[0] if terms else dtype | {"kind": "value", "value": 0}
+    if not (
+        target.get("kind") == "register"
+        and isinstance(bits := target.get("indices"), (tuple, list))
+        and len(bits) == width
+    ):
+        return value
+    if value.keys() == {"kind", "type", "width", "value"} and value["kind"] == "value":
+        integer = _stored_uint_literal(value["value"], width)
+    else:
+        # The importer assembles wide constants with typed word operations.
+        # The existing destination register bounds the size of that proof.
+        integer = _constant_index_value(value, width)
+    if integer is None:
+        return value
+    return {"kind": "value", "type": "Uint", "width": width, "value": integer}
+
+
 def _canonical_switch_cases(cases: object, target: object) -> object:
     """Remove valid explicit labels sharing the last default branch."""
     if not isinstance(cases, (list, tuple)) or not cases:
@@ -6250,10 +6477,32 @@ def _canonical_switch_cases(cases: object, target: object) -> object:
     return [*cases[:-1], [None]]
 
 
+def _dead_loop_measurement_bit(leaf: Mapping[str, Any]) -> int | None:
+    """Identify one measured bit from a local or remote measurement record."""
+    if not (
+        leaf.keys() in ({"operation", "clbits"}, {"operation", "clbits", "qubits"})
+        and leaf["operation"] == "measure"
+        and isinstance(bits := leaf["clbits"], (tuple, list))
+        and len(bits) == 1
+        and type(bits[0]) is int
+        and bits[0] >= 0
+    ):
+        return None
+    if "qubits" in leaf and not (
+        isinstance(wires := leaf["qubits"], (tuple, list))
+        and len(wires) == 1
+        and isinstance(wires[0], (tuple, list))
+        and len(wires[0]) == 2
+        and all(type(wire) is int and wire >= 0 for wire in wires[0])
+    ):
+        return None
+    return bits[0]
+
+
 def _split_dead_loop_records(
     record: Mapping[str, Any], nested: Sequence[object]
 ) -> tuple[Sequence[object], dict[int, Mapping[str, Any]]]:
-    """Identify terminal store, gate and barrier records after a direct loop jump."""
+    """Identify terminal leaf records after a direct loop jump."""
     if record.get("operation") not in ("for_loop", "while_loop"):
         return nested, {}
     for slot, entry in enumerate(nested):
@@ -6302,6 +6551,7 @@ def _split_dead_loop_records(
                         and isinstance(leaf["lvalue"], Mapping)
                         and isinstance(leaf["rvalue"], Mapping)
                     )
+                    or _dead_loop_measurement_bit(leaf) is not None
                 )
             ):
                 return nested, {}
@@ -6334,7 +6584,9 @@ def _canonical_control_record(
     record: object,
     register_layouts: set[tuple[int, ...]],
     indexed_register_bits: set[int],
-    dead_store_bits: set[int] | None = None,
+    dead_classical_bits: set[int] | None = None,
+    *,
+    local_store_effects: bool = False,
 ) -> object:
     """Normalize control-flow spellings that OpenQASM may render differently."""
     if not isinstance(record, Mapping):
@@ -6345,6 +6597,8 @@ def _canonical_control_record(
             result[selector] = _canonical_selector_record(
                 result[selector], register_layouts, indexed_register_bits
             )
+    if result.get("operation") == "store" and "lvalue" in result and "rvalue" in result:
+        result["rvalue"] = _canonical_store_value(result["lvalue"], result["rvalue"])
     for operand in ("lvalue", "rvalue"):
         if operand in result:
             result[operand] = _canonical_selector_record(
@@ -6372,15 +6626,16 @@ def _canonical_control_record(
                     and offset in dead_gates
                 )
             ]
-        if dead_store_bits is not None:
-            for store in dead.values():
-                if "lvalue" not in store:
-                    continue
-                for field in ("lvalue", "rvalue"):
-                    node = _canonical_selector_record(
-                        store[field], register_layouts, set()
-                    )
-                    dead_store_bits.update(_recorded_classical_bits(node))
+        if dead_classical_bits is not None:
+            for leaf in dead.values():
+                if (bit := _dead_loop_measurement_bit(leaf)) is not None:
+                    dead_classical_bits.add(bit)
+                if "lvalue" in leaf:
+                    for field in ("lvalue", "rvalue"):
+                        node = _canonical_selector_record(
+                            leaf[field], register_layouts, set()
+                        )
+                        dead_classical_bits.update(_recorded_classical_bits(node))
         result["nested"] = [
             (
                 dict(child)
@@ -6389,7 +6644,8 @@ def _canonical_control_record(
                         child["control"],
                         register_layouts,
                         indexed_register_bits,
-                        dead_store_bits,
+                        dead_classical_bits,
+                        local_store_effects=local_store_effects,
                     )
                 }
                 if isinstance(child, Mapping) and "control" in child
@@ -6397,6 +6653,20 @@ def _canonical_control_record(
             )
             for child in nested
         ]
+    if local_store_effects and result.get("operation") == "switch_case":
+        # A selected switch arm has the same lexical scope whether its labels
+        # share a block or each spell out the same effects. The block ordinal
+        # in this generated local record is only a reference to those effects.
+        effects_by_arm: list[list[object]] = [[] for _ in result["cases"]]
+        for child in result.pop("nested", ()):
+            effects_by_arm[child["block"]].append(
+                {"instruction": child["instruction"], "control": child["control"]}
+            )
+        result["cases"] = {
+            label: effects
+            for labels, effects in zip(result["cases"], effects_by_arm, strict=True)
+            for label in labels
+        }
     return result
 
 
@@ -7325,7 +7595,7 @@ def _stock_c3x_body_digest() -> str | None:
     return None if record is None else record["definition_sha256"]
 
 
-def _legacy_pauli_body(operation: object) -> QuantumCircuit | None:
+def _closed_plain_gate_definition(operation: object) -> QuantumCircuit | None:
     if not isinstance(operation, Gate) or type(operation) is not Gate:
         return None
     body = operation.definition
@@ -7369,7 +7639,7 @@ def _legacy_pauli_body_matches(
             ):
                 return False
         core, wires = actual[flips]
-        closed = _legacy_pauli_body(core.operation)
+        closed = _closed_plain_gate_definition(core.operation)
         if wires != tuple(range(body.num_qubits)) or closed is None:
             return False
         actual = _legacy_pauli_instructions(closed)
@@ -7422,7 +7692,7 @@ def _verified_legacy_pauli_word(op: RemoteOp, operation: object) -> str | None:
         or not isinstance(word := op.params[0], str)
         or not word
         or not set(word) <= set("IXYZ")
-        or (body := _legacy_pauli_body(operation)) is None
+        or (body := _closed_plain_gate_definition(operation)) is None
     ):
         return None
     controls = body.num_qubits - len(word)
@@ -7445,6 +7715,60 @@ def _verified_legacy_pauli_word(op: RemoteOp, operation: object) -> str | None:
     if not _legacy_pauli_body_matches(body, word, controls, open_wires):
         return None
     return word
+
+
+def _saved_permutation_pattern(params: object, width: int) -> tuple[int, ...] | None:
+    if not isinstance(params, (list, tuple)) or len(params) != 1:
+        return None
+    (payload,) = params
+    if isinstance(payload, np.ndarray):
+        if payload.dtype.kind not in "iu" or payload.shape != (width,):
+            return None
+        pattern = tuple(map(int, payload))
+    elif (
+        isinstance(payload, Mapping)
+        and payload.keys() == {"type", "repr"}
+        and payload["type"] == "ndarray"
+        and isinstance(written := payload["repr"], str)
+        and written.startswith("[")
+        and written.endswith("]")
+    ):
+        # Older manifests contain NumPy's full whitespace-separated array
+        # spelling. Abbreviated arrays and non-integer tokens carry no proof.
+        words = written[1:-1].split()
+        digits = len(str(width - 1))
+        if len(words) != width or any(
+            not word.isascii() or not word.isdecimal() or len(word) > digits
+            for word in words
+        ):
+            return None
+        pattern = tuple(map(int, words))
+    else:
+        return None
+    return pattern if set(pattern) == set(range(width)) else None
+
+
+def _verified_saved_permutation(
+    op: RemoteOp, operation: object
+) -> tuple[int, ...] | None:
+    """Match a native permutation payload to a reloaded SWAP-only definition."""
+    if (
+        op.name != "permutation"
+        or not isinstance(operation, Gate)
+        or (body := _closed_plain_gate_definition(operation)) is None
+        or (pattern := _saved_permutation_pattern(op.params, body.num_qubits)) is None
+    ):
+        return None
+    exported = f"permutation__{'_'.join(map(str, pattern))}_"
+    if operation.name != op.name and not _qasm3_renamed_gate(exported, operation.name):
+        return None
+    actual = list(range(body.num_qubits))
+    for item in body.data:
+        if not item.is_standard_gate() or not is_standard_gate(item.operation, "swap"):
+            return None
+        left, right = (body.find_bit(bit).index for bit in item.qubits)
+        actual[left], actual[right] = actual[right], actual[left]
+    return pattern if tuple(actual) == pattern else None
 
 
 def _generated_two_wire_phase_state(name: str) -> int | None:
@@ -10692,14 +11016,25 @@ _LIVE_CONTROL_PROOF_FIELDS: dict[type[ControlFlowOp], tuple[str, ...]] = {
 }
 
 
+def _portable_live_duration(duration: object, unit: str) -> bool:
+    """Require complete timing evidence for a retained live instruction."""
+    from qiskit.qasm3.exceptions import QASM3ExporterError
+
+    if isinstance(duration, expr.Expr) and not duration.const:
+        return False
+    try:
+        return _control_duration(duration, unit) is not None
+    except (ArithmeticError, QASM3ExporterError, RecursionError, TypeError, ValueError):
+        return False
+
+
 def _portable_live_control(operation: ControlFlowOp) -> bool:
     if type(operation) not in _LIVE_CONTROL_PROOF_FIELDS:
         return False
     if isinstance(operation, BoxOp):
         return not getattr(operation, "annotations", ()) and (
             operation.duration is None
-            or not isinstance(operation.duration, expr.Expr)
-            and _control_duration(operation.duration, operation.unit) is not None
+            or _portable_live_duration(operation.duration, operation.unit)
         )
     # Bodies with active bound indices or captures are refused separately.
     return True
@@ -10715,7 +11050,18 @@ def _portable_live_control_bodies(
     while pending:
         block, enclosing = pending.pop()
         phase = _control_gate_angle(block.global_phase)
-        if block.num_vars or block.num_stretches or phase is None:
+        # The control record identifies declared variables by lexical slot and
+        # type, independently of the UUID generated when OpenQASM reloads them.
+        if (
+            block.num_input_vars
+            or block.num_captured_vars
+            or block.num_stretches
+            or phase is None
+            or any(
+                not isinstance(variable.type, (types.Bool, types.Uint))
+                for variable in block.iter_declared_vars()
+            )
+        ):
             return False
         if block.parameters and isinstance(enclosing, ForLoopOp):
             values, index, _ = enclosing.params
@@ -10749,10 +11095,8 @@ def _portable_live_control_bodies(
                 # Their order can change when OpenQASM rebuilds its scope.
                 if set(item.clbits) != set(block.clbits):
                     return False
-            elif type(operation) is Delay and not isinstance(
-                operation.duration, expr.Expr
-            ):
-                if _control_duration(operation.duration, operation.unit) is None:
+            elif type(operation) is Delay:
+                if not _portable_live_duration(operation.duration, operation.unit):
                     return False
             elif type(operation) is GlobalPhaseGate:
                 angle = operation.params[0]
@@ -11004,7 +11348,14 @@ def _check_manifest_describes(
         if digest is None and (same_name or renamed)
         else None
     )
-    if not same_name and not (renamed and (digest is not None or verified_pauli_word)):
+    verified_permutation = (
+        _verified_saved_permutation(op, source.operation) if digest is None else None
+    )
+    if (
+        not same_name
+        and verified_permutation is None
+        and not (renamed and (digest is not None or verified_pauli_word))
+    ):
         raise ValueError(
             f"remote_ops[{entry}] names gate {op.name!r}, but instruction {index} "
             f"is {source.operation.name!r}"
@@ -11098,6 +11449,8 @@ def _check_manifest_describes(
         named_params = params = (verified_unitary,)
     elif verified_pauli_word is not None:
         params = (verified_pauli_word,)
+    elif verified_permutation is not None:
+        named_params = params = (verified_permutation,)
     elif digest is not None and type(source.operation) is Gate and not params:
         # Imported matrix and Pauli definitions take no angles. The saved
         # payload can still be proven through its exact executable definition.
@@ -11155,7 +11508,18 @@ def _check_manifest_describes(
     written_params = tuple(map(_gate_argument_manifest_value, params))
     named_params = tuple(map(_gate_argument_manifest_value, named_params))
     matched = _params_match(named_params, written_params)
-    if not matched and gate_arguments and len(named_params) == len(params):
+    if (
+        digest is None
+        and op.name == "permutation"
+        and type(source.operation) is PermutationGate
+    ):
+        width = source.operation.num_qubits
+        native_pattern = _saved_permutation_pattern(params, width)
+        matched = (
+            native_pattern is not None
+            and _saved_permutation_pattern(named_params, width) == native_pattern
+        )
+    elif not matched and gate_arguments and len(named_params) == len(params):
         matched = all(
             _param_matches(named, written) or _same_gate_expression(named, actual)
             for named, written, actual in zip(
@@ -11231,14 +11595,17 @@ def _check_manifest_describes(
         positions = {bit: position for position, bit in enumerate(mapped.clbits)}
 
     indexed_register_bits: set[int] = set()
-    dead_store_bits: set[int] = set()
+    dead_classical_bits: set[int] = set()
     register_layouts: set[tuple[int, ...]] = set()
     if positions is not None:
         register_layouts = {
             tuple(positions[bit] for bit in register) for register in mapped.cregs
         }
         declared_control = _canonical_control_record(
-            declared_control, register_layouts, indexed_register_bits, dead_store_bits
+            declared_control,
+            register_layouts,
+            indexed_register_bits,
+            dead_classical_bits,
         )
 
     if isinstance(declared_control, Mapping) and "source_clbits" in declared_control:
@@ -11264,7 +11631,7 @@ def _check_manifest_describes(
                     declared_control["classical_accesses"], label="classical_accesses"
                 )
             ]
-            dead_only = dead_store_bits - set(actual_accesses)
+            dead_only = dead_classical_bits - set(actual_accesses)
             retired_accesses = [
                 bit for bit in declared_accesses if bit not in dead_only
             ]
@@ -11935,7 +12302,9 @@ def _local_classical_effects(
         phase_aware=False,
         record_body_gates=False,
     )
-    return _canonical_control_record(record, register_layouts, set())
+    return _canonical_control_record(
+        record, register_layouts, set(), local_store_effects=True
+    )
 
 
 def _ordered_local_accesses(
@@ -11980,11 +12349,81 @@ def _ordered_condition_record(
     return _canonical_selector_record(record, register_layouts, set())
 
 
+def _different_retained_local_guard(
+    instruction: CircuitInstruction,
+    positions: Mapping[Clbit, int],
+    routed: Sequence[CircuitInstruction],
+    unmatched: Mapping[int, deque[int]],
+) -> bool:
+    """Identify an apparent guard change at the heads of the access queues."""
+    operation = instruction.operation
+    if type(operation) is not IfElseOp or len(operation.blocks) != 1:
+        return False
+    expected = _ordered_local_accesses(instruction, positions)
+    if not expected:
+        return False
+    queues = [unmatched.get(bit) for bit in expected]
+    first = queues[0]
+    if not first or not all(queue and queue[0] == first[0] for queue in queues):
+        return False
+    item = routed[first[0]]
+    candidate = item.operation
+    if type(candidate) is not IfElseOp or len(candidate.blocks) != 1:
+        return False
+    actual = _ordered_local_accesses(item, positions)
+    return actual is not None and actual != expected
+
+
 @dataclass(frozen=True)
 class _OrderedScopeAccesses:
     events: dict[int, list[_OrderedClassicalEvent]]
     reads: bool
     writes: bool
+
+
+def _ordered_scope_step(
+    instruction: CircuitInstruction,
+    positions: Mapping[Clbit, int],
+    *,
+    nested_scopes: bool,
+) -> _OrderedScopeAccesses | None:
+    operation = instruction.operation
+    if nested_scopes and (
+        type(operation) in (BoxOp, SwitchCaseOp, WhileLoopOp)
+        or type(operation) is IfElseOp
+        and _has_classical_branch_work(operation)
+    ):
+        scope = _ordered_retained_scope(instruction, positions)
+        if scope is not None and type(operation) is BoxOp:
+            return _OrderedScopeAccesses(
+                {bit: [("box", tuple(events))] for bit, events in scope.events.items()},
+                scope.reads,
+                scope.writes,
+            )
+        return scope
+    effects = _ordered_local_accesses(instruction, positions)
+    if effects is None:
+        return None
+    return _OrderedScopeAccesses(
+        {bit: [event] for bit, event in effects.items()},
+        any(event[0] == "if_else" for event in effects.values()),
+        any(event[0] == "measure" for event in effects.values()),
+    )
+
+
+def _ordered_scope_steps(
+    body: QuantumCircuit,
+    clbits: Sequence[Clbit],
+    positions: Mapping[Clbit, int],
+    *,
+    nested_scopes: bool,
+) -> Iterator[_OrderedScopeAccesses | None]:
+    outside = {
+        local: positions[outer]
+        for local, outer in zip(body.clbits, clbits, strict=True)
+    }
+    for child in body.data:
+        yield _ordered_scope_step(child, outside, nested_scopes=nested_scopes)
 
 
 def _ordered_scope_accesses(
@@ -11995,38 +12434,17 @@ def _ordered_scope_accesses(
     nested_scopes: bool = False,
 ) -> _OrderedScopeAccesses | None:
     """Describe classical accesses by bit and by their retained scopes."""
-    outside = {
-        local: positions[outer]
-        for local, outer in zip(body.clbits, clbits, strict=True)
-    }
     events: dict[int, list[_OrderedClassicalEvent]] = {}
     reads = writes = False
-    for child in body.data:
-        operation = child.operation
-        if nested_scopes and (
-            type(operation) in (BoxOp, SwitchCaseOp, WhileLoopOp)
-            or type(operation) is IfElseOp
-            and _has_classical_branch_work(operation)
-        ):
-            nested = _ordered_retained_scope(child, outside)
-            if nested is None:
-                return None
-            reads |= nested.reads
-            writes |= nested.writes
-            for bit, child_events in nested.events.items():
-                bit_events = events.setdefault(bit, [])
-                if type(operation) is BoxOp:
-                    bit_events.append(("box", tuple(child_events)))
-                else:
-                    bit_events.extend(child_events)
-            continue
-        effects = _ordered_local_accesses(child, outside)
-        if effects is None:
+    for step in _ordered_scope_steps(
+        body, clbits, positions, nested_scopes=nested_scopes
+    ):
+        if step is None:
             return None
-        for bit, event in effects.items():
-            events.setdefault(bit, []).append(event)
-            reads |= event[0] == "if_else"
-            writes |= event[0] == "measure"
+        for bit, bit_events in step.events.items():
+            events.setdefault(bit, []).extend(bit_events)
+        reads |= step.reads
+        writes |= step.writes
     return _OrderedScopeAccesses(events, reads, writes)
 
 
@@ -12043,6 +12461,33 @@ def _ordered_loop_period(
     return (iterations, period.events) if period is not None and period.reads else None
 
 
+def _ordered_loop_index_set(
+    operation: ForLoopOp,
+) -> dict[str, int] | tuple[int, ...] | None:
+    """Canonicalize the executed integers without expanding a compact range."""
+    index_set = operation.params[0]
+    if not isinstance(index_set, range):
+        try:
+            index_set = tuple(map(operator.index, index_set))
+        except TypeError:
+            return None
+        if len(index_set) > 1:
+            start = index_set[0]
+            step = index_set[1] - start
+            if step and all(
+                value == start + offset * step for offset, value in enumerate(index_set)
+            ):
+                index_set = range(start, start + len(index_set) * step, step)
+    return _loop_values(index_set)
+
+
+def _check_retained_loop_indices(source: ForLoopOp, actual: ForLoopOp) -> None:
+    if _ordered_loop_index_set(source) != _ordered_loop_index_set(actual):
+        raise ValueError(
+            "a retained local for loop has a different iteration index set"
+        )
+
+
 def _ordered_retained_scope(
     instruction: CircuitInstruction, positions: Mapping[Clbit, int]
 ) -> _OrderedScopeAccesses | None:
@@ -12053,28 +12498,13 @@ def _ordered_retained_scope(
             operation.blocks[0], instruction.clbits, positions, nested_scopes=True
         )
     if isinstance(operation, ForLoopOp):
-        index_set = operation.params[0]
-        if not index_set:
+        if not (values := _ordered_loop_index_set(operation)):
             return None
         period = _ordered_scope_accesses(
             operation.blocks[0], instruction.clbits, positions, nested_scopes=True
         )
         if period is None:
             return None
-        if not isinstance(index_set, range):
-            try:
-                index_set = tuple(map(operator.index, index_set))
-            except TypeError:
-                return None
-            if len(index_set) > 1:
-                start = index_set[0]
-                step = index_set[1] - start
-                if step and all(
-                    value == start + offset * step
-                    for offset, value in enumerate(index_set)
-                ):
-                    index_set = range(start, start + len(index_set) * step, step)
-        values = _loop_values(index_set)
         return _OrderedScopeAccesses(
             {
                 bit: [("for_loop", (values, tuple(events)))]
@@ -12187,8 +12617,7 @@ def _routed_ordered_scope_accesses(
     if kind is ForLoopOp and not any(
         queue and isinstance(routed[queue[0]].operation, ForLoopOp) for queue in queues
     ):
-        # A compiler can unroll a loop with structured effects. This proof
-        # compares retained scopes, so the usual unrolled replay still applies.
+        # An unrolled loop has no retained event to compare.
         return None
     if not (
         first
@@ -12214,17 +12643,27 @@ def _routed_ordered_loop_accesses(
     """Match a retained loop or its ordered reads and writes, bit by bit."""
     expected = _ordered_loop_period(instruction, positions)
     if expected is None:
-        return _routed_ordered_scope_accesses(instruction, positions, routed, unmatched)
+        retained = _routed_ordered_scope_accesses(
+            instruction, positions, routed, unmatched
+        )
+        if retained is not None:
+            return retained
+        return _routed_unrolled_scope_accesses(
+            instruction, positions, routed, unmatched
+        )
     iterations, period = expected
     queues = [unmatched.get(bit) for bit in period]
     first = queues[0]
-    if first and isinstance(routed[first[0]].operation, ForLoopOp):
+    if first and isinstance(candidate := routed[first[0]].operation, ForLoopOp):
         if not all(queue and queue[0] == first[0] for queue in queues) or (
             _ordered_loop_period(routed[first[0]], positions) != expected
         ):
             raise ValueError(
                 "a retained local for loop has a different classical access order"
             )
+        source = instruction.operation
+        assert isinstance(source, ForLoopOp)
+        _check_retained_loop_indices(source, candidate)
         for queue in queues:
             assert queue
             queue.popleft()
@@ -12255,6 +12694,55 @@ def _routed_ordered_loop_accesses(
             accesses.append(bit)
             if isinstance(routed[index].operation, Measure):
                 primitive[bit] += 1
+    return accesses, primitive
+
+
+def _routed_unrolled_scope_accesses(
+    instruction: CircuitInstruction,
+    positions: Mapping[Clbit, int],
+    routed: Sequence[CircuitInstruction],
+    unmatched: Mapping[int, deque[int]],
+) -> tuple[list[int], Counter[int]] | None:
+    """Match a static loop unrolled with its inner classical scopes intact."""
+    operation = instruction.operation
+    assert isinstance(operation, ForLoopOp)
+    if not (iterations := _for_loop_iterations(operation)):
+        return None
+    period = []
+    for step in _ordered_scope_steps(
+        operation.blocks[0], instruction.clbits, positions, nested_scopes=True
+    ):
+        if step is None:
+            return None
+        if step.events:
+            period.append(step)
+    if not (any(step.reads for step in period) and any(step.writes for step in period)):
+        return None
+
+    accesses: list[int] = []
+    primitive: Counter[int] = Counter()
+    for _ in range(iterations):
+        for step in period:
+            queues = [unmatched.get(bit) for bit in step.events]
+            first = queues[0]
+            # The occurrence must be the same on every bit used by this scope.
+            # Otherwise, fragments of different conditionals could stand in for
+            # one source conditional that reads its guard just once.
+            if not (
+                first
+                and all(queue and queue[0] == first[0] for queue in queues)
+                and _ordered_scope_step(routed[first[0]], positions, nested_scopes=True)
+                == step
+            ):
+                raise ValueError(
+                    "an unrolled local for loop has different scoped classical accesses"
+                )
+            if isinstance(routed[first[0]].operation, Measure):
+                primitive.update(step.events.keys())
+            for queue in queues:
+                assert queue
+                queue.popleft()
+            accesses.extend(step.events)
     return accesses, primitive
 
 
@@ -12308,6 +12796,21 @@ def _routed_structured_accesses(
     accesses = []
     primitive: Counter[int] = Counter()
     inner_counts: dict[int, Counter[int] | None] = {}
+    heads = [unmatched.get(bit) for bit in measurements]
+    first = heads[0]
+    if first and all(queue and queue[0] == first[0] for queue in heads):
+        item = routed[first[0]]
+        paired = item.operation
+        if isinstance(paired, ForLoopOp) and (
+            _for_loop_iterations(paired) == _for_loop_iterations(operation)
+        ):
+            inner_counts[first[0]] = _structured_measurement_counts(
+                paired, item.clbits, positions
+            )
+            # Pair entire retained occurrences only. An unrolled source may
+            # emit several shorter loops or individual measurement events.
+            if inner_counts[first[0]] == measurements:
+                _check_retained_loop_indices(operation, paired)
     for bit, remaining in measurements.items():
         queue = unmatched.get(bit)
         while remaining and queue:
@@ -14171,11 +14674,59 @@ def _transpile_with_store_operands(
     return routed
 
 
+class _RouteSwapsAsUnitaries(TransformationPass):
+    """Give SWAPs to the SDK's basis-aware unitary synthesis."""
+
+    def run(self, dag: DAGCircuit) -> DAGCircuit:
+        # Qiskit 2.0's DAG control-flow traversal skips BoxOp. Early loop
+        # exits use routing boxes to keep each gate's swaps inside the loop.
+        for node in dag.op_nodes():
+            operation = node.op
+            if isinstance(operation, ControlFlowOp):
+                dag.substitute_node(node, map_blocks(self.run, operation))
+            elif isinstance(operation, SwapGate):
+                dag.substitute_node(
+                    node, UnitaryGate(operation.to_matrix(), label=operation.label)
+                )
+        return dag
+
+
 def _route_keeping_order(
     circuit: QuantumCircuit,
     *,
     order_label: str | None = None,
     hold_remote_markers: bool = False,
+    **options: Any,
+) -> QuantumCircuit:
+    """Route a circuit and synthesize inserted SWAPs if translation needs it."""
+    route = partial(
+        _route_with_order_passes,
+        circuit,
+        order_label=order_label,
+        hold_remote_markers=hold_remote_markers,
+    )
+    try:
+        return route(**options)
+    except TranspilerError as error:
+        _, failure, operations = str(error).partition(
+            "Unable to translate the operations in the circuit: "
+        )
+        if (
+            options.get("coupling_map") is None
+            or options.get("translation_method") is not None
+            or not failure
+            or '"swap"' not in operations.partition(" to the backend")[0]
+        ):
+            raise
+    return route(synthesize_swaps=True, **options)
+
+
+def _route_with_order_passes(
+    circuit: QuantumCircuit,
+    *,
+    order_label: str | None,
+    hold_remote_markers: bool,
+    synthesize_swaps: bool = False,
     **options: Any,
 ) -> QuantumCircuit:
     """Transpile ``circuit`` as ``transpile(circuit, **options)`` does, keeping
@@ -14284,7 +14835,12 @@ def _route_keeping_order(
                 circuit, partial(_transpile_with_classical_q, run=run)
             )
 
-    if not (holds_order or preserve_legacy_phase or idle_wire_contraction):
+    if not (
+        holds_order
+        or preserve_legacy_phase
+        or idle_wire_contraction
+        or synthesize_swaps
+    ):
         return run_with_phases(partial(transpile, **options))
 
     from qiskit.transpiler import PassManager
@@ -14292,6 +14848,10 @@ def _route_keeping_order(
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
     manager = generate_preset_pass_manager(**options)
+    if synthesize_swaps:
+        manager.translation = (
+            PassManager(_RouteSwapsAsUnitaries()) + manager.translation
+        )
     skip_optimization = idle_wire_contraction
     if preserve_legacy_phase:
         from qiskit.transpiler.passes import ConsolidateBlocks, UnitarySynthesis

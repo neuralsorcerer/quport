@@ -176,7 +176,7 @@ def _qasm_version(source: str) -> int | None:
 
 
 _QASM2_COMMENT_OR_STRING_RE = re.compile(r'"[^"]*"|//[^\n]*')
-_QASM2_INCLUDE = r'\binclude\s+"(?P<include>[^"]+)"\s*;'
+_QASM2_INCLUDE = r'\binclude\s*"(?P<include>[^"]+)"\s*;'
 _QASM2_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 # Keep opaque declarations within their name lists, even if a terminator is missing.
 _QASM2_NAMES = rf"{_QASM2_NAME}(?:\s*,\s*{_QASM2_NAME})*(?:\s*,)?"

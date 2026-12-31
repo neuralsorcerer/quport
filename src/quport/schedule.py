@@ -621,8 +621,16 @@ def _constant_duration_value(
                     (-native_right if native_right is not None else None),
                     right_unit,
                 )
-        # Device cycles cannot be converted to wall time without a backend dt.
-        return None
+        # A positive clock period preserves signs. Mixed-clock comparisons
+        # need it only if both operands have the same nonzero sign.
+        if comparison is None or any(
+            first and second and (first < 0) == (second < 0)
+            for first, second in (
+                (left_exact, right_exact),
+                (left_rounded, right_rounded),
+            )
+        ):
+            return None
     if comparison is not None:
         return (
             Fraction(comparison(left_exact, right_exact)),
@@ -646,7 +654,25 @@ def _constant_duration_value(
     assert arithmetic is not None
     if node.op is expr.Binary.Op.DIV and right_exact == 0:
         raise _ExactDurationZeroDivisor("duration expression divides by zero")
-    exact = arithmetic(left_exact, right_exact)
+    uint_quotient = isinstance(node.type, types.Uint) and node.op is expr.Binary.Op.DIV
+    if uint_quotient and (
+        node.left.type != node.type
+        or node.right.type != node.type
+        or any(
+            value.denominator != 1
+            or value < 0
+            or value.numerator.bit_length() > node.type.width
+            for value in (left_exact, right_exact)
+        )
+    ):
+        return None
+    if uint_quotient:
+        # The quotient truncates in the integer domain. Rounding already
+        # incurred by a cast stays in the separately tracked operand values.
+        arithmetic = operator.floordiv
+        exact = Fraction(left_exact // right_exact)
+    else:
+        exact = arithmetic(left_exact, right_exact)
     rounded_result: int | float | None = None
     if (
         left_rounded is not None
@@ -669,7 +695,7 @@ def _constant_duration_value(
         or exact < 0
         or exact.numerator.bit_length() > node.type.width
     ):
-        # Conservatively leave truncating division and fixed-width overflow to Qiskit.
+        # Conservatively leave fixed-width overflow to Qiskit.
         return None
     unit = (left_unit or right_unit) if node.type.kind is types.Duration else None
     return exact, rounded_result, unit
@@ -2356,7 +2382,7 @@ def audit_topology_schedule_plan(
             if valid_qpus:
                 if mapped is not None:
                     layer_pairs.update((min(a, b), max(a, b)) for a, b in rnd.qpu_pairs)
-                elif qubits_per_qpu is not None:
+                else:
                     for a, b in rnd.qpu_pairs:
                         if a != b:
                             layer_operands.update((a, b))
@@ -2369,27 +2395,44 @@ def audit_topology_schedule_plan(
                 f"{where}: claims {layer.remote_ops} remote ops, its rounds hold "
                 f"{counted}"
             )
-        if qubits_per_qpu is not None:
-            for qpu, used in sorted(layer_operands.items()):
-                if used > qubits_per_qpu:
+        if mapped is None:
+            if qubits_per_qpu is None:
+                # Owners can expose arbitrary physical ranges. The total
+                # width still bounds distinct operands without probing them.
+                used = sum(layer_operands.values())
+                available = arch.n_phys - used
+                if available < 0:
                     problems.append(
-                        f"{where}: QPU {qpu} needs at least {used} distinct physical "
-                        f"operands, but its physical qubit capacity is {qubits_per_qpu}"
+                        f"{where}: needs at least {used} distinct physical operands, "
+                        f"but the device has {arch.n_phys} physical qubits"
                     )
-            if 0 < layer.local_duration and layer.local_duration in local_durations:
-                # A representative pair accounts for at least one wire on
-                # each endpoint. A local gate must fit on one QPU's other wires.
+                capacity_message = (
+                    f"the device has {max(available, 0)} physical qubits remaining"
+                )
+            else:
+                for qpu, used in sorted(layer_operands.items()):
+                    if used > qubits_per_qpu:
+                        problems.append(
+                            f"{where}: QPU {qpu} needs at least {used} distinct physical "
+                            f"operands, but its physical qubit capacity is {qubits_per_qpu}"
+                        )
                 occupied = (
                     min(layer_operands.values()) if len(layer_operands) == n_qpus else 0
                 )
                 available = qubits_per_qpu - occupied
+                capacity_message = (
+                    f"the largest remaining capacity is {max(available, 0)}"
+                )
+            if 0 < layer.local_duration and layer.local_duration in local_durations:
+                # A representative pair accounts for at least one wire on
+                # each endpoint. A local gate must fit on one QPU's other wires.
                 required = 1 if layer.local_duration == lat.oneq else 2
                 if required > available:
                     qubit_label = "qubit" if required == 1 else "qubits"
                     problems.append(
                         f"{where}: local duration {layer.local_duration} requires a QPU "
-                        f"with at least {required} available {qubit_label}, but the "
-                        f"largest remaining capacity is {max(available, 0)}"
+                        f"with at least {required} available {qubit_label}, but "
+                        f"{capacity_message}"
                     )
     if summary.layers != len(plan.layers):
         problems.append(
@@ -4529,6 +4572,7 @@ class _ScopedTransfer:
     index: int
     duration: int
     route: tuple[QpuEdge, ...]
+    absolute_start: tuple[int, int]
     preparation: tuple[int, int]
     root_tail: tuple[int, int]
     host_cut: int
@@ -4562,8 +4606,12 @@ def _scoped_phase_floors(
                 )
 
     by_root: dict[int, list[_ScopedTransfer]] = {}
-    for block, times, preparation in zip(
-        blocks, block_times, gate_work.block_preparation
+    for block, times, preparation, setup_ready, return_ready in zip(
+        blocks,
+        block_times,
+        gate_work.block_preparation,
+        gate_work.block_starts,
+        gate_work.block_returns,
     ):
         if times is None or not (times.distribution and times.edges):
             continue
@@ -4581,26 +4629,28 @@ def _scoped_phase_floors(
         transfers = by_root.setdefault(block.root_phys, [])
         transfers.append(
             _ScopedTransfer(
-                block.start_index,
-                duration,
-                route,
-                preparation,
-                (setup + first_gate, steps + int(first_gate > 0)),
-                host_cut,
-                (setup + host_gate, steps + int(host_gate > 0)),
+                index=block.start_index,
+                duration=duration,
+                route=route,
+                absolute_start=setup_ready,
+                preparation=preparation,
+                root_tail=(setup + first_gate, steps + int(first_gate > 0)),
+                host_cut=host_cut,
+                host_tail=(setup + host_gate, steps + int(host_gate > 0)),
             )
         )
         if block.protocol == "teleport":
             tail = max(0, times.return_floor - width)
             transfers.append(
                 _ScopedTransfer(
-                    block.end_index,
-                    duration,
-                    route,
-                    (0, 0),
-                    (tail, _RETURN_ROUNDING_STEPS * int(tail > 0)),
-                    finish,
-                    (0, 0),
+                    index=block.end_index,
+                    duration=duration,
+                    route=route,
+                    absolute_start=return_ready,
+                    preparation=(0, 0),
+                    root_tail=(tail, _RETURN_ROUNDING_STEPS * int(tail > 0)),
+                    host_cut=finish,
+                    host_tail=(0, 0),
                 )
             )
     if not by_root:
@@ -4625,10 +4675,15 @@ def _scoped_phase_floors(
     interval_timing: dict[tuple[int, int], _ResourceTiming] = {}
 
     def record_timing(
-        interval: tuple[int, int], preparation: tuple[int, int], tail: tuple[int, int]
+        interval: tuple[int, int], transfer: _ScopedTransfer, tail: tuple[int, int]
     ) -> None:
         # The first transfer must leave time for preparation and the last
         # transfer for follow-up. Other preparation and tails can overlap.
+        # From the origin we can use dependencies on any wire. A later cut
+        # already accounts for some of those dependencies in its own time.
+        preparation = (
+            transfer.absolute_start if interval[0] == origin else transfer.preparation
+        )
         timing = _ResourceTiming(*preparation, *tail)
         previous = interval_timing.get(interval, timing)
         interval_timing[interval] = previous.combined_with(timing)
@@ -4656,7 +4711,7 @@ def _scoped_phase_floors(
             windows = segments[after].setdefault(before, {})
             windows.setdefault(route, Counter())[duration] += 1
             if after < global_end:
-                record_timing((before, after), transfer.preparation, transfer.root_tail)
+                record_timing((before, after), transfer, transfer.root_tail)
             host_cut = transfer.host_cut
             if host_cut < global_end and host_cut != after:
                 # A gate consumes the outward transfer before its physical
@@ -4665,9 +4720,7 @@ def _scoped_phase_floors(
                 # so a path can count at most one placement of this transfer.
                 arrivals = host_segments.setdefault(host_cut, {}).setdefault(before, {})
                 arrivals.setdefault(route, Counter())[duration] += 1
-                record_timing(
-                    (before, host_cut), transfer.preparation, transfer.host_tail
-                )
+                record_timing((before, host_cut), transfer, transfer.host_tail)
     local_work = gate_work.local_phase_work
 
     def link_work(

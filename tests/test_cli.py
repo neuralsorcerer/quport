@@ -7832,31 +7832,32 @@ def test_an_opaque_gate_with_another_signature_stays_custom(tmp_path: Path) -> N
     assert loaded.data[0].operation.definition is None
 
 
+@pytest.mark.parametrize("separator", [" ", ""], ids=["separated", "adjacent"])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"], ids=["plain", "bom"])
 def test_qasm2_include_names_do_not_declare_gates_or_start_comments(
-    tmp_path: Path,
+    tmp_path: Path, separator: str, encoding: str
 ) -> None:
     from qiskit.circuit.library import SXGate
     from qiskit.quantum_info import Operator
 
     (tmp_path / "gates").mkdir()
-    (tmp_path / "gates" / "report gate sx.inc").write_text(
-        "gate swap a, b { CX a, b; }\n", encoding="utf-8"
-    )
+    library = tmp_path / "gates" / "report gate sx.inc"
+    library.write_text("gate swap a, b { CX a, b; }\n", encoding=encoding)
     source = tmp_path / "source.qasm"
     source.write_text(
-        'OPENQASM 2.0;\ninclude "gates//report gate sx.inc";\n'
+        f'OPENQASM 2.0;\ninclude{separator}"gates//report gate sx.inc";\n'
         "qreg q[2];\nsx q[0];\nswap q[0], q[1];\n",
         encoding="utf-8",
     )
 
-    loaded = _load_or_random_circuit(
-        input_qasm=str(source), n_logical=None, depth=0, seed=0
-    )
+    includes: list[Path] = []
+    loaded = _load_qasm_circuit(str(source), include_files=includes)
     expected = QuantumCircuit(2)
     expected.sx(0)
     expected.cx(0, 1)
     assert isinstance(loaded.data[0].operation, SXGate)
     assert Operator(loaded).equiv(Operator(expected))
+    assert includes == [library]
 
 
 def test_qasm2_loads_parameterized_gates_from_nested_includes(tmp_path: Path) -> None:

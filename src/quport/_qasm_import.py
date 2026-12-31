@@ -113,7 +113,7 @@ _VALUE_BINARIES = _BITWISE_BINARIES | {
     "/": expr.div,
 }
 _UNSIGNED_ARITHMETIC = ("+", "-", "*", "/")
-_SIGNED_CONSTANT_ARITHMETIC = {
+_SIGNED_CONSTANT_ARITHMETIC: dict[str, Callable[[int, int], int]] = {
     "+": operator.add,
     "-": operator.sub,
     "*": operator.mul,
@@ -916,29 +916,34 @@ def _is_boolean_source(node: ast.Expression, context: State) -> bool:
     )
 
 
-def _is_bit_array_source(node: ast.Expression, context: State) -> bool:
-    """Recover source bit-array types erased by the SDK's Bool and Uint carriers."""
+def _is_bit_source(node: ast.Expression, context: State, *, array: bool) -> bool:
+    """Recover scalar bit or bit-array types carried by SDK Bool and Uint values."""
     if isinstance(node, ast.Identifier):
         symbol = context.symbol_table.get(node.name, node)
-        return symbol is not None and isinstance(symbol.type, import_types.BitArray)
+        source_type = import_types.BitArray if array else import_types.Bit
+        return symbol is not None and isinstance(symbol.type, source_type)
     if isinstance(node, ast.BitstringLiteral):
-        return True
+        return array
     if isinstance(node, ast.Cast):
-        return isinstance(node.type, ast.BitType) and node.type.size is not None
+        return (
+            isinstance(node.type, ast.BitType) and (node.type.size is not None) == array
+        )
     if isinstance(node, ast.IndexExpression):
-        return _is_bit_view(node) or (
+        if _is_bit_view(node):
+            return array
+        return (
             _single_index_operand(node) is not None
-            and _is_integer_collection(node.collection, context)
+            and _is_integer_collection(node.collection, context) == array
         )
     if isinstance(node, ast.UnaryExpression) and node.op.name == "~":
-        return _is_bit_array_source(node.expression, context)
+        return _is_bit_source(node.expression, context, array=array)
     if isinstance(node, ast.BinaryExpression):
         operator = node.op.name
         if operator in ("<<", ">>"):
-            return _is_bit_array_source(node.lhs, context)
+            return _is_bit_source(node.lhs, context, array=array)
         if operator in _BITWISE_BINARIES:
-            left = _is_bit_array_source(node.lhs, context)
-            right = _is_bit_array_source(node.rhs, context)
+            left = _is_bit_source(node.lhs, context, array=array)
+            right = _is_bit_source(node.rhs, context, array=array)
             if left and right:
                 return True
             literal = node.rhs if left else node.lhs
@@ -948,6 +953,23 @@ def _is_bit_array_source(node: ast.Expression, context: State) -> bool:
                 and literal.value in (0, 1)
             )
     return False
+
+
+def _align_one_bit_arrays(
+    node: ast.BinaryExpression, context: State, left: object, right: object
+) -> tuple[object, object]:
+    """Give two bit[1] operands the same SDK type before computing with them."""
+    if (
+        _is_boolean_operand(left) != _is_boolean_operand(right)
+        and _is_bit_source(node.lhs, context, array=True)
+        and _is_bit_source(node.rhs, context, array=True)
+    ):
+        bit_type = types.Uint(1)
+        if expr.lift(left).type == bit_type:
+            right = expr.cast(right, bit_type)
+        elif expr.lift(right).type == bit_type:
+            left = expr.cast(left, bit_type)
+    return left, right
 
 
 def _classical_identifiers(node: ast.Expression) -> Iterator[str]:
@@ -1796,6 +1818,36 @@ class _SeparatedScalarControl:
     state: int
 
 
+def _untyped_duration_integer(node: ast.Expression) -> int | None:
+    """Evaluate integer arithmetic that has no authored fixed width."""
+    if isinstance(node, ast.IntegerLiteral):
+        return cast(int, node.value)
+    if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
+        operand = _untyped_duration_integer(node.expression)
+        return None if operand is None else -operand
+    if (
+        isinstance(node, ast.BinaryExpression)
+        and (operation := _SIGNED_CONSTANT_ARITHMETIC.get(node.op.name)) is not None
+    ):
+        left = _untyped_duration_integer(node.lhs)
+        right = _untyped_duration_integer(node.rhs)
+        if left is not None and right is not None:
+            return operation(left, right)
+    return None
+
+
+def _promote_timing_scalar(
+    operand: expr.Expr | int, other: expr.Expr | int
+) -> expr.Expr | int:
+    if isinstance(other, expr.Expr) and other.type.kind is types.Float:
+        numeric = expr.lift(operand)
+        if numeric.type.kind is types.Uint:
+            # Preserve the source integer for exact timing proofs while
+            # recording the binary64 conversion the operation requires.
+            return expr.cast(numeric, types.Float())
+    return operand
+
+
 def _compound_duration_node(
     node: ast.Expression,
     resolve_stretch: Callable[[ast.Identifier], expr.Stretch | None],
@@ -1815,12 +1867,15 @@ def _compound_duration_node(
         elif (wide := _wide_si_duration(magnitude, unit)) is not None:
             return wide
         return expr.lift(_DURATION_UNITS[unit](magnitude))
-    if isinstance(node, ast.IntegerLiteral):
-        width = node.value.bit_length()
+    if (integer := _untyped_duration_integer(node)) is not None:
+        magnitude = abs(integer)
+        # Size the SDK literal after the untyped arithmetic. A single-bit
+        # type inferred from 1 would otherwise make 1 + 1 overflow.
+        literal = _unsigned_literal(magnitude, max(1, magnitude.bit_length()))
         return (
-            _unsigned_literal(node.value, width)
-            if width > _WORD_BITS
-            else expr.lift(node.value)
+            expr.mul(-1.0, expr.cast(literal, types.Float()))
+            if integer < 0
+            else literal
         )
     if isinstance(node, ast.BooleanLiteral):
         return expr.lift(node.value)
@@ -1844,7 +1899,12 @@ def _compound_duration_node(
             and node.rhs.value.bit_length() <= _WORD_BITS
             else _compound_duration_node(node.rhs, resolve_stretch)
         )
-        return None if left is None or right is None else operator(left, right)
+        if left is None or right is None:
+            return None
+        if node.op.name in _UNSIGNED_ARITHMETIC or node.op.name in _COMPARISONS:
+            left = _promote_timing_scalar(left, right)
+            right = _promote_timing_scalar(right, left)
+        return operator(left, right)
     if isinstance(node, ast.UnaryExpression):
         operand = _compound_duration_node(node.expression, resolve_stretch)
         if operand is None:
@@ -1862,7 +1922,10 @@ def _compound_duration_node(
                     if type(operand.value) is float:
                         return expr.lift(-operand.value)
                 negate = getattr(expr, "negate", None)
-                return None if negate is None else negate(operand)
+                if negate is not None:
+                    return negate(operand)
+                if isinstance(operand.type, (types.Duration, types.Float)):
+                    return expr.mul(-1.0, operand)
         return None
     if isinstance(node, ast.Cast):
         operand = _compound_duration_node(node.argument, resolve_stretch)
@@ -1895,37 +1958,45 @@ def _compound_duration_node(
     return None
 
 
-def _repair_stretch_scale(duration: expr.Expr) -> expr.Expr | None:
-    """Recover a bare stretch scaled by a provable nonnegative scalar."""
+def _repair_deferred_duration_scalars(duration: expr.Expr) -> expr.Expr | None:
+    """Recover rounded-zero divisors in the scalar parts of deferred timing."""
     from quport.schedule import _constant_duration_value
 
-    if not isinstance(duration, expr.Binary) or duration.op is not expr.Binary.Op.MUL:
+    repaired, unavailable = _repair_qasm_duration_divisors(duration)
+    if unavailable or repaired is duration:
         return None
-    left, right = duration.left, duration.right
-    if isinstance(left, expr.Stretch):
-        scalar = right
-    elif isinstance(right, expr.Stretch):
-        scalar = left
-    else:
-        return None
-    value = _constant_duration_value(scalar)
-    if value is None or value[0] < 0 or value[1] is not None or value[2] is not None:
-        return None
-    repaired, unavailable = _repair_qasm_duration_divisors(scalar)
-    if unavailable or repaired is scalar:
-        return None
-    proof = _constant_duration_value(repaired)
-    if (
-        proof is None
-        or proof[0] != value[0]
-        or proof[1] is None
-        or proof[1] < 0
-        or proof[2] is not None
-    ):
-        return None
-    if isinstance(left, expr.Stretch):
-        return expr.mul(left, repaired)
-    return expr.mul(repaired, right)
+    pending = [(duration, repaired)]
+    scalar_repaired = False
+    while pending:
+        original, updated = pending.pop()
+        if original is updated:
+            continue
+        if original.type.kind is types.Duration:
+            if isinstance(original, expr.Binary) and isinstance(updated, expr.Binary):
+                pending.extend(
+                    ((original.left, updated.left), (original.right, updated.right))
+                )
+            elif isinstance(original, (expr.Cast, expr.Unary)) and isinstance(
+                updated, (expr.Cast, expr.Unary)
+            ):
+                pending.append((original.operand, updated.operand))
+            continue
+        # The complete duration can depend on stretches or a backend clock.
+        # Prove each modified scalar independently before accepting the repair.
+        value = _constant_duration_value(original)
+        proof = _constant_duration_value(updated)
+        if (
+            value is None
+            or proof is None
+            or proof[0] != value[0]
+            or proof[0] < 0
+            or proof[1] is None
+            or proof[1] < 0
+            or proof[2] is not None
+        ):
+            return None
+        scalar_repaired = True
+    return repaired if scalar_repaired else None
 
 
 class _CompatibilityConverter(ConvertVisitor):
@@ -2060,7 +2131,9 @@ class _CompatibilityConverter(ConvertVisitor):
                         if (
                             value is None
                             and isinstance(error, ZeroDivisionError)
-                            and (repaired := _repair_stretch_scale(compound))
+                            and (
+                                repaired := _repair_deferred_duration_scalars(compound)
+                            )
                             is not None
                         ):
                             self.duration_expression_repaired = True
@@ -2361,8 +2434,13 @@ class _CompatibilityConverter(ConvertVisitor):
         kind = modifier.modifier
         argument = modifier.argument
         if argument is not None and _has_explicit_cast(argument):
-            constant = self._resolve_modifier_integer(modifier, context)
-            modifier = replace(modifier, argument=ast.IntegerLiteral(constant))
+            if kind is ast.GateModifierName.pow:
+                argument = self._power_operand_without_casts(argument, context)
+            else:
+                argument = ast.IntegerLiteral(
+                    self._resolve_modifier_integer(modifier, context)
+                )
+            modifier = replace(modifier, argument=argument)
         if (
             self._exact_numeric
             and kind is ast.GateModifierName.pow
@@ -3629,13 +3707,14 @@ class _CompatibilityConverter(ConvertVisitor):
             if modifier.argument is None:
                 raise_from_node(modifier, "'pow' requires exactly one argument")
             exponent = (
-                self._resolve_modifier_integer(modifier, context)
+                self._resolve_cast_power(modifier.argument, context)
                 if _has_explicit_cast(modifier.argument)
                 else self._resolve_angle(modifier.argument, context)
             )
             if isinstance(exponent, ParameterExpression) and not exponent.parameters:
                 exponent = float(exponent)
-            if isinstance(exponent, (int, float)) and not isfinite(exponent):
+            # Integers have no nonfinite values and may exceed the float range.
+            if isinstance(exponent, float) and not isfinite(exponent):
                 raise_from_node(modifier, "'pow' requires a finite exponent")
             powers.append((modifier, exponent))
         return powers
@@ -3994,6 +4073,59 @@ class _CompatibilityConverter(ConvertVisitor):
             )
         return qubits
 
+    def _power_operand_without_casts(
+        self, node: ast.Expression, context: State
+    ) -> ast.Expression:
+        if not _has_explicit_cast(node):
+            return node
+        value = self._resolve_cast_power(node, context)
+        return (
+            ast.IntegerLiteral(value)
+            if isinstance(value, int)
+            else ast.FloatLiteral(value)
+        )
+
+    def _resolve_cast_power(self, node: ast.Expression, context: State) -> int | float:
+        """Evaluate a typed constant used as a gate or scalar phase exponent."""
+        if isinstance(node, ast.Cast) and isinstance(node.type, ast.FloatType):
+            size = node.type.size
+            if size is not None and self._resolve_constant_int(size, context) != 64:
+                raise_from_node(node, "a floating-point power cast must use 64 bits")
+            operand = node.argument
+            value = float(
+                self._resolve_cast_power(operand, context)
+                if _has_explicit_cast(operand)
+                else self._resolve_constant_float(operand, context)
+            )
+        else:
+            try:
+                value, _ = self._resolve_constant_integer_expression(node, context)
+            except ConversionError:
+                # A cast can make the surrounding operation real arithmetic.
+                # Keep any wholly integer subtree under its original width rules.
+                if isinstance(node, ast.BinaryExpression):
+                    lhs = self._power_operand_without_casts(node.lhs, context)
+                    rhs = self._power_operand_without_casts(node.rhs, context)
+                    if not isinstance(lhs, ast.FloatLiteral) and not isinstance(
+                        rhs, ast.FloatLiteral
+                    ):
+                        raise
+                    node = replace(node, lhs=lhs, rhs=rhs)
+                elif isinstance(node, ast.UnaryExpression):
+                    operand = self._power_operand_without_casts(
+                        node.expression, context
+                    )
+                    if not isinstance(operand, ast.FloatLiteral):
+                        raise
+                    node = replace(node, expression=operand)
+                else:
+                    raise
+                value = self._resolve_constant_float(node, context)
+        if isinstance(value, float) and not isfinite(value):
+            raise_from_node(node, "'pow' requires a finite exponent")
+        self.typed_modifier_repaired = True
+        return value
+
     def _resolve_modifier_integer(
         self, modifier: ast.QuantumGateModifier, context: State
     ) -> int:
@@ -4069,16 +4201,36 @@ class _CompatibilityConverter(ConvertVisitor):
         left = self._resolve_signed_constant_arithmetic(
             node.lhs, context, index_proof_bits=index_proof_bits
         )
-        if left is None:
-            return None
         right = self._resolve_signed_constant_arithmetic(
             node.rhs, context, index_proof_bits=index_proof_bits
         )
-        if right is None or left[1].size is None or right[1].size is None:
-            return None
-        # Each intermediate result uses the wider signed operand type.
-        width = max(left[1].size, right[1].size)
-        value = operation(left[0], right[0])
+        if left is not None and right is not None:
+            if left[1].size is None or right[1].size is None:
+                return None
+            width = max(left[1].size, right[1].size)
+            value = operation(left[0], right[0])
+        else:
+            signed, other = (right, node.lhs) if left is None else (left, node.rhs)
+            if signed is None or (width := signed[1].size) is None:
+                return None
+            try:
+                unsigned, dtype = self._resolve_constant_integer_expression(
+                    other, context, index_proof_bits=index_proof_bits
+                )
+            except ConversionError:
+                return None
+            if (
+                not isinstance(dtype, import_types.Uint)
+                or dtype.size is None
+                or dtype.size >= width
+            ):
+                return None
+            # Every value of the narrower Uint fits in the signed operand type.
+            value = (
+                operation(unsigned, signed[0])
+                if left is None
+                else operation(signed[0], unsigned)
+            )
         if not _fits_int(value, width):
             return None
         return value, import_types.Int(const=True, size=width)
@@ -4544,7 +4696,7 @@ class _CompatibilityConverter(ConvertVisitor):
             and isinstance(lvalue.var, ClassicalRegister)
             and lvalue.type == types.Uint(1)
             and _is_boolean_operand(value)
-            and _is_bit_array_source(node, context)
+            and _is_bit_source(node, context, array=True)
         ):
             # The SDK uses Bool for individual reads from integer values.
             value = expr.cast(value, lvalue.type)
@@ -5073,8 +5225,7 @@ class _CompatibilityConverter(ConvertVisitor):
                 return expr.bit_not(self._resolve_predicate(node.expression, context))
             argument = node.expression
             if node.op.name == "-" and (
-                isinstance(argument, ast.Identifier)
-                or (
+                (
                     isinstance(argument, ast.BinaryExpression)
                     and argument.op.name in _UNSIGNED_ARITHMETIC
                 )
@@ -5082,11 +5233,7 @@ class _CompatibilityConverter(ConvertVisitor):
                     isinstance(argument, ast.UnaryExpression)
                     and argument.op.name == "-"
                 )
-                or (
-                    isinstance(argument, ast.Cast)
-                    and isinstance(argument.type, ast.UintType)
-                    and argument.type.size is not None
-                )
+                or _is_integer_collection(argument, context)
             ):
                 operand = self._resolve_operand(argument, context)
                 if isinstance(operand, expr.Expr) and isinstance(
@@ -5120,17 +5267,8 @@ class _CompatibilityConverter(ConvertVisitor):
                         raise_from_node(
                             node, "a shifted literal needs an unsigned width"
                         )
-                    if (
-                        operator in _BITWISE_BINARIES
-                        and _is_boolean_operand(left) != _is_boolean_operand(right)
-                        and _is_bit_array_source(node.lhs, context)
-                        and _is_bit_array_source(node.rhs, context)
-                    ):
-                        # Bit arrays of length one can have either SDK representation.
-                        if expr.lift(left).type == types.Uint(1):
-                            right = expr.cast(right, types.Uint(1))
-                        elif expr.lift(right).type == types.Uint(1):
-                            left = expr.cast(left, types.Uint(1))
+                    if operator in _BITWISE_BINARIES:
+                        left, right = _align_one_bit_arrays(node, context, left, right)
                     return _classical_value_binary(operator, left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BitType):
             return self._resolve_bit_cast(node, context)
@@ -5200,20 +5338,19 @@ class _CompatibilityConverter(ConvertVisitor):
             for value in values
         ):
             raise_from_node(node, "a comparison operand must be a bit or integer")
-        is_scalar_bit = any(
+        values[:] = _align_one_bit_arrays(node, context, values[0], values[1])
+        has_bit_source = any(
             isinstance(value, (Clbit, expr.Index))
-            or (
-                isinstance(operand, ast.Cast)
-                and isinstance(operand.type, ast.BitType)
-                and operand.type.size is None
-            )
+            or _is_bit_source(operand, context, array=False)
+            or _is_bit_source(operand, context, array=True)
             for operand, value in zip(operands, values, strict=True)
         )
-        if is_scalar_bit and all(
+        if has_bit_source and all(
             _is_boolean_operand(value) or (type(value) is int and value in (0, 1))
             for value in values
         ):
-            # Scalar bits have unsigned order, while Qiskit stores them as Bool.
+            # Scalar bits and some bit[1] expressions use the SDK's Bool type.
+            # Their ordered comparisons use unsigned bit order.
             values = [bool(value) if type(value) is int else value for value in values]
             if node.op.name not in ("==", "!="):
                 values = [expr.cast(value, types.Uint(1)) for value in values]

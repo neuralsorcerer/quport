@@ -61,9 +61,11 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from itertools import chain
 from typing import Any, cast
 
@@ -99,6 +101,7 @@ from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Clifford
 from qiskit.synthesis import LieTrotter, MatrixExponential, SuzukiTrotter
 
+from quport._phase import _principal_raw_phase, finite_phase_angle
 from quport._qiskit_compat import (
     _detach_parameterized_blocks,
     _legacy_mcx_synthesis,
@@ -590,6 +593,16 @@ def _build_telegate_circuit(
     )
 
 
+@contextmanager
+def _verification_arithmetic() -> Iterator[None]:
+    """Let subnormal amplitude products round normally during verification."""
+    import numpy as np
+
+    with np.errstate(under="ignore"):
+        yield
+
+
+@_verification_arithmetic()
 def verify_telegate_equivalence(
     mapped: QuantumCircuit,
     arch: MultiQPUArchitecture,
@@ -629,7 +642,6 @@ def verify_telegate_equivalence(
         unschedulable, which would make the comparison meaningless.
     """
     import numpy as np
-    from qiskit.quantum_info import Statevector
 
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
@@ -672,13 +684,16 @@ def verify_telegate_equivalence(
 
     # Qubits are little-endian, and the ancillas follow the data. The first
     # data-sized slice is the part of the state with every ancilla in |0>.
-    actual = Statevector(_lower_for_statevector(protocol)).data
-    expected = Statevector(_lower_for_statevector(reference)).data
+    states = _simulation_states(protocol, reference)
+    if states is None:
+        return False
+    actual, expected = states
     overlap = float(abs(np.vdot(expected, actual[: expected.size])))
     fidelity = _normalized_fidelity(overlap, actual, expected)
     return bool(fidelity >= 1.0 - tolerance)
 
 
+@_verification_arithmetic()
 def verify_distributed_program(
     mapped: QuantumCircuit,
     local_routed: Mapping[int, QuantumCircuit],
@@ -732,8 +747,6 @@ def verify_distributed_program(
         it measures a qubit or writes a classical bit more than once, or if the
         artifacts are inconsistent enough that they cannot be merged at all.
     """
-    from qiskit.quantum_info import Statevector
-
     if not isinstance(mapped, QuantumCircuit):
         raise ValueError("mapped must be a QuantumCircuit")
     tolerance = _validated_atol(atol)
@@ -796,11 +809,11 @@ def verify_distributed_program(
         for instruction in mapped_active.data
         if isinstance(instruction.operation, Measure)
     }
+    states = _simulation_states(actual, expected)
+    if states is None:
+        return False
     fidelity = _measurement_fidelity(
-        Statevector(_lower_for_statevector(actual)).data,
-        Statevector(_lower_for_statevector(expected)).data,
-        n_data=width,
-        measured_qubits=measured_qubits,
+        *states, n_data=width, measured_qubits=measured_qubits
     )
     return bool(fidelity >= 1.0 - tolerance)
 
@@ -1057,6 +1070,13 @@ def _lower_evolution(
         )
         if base is not None:
             return AnnotatedOperation(base, operation.modifiers)
+    elif type(operation) is GlobalPhaseGate:
+        (angle,) = operation.params
+        if isinstance(angle, int) and finite_phase_angle(angle) != angle:
+            # The SDK forms the matrix from a binary64 angle, which can
+            # round or overflow before applying an exact integer phase.
+            principal = _principal_raw_phase(Fraction(angle))
+            return GlobalPhaseGate(float(principal), label=operation.label)
     elif type(operation) is HamiltonianGate:
         from quport.pipeline import _range_reduced_hamiltonian_evolution
 
@@ -1684,6 +1704,24 @@ def _measurements_into_ancillas(
             )
         out.append(operation, [out.qubits[qubit] for qubit in qubits])
     return out
+
+
+def _simulation_states(
+    actual: QuantumCircuit, expected: QuantumCircuit
+) -> tuple[Any, Any] | None:
+    """Simulate both circuits, or report a failed floating-point evolution."""
+    import numpy as np
+    from qiskit.quantum_info import Statevector
+
+    actual = _lower_for_statevector(actual)
+    expected = _lower_for_statevector(expected)
+    # Invalid scalar gates can make NumPy's state evolution signal an error
+    # before the resulting amplitudes reach the normalization check.
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            return Statevector(actual).data, Statevector(expected).data
+        except FloatingPointError:
+            return None
 
 
 def _measurement_fidelity(

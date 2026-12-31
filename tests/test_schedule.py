@@ -688,6 +688,9 @@ def test_loop_body_scope_markers_do_not_require_communication(jump: str) -> None
         "bound_parameter",
         "difference",
         "mixed_clock_zero",
+        "mixed_clock_zero_comparison",
+        "mixed_clock_order_comparison",
+        "mixed_clock_opposite_signs",
         "product",
         "numpy_scalar",
         "numpy_boolean_scalar",
@@ -743,6 +746,16 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
         wall = expr.sub(Duration.us(1), Duration.ns(1000))
         operands = (dt, wall) if unit == "dt" else (wall, dt)
         delay = Delay(expr.add(*operands))
+    elif form.startswith("mixed_clock_"):
+        duration = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
+        if form == "mixed_clock_zero_comparison":
+            comparison = expr.not_equal(Duration.dt(0), Duration.ns(0))
+        elif form == "mixed_clock_order_comparison":
+            comparison = expr.greater(Duration.dt(0), Duration.ns(1))
+        else:
+            negative = expr.sub(Duration.ns(0), Duration.ns(1))
+            comparison = expr.greater(negative, Duration.dt(1))
+        delay = Delay(expr.mul(duration, expr.cast(comparison, types.Uint(1))))
     elif form == "product":
         magnitude = Duration.dt(3) if unit == "dt" else Duration.s(3.0)
         delay = Delay(expr.mul(magnitude, expr.sub(1.0, 1.0)))
@@ -849,6 +862,37 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     assert schedule == estimate_entanglement_schedule(reference, arch, model)
     assert audit_entanglement_schedule(schedule, padded, arch, model) == ()
     assert padded.count_ops()["delay"] == 2
+
+
+@pytest.mark.parametrize("predicate", ["clock_dependent", "native_rounding"])
+def test_mixed_clock_comparisons_keep_delays_that_are_not_proven_zero(
+    predicate: str,
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    if predicate == "clock_dependent":
+        comparison = expr.equal(Duration.dt(1), Duration.ns(1))
+    else:
+        # Exactly one nanosecond, but the native sum loses the extra term.
+        coarse = Duration.ns(10**17)
+        wall = expr.sub(expr.add(coarse, Duration.ns(1)), coarse)
+        comparison = expr.greater_equal(Duration.dt(0), wall)
+
+    mapped = QuantumCircuit(1)
+    mapped.delay(expr.mul(Duration.dt(5), expr.cast(comparison, types.Uint(1))), 0)
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    )
+    model = LatencyModel(oneq=3.0)
+
+    for estimate in (
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_parallel_makespan_topology,
+        estimate_entanglement_schedule,
+    ):
+        assert estimate(mapped, arch, model).makespan == 3.0
 
 
 @pytest.mark.parametrize(
@@ -1151,6 +1195,90 @@ def test_nonzero_duration_literals_still_count_as_modeled_work(unit: str) -> Non
 
 
 @pytest.mark.parametrize(
+    ("case", "makespan", "claim"),
+    [
+        ("store", 120.0, 115.0),
+        ("measurements", 120.0, 115.0),
+        ("mixed", 120.0, 115.0),
+        ("overhead", 125.0, 120.0),
+        ("fractional", 1.2000000000000002, 1.15),
+        ("one-root", 110.0, None),
+        ("earlier-cut", 120.0, None),
+    ],
+)
+def test_entanglement_audit_counts_feedforward_before_the_first_transfer(
+    case: str, makespan: float, claim: float | None
+) -> None:
+    from dataclasses import replace
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(
+            n_qpus=4, compute_qubits_per_qpu=2, comm_qubits_per_qpu=2, link_capacity=1
+        )
+    )
+    epr = 0.1 if case == "fractional" else 10.0
+    model = LatencyModel(
+        oneq=epr,
+        twoq=0.0,
+        epr_gen=epr,
+        classical_rtt=0.0,
+        remote_gate_overhead=epr / 2 if case == "overhead" else 0.0,
+    )
+    roots, hosts, measured, (worker, _) = (block.compute for block in arch.all_blocks())
+    mapped = QuantumCircuit(arch.n_phys, 3)
+    bits = mapped.clbits
+    for _ in range(4):
+        mapped.h(measured[0])
+        if case == "measurements":
+            mapped.h(measured[1])
+    mapped.measure(measured[0], bits[0])
+    if case == "measurements":
+        mapped.measure(measured[1], bits[1])
+        conditions = bits[:2]
+    else:
+        mapped.store(bits[1], bits[0])
+        mapped.store(bits[2], bits[0])
+        conditions = bits[1:]
+    if case == "earlier-cut":
+        # The cut already waits for the first measurement. Later work must
+        # fit after the cut without charging for the measurement again.
+        mapped.barrier(*roots, measured[0])
+    prepared = 1 if case == "one-root" else 2
+    for root, bit in zip(roots[:prepared], conditions[:prepared], strict=True):
+        with mapped.if_test((bit, True)):
+            mapped.x(root)
+
+    pairs = list(zip(roots, hosts, strict=True))
+    for root, host in reversed(pairs) if case == "one-root" else pairs:
+        mapped.cx(root, host)
+    if case == "mixed":
+        mapped.barrier(roots[0], hosts[1], worker)
+    else:
+        mapped.barrier(*hosts, worker)
+    for _ in range(4):
+        mapped.h(worker)
+
+    summary = estimate_entanglement_schedule(mapped, arch, model)
+    assert summary.makespan == makespan
+    assert audit_entanglement_schedule(summary, mapped, arch, model) == ()
+    if claim is not None:
+        # Readout and conditional preparation precede both transfers. The
+        # host barrier then waits for both transfers before the local work.
+        forged = replace(summary, makespan=claim)
+        assert audit_entanglement_schedule(forged, mapped, arch, model) == (
+            f"makespan is {claim}, but local work and link transfers ordered "
+            f"by barriers need at least {makespan}",
+        )
+    if case == "fractional":
+        previous = 0.0
+        for _ in range(12):
+            previous += epr
+        legacy = replace(summary, makespan=previous)
+        assert legacy.makespan == 1.2 < summary.makespan
+        assert audit_entanglement_schedule(legacy, mapped, arch, model) == ()
+
+
+@pytest.mark.parametrize(
     "form",
     [
         "stretch",
@@ -1234,7 +1362,7 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
         elif form == "uint_left_overflow":
             scalar = expr.shift_left(expr.lift(1, types.Uint(1)), 1)
         elif form == "uint_rounded_operand":
-            high = expr.lift(2**54 + 2, types.Uint(64))
+            high = expr.cast(expr.cast(2**54 + 2, types.Float()), types.Uint(64))
             scalar = expr.bit_xor(expr.div(high, 2), 2**53 + 1)
         else:
             scalar = expr.shift_left(expr.lift(1, types.Uint(4096)), 2048)
@@ -1261,6 +1389,64 @@ def test_only_proven_zero_duration_expressions_are_ignored(form: str) -> None:
     for estimate in _all_estimators():
         summary = estimate(circuit, arch, model)  # type: ignore[operator]
         assert summary.makespan == model.oneq
+
+
+@pytest.mark.parametrize(
+    ("width", "numerator", "denominator", "subtract", "ticks"),
+    [
+        (8, 1, 2, 0, 0),
+        (8, 3, 2, 1, 0),
+        (8, 3, 2, 0, 7),
+        (60, (1 << 54) - 1, 1 << 54, 0, 0),
+    ],
+)
+def test_uint_division_keeps_delay_timing_on_protocol_replay(
+    tmp_path: Path,
+    width: int,
+    numerator: int,
+    denominator: int,
+    subtract: int,
+    ticks: int,
+) -> None:
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import qasm3_text
+    from quport.protocol import build_telegate_circuit
+
+    pytest.importorskip("qiskit_qasm3_import")
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(
+        oneq=100, twoq=10, epr_gen=4, classical_rtt=0, remote_gate_overhead=0
+    )
+    uint = types.Uint(width)
+    coefficient = expr.div(expr.lift(numerator, uint), expr.lift(denominator, uint))
+    if subtract:
+        coefficient = expr.sub(coefficient, expr.lift(subtract, uint))
+
+    live = QuantumCircuit(arch.n_phys)
+    live.cx(0, 3)
+    live.append(Delay(expr.mul(Duration.dt(7), coefficient)), [0])
+    live.cx(0, 4)
+    reference = live.copy()
+    reference.data[1] = reference.data[1].replace(operation=Delay(ticks))
+
+    path = tmp_path / "uint-delay.qasm"
+    path.write_text(qasm3_text(live), encoding="utf-8")
+    for circuit in (live, _load_qasm_circuit(path)):
+        for estimate in _all_estimators():
+            assert estimate(circuit, arch, model) == estimate(reference, arch, model)
+        topology = estimate_topology_schedule_plan(circuit, arch, model)
+        assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+        entanglement = estimate_entanglement_schedule(circuit, arch, model)
+        assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
+        assert entanglement.port_busy_time == (4.0, 124.0 if ticks else 24.0)
+        for coherent in (False, True):
+            protocol = build_telegate_circuit(circuit, arch, coherent=coherent)
+            assert protocol.circuit.count_ops().get("barrier", 0) == (2 if ticks else 0)
 
 
 @pytest.mark.parametrize(
@@ -1475,6 +1661,32 @@ def test_calibrated_timing_recovery_uses_the_effective_clock(
     )
     (delay,) = (item.operation for item in result.data if type(item.operation) is Delay)
     assert (delay.duration, delay.unit) == (1, "dt")
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_calibrated_fractional_delay_rounds_once_before_native_timing(
+    tmp_path: Path, literal: bool
+) -> None:
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.transpiler import Target
+
+    from quport.cli import _load_qasm_circuit
+    from quport.distributed import _route_keeping_order, qasm3_text
+
+    pytest.importorskip("qiskit_qasm3_import")
+    delay = Delay(1.75, unit="s") if literal else Delay(expr.div(Duration.dt(7), 4.0))
+    circuit = QuantumCircuit(1)
+    circuit.append(delay, [0])
+    target = Target(num_qubits=1, dt=1.0)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+
+    routed = _route_keeping_order(circuit, target=target, optimization_level=0)
+    path = tmp_path / "fractional-delay.qasm"
+    path.write_text(qasm3_text(routed), encoding="utf-8")
+    for result in (routed, _load_qasm_circuit(path)):
+        restored = result.data[0].operation
+        assert (restored.duration, restored.unit) == (2, "dt")
 
 
 @pytest.mark.parametrize("scope", ["delay", "boxed_delay", "box_duration"])
@@ -3939,6 +4151,92 @@ def test_topology_audit_checks_wires_available_for_local_work(remote_ops: int) -
         f"{required} available {qubit_label}, but the largest remaining "
         f"capacity is {2 - remote_ops}",
     )
+
+
+@pytest.mark.parametrize("remote_ops", [2, 3])
+def test_topology_audit_checks_the_total_width_of_custom_mappings(
+    remote_ops: int,
+) -> None:
+    from dataclasses import replace
+
+    from quport.architecture import QPUBlock
+
+    class InterleavedArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return physical % 2
+
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            return QPUBlock([qpu_id], [qpu_id + 2])
+
+    arch = InterleavedArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 1)
+    if remote_ops == 2:
+        mapped.cx(2, 3)
+    else:
+        mapped.cx(0, 1)
+        mapped.cx(0, 1)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
+    assert audit_topology_schedule_plan(plan, arch, model, mapped) == ()
+
+    if remote_ops == 2:
+        # The two remote operations already occupy all four wires.
+        (layer,) = plan.layers
+        forged = replace(plan, layers=(replace(layer, local_duration=model.oneq),))
+        expected = (
+            "layer 0: local duration 1.0 requires a QPU with at least 1 available "
+            "qubit, but the device has 0 physical qubits remaining"
+        )
+    else:
+        # Each round is valid, but their pairs cannot all fit in one layer.
+        rounds = tuple(
+            replace(layer.remote_rounds[0], layer_index=0, round_index=index)
+            for index, layer in enumerate(plan.layers)
+        )
+        combined = replace(
+            plan.layers[0],
+            remote_ops=remote_ops,
+            remote_rounds=rounds,
+            duration=plan.summary.makespan,
+            end_time=plan.summary.makespan,
+        )
+        forged = replace(
+            plan, summary=replace(plan.summary, layers=1), layers=(combined,)
+        )
+        expected = (
+            "layer 0: needs at least 6 distinct physical operands, "
+            "but the device has 4 physical qubits"
+        )
+    assert audit_topology_schedule_plan(forged, arch, model) == (expected,)
+
+
+def test_topology_audit_allows_the_capacity_of_a_nonuniform_mapping() -> None:
+    from quport.architecture import QPUBlock
+
+    class NonuniformArchitecture(MultiQPUArchitecture):
+        def qpu_of_phys(self, physical: int) -> int:
+            return int(physical > 0)
+
+        def block_of_qpu(self, qpu_id: int) -> QPUBlock:
+            if qpu_id == 0:
+                return QPUBlock([], [0])
+            return QPUBlock([1, 2], [3])
+
+    arch = NonuniformArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel()
+    mapped = QuantumCircuit(arch.n_phys)
+    mapped.cx(0, 1)
+    mapped.swap(2, 3)
+    plan = estimate_topology_schedule_plan(mapped, arch, model)
+    (layer,) = plan.layers
+    assert (layer.remote_ops, layer.local_duration) == (1, model.swap)
+    assert audit_topology_schedule_plan(plan, arch, model) == ()
 
 
 def test_topology_audit_detects_a_shift_late_on_the_timeline() -> None:

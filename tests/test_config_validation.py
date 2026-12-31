@@ -1116,6 +1116,43 @@ def test_dump_config_round_trips_a_large_integer_switch_delay(
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml"])
+def test_dump_config_preserves_the_exact_value_of_a_wide_float_switch_delay(
+    tmp_path: Path, suffix: str
+) -> None:
+    from math import inf, nextafter
+
+    from qiskit import QuantumCircuit
+
+    from quport.architecture import MultiQPUArchitecture
+    from quport.config import LatencyModel, dump_config, load_config
+    from quport.schedule import estimate_topology_schedule_plan
+
+    if suffix == ".yaml":
+        pytest.importorskip("yaml")
+    delay = float(2**70)
+    config = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        switch_reconfig_delay=delay,
+    )
+    path = tmp_path / f"config{suffix}"
+    dump_config(config, path)
+    reloaded = load_config(path)
+    assert reloaded.switch_reconfig_delay == delay
+
+    circuit = QuantumCircuit(4)
+    circuit.cx(0, 2)
+    # The generation time puts the total just above the rounding midpoint.
+    model = LatencyModel(epr_gen=2**17 + 1, classical_rtt=0, remote_gate_overhead=0)
+    for settings in (config, reloaded):
+        plan = estimate_topology_schedule_plan(
+            circuit, MultiQPUArchitecture(settings), model
+        )
+        assert plan.summary.makespan == nextafter(delay, inf)
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
 @pytest.mark.parametrize("literal", ["9007199254740993.0", "9.007199254740993e+15"])
 def test_load_config_keeps_a_whole_number_switch_delay_in_decimal_notation(
     tmp_path: Path, suffix: str, literal: str

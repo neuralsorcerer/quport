@@ -589,8 +589,13 @@ def dump_config(cfg: MultiQPUConfig, path: str | os.PathLike[str]) -> None:
     # deep-copying objects that support float() but cannot be copied.
     values = {field.name: getattr(cfg, field.name) for field in fields(cfg)}
     try:
-        values["switch_reconfig_delay"] = _validate_latency_coefficient(
+        delay = _validate_latency_coefficient(
             values["switch_reconfig_delay"], label="switch_reconfig_delay"
+        )
+        # The loader reads wide integral delays exactly. A shortest decimal
+        # spelling of a binary64 value can denote a different integer.
+        values["switch_reconfig_delay"] = (
+            int(delay) if type(delay) is float and delay >= 2**53 else delay
         )
     except ValueError:
         # Keep settings for topologies that ignore this field. A valid delay,

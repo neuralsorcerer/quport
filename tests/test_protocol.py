@@ -4521,6 +4521,38 @@ def test_both_verifiers_report_control_flow_hidden_in_a_definition(
         )
 
 
+@pytest.mark.parametrize("operation", ["rotation", "matrix", "remote_rotation"])
+def test_verifiers_allow_harmless_subnormal_underflow(operation: str) -> None:
+    import math
+
+    import numpy as np
+    from qiskit.circuit.library import UnitaryGate
+
+    from quport.distributed import split_into_qpus
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.h(0)
+    tiny = math.ulp(0.0)
+    if operation == "rotation":
+        mapped.rx(2 * tiny, 0)
+    elif operation == "matrix":
+        mapped.append(UnitaryGate([[1.0, -tiny], [tiny, 1.0]]), [0])
+    else:
+        mapped.rxx(2 * tiny, 0, arch.block)
+    mapped.measure(0, 0)
+    program = split_into_qpus(mapped, arch)
+
+    with np.errstate(under="raise"):
+        assert verify_telegate_equivalence(mapped, arch)
+        assert np.geterr()["under"] == "raise"
+        assert verify_distributed_program(
+            mapped, program.local_circuits, program.remote_ops, arch
+        )
+        assert np.geterr()["under"] == "raise"
+
+
 @pytest.mark.parametrize("measured", [False, True])
 @pytest.mark.parametrize("scale", [0.5, 2.0, 1.0 + 2e-8])
 @pytest.mark.parametrize("native", [False, True])
@@ -4583,6 +4615,71 @@ def test_distributed_verifier_checks_both_circuit_global_phases(measured: bool) 
 
     invalid = reference.copy()
     invalid.global_phase = float("nan")
+    assert not verify_telegate_equivalence(invalid, arch)
+    assert not verify_distributed_program(reference, {0: invalid}, (), arch)
+    assert not verify_distributed_program(invalid, {0: reference}, (), arch)
+
+
+@pytest.mark.parametrize("measured", [False, True])
+@pytest.mark.parametrize(
+    ("phase", "principal"),
+    [
+        (2**53 + 1, -1.1276428765770465),
+        (2**62 + 1, -1.3620946653793218),
+        (10**309, 2.78596592765787),
+    ],
+    ids=["above-precision", "at-2pow62", "above-range"],
+)
+def test_compiler_and_verifiers_preserve_exact_integer_scalar_phases(
+    measured: bool, phase: int, principal: float
+) -> None:
+    from qiskit.circuit import AnnotatedOperation, ControlModifier
+    from qiskit.circuit.library import GlobalPhaseGate
+    from qiskit.quantum_info import Operator
+
+    from quport.pipeline import transpile_baseline
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    # The principal phases come from a 410-digit Chudnovsky turn.
+    reference = QuantumCircuit(1, int(measured))
+    actual = reference.copy()
+    reference.h(0)
+    reference.p(principal, 0)
+    actual.h(0)
+    actual.append(GlobalPhaseGate(-phase), [])
+    actual.append(AnnotatedOperation(GlobalPhaseGate(phase), [ControlModifier(1)]), [0])
+    for circuit in (reference, actual):
+        circuit.h(0)
+        if measured:
+            circuit.measure(0, 0)
+
+    assert verify_telegate_equivalence(actual, arch)
+    assert verify_distributed_program(reference, {0: actual}, (), arch)
+    changed = actual.copy()
+    del changed.data[2]
+    assert not verify_distributed_program(reference, {0: changed}, (), arch)
+
+    if not measured:
+        # Compile the controlled phase directly to check its observable angle.
+        del actual.data[1]
+        compiled = transpile_baseline(actual, arch.cfg, seed=0).mapped_circuit
+        assert Operator(compiled).equiv(Operator(reference))
+
+
+@pytest.mark.parametrize("phase", [float("inf"), -float("inf"), float("nan")])
+def test_verifiers_return_false_for_invalid_explicit_global_phases(
+    phase: float,
+) -> None:
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    from quport.protocol import verify_distributed_program
+
+    arch = _arch(n_qpus=1, compute=1, comm=0)
+    reference = QuantumCircuit(1)
+    invalid = reference.copy()
+    invalid.append(GlobalPhaseGate(phase), [])
+
     assert not verify_telegate_equivalence(invalid, arch)
     assert not verify_distributed_program(reference, {0: invalid}, (), arch)
     assert not verify_distributed_program(invalid, {0: reference}, (), arch)

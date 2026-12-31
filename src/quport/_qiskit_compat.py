@@ -604,11 +604,15 @@ def _recover_calibrated_duration(
             and isfinite(native)
             and round(native) >= 0
             and round(exact) >= 0
-            and (not finalize_ticks or max(exact, native) < 2**53)
+            and (
+                not finalize_ticks
+                or (max(exact, native) < 2**53 and round(native) == round(exact))
+            )
         ):
-            # Keep native rounding while binary64 can represent consecutive
-            # ticks and agrees on the sign after rounding. The outer timing
-            # pass divides even integer results by a float.
+            if finalize_ticks and native != round(native):
+                # Finalize an agreed fractional result before native timing
+                # rounds it again and warns about the discarded fraction.
+                return _exact_device_ticks(exact, label=label)
             return None
     if exact < 0:
         raise TranspilerError(f"{label} resolves to a negative duration.")
@@ -683,8 +687,7 @@ def _recover_native_duration(
 
                 if (divisor := _DURATION_SI_DIVISORS.get(authored_unit)) is not None:
                     exact = Fraction(duration) / (divisor * Fraction(dt))
-                    if exact >= 2**53 or _is_wide_si_integer(duration):
-                        return _exact_device_ticks(exact, label=label)
+                    return _exact_device_ticks(exact, label=label)
         return None
     assert isinstance(duration, expr.Expr)
     if value[1] is not None:

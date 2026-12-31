@@ -11,6 +11,7 @@ from decimal import Decimal
 from enum import IntEnum
 from fractions import Fraction
 from math import nextafter, ulp
+from pathlib import Path
 from sys import float_info, maxsize
 from typing import Any
 
@@ -1934,11 +1935,19 @@ def test_refinement_detaches_loads_when_they_share_the_placement_list() -> None:
     assert cut_weight({(1, 3): 1.0}, part) == 0.0
 
 
+@pytest.mark.parametrize("mapped", [False, True])
 @pytest.mark.parametrize("overlap", [True, False])
-def test_refinement_preserves_capacity_for_numpy_views(overlap: bool) -> None:
+def test_refinement_preserves_capacity_for_numpy_views(
+    overlap: bool, mapped: bool, tmp_path: Path
+) -> None:
     from quport.partition import refine_local_moves
 
-    storage = np.empty((4, 2), dtype=np.int64)
+    shape = (4, 2)
+    storage = (
+        np.memmap(tmp_path / "storage.bin", mode="w+", shape=shape, dtype=np.int64)
+        if mapped
+        else np.empty(shape, dtype=np.int64)
+    )
     part = storage[:, 0]
     loads = storage[:, 0 if overlap else 1]
     part[:] = loads[:] = [1, 2, 1, 0]
@@ -1958,6 +1967,58 @@ def test_refinement_preserves_capacity_for_numpy_views(overlap: bool) -> None:
     else:
         assert counts is loads
         assert loads.tolist() == [2, 2, 0, 0]
+
+
+@pytest.mark.parametrize("view", ["direct", "buffer", "strided"])
+def test_refinement_detaches_loads_from_independently_mapped_arrays(
+    view: str, tmp_path: Path
+) -> None:
+    from quport.partition import refine_local_moves
+
+    file = tmp_path / "shared.bin"
+    part: np.ndarray = np.memmap(file, mode="w+", shape=4, dtype=np.int64)
+    loads: np.ndarray = np.memmap(file, mode="r+", shape=4, dtype=np.int64)
+    part[:] = [1, 2, 1, 0]
+    if view == "buffer":
+        part = np.frombuffer(memoryview(part), dtype=np.int64)
+        loads = np.frombuffer(memoryview(loads), dtype=np.int64)
+    elif view == "strided":
+        part = np.lib.stride_tricks.as_strided(part, strides=part.strides)
+        loads = np.lib.stride_tricks.as_strided(loads, strides=loads.strides)
+    # These operands alias through their file, outside NumPy's overlap test.
+    assert not np.shares_memory(part, loads)
+    assert loads.tolist() == [1, 2, 1, 0]
+
+    refined, counts = refine_local_moves(
+        part, loads, [[], [(3, 1.0)], [], []], capacity=2, max_passes=1, seed=0
+    )
+
+    assert refined is part
+    assert part.tolist() == loads.tolist() == [1, 0, 1, 0]
+    assert counts is not loads
+    assert counts == np.bincount(part, minlength=4).tolist() == [2, 2, 0, 0]
+
+
+def test_refinement_accepts_disjoint_arrays_with_cyclic_owners() -> None:
+    from quport.partition import refine_local_moves
+
+    class Owner:
+        def __init__(self, storage: np.ndarray) -> None:
+            self.__array_interface__ = storage.__array_interface__
+            self.base = self
+
+    part_storage = np.array([1, 2, 1, 0], dtype=np.int64)
+    load_storage = part_storage.copy()
+    part = np.asarray(Owner(part_storage))
+    loads = np.asarray(Owner(load_storage))
+
+    refined, counts = refine_local_moves(
+        part, loads, [[], [(3, 1.0)], [], []], capacity=2, max_passes=1, seed=0
+    )
+
+    assert refined is part and counts is loads
+    assert part_storage.tolist() == [1, 0, 1, 0]
+    assert load_storage.tolist() == [2, 2, 0, 0]
 
 
 @pytest.mark.parametrize("readonly", ["part", "loads", "both"])
@@ -2510,6 +2571,56 @@ def test_annealing_interpolates_extreme_finite_temperatures() -> None:
     # The middle temperature is 1, so its worsening proposal is rejected.
     # Forming the endpoint ratio overflows and would accept it unconditionally.
     assert anneal.accepted == 1
+
+
+def test_annealing_preserves_acceptance_across_distant_binary_exponents() -> None:
+    from math import exp, ldexp
+
+    paths = all_pairs_shortest_paths([[1, 4], [0, 2], [1, 3], [2, 4], [0, 3]])
+    weights = {
+        (0, 1): 8.0,
+        (0, 2): 17.0,
+        (0, 3): 33.0,
+        (0, 4): 37.0,
+        (1, 2): 45.0,
+        (1, 3): 32.0,
+        (1, 4): 4.0,
+        (2, 3): 42.0,
+        (2, 4): 31.0,
+        (3, 4): 45.0,
+    }
+    start = ldexp(27 / 64, 400)
+    end = ldexp(125 / 512, -800)
+    temperature = 45 / 128
+    coefficient = float.fromhex("0x1.a8dfb16f6bdb0p-7")
+    # Seed nine's second proposal increases weighted distance by sixteen.
+    # Its draw lies just above the threshold at the exact one-third step.
+    draw = float.fromhex("0x1.1bc956bbedbefp-1")
+    assert Fraction(temperature) ** 3 == Fraction(start) ** 2 * Fraction(end)
+    assert exp(-16 * coefficient / temperature) < draw
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        5,
+        1,
+        0,
+        paths,
+        seed=9,
+        steps=4,
+        temp0=start,
+        temp_end=end,
+        p_swap=1.0,
+        w_dist=coefficient,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.part == [2, 0, 1, 4, 3]
+    assert diagnostics.weighted_cut_distance == 412
+    assert anneal.best_objective == float(412 * Fraction(coefficient))
+    assert (anneal.accepted, anneal.improved) == (2, 1)
 
 
 @pytest.mark.parametrize(
