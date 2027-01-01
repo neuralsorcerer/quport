@@ -2094,15 +2094,24 @@ def test_public_compilers_keep_symbolic_phases_in_authored_inverse(
     ):
         assert set(output.count_ops()) <= {*basis, "global_phase"}
         assert output.global_phase == 0.0
-        assert output.count_ops()["global_phase"] == copies
+        assert [
+            item.operation.params[0]
+            for item in output.data
+            if type(item.operation) is GlobalPhaseGate
+        ] == [-theta] * copies
         assert set(output.parameters) == {theta}
-        for value in (-3 * ulp(0.0), 1e-16, 0.125, -1e16, 1e308):
+        for value in (-3 * ulp(0.0), 3 * ulp(0.0), 1e-16, 0.125, -1e16, 1e308):
             phase = exp(-1j * value)
             if copies == 2:
                 phase *= phase
             expected = np.array([[0, phase], [phase, 0]])
             bound = output.assign_parameters({theta: value})
-            np.testing.assert_array_equal(Operator.from_circuit(bound).data, expected)
+            actual = Operator.from_circuit(bound).data
+            if copies == 2 and abs(value) > 1e-16:
+                # Fused complex multiplication can differ by a final bit.
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=2 * ulp(1.0))
+            else:
+                np.testing.assert_array_equal(actual, expected)
 
 
 def test_instruction_definition_phase_stays_after_an_early_loop_exit() -> None:
