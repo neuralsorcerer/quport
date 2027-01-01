@@ -291,6 +291,9 @@ during inlining keep operand order and receive fresh names when needed.
 With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]`.
+Declarations such as `input bool enabled;` and `input uint[3] mode;` load as
+runtime variables. Nested scopes capture those inputs, and float and angle
+inputs remain bindable gate parameters.
 When the SDK uses a parameter for an unused unsigned index, its verified width
 survives compilation and export to OpenQASM and the bundle manifest. Reassembly
 checks the recorded width and iteration values against the imported declaration.
@@ -361,10 +364,12 @@ constant index, including from a reordered view. Measurements and controls
 through the alias use that bit in its original register.
 Measurement targets and classical views also accept fixed indices and range
 endpoints written as sized integer casts, such as `c[uint[2](2)]`.
-An index may add, subtract, or multiply same-width signed constants when
-each intermediate result fits that width. Constant signed negation also
-requires its result to fit. Gates, resets, and explicit barrier
-operands must select at least one qubit. An operandless barrier still applies
+An index may add, subtract, multiply, divide, or take the remainder of sized
+signed constants. The wider signed width applies, and every result must fit.
+Division truncates toward zero, and the remainder uses the same quotient.
+Both operations require a nonzero divisor and a representable quotient.
+Constant signed negation also requires its result to fit. Gates, resets, and
+explicit barrier operands must select at least one qubit. An operandless barrier applies
 to its current scope. A measurement between two empty views adds no operations.
 A runtime index over a supported unsigned view uses the view's declared order.
 Boolean casts test signed views for a nonzero value. A same-width unsigned cast
@@ -475,6 +480,9 @@ circuit from before binding.
 Supported symbolic quotients and powers retain their grouping. Quotients
 also preserve supported denominator constraints.
 OpenQASM export keeps the sign of literal power bases, including signed zero.
+When a legacy loop index is multiplied directly by an integer-valued float,
+export keeps its floating-point spelling so large indices retain the authored
+rounding.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order. A formal parameter can share
@@ -744,8 +752,9 @@ Field meanings:
 - `q0_phys`, `q1_phys`: physical qubit indices involved in the remote operation;
 - `qpu0`, `qpu1`: owning QPUs for those physical qubits;
 - `params`: operation parameters converted through JSON-safe encoding;
-  A verified native two-qubit unitary stores its matrix as rows of complex
-  values in the JSON record.
+  A verified standalone native unitary on two through six qubits stores its
+  matrix as rows of complex values in the JSON record. The ordered `operands`
+  give its width. Legacy records without `operands` use two qubits.
 - `clbits`: classical bit indices associated with the source instruction;
 - `index`: source instruction index in the physical circuit;
 - `index_without_phases` gives the source index with explicit scalar gates
@@ -757,7 +766,7 @@ Field meanings:
   include fully bound definitions and some authored symbolic definitions.
   For those phases, the digest covers the selected control state and a scoped
   angle with verifiable evaluation order.
-  For a supported native two-qubit unitary, the digest covers the stored
+  For a supported standalone native unitary, the digest covers the stored
   matrix and the portable OpenQASM gate body.
   A verified definition also allows the gate name to use its OpenQASM export
   spelling after reload. Finite closed arguments retain their numeric values
@@ -771,7 +780,7 @@ Field meanings:
   compiling the reassembled circuit when the target basis needs the numeric
   angle.
 - `unitary_body_sha256` records the portable gate body digest for a verified
-  native two-qubit unitary. Together with `definition_sha256`, it lets replay
+  standalone native unitary. Together with `definition_sha256`, it lets replay
   verify the exact stored matrix across Qiskit versions. Replay from OpenQASM
   also verifies the imported gate body independently.
 - `qasm_input_aliases` records the source and exported input names for a remote
@@ -978,6 +987,9 @@ on its live cat copies and holds those copies until the delay finishes.
 When the classical wires of a control block or store are known, scheduling
 tracks the bits it actually reads or writes. A constant register index uses
 the selected bit, and a dynamic index can depend on the entire register.
+An `if` with a Boolean literal contributes dependencies from its selected arm.
+An exhaustive `if` or `switch` whose every branch leaves the current loop body
+ends the block's classical dependency scan at that statement.
 
 ### `estimate_parallel_makespan`
 
@@ -1649,9 +1661,15 @@ Returned by `compute_metrics(qc, arch)` and embedded in mapping/distributed resu
 Physical operands of counted instructions must fit within the architecture.
 `remote_2q` is derived by comparing the QPU ownership of each two-qubit operation's
 physical operands. Instructions inside control-flow bodies are counted on the
-qubits the block applies them to, once each and in every branch, instead of the
-block itself; `depth` and `size` are Qiskit's. `count_ops` likewise tallies
-the instructions inside control-flow bodies as well as the blocks.
+qubits the block applies them to, once each and in every reachable branch.
+Zero-iteration loops, tails after guaranteed loop exits, and unselected arms of
+literal Boolean `if` statements contribute no gate counts or gate-level interaction
+weight. Qiskit computes `depth` and `size` with top-level zero-iteration loops
+omitted. Qubits and classical bits used only in inactive instructions contribute
+no depth dependency. Other formal operands and predicates use Qiskit's depth
+accounting.
+`count_ops` tallies the authored instructions inside control-flow bodies as well
+as the blocks.
 
 `swaps` counts standard SWAP instructions, which makes it basis-dependent.
 Adapters derived from `SwapGate` retain this classification when their matrix

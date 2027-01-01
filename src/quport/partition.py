@@ -1597,13 +1597,54 @@ def _geometric_midpoint(start: Fraction, end: Fraction) -> float:
     return math.ldexp(float(lower), unit_exponent)
 
 
-def _accept_uphill_move(exponent: Fraction, draw: float) -> bool:
+def _round_interpolated_temperature(
+    start: Fraction, end: Fraction, step: int, intervals: int, estimate: float
+) -> float:
+    """Round the geometric temperature by comparing powers at float boundaries."""
+    factor = math.gcd(step, intervals)
+    step //= factor
+    intervals //= factor
+    power = start ** (intervals - step) * end**step
+    while True:
+        below = math.nextafter(estimate, 0.0)
+        lower = (Fraction(below) + Fraction(estimate)) / 2
+        lower_power = lower**intervals
+        if power < lower_power or (power == lower_power and float(lower) == below):
+            estimate = below
+            continue
+        above = math.nextafter(estimate, math.inf)
+        if math.isinf(above):
+            return estimate
+        upper = (Fraction(estimate) + Fraction(above)) / 2
+        upper_power = upper**intervals
+        if power < upper_power or (power == upper_power and float(upper) == estimate):
+            return estimate
+        estimate = above
+
+
+def _accept_uphill_move(
+    exponent: Fraction,
+    draw: float,
+    *,
+    cooling: tuple[Fraction, Fraction, int, int, float] | None = None,
+) -> bool:
     """Apply the Metropolis decision without rounding the acceptance probability."""
     if draw == 0.0:
         return True
 
     cutoff = math.log(draw)
     approximate = _objective_float(exponent)
+    if cooling is not None:
+        estimate = cooling[-1]
+        # The fast interpolation combines binary64 logarithms, a weighted sum,
+        # and an exponential. Recheck the temperature only when their rounding
+        # could affect this decision. Use the actual temperature spacing so
+        # the window also covers subnormal temperatures.
+        window = 64 * (math.ulp(cutoff) + abs(cutoff) * (math.ulp(estimate) / estimate))
+        if abs(approximate - cutoff) <= window:
+            temperature = _round_interpolated_temperature(*cooling)
+            exponent *= Fraction(estimate) / Fraction(temperature)
+            approximate = _objective_float(exponent)
     if abs(approximate - cutoff) > 4 * math.ulp(cutoff):
         return approximate > cutoff
 
@@ -1927,6 +1968,7 @@ def tpccap_sa_partition(
         end_exact - start_exact
     ) ** 2 * intervals < 2 * min(start_exact, end_exact) * Fraction(math.ulp(temp_min))
     for step in range(steps):
+        interpolated = False
         if step == intervals:
             temp = temp_end
         elif step == 0 or temp0 == temp_end:
@@ -1965,6 +2007,7 @@ def tpccap_sa_partition(
                 else math.ldexp(significand, binary_exponent)
             )
             temp = min(temp_max, max(temp_min, temp))
+            interpolated = True
 
         proposal_swap = rng.random() < p_swap
         v = -1
@@ -2014,7 +2057,12 @@ def tpccap_sa_partition(
         if not accept and new_score[0] == cur_score[0]:
             current, proposed = cur_score[1], new_score[1]
             exponent = (Fraction(current) - Fraction(proposed)) / Fraction(temp)
-            accept = _accept_uphill_move(exponent, rng.random())
+            cooling = (
+                (start_exact, end_exact, step, intervals, temp)
+                if interpolated
+                else None
+            )
+            accept = _accept_uphill_move(exponent, rng.random(), cooling=cooling)
 
         if accept:
             accepted += 1

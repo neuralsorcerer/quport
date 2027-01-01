@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+from contextlib import nullcontext
 from math import ulp
 from pathlib import Path
 
@@ -864,6 +865,45 @@ def test_zero_duration_delays_preserve_schedule_and_audit(unit: str, form: str) 
     assert padded.count_ops()["delay"] == 2
 
 
+@pytest.mark.parametrize(
+    ("offset", "shift", "mask", "expected"),
+    [
+        (1, 1, 0xFF, 2.0),  # Both paths shift to zero.
+        (3, 3, 0xFF, 2.0),
+        (1, 0, 0b10, 2.0),  # The mask clears their differing bit.
+        (1, 0, 0xFF, 4.0),  # The exact result is still nonzero.
+        (3, 2, 0xFF, 4.0),  # The native result is still nonzero.
+    ],
+)
+def test_bitwise_duration_checks_both_paths_after_float_rounding(
+    offset: int, shift: int, mask: int, expected: float
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=2.0)
+    circuit = QuantumCircuit(arch.n_phys)
+    # Subtracting after binary64 conversion leaves 0 or 4, instead of 1 or 3.
+    start = expr.cast(2**53 + offset, types.Float())
+    end = expr.cast(2**53, types.Float())
+    word = expr.cast(expr.sub(start, end), types.Uint(8))
+    factor = expr.bit_and(expr.shift_right(word, shift), mask)
+    circuit.delay(expr.mul(Duration.dt(4), factor), 0)
+    circuit.x(0)
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert topology.summary.makespan == expected
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    result = estimate_entanglement_schedule(circuit, arch, model)
+    assert result.makespan == expected
+    assert audit_entanglement_schedule(result, circuit, arch, model) == ()
+
+
 @pytest.mark.parametrize("predicate", ["clock_dependent", "native_rounding"])
 def test_mixed_clock_comparisons_keep_delays_that_are_not_proven_zero(
     predicate: str,
@@ -905,7 +945,11 @@ def test_mixed_clock_comparisons_keep_delays_that_are_not_proven_zero(
         ("wall_time_addition", True),
         ("other_stretch", False),
         ("zero_divisor", False),
-        ("mixed_units", False),
+        ("mixed_units", True),
+        ("mixed_units_right_factor", True),
+        ("mixed_units_rounded_nonzero", False),
+        ("mixed_units_zero_divisor", False),
+        ("mixed_units_unknown", False),
     ],
 )
 def test_stretch_delay_scanning_only_skips_proven_zeros(form: str, zero: bool) -> None:
@@ -942,8 +986,20 @@ def test_stretch_delay_scanning_only_skips_proven_zeros(form: str, zero: bool) -
         duration = expr.sub(stretch, mapped.add_stretch("other"))
     elif form == "zero_divisor":
         duration = expr.mul(0, expr.div(stretch, 0))
-    else:
+    elif form == "mixed_units":
         duration = expr.mul(0, expr.sub(Duration.dt(1), Duration.ns(1)))
+    else:
+        mixed = expr.add(Duration.dt(1), Duration.ns(1))
+        if form == "mixed_units_right_factor":
+            duration = expr.mul(mixed, 0)
+        elif form == "mixed_units_rounded_nonzero":
+            large = float(2**53)
+            lost = expr.sub(expr.add(large, 1.0), large)
+            duration = expr.mul(expr.sub(1.0, lost), mixed)
+        elif form == "mixed_units_zero_divisor":
+            duration = expr.mul(expr.div(mixed, 0), 0)
+        else:
+            duration = expr.mul(expr.add(mixed, stretch), 0)
     mapped.delay(duration, 0)
     mapped.cx(0, 4)
     reference.cx(0, 4)
@@ -4932,6 +4988,283 @@ def test_audit_reports_pairs_outside_the_architecture_instead_of_crashing(pair):
     broken = _replace_first_round(plan, index, qpu_pairs=(pair,))
     problems = audit_topology_schedule_plan(broken, arch, model, res.physical_circuit)
     assert any("outside the 3-QPU architecture" in problem for problem in problems)
+
+
+def test_nested_remote_boxes_keep_classical_timing_dependencies() -> None:
+    from sys import getrecursionlimit, setrecursionlimit
+
+    from qiskit.circuit import BoxOp
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(
+        oneq=5.0, twoq=7.0, epr_gen=3.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    body = QuantumCircuit(2, 2)
+    body.cx(0, 1)
+    body.measure(1, 0)
+    depth = 150
+    for _ in range(depth):
+        enclosed = QuantumCircuit(2, 2)
+        enclosed.append(BoxOp(body), [0, 1], [1, 0], copy=False)
+        body = enclosed
+
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    circuit.h(0)
+    circuit.append(BoxOp(body), [0, 2], [1, 0], copy=False)
+    # The even number of inner swaps leaves the measurement on formal bit 0.
+    # The outer box maps that bit to c[1], read on a third QPU.
+    with circuit.if_test((circuit.clbits[1], 1)):
+        circuit.x(4)
+
+    previous_limit = getrecursionlimit()
+    try:
+        setrecursionlimit(depth)
+        assert estimate_parallel_makespan(circuit, arch, model).makespan == 13.0
+        assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == 13.0
+        trace = estimate_topology_schedule_plan(circuit, arch, model)
+        assert trace.summary.makespan == 13.0 and trace.summary.remote_ops == 1
+        assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
+        summary = estimate_entanglement_schedule(circuit, arch, model)
+        assert summary.makespan == 17.0 and summary.epr_pairs == 2
+        assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+    finally:
+        setrecursionlimit(previous_limit)
+
+
+@pytest.mark.parametrize("condition_kind", ["bit", "constant_index", "computed_index"])
+def test_deep_feedback_preserves_only_its_classical_dependencies(
+    condition_kind: str,
+) -> None:
+    from sys import getrecursionlimit, setrecursionlimit
+
+    from qiskit.circuit.classical import expr, types
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=3, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=3.0)
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    circuit.x(0)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.h(2)
+    circuit.measure(2, 1)
+    depth = 150
+    condition: expr.Expr
+    if condition_kind == "computed_index":
+        address: expr.Expr = expr.lift(1, types.Uint(2))
+        for _ in range(depth):
+            address = expr.bit_not(address)
+        condition = expr.index(circuit.cregs[0], address)
+    else:
+        condition = (
+            expr.index(circuit.cregs[0], 1)
+            if condition_kind == "constant_index"
+            else expr.lift(circuit.clbits[1])
+        )
+        for _ in range(depth):
+            condition = expr.logic_not(condition)
+    with circuit.if_test(condition):
+        circuit.x(4)
+    circuit.h(4)
+
+    # Feedback waits for c[1] to be written at time 6. The unrelated write to
+    # c[0] ends at time 9 and must not delay the two operations on QPU 2.
+    previous_limit = getrecursionlimit()
+    try:
+        setrecursionlimit(depth)
+        assert estimate_parallel_makespan(circuit, arch, model).makespan == 12.0
+        assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == 12.0
+        trace = estimate_topology_schedule_plan(circuit, arch, model)
+        assert trace.summary.makespan == 12.0
+        assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
+        summary = estimate_entanglement_schedule(circuit, arch, model)
+        assert summary.makespan == 12.0
+        assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+    finally:
+        setrecursionlimit(previous_limit)
+
+
+@pytest.mark.parametrize("inside_box", [False, True])
+@pytest.mark.parametrize(("iterations", "expected"), [(0, 6.0), (1, 12.0)])
+def test_classical_loop_dependencies_require_an_iteration(
+    inside_box: bool, iterations: int, expected: float
+) -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(5):
+        circuit.x(0)
+    circuit.measure(0, 0)
+
+    # The loop can carry the measurement from c[0] to c[1] only if it runs.
+    target = arch.block_of_qpu(1).compute[0]
+    if inside_box:
+        with circuit.box():
+            circuit.x(target)
+            with circuit.for_loop(range(iterations)):
+                circuit.store(circuit.clbits[1], circuit.clbits[0])
+    else:
+        with circuit.for_loop(range(iterations)):
+            circuit.store(circuit.clbits[1], circuit.clbits[0])
+    with circuit.if_test((circuit.clbits[1], 1)):
+        circuit.x(target)
+    for _ in range(4 if inside_box else 5):
+        circuit.x(target)
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    trace = estimate_topology_schedule_plan(circuit, arch, model)
+    assert trace.summary.makespan == expected
+    assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("conditional", [False, True])
+@pytest.mark.parametrize(("measure_first", "expected"), [(False, 2.0), (True, 4.0)])
+def test_loop_exit_limits_classical_timing_dependencies(
+    jump: str, conditional: bool, measure_first: bool, expected: float
+) -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=2.0)
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    with circuit.for_loop(range(2)):
+        circuit.x(0)
+        with (
+            circuit.if_test((circuit.clbits[1], True)) if conditional else nullcontext()
+        ):
+            if measure_first:
+                circuit.measure(0, 0)
+            getattr(circuit, jump)()
+            if not measure_first:
+                circuit.measure(0, 0)
+    with circuit.if_test((circuit.clbits[0], True)):
+        circuit.x(arch.block_of_qpu(1).compute[0])
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    plan = estimate_topology_schedule_plan(circuit, arch, model)
+    assert plan.summary.makespan == expected
+    assert audit_topology_schedule_plan(plan, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("branch", "exhaustive", "expected"),
+    [
+        ("if", True, 3.0),
+        ("if", False, 5.0),
+        ("switch_default", True, 3.0),
+        ("switch_cases", True, 3.0),
+        ("switch_cases", False, 5.0),
+        ("nested_if", True, 3.0),
+        ("nested_if", False, 5.0),
+        ("nested_loop", True, 5.0),
+    ],
+)
+def test_schedule_skips_loop_tails_only_after_an_exhaustive_exit(
+    branch: str, exhaustive: bool, expected: float
+) -> None:
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=2, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=2.0, twoq=3.0)
+    circuit = QuantumCircuit(arch.n_phys, 3)
+    with circuit.for_loop(range(2)):
+        circuit.cx(0, 1)
+        if branch in ("switch_default", "switch_cases"):
+            with circuit.switch(circuit.clbits[1]) as case:
+                with case(1):
+                    circuit.break_loop()
+                if exhaustive:
+                    with case(case.DEFAULT if branch == "switch_default" else 0):
+                        circuit.continue_loop()
+        elif branch == "nested_loop":
+            with circuit.for_loop(range(1)):
+                circuit.break_loop()
+        else:
+            with circuit.if_test((circuit.clbits[1], True)) as otherwise:
+                circuit.break_loop()
+            if exhaustive or branch == "nested_if":
+                with otherwise:
+                    if branch == "nested_if":
+                        with circuit.if_test((circuit.clbits[2], True)) as inner_else:
+                            circuit.continue_loop()
+                        if exhaustive:
+                            with inner_else:
+                                circuit.break_loop()
+                    else:
+                        circuit.continue_loop()
+        circuit.measure(0, 0)
+    with circuit.if_test((circuit.clbits[0], True)):
+        circuit.x(arch.block_of_qpu(1).compute[0])
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    plan = estimate_topology_schedule_plan(circuit, arch, model)
+    assert plan.summary.makespan == expected
+    assert audit_topology_schedule_plan(plan, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+
+
+@pytest.mark.parametrize(
+    ("literal", "reads_in_true_arm", "expected"),
+    [
+        (True, False, 6.0),
+        (False, False, 12.0),
+        (True, True, 12.0),
+        (False, True, 6.0),
+        (None, False, 12.0),
+    ],
+)
+def test_literal_if_classical_dependencies_come_from_the_selected_arm(
+    literal: bool | None, reads_in_true_arm: bool, expected: float
+) -> None:
+    from qiskit.circuit.classical import expr
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(5):
+        circuit.x(0)
+    circuit.measure(0, 0)
+
+    target = arch.block_of_qpu(1).compute[0]
+    condition = (circuit.clbits[1], 1) if literal is None else expr.lift(literal)
+    with circuit.if_test(condition) as otherwise:
+        if reads_in_true_arm:
+            circuit.store(circuit.clbits[1], circuit.clbits[0])
+        circuit.x(target)
+    with otherwise:
+        if not reads_in_true_arm:
+            circuit.store(circuit.clbits[1], circuit.clbits[0])
+        circuit.x(target)
+    for _ in range(5):
+        circuit.x(target)
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    trace = estimate_topology_schedule_plan(circuit, arch, model)
+    assert trace.summary.makespan == expected
+    assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
 
 
 def _feedforward_through(kind: str, arch: MultiQPUArchitecture) -> QuantumCircuit:

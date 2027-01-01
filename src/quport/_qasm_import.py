@@ -55,7 +55,12 @@ from qiskit_qasm3_import.exceptions import raise_from_node
 from qiskit_qasm3_import.expression import ValueResolver
 from qiskit_qasm3_import.state import LocalScope, State
 
-from quport._classical import _WORD_BITS, _constant_index_value, _UnusedUintDeclaration
+from quport._classical import (
+    _WORD_BITS,
+    _constant_index_value,
+    _shifted_index_value,
+    _UnusedUintDeclaration,
+)
 from quport._phase import (
     _ORDERED_PHASE_FUNCTIONS,
     _PHASE_FUNCTION_ALIASES,
@@ -126,6 +131,16 @@ _COMPOUND_ASSIGNMENTS = {
     for operator in (*_BITWISE_BINARIES, "<<", ">>", *_UNSIGNED_ARITHMETIC)
 }
 _DURATION_BINARIES = _VALUE_BINARIES | _COMPARISONS | _LOGICAL_BINARIES
+_DURATION_INTEGER_BINARIES: dict[str, Callable[[int, int], int]] = (
+    _SIGNED_CONSTANT_ARITHMETIC
+    | {
+        "&": operator.and_,
+        "|": operator.or_,
+        "^": operator.xor,
+        "<<": operator.lshift,
+        ">>": operator.rshift,
+    }
+)
 _DURATION_UNITS = {
     "dt": Duration.dt,
     "ns": Duration.ns,
@@ -1150,6 +1165,15 @@ class _ControlFlowUsage(QASMVisitor):
         self.generic_visit(node)
         self._shadow_loop_binding(node.identifier.name)
 
+    def visit_IODeclaration(self, node: ast.IODeclaration) -> None:
+        if node.io_identifier is ast.IOKeyword.input and (
+            isinstance(node.type, ast.BoolType)
+            or isinstance(node.type, ast.UintType)
+            and node.type.size is not None
+        ):
+            self.classical_storage = True
+        self.generic_visit(node)
+
     def visit_ClassicalAssignment(self, node: ast.ClassicalAssignment) -> None:
         if node.op is ast.AssignmentOperator["="] or node.op in _COMPOUND_ASSIGNMENTS:
             self.classical_storage = True
@@ -1825,15 +1849,487 @@ def _untyped_duration_integer(node: ast.Expression) -> int | None:
     if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
         operand = _untyped_duration_integer(node.expression)
         return None if operand is None else -operand
-    if (
-        isinstance(node, ast.BinaryExpression)
-        and (operation := _SIGNED_CONSTANT_ARITHMETIC.get(node.op.name)) is not None
-    ):
-        left = _untyped_duration_integer(node.lhs)
-        right = _untyped_duration_integer(node.rhs)
-        if left is not None and right is not None:
-            return operation(left, right)
-    return None
+    if not isinstance(node, ast.BinaryExpression):
+        return None
+    name = node.op.name
+    operation = _DURATION_INTEGER_BINARIES.get(name)
+    if operation is None and name not in ("/", "%", "**"):
+        return None
+    left = _untyped_duration_integer(node.lhs)
+    right = _untyped_duration_integer(node.rhs)
+    if left is None or right is None:
+        return None
+    if name in ("/", "%"):
+        return _integer_quotient_or_remainder(name, left, right)
+    if name == "**":
+        return _timing_integer_power(left, right)
+    if name in _BITWISE_BINARIES or name in ("<<", ">>"):
+        if left < 0 or right < 0:
+            return None
+        if name == "<<":
+            if not left:
+                return 0
+            bits = left.bit_length()
+            # Bound new allocations by the existing timing proof's precision.
+            if bits + right > max(float_info.max_exp, bits):
+                return None
+        elif name == ">>" and right >= left.bit_length():
+            return 0
+    assert operation is not None
+    return operation(left, right)
+
+
+def _integer_quotient_or_remainder(
+    name: str, left: int, right: int, *, signed_width: int | None = None
+) -> int | None:
+    if not right:
+        return None
+    # Both operators use the integer quotient truncated toward zero.
+    quotient = int(Fraction(left, right))
+    if signed_width is not None and not _fits_int(quotient, signed_width):
+        return None
+    return quotient if name == "/" else left - quotient * right
+
+
+def _timing_integer_power(base: int, exponent: int) -> int | None:
+    if exponent < 0:
+        return None
+    if exponent == 0:
+        return 1
+    if base in (0, 1):
+        return base
+    if base == -1:
+        return -1 if exponent % 2 else 1
+    bits = abs(base).bit_length()
+    # Check a lower bound before allocating the result. An authored wide
+    # integer can retain its width without allowing unbounded expansion.
+    limit = max(float_info.max_exp, bits)
+    if (bits - 1) * exponent + 1 > limit:
+        return None
+    powered = pow(base, exponent)
+    return powered if abs(powered).bit_length() <= limit else None
+
+
+@dataclass(frozen=True)
+class _SignedTimingInteger:
+    # Qiskit's classical IR has no signed integer. Retain the type until
+    # the enclosing integer arithmetic or comparison has been evaluated.
+    value: int
+    width: int | None
+    # The positive and negative magnitudes are mutually exclusive in each
+    # evaluation. Both may be present when rounding changes the sign.
+    magnitudes: tuple[expr.Expr | None, expr.Expr | None] | None = None
+
+    @property
+    def magnitude_width(self) -> int:
+        if self.magnitudes is None:
+            return max(1, abs(self.value).bit_length())
+        return max(
+            int(magnitude.type.width)
+            for magnitude in self.magnitudes
+            if magnitude is not None and isinstance(magnitude.type, types.Uint)
+        )
+
+    def magnitudes_at_width(
+        self, dtype: types.Uint
+    ) -> tuple[expr.Expr | None, expr.Expr | None]:
+        if self.magnitudes is None:
+            literal = _unsigned_literal(abs(self.value), dtype.width)
+            return (None, literal) if self.value < 0 else (literal, None)
+        positive, negative = self.magnitudes
+        if positive is not None and positive.type != dtype:
+            positive = expr.cast(positive, dtype)
+        if negative is not None and negative.type != dtype:
+            negative = expr.cast(negative, dtype)
+        return positive, negative
+
+    def as_expression(self) -> expr.Expr:
+        if self.magnitudes is None:
+            return _duration_integer_literal(self.value)
+        positive, negative = self.magnitudes
+        if positive is None:
+            assert negative is not None
+            return _signed_magnitude_expression(negative, True)
+        if negative is None:
+            return positive
+        return expr.sub(
+            expr.cast(positive, types.Float()), expr.cast(negative, types.Float())
+        )
+
+
+def _signed_timing_integer(
+    value: int, width: int | None
+) -> _SignedTimingInteger | None:
+    if width is not None and (width <= 0 or not _fits_int(value, width)):
+        return None
+    return _SignedTimingInteger(value, width)
+
+
+def _duration_integer_literal(integer: int) -> expr.Expr:
+    magnitude = abs(integer)
+    literal = _unsigned_literal(magnitude, max(1, magnitude.bit_length()))
+    return _signed_magnitude_expression(literal, integer < 0)
+
+
+def _signed_magnitude_expression(magnitude: expr.Expr, negative: bool) -> expr.Expr:
+    return (
+        expr.mul(-1.0, expr.cast(magnitude, types.Float())) if negative else magnitude
+    )
+
+
+def _timing_cast_values(operand: expr.Expr) -> tuple[int, int | None] | None:
+    from quport.schedule import _constant_duration_value
+
+    if operand.type.kind not in (types.Bool, types.Uint, types.Float):
+        return None
+    proof = _constant_duration_value(operand)
+    if proof is None:
+        return None
+    exact, rounded, _ = proof
+    return int(exact), None if rounded is None else int(rounded)
+
+
+def _constant_timing_cast_value(operand: expr.Expr) -> int | None:
+    values = _timing_cast_values(operand)
+    return values[0] if values is not None and values[0] == values[1] else None
+
+
+def _timing_unsigned_power(
+    operand: expr.Expr, exponent: int, *, width: int | None = None
+) -> expr.Expr | None:
+    assert isinstance(operand.type, types.Uint)
+    values = _timing_cast_values(operand)
+    if values is None:
+        return None
+    exact, rounded = values
+    result = _timing_integer_power(exact, exponent)
+    native = None if rounded is None else _timing_integer_power(rounded, exponent)
+    if result is None or (rounded is not None and native is None):
+        return None
+    bits = max(int(operand.type.width), result.bit_length(), (native or 0).bit_length())
+    if width is not None and bits > width:
+        return None
+    if native == result:
+        return _unsigned_literal(result, bits)
+    dtype = types.Uint(bits)
+    factor = operand if operand.type == dtype else expr.cast(operand, dtype)
+    if exponent == 0:
+        # Preserve an unavailable base evaluation even though its exact
+        # value makes no contribution to the zeroth power.
+        return expr.add(_unsigned_literal(1, bits), expr.mul(factor, 0))
+    if exponent == 1 or (rounded is not None and max(exact, rounded) <= 1):
+        return factor
+    # Do not emit an unbounded number of factors when the native value is
+    # unavailable and the exact base happened to be zero or one.
+    if exponent > float_info.max_exp:
+        return None
+    product = _unsigned_literal(1, bits)
+    while exponent:
+        if exponent % 2:
+            product = expr.mul(product, factor)
+        exponent //= 2
+        if exponent:
+            factor = expr.mul(factor, factor)
+    return product
+
+
+def _signed_timing_magnitudes(
+    positive: expr.Expr | None, negative: expr.Expr | None, width: int | None
+) -> _SignedTimingInteger | None:
+    values: list[tuple[int, int | None]] = []
+    for magnitude in (positive, negative):
+        if magnitude is None:
+            values.append((0, 0))
+            continue
+        assert isinstance(magnitude.type, types.Uint)
+        proof = _timing_cast_values(magnitude)
+        if proof is None:
+            return None
+        exact, rounded = proof
+        if not _fits_uint(exact, magnitude.type.width) or (
+            rounded is not None and not _fits_uint(rounded, magnitude.type.width)
+        ):
+            return None
+        values.append(proof)
+    (exact_positive, rounded_positive), (exact_negative, rounded_negative) = values
+    if (exact_positive and exact_negative) or (rounded_positive and rounded_negative):
+        return None
+    value = exact_positive - exact_negative
+    rounded = (
+        rounded_positive - rounded_negative
+        if rounded_positive is not None and rounded_negative is not None
+        else None
+    )
+    signed = _signed_timing_integer(value, width)
+    if signed is None or rounded == value:
+        return signed
+    if width is not None and rounded is not None and not _fits_int(rounded, width):
+        return None
+    magnitudes = (
+        positive if values[0] != (0, 0) else None,
+        negative if values[1] != (0, 0) else None,
+    )
+    return replace(signed, magnitudes=magnitudes)
+
+
+def _signed_timing_float_cast(
+    operand: expr.Expr, width: int | None
+) -> _SignedTimingInteger | None:
+    values = _timing_cast_values(operand)
+    if values is None:
+        return None
+    value, rounded = values
+    signed = _signed_timing_integer(value, width)
+    if signed is None or rounded == value:
+        return signed
+    bits = max(1, abs(value).bit_length(), abs(rounded or 0).bit_length())
+    dtype = types.Uint(bits)
+    if rounded is not None and (value < 0 < rounded or rounded < 0 < value):
+        # Mask before truncating so each conversion has a nonnegative
+        # operand in both evaluations, including for fractional inputs.
+        below_zero = expr.less(operand, 0.0)
+        positive_part = expr.mul(
+            operand, expr.cast(expr.logic_not(below_zero), types.Float())
+        )
+        negative_part = expr.mul(
+            expr.mul(-1.0, operand), expr.cast(below_zero, types.Float())
+        )
+        return _signed_timing_magnitudes(
+            expr.cast(positive_part, dtype), expr.cast(negative_part, dtype), width
+        )
+    # One sign covers both results, including when either is zero. Use
+    # unsigned magnitude to retain the authored Float-to-integer rounding.
+    negative = value < 0 or (rounded is not None and rounded < 0)
+    magnitude = expr.mul(-1.0, operand) if negative else operand
+    unsigned = expr.cast(magnitude, dtype)
+    return (
+        _signed_timing_magnitudes(None, unsigned, width)
+        if negative
+        else _signed_timing_magnitudes(unsigned, None, width)
+    )
+
+
+def _signed_timing_cast(
+    argument: ast.Expression,
+    operand: expr.Expr | _SignedTimingInteger,
+    width: int | None,
+) -> _SignedTimingInteger | None:
+    if isinstance(operand, _SignedTimingInteger):
+        if operand.magnitudes is not None:
+            return _signed_timing_magnitudes(*operand.magnitudes, width)
+        return _signed_timing_integer(operand.value, width)
+    value = _untyped_duration_integer(argument)
+    if value is None:
+        if operand.type.kind is types.Float:
+            return _signed_timing_float_cast(operand, width)
+        value = _constant_timing_cast_value(operand)
+        if value is None:
+            return None
+        if (
+            isinstance(operand.type, types.Uint)
+            and width == operand.type.width == value.bit_length()
+        ):
+            value -= 1 << width
+    return _signed_timing_integer(value, width)
+
+
+def _add_timing_magnitudes(
+    first: expr.Expr | None, second: expr.Expr | None
+) -> expr.Expr | None:
+    if first is None:
+        return second
+    return first if second is None else expr.add(first, second)
+
+
+def _multiply_timing_magnitudes(
+    first: expr.Expr | None, second: expr.Expr | None
+) -> expr.Expr | None:
+    return None if first is None or second is None else expr.mul(first, second)
+
+
+def _signed_timing_difference(
+    positive: expr.Expr | None, negative: expr.Expr | None, width: int | None
+) -> _SignedTimingInteger | None:
+    if positive is None or negative is None:
+        return _signed_timing_magnitudes(positive, negative, width)
+    result = _signed_timing_magnitudes(expr.sub(positive, negative), None, width)
+    if result is not None:
+        return result
+    result = _signed_timing_magnitudes(None, expr.sub(negative, positive), width)
+    if result is not None:
+        return result
+    # When the ordering differs, mask the operands before subtracting.
+    # Both unsigned subtractions then stay in range in each evaluation.
+    below_zero = expr.less(positive, negative)
+    plus = expr.cast(expr.logic_not(below_zero), positive.type)
+    minus = expr.cast(below_zero, positive.type)
+    return _signed_timing_magnitudes(
+        expr.sub(expr.mul(positive, plus), expr.mul(negative, plus)),
+        expr.sub(expr.mul(negative, minus), expr.mul(positive, minus)),
+        width,
+    )
+
+
+def _timing_negative(
+    positive: expr.Expr | None, negative: expr.Expr | None
+) -> expr.Expr | bool:
+    if positive is None or negative is None:
+        return negative is not None
+    return expr.not_equal(negative, 0)
+
+
+def _rounded_signed_timing_binary(
+    name: str,
+    first: _SignedTimingInteger,
+    second: _SignedTimingInteger,
+    width: int | None,
+) -> expr.Expr | _SignedTimingInteger | None:
+    first_bits, second_bits = first.magnitude_width, second.magnitude_width
+    if name == "**":
+        if second.magnitudes is not None or second.value < 0:
+            return None
+        exponent = second.value
+        positive, negative = first.magnitudes_at_width(types.Uint(first_bits))
+        if exponent == 0:
+            base = _add_timing_magnitudes(positive, negative)
+            assert base is not None
+            return _signed_timing_magnitudes(
+                _timing_unsigned_power(base, 0), None, width
+            )
+        if positive is not None:
+            positive = _timing_unsigned_power(positive, exponent)
+            if positive is None:
+                return None
+        if negative is not None:
+            negative = _timing_unsigned_power(negative, exponent)
+            if negative is None:
+                return None
+        if exponent % 2:
+            return _signed_timing_magnitudes(positive, negative, width)
+        # An even power sends both exclusive magnitudes to the positive side.
+        return _signed_timing_magnitudes(
+            _add_timing_magnitudes(positive, negative), None, width
+        )
+    bits = (
+        first_bits + second_bits if name == "*" else max(first_bits, second_bits)
+    ) + 1
+    dtype = types.Uint(bits)
+    ap, an = first.magnitudes_at_width(dtype)
+    bp, bn = second.magnitudes_at_width(dtype)
+    if name in _COMPARISONS:
+        # Comparing ap - an and bp - bn is equivalent to comparing
+        # unsigned cross-sums. This also handles either signed zero.
+        left = _add_timing_magnitudes(ap, bn)
+        right = _add_timing_magnitudes(bp, an)
+        zero = _unsigned_literal(0, bits)
+        return _COMPARISONS[name](
+            left if left is not None else zero, right if right is not None else zero
+        )
+    if name in ("+", "-"):
+        if name == "-":
+            bp, bn = bn, bp
+        return _signed_timing_difference(
+            _add_timing_magnitudes(ap, bp), _add_timing_magnitudes(an, bn), width
+        )
+    if name == "*":
+        return _signed_timing_magnitudes(
+            _add_timing_magnitudes(
+                _multiply_timing_magnitudes(ap, bp), _multiply_timing_magnitudes(an, bn)
+            ),
+            _add_timing_magnitudes(
+                _multiply_timing_magnitudes(ap, bn), _multiply_timing_magnitudes(an, bp)
+            ),
+            width,
+        )
+    if name not in ("/", "%"):
+        return None
+    a, b = _add_timing_magnitudes(ap, an), _add_timing_magnitudes(bp, bn)
+    assert a is not None and b is not None
+    quotient = expr.div(a, b)
+    negative = _timing_negative(ap, an)
+    if name == "%":
+        magnitude: expr.Expr = expr.sub(a, expr.mul(quotient, b))
+    else:
+        magnitude = quotient
+        other = _timing_negative(bp, bn)
+        negative = (
+            negative != other
+            if isinstance(negative, bool) and isinstance(other, bool)
+            else expr.not_equal(negative, other)
+        )
+    if isinstance(negative, bool):
+        return (
+            _signed_timing_magnitudes(None, magnitude, width)
+            if negative
+            else _signed_timing_magnitudes(magnitude, None, width)
+        )
+    return _signed_timing_magnitudes(
+        expr.mul(magnitude, expr.cast(expr.logic_not(negative), dtype)),
+        expr.mul(magnitude, expr.cast(negative, dtype)),
+        width,
+    )
+
+
+def _signed_timing_binary(
+    node: ast.BinaryExpression,
+    left: expr.Expr | int | _SignedTimingInteger,
+    right: expr.Expr | int | _SignedTimingInteger,
+    signed: _SignedTimingInteger,
+) -> expr.Expr | _SignedTimingInteger | None:
+    values = []
+    for source, operand in ((node.lhs, left), (node.rhs, right)):
+        if isinstance(operand, _SignedTimingInteger):
+            values.append(operand)
+        elif (integer := _untyped_duration_integer(source)) is not None:
+            values.append(_SignedTimingInteger(integer, None))
+        elif (
+            isinstance(operand, expr.Expr)
+            and isinstance(operand.type, types.Uint)
+            and signed.width is not None
+            and operand.type.width < signed.width
+        ):
+            # A narrower unsigned type fits entirely in the signed type.
+            converted = _signed_timing_magnitudes(operand, None, signed.width)
+            if converted is None:
+                return None
+            values.append(converted)
+        else:
+            return None
+    first, second = values
+    name = node.op.name
+    width = (
+        max(first.width, second.width)
+        if first.width is not None and second.width is not None
+        else None
+    )
+    if first.magnitudes is not None or second.magnitudes is not None:
+        return _rounded_signed_timing_binary(name, first, second, width)
+    if name in _COMPARISONS:
+        # Translate both values by the same integer before comparing. This
+        # preserves their order without rounding wide negative values.
+        offset = min(0, first.value, second.value)
+        a, b = first.value - offset, second.value - offset
+        bits = max(1, a.bit_length(), b.bit_length())
+        return _COMPARISONS[name](
+            _unsigned_literal(a, bits), _unsigned_literal(b, bits)
+        )
+    if name in ("/", "%"):
+        quotient_or_remainder = _integer_quotient_or_remainder(
+            name, first.value, second.value
+        )
+        if quotient_or_remainder is None:
+            return None
+        result = quotient_or_remainder
+    elif name == "**":
+        powered = _timing_integer_power(first.value, second.value)
+        if powered is None:
+            return None
+        result = powered
+    elif (operation := _SIGNED_CONSTANT_ARITHMETIC.get(name)) is not None:
+        result = operation(first.value, second.value)
+    else:
+        return None
+    return _signed_timing_integer(result, width)
 
 
 def _promote_timing_scalar(
@@ -1850,11 +2346,11 @@ def _promote_timing_scalar(
 
 def _compound_duration_node(
     node: ast.Expression,
-    resolve_stretch: Callable[[ast.Identifier], expr.Stretch | None],
-) -> expr.Expr | None:
+    resolve_identifier: Callable[[ast.Identifier], expr.Expr | None],
+) -> expr.Expr | _SignedTimingInteger | None:
     """Recover the expression tree of a constant timing operand."""
     if isinstance(node, ast.Identifier):
-        return resolve_stretch(node)
+        return resolve_identifier(node)
     if isinstance(node, ast.DurationLiteral):
         magnitude = node.value
         if not math.isfinite(magnitude):
@@ -1868,22 +2364,17 @@ def _compound_duration_node(
             return wide
         return expr.lift(_DURATION_UNITS[unit](magnitude))
     if (integer := _untyped_duration_integer(node)) is not None:
-        magnitude = abs(integer)
         # Size the SDK literal after the untyped arithmetic. A single-bit
         # type inferred from 1 would otherwise make 1 + 1 overflow.
-        literal = _unsigned_literal(magnitude, max(1, magnitude.bit_length()))
-        return (
-            expr.mul(-1.0, expr.cast(literal, types.Float()))
-            if integer < 0
-            else literal
-        )
+        return _duration_integer_literal(integer)
     if isinstance(node, ast.BooleanLiteral):
         return expr.lift(node.value)
     if isinstance(node, ast.FloatLiteral):
         return expr.lift(node.value) if math.isfinite(node.value) else None
     if isinstance(node, ast.BinaryExpression):
-        operator = _DURATION_BINARIES.get(node.op.name)
-        if operator is None:
+        name = node.op.name
+        operator = _DURATION_BINARIES.get(name)
+        if operator is None and name not in ("%", "**"):
             return None
         # Let Qiskit infer the width of a word-sized literal from the typed
         # operand. Wider literals need exact construction before that step.
@@ -1891,23 +2382,82 @@ def _compound_duration_node(
             node.lhs.value
             if isinstance(node.lhs, ast.IntegerLiteral)
             and node.lhs.value.bit_length() <= _WORD_BITS
-            else _compound_duration_node(node.lhs, resolve_stretch)
+            else _compound_duration_node(node.lhs, resolve_identifier)
         )
         right = (
             node.rhs.value
             if isinstance(node.rhs, ast.IntegerLiteral)
             and node.rhs.value.bit_length() <= _WORD_BITS
-            else _compound_duration_node(node.rhs, resolve_stretch)
+            else _compound_duration_node(node.rhs, resolve_identifier)
         )
         if left is None or right is None:
             return None
-        if node.op.name in _UNSIGNED_ARITHMETIC or node.op.name in _COMPARISONS:
+        signed = left if isinstance(left, _SignedTimingInteger) else right
+        if isinstance(signed, _SignedTimingInteger):
+            other, source = (right, node.rhs) if signed is left else (left, node.lhs)
+            if (
+                not isinstance(other, expr.Expr)
+                or other.type.kind not in (types.Duration, types.Float)
+                or _untyped_duration_integer(source) is not None
+            ):
+                return _signed_timing_binary(node, left, right, signed)
+            left = (
+                left.as_expression() if isinstance(left, _SignedTimingInteger) else left
+            )
+            right = (
+                right.as_expression()
+                if isinstance(right, _SignedTimingInteger)
+                else right
+            )
+        if name == "%":
+            quotient = expr.div(left, right)
+            if isinstance(quotient.type, types.Uint):
+                return expr.sub(quotient.left, expr.mul(quotient, quotient.right))
+        elif name == "**":
+            # Use the same unsigned operand promotion as multiplication.
+            operands = expr.mul(left, right)
+            if (
+                isinstance(operands.type, types.Uint)
+                and (exponent := _constant_timing_cast_value(operands.right))
+                is not None
+            ):
+                return _timing_unsigned_power(
+                    operands.left, exponent, width=int(operands.type.width)
+                )
+        if operator is None:
+            return None
+        if name in _UNSIGNED_ARITHMETIC or name in _COMPARISONS:
             left = _promote_timing_scalar(left, right)
             right = _promote_timing_scalar(right, left)
+        if (
+            name == "<<"
+            and isinstance(left, expr.Value)
+            and isinstance(left.type, types.Uint)
+            and isinstance(distance := expr.lift(right), expr.Value)
+            and isinstance(distance.type, types.Uint)
+            and (
+                shifted := _shifted_index_value(
+                    "SHIFT_LEFT",
+                    left.value,
+                    distance.value,
+                    left.type.width,
+                    float_info.max_exp,
+                )
+            )
+            is not None
+        ):
+            return _unsigned_literal(shifted, left.type.width)
         return operator(left, right)
     if isinstance(node, ast.UnaryExpression):
-        operand = _compound_duration_node(node.expression, resolve_stretch)
+        operand = _compound_duration_node(node.expression, resolve_identifier)
         if operand is None:
+            return None
+        if isinstance(operand, _SignedTimingInteger):
+            if node.op.name == "-":
+                if operand.magnitudes is not None:
+                    positive, negative = operand.magnitudes
+                    return _signed_timing_magnitudes(negative, positive, operand.width)
+                return _signed_timing_integer(-operand.value, operand.width)
             return None
         match node.op.name:
             case "~":
@@ -1928,16 +2478,62 @@ def _compound_duration_node(
                     return expr.mul(-1.0, operand)
         return None
     if isinstance(node, ast.Cast):
-        operand = _compound_duration_node(node.argument, resolve_stretch)
+        target = node.type
+        if isinstance(target, ast.IntType) and isinstance(
+            node.argument, ast.BitstringLiteral
+        ):
+            width = node.argument.width
+            if target.size is None or _untyped_duration_integer(target.size) != width:
+                return None
+            operand = _unsigned_literal(node.argument.value, width)
+        else:
+            operand = _compound_duration_node(node.argument, resolve_identifier)
         if operand is None:
             return None
-        target = node.type
+        if isinstance(target, ast.IntType):
+            width = None
+            if target.size is not None:
+                width = _untyped_duration_integer(target.size)
+                if width is None or width <= 0:
+                    return None
+            return _signed_timing_cast(node.argument, operand, width)
         if isinstance(target, ast.UintType) and isinstance(
             target.size, ast.IntegerLiteral
         ):
             width = target.size.value
             if width <= 0:
                 return None
+            if isinstance(operand, _SignedTimingInteger):
+                if operand.magnitudes is not None:
+                    positive, negative = operand.magnitudes
+                    if negative is None:
+                        assert positive is not None
+                        return expr.cast(positive, types.Uint(width))
+                    if operand.width != width or width >= float_info.max_exp:
+                        return None
+                    # A same-width cast copies the signed bit pattern.
+                    # Offset only the negative, nonzero magnitude.
+                    dtype = types.Uint(width + 1)
+                    positive, negative = operand.magnitudes_at_width(dtype)
+                    assert negative is not None
+                    offset = expr.mul(
+                        _unsigned_literal(1 << width, dtype.width),
+                        expr.cast(expr.not_equal(negative, 0), dtype),
+                    )
+                    encoded = _add_timing_magnitudes(
+                        positive, expr.sub(offset, negative)
+                    )
+                    assert encoded is not None
+                    return expr.cast(encoded, types.Uint(width))
+                if operand.width == width and width <= float_info.max_exp:
+                    value = _signed_bits(operand.value, width)
+                else:
+                    value = operand.value
+                return (
+                    _unsigned_literal(value, width)
+                    if _fits_uint(value, width)
+                    else None
+                )
             unsigned = types.Uint(width)
             if (
                 isinstance(operand, expr.Value)
@@ -1952,8 +2548,26 @@ def _compound_duration_node(
             or isinstance(target.size, ast.IntegerLiteral)
             and target.size.value == 64
         ):
-            return expr.cast(operand, types.Float())
+            value = (
+                operand.as_expression()
+                if isinstance(operand, _SignedTimingInteger)
+                else operand
+            )
+            return expr.cast(value, types.Float())
         if isinstance(target, ast.BoolType):
+            if isinstance(operand, _SignedTimingInteger):
+                if operand.magnitudes is not None:
+                    positive, negative = operand.magnitudes
+                    if positive is None:
+                        assert negative is not None
+                        return expr.cast(negative, types.Bool())
+                    nonzero = expr.cast(positive, types.Bool())
+                    return (
+                        nonzero
+                        if negative is None
+                        else expr.logic_or(nonzero, expr.cast(negative, types.Bool()))
+                    )
+                return expr.lift(bool(operand.value))
             return expr.cast(operand, types.Bool())
     return None
 
@@ -2114,14 +2728,25 @@ class _CompatibilityConverter(ConvertVisitor):
                 node, ast.BinaryExpression | ast.UnaryExpression | ast.Identifier
             ):
 
-                def resolve_stretch(identifier: ast.Identifier) -> expr.Stretch | None:
+                def resolve_identifier(identifier: ast.Identifier) -> expr.Expr | None:
                     symbol = context.symbol_table.get(identifier.name, identifier)
-                    if symbol is not None and isinstance(symbol.data, expr.Stretch):
-                        return symbol.data
+                    if symbol is not None:
+                        if isinstance(symbol.data, expr.Stretch):
+                            return symbol.data
+                        if (
+                            isinstance(symbol.type, import_types.Float)
+                            and symbol.type.const
+                            and type(symbol.data) is float
+                            and math.isfinite(symbol.data)
+                        ):
+                            return expr.lift(symbol.data)
                     return None
 
-                compound = _compound_duration_node(node, resolve_stretch)
-                if compound is not None and compound.type.kind is types.Duration:
+                compound = _compound_duration_node(node, resolve_identifier)
+                if (
+                    isinstance(compound, expr.Expr)
+                    and compound.type.kind is types.Duration
+                ):
                     from quport.schedule import _constant_duration_value
 
                     try:
@@ -4193,10 +4818,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 if width is not None and _fits_int(-value, width)
                 else None
             )
-        if (
-            not isinstance(node, ast.BinaryExpression)
-            or (operation := _SIGNED_CONSTANT_ARITHMETIC.get(node.op.name)) is None
-        ):
+        if not isinstance(node, ast.BinaryExpression):
+            return None
+        name = node.op.name
+        operation = _SIGNED_CONSTANT_ARITHMETIC.get(name)
+        if operation is None and name not in ("/", "%"):
             return None
         left = self._resolve_signed_constant_arithmetic(
             node.lhs, context, index_proof_bits=index_proof_bits
@@ -4208,7 +4834,7 @@ class _CompatibilityConverter(ConvertVisitor):
             if left[1].size is None or right[1].size is None:
                 return None
             width = max(left[1].size, right[1].size)
-            value = operation(left[0], right[0])
+            left_value, right_value = left[0], right[0]
         else:
             signed, other = (right, node.lhs) if left is None else (left, node.rhs)
             if signed is None or (width := signed[1].size) is None:
@@ -4226,14 +4852,19 @@ class _CompatibilityConverter(ConvertVisitor):
             ):
                 return None
             # Every value of the narrower Uint fits in the signed operand type.
-            value = (
-                operation(unsigned, signed[0])
-                if left is None
-                else operation(signed[0], unsigned)
+            left_value, right_value = (
+                (unsigned, signed[0]) if left is None else (signed[0], unsigned)
             )
-        if not _fits_int(value, width):
+        result = (
+            operation(left_value, right_value)
+            if operation is not None
+            else _integer_quotient_or_remainder(
+                name, left_value, right_value, signed_width=width
+            )
+        )
+        if result is None or not _fits_int(result, width):
             return None
-        return value, import_types.Int(const=True, size=width)
+        return result, import_types.Int(const=True, size=width)
 
     def visit_AliasStatement(self, node: ast.AliasStatement, context: State) -> State:
         reference = node.value
@@ -4527,6 +5158,38 @@ class _CompatibilityConverter(ConvertVisitor):
             return converted
         return self._append_measurement(node.measure, node.target, context)
 
+    def _runtime_classical_type(
+        self, node: ast.ClassicalType, context: State
+    ) -> tuple[types.Bool | types.Uint, import_types.Bool | import_types.Uint] | None:
+        if isinstance(node, ast.BoolType):
+            return types.Bool(), import_types.Bool(const=False)
+        if isinstance(node, ast.UintType) and node.size is not None:
+            width = self._resolve_constant_int(node.size, context)
+            if width <= 0:
+                raise_from_node(node, "an unsigned variable width must be positive")
+            return types.Uint(width), import_types.Uint(size=width)
+        return None
+
+    def visit_IODeclaration(self, node: ast.IODeclaration, context: State) -> State:
+        if (
+            node.io_identifier is ast.IOKeyword.input
+            and (runtime_type := self._runtime_classical_type(node.type, context))
+            is not None
+        ):
+            if context.scope is not Scope.GLOBAL or node.annotations:
+                raise_from_node(node, "unsupported classical input declaration")
+            kind, source_kind = runtime_type
+            name = node.identifier.name
+            storage = context.circuit.add_input(name, kind)
+            context.symbol_table.insert(
+                Symbol(name, storage, source_kind, context.scope, node)
+            )
+            self.classical_storage_repaired = True
+            self.declared_standalone_variables = True
+            return context
+        converted: State = super().visit_IODeclaration(node, context)
+        return converted
+
     def visit_ClassicalDeclaration(
         self, node: ast.ClassicalDeclaration, context: State
     ) -> State:
@@ -4577,15 +5240,10 @@ class _CompatibilityConverter(ConvertVisitor):
             return declared
         kind: types.Bool | types.Uint | None
         source_kind: import_types.Bool | import_types.Uint | import_types.Duration
-        if isinstance(node.type, ast.BoolType):
-            kind, source_kind = types.Bool(), import_types.Bool(const=False)
-        elif isinstance(node.type, ast.UintType) and node.type.size is not None:
-            width = self._resolve_constant_int(node.type.size, context)
-            if width <= 0:
-                raise_from_node(
-                    node.type, "an unsigned variable width must be positive"
-                )
-            kind, source_kind = types.Uint(width), import_types.Uint(size=width)
+        if (
+            runtime_type := self._runtime_classical_type(node.type, context)
+        ) is not None:
+            kind, source_kind = runtime_type
         elif isinstance(node.type, ast.StretchType):
             kind, source_kind = None, import_types.Duration(const=False)
         else:

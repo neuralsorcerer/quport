@@ -75,6 +75,62 @@ def test_loop_body_terminator_needs_no_entanglement(
     assert ebit_cost(packets, [0, 0, 1, 1], 2) == 1
 
 
+@pytest.mark.parametrize("remote_body", [False, True])
+def test_zero_iteration_loop_preserves_cat_copy_and_schedule(remote_body: bool) -> None:
+    from qiskit.circuit import ForLoopOp
+
+    from quport.config import LatencyModel
+    from quport.protocol import build_telegate_circuit
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = _arch(compute=1, comm=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2)
+    with circuit.for_loop(range(0)):
+        if remote_body:
+            circuit.cx(0, 2)
+        else:
+            circuit.x(0)
+    circuit.cx(0, 2)
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.remote_gates == plan.baseline_epr_pairs == 2
+    assert plan.epr_pairs == 1
+    assert [block.gate_indices for block in plan.blocks] == [(0, 2)]
+    packets = build_distributable_packets(circuit)
+    assert packets.unpackable_gates == ()
+    assert ebit_cost(packets, [0, 0, 1, 1], 2) == plan.epr_pairs
+
+    emitted = build_telegate_circuit(circuit, arch, plan)
+    assert emitted.epr_pairs == 1 and emitted.unschedulable_gates == 0
+    (retained,) = [
+        item for item in emitted.circuit.data if isinstance(item.operation, ForLoopOp)
+    ]
+    assert retained.operation == circuit.data[1].operation
+    assert [emitted.circuit.find_bit(qubit).index for qubit in retained.qubits] == (
+        [0, 2] if remote_body else [0]
+    )
+
+    model = LatencyModel(
+        oneq=1.0, twoq=2.0, epr_gen=3.0, classical_rtt=0.0, remote_gate_overhead=0.0
+    )
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == 6.0
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == 6.0
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert topology.summary.makespan == 6.0 and topology.summary.remote_ops == 2
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model, plan=plan)
+    assert summary.makespan == 7.0 and summary.epr_pairs == 1
+    assert audit_entanglement_schedule(summary, circuit, arch, model, plan=plan) == ()
+
+
 def test_deeply_nested_local_boxes_do_not_split_remote_gates() -> None:
     from sys import getrecursionlimit, setrecursionlimit
 

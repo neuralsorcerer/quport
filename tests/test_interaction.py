@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any, SupportsIndex
@@ -627,6 +628,165 @@ def test_a_loops_break_is_no_interaction() -> None:
     # links it once, and neither the condition nested in it nor the break does.
     assert extract_twoq_weights(qc) == {}
     assert extract_twoq_weights(qc, block_operands=True) == {(0, 1): 1}
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_interaction_steps_skip_the_tail_after_a_direct_loop_exit(
+    jump: str, conditional: bool
+) -> None:
+    def build(tail: bool) -> QuantumCircuit:
+        circuit = QuantumCircuit(4, 1)
+        circuit.cx(0, 1)
+        with circuit.for_loop(range(2)):
+            with (
+                circuit.if_test((circuit.clbits[0], True))
+                if conditional
+                else nullcontext()
+            ):
+                circuit.cz(0, 2)
+                getattr(circuit, jump)()
+                if tail:
+                    circuit.swap(0, 2)
+            if conditional:
+                circuit.cx(0, 2)
+        circuit.cx(2, 3)
+        return circuit
+
+    plain, padded = build(False), build(True)
+    assert extract_twoq_weights(plain) == {
+        (0, 1): 1,
+        (0, 2): 2 if conditional else 1,
+        (2, 3): 1,
+    }
+    for block_operands in (False, True):
+        assert extract_twoq_weights(padded, block_operands=block_operands) == (
+            extract_twoq_weights(plain, block_operands=block_operands)
+        )
+        assert extract_temporal_twoq_weights(
+            padded, decay=0.5, block_operands=block_operands
+        ) == extract_temporal_twoq_weights(
+            plain, decay=0.5, block_operands=block_operands
+        )
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+@pytest.mark.parametrize("block_operands", [False, True])
+def test_zero_iteration_loops_add_no_interaction_steps(
+    boxed: bool, block_operands: bool
+) -> None:
+    def weights(
+        iterations: int | None,
+    ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], float]]:
+        circuit = QuantumCircuit(4)
+        circuit.cx(0, 1)
+        with circuit.box() if boxed else nullcontext():
+            if boxed:
+                circuit.cx(0, 2)
+            if iterations is not None:
+                with circuit.for_loop(range(iterations)):
+                    circuit.cz(0, 2)
+                    circuit.swap(0, 2)
+        circuit.cx(2, 3)
+        return (
+            extract_twoq_weights(circuit, block_operands=block_operands),
+            extract_temporal_twoq_weights(
+                circuit, decay=0.5, block_operands=block_operands
+            ),
+        )
+
+    absent, empty, live = map(weights, (None, 0, 1))
+    loop_weight = 3 if block_operands and not boxed else 2
+    assert empty == absent
+    assert live[0][(0, 2)] == absent[0].get((0, 2), 0) + loop_weight
+    assert live[1][(2, 3)] < absent[1][(2, 3)]
+
+
+@pytest.mark.parametrize("selector", ["if", "switch"])
+@pytest.mark.parametrize("exhaustive", [False, True])
+def test_interaction_weights_stop_after_exhaustive_loop_exits(
+    selector: str, exhaustive: bool
+) -> None:
+    circuit = QuantumCircuit(4, 1)
+    circuit.cx(0, 1)
+    with circuit.for_loop(range(2)):
+        circuit.cx(1, 2)
+        if selector == "if":
+            with circuit.if_test((circuit.clbits[0], True)) as otherwise:
+                circuit.break_loop()
+            if exhaustive:
+                with otherwise:
+                    circuit.continue_loop()
+        else:
+            with circuit.switch(circuit.clbits[0]) as case:
+                with case(0):
+                    circuit.break_loop()
+                if exhaustive:
+                    with case(1):
+                        circuit.continue_loop()
+        circuit.cx(2, 3)
+
+    uniform = {(0, 1): 1, (1, 2): 1}
+    temporal = {(0, 1): 1.0, (1, 2): 0.5}
+    if not exhaustive:
+        uniform[(2, 3)] = 1
+        temporal[(2, 3)] = 0.25
+    assert extract_twoq_weights(circuit) == uniform
+    assert extract_temporal_twoq_weights(circuit, decay=0.5) == temporal
+
+
+@pytest.mark.parametrize(
+    ("value", "weight", "after_loop"),
+    [(True, 1, 0.25), (False, 2, 0.125), (None, 3, 0.0625)],
+)
+def test_interaction_weights_follow_a_literal_boolean_arm(
+    value: bool | None, weight: int, after_loop: float
+) -> None:
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(4, 1)
+    condition = expr.lift(circuit.clbits[0] if value is None else value)
+    circuit.cx(0, 1)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test(condition) as otherwise:
+            circuit.cx(0, 2)
+            circuit.break_loop()
+        with otherwise:
+            circuit.cz(0, 2)
+        circuit.swap(0, 2)
+    circuit.cx(2, 3)
+
+    assert extract_twoq_weights(circuit) == {(0, 1): 1, (0, 2): weight, (2, 3): 1}
+    assert extract_temporal_twoq_weights(circuit, decay=0.5)[(2, 3)] == after_loop
+
+
+def test_empty_for_loop_does_not_change_the_distributed_partition() -> None:
+    from quport.compiler import compile_distributed
+    from quport.config import MultiQPUConfig
+
+    cfg = MultiQPUConfig(
+        n_qpus=2,
+        compute_qubits_per_qpu=1,
+        comm_qubits_per_qpu=1,
+        basis_gates=("rz", "sx", "x", "cx", "swap", "for_loop"),
+        optimization_level=0,
+    )
+    plain = QuantumCircuit(4)
+    plain.cx(0, 1)
+    plain.cx(2, 3)
+    looped = QuantumCircuit(4)
+    looped.cx(0, 1)
+    with looped.for_loop(range(0)):
+        for _ in range(5):
+            looped.cx(0, 2)
+            looped.swap(1, 3)
+    looped.cx(2, 3)
+
+    expected = compile_distributed(plain, cfg, seed=0, strategy="cluster")
+    actual = compile_distributed(looped, cfg, seed=0, strategy="cluster")
+
+    assert actual.partition == expected.partition
+    assert actual.partition_cut == expected.partition_cut == 0
 
 
 def test_a_box_of_gates_keeps_its_pairs_together_when_mapped() -> None:

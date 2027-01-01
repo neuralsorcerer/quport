@@ -201,95 +201,117 @@ def _binary_index_value(
 
 def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
     """Recover literal indices through typed Boolean and unsigned operations."""
-    if isinstance(node, expr.Cast):
-        width = _index_bit_width(node.type)
-        if width is None:
-            return None
-        operand = node.operand
-        if (
-            width
-            and not node.implicit
-            and isinstance(operand, expr.Value)
-            and operand.type.kind is types.Float
-        ):
-            return _integral_float_index(operand.value, width)
-        return _cast_index_value(
-            _constant_index_value(operand, index_bits),
-            width,
-            implicit=node.implicit,
-        )
-    elif isinstance(node, expr.Value):
-        value = node.value
-        if (
-            node.type.kind is types.Bool
-            and type(value) in (bool, int)
-            and value in (0, 1)
-        ):
-            return int(bool(value))
-    elif isinstance(node, expr.Unary):
-        if node.type != node.operand.type or node.type.kind not in (
-            types.Bool,
-            types.Uint,
-        ):
-            return None
-        operand = _constant_index_value(node.operand, index_bits)
-        width = node.type.width if isinstance(node.type, types.Uint) else None
-        if operand is not None:
-            return _negated_index_value(node.op.name, operand, width, index_bits)
-        return None
-    elif isinstance(node, expr.Binary):
-        operator_name = node.op.name
-        width = _index_bit_width(node.type)
-        if not _valid_index_binary_types(
-            operator_name,
-            width,
-            _index_bit_width(node.left.type),
-            _index_bit_width(node.right.type),
-        ):
-            return None
-        left = _constant_index_value(node.left, index_bits)
-        right = _constant_index_value(node.right, index_bits)
-        if left is None or right is None:
-            return None
-        return _binary_index_value(operator_name, left, right, width, index_bits)
-    else:
-        return None
-    if (
-        isinstance(node.type, types.Uint)
-        and type(value) is int
-        and value >= 0
-        and value.bit_length() <= node.type.width
-    ):
-        return value
-    return None
-
-
-def iter_expression_wires(node: expr.Expr) -> Iterator[Clbit | expr.Var]:
-    """Yield classical wires read by an expression, including standalone variables."""
-    if isinstance(node, (expr.Cast, expr.Unary)):
-        yield from iter_expression_wires(node.operand)
-    elif isinstance(node, expr.Binary):
-        yield from iter_expression_wires(node.left)
-        yield from iter_expression_wires(node.right)
-    elif isinstance(node, expr.Index):
-        if (
-            isinstance(node.target, expr.Var)
-            and isinstance(node.target.var, ClassicalRegister)
-            and isinstance(node.index.type, types.Uint)
-        ):
-            register = node.target.var
-            index = _constant_index_value(node.index, (len(register) - 1).bit_length())
-            if index is not None and index < len(register):
-                # A constant register index reads the selected bit only.
-                yield register[index]
-                return
-        yield from iter_expression_wires(node.target)
-        yield from iter_expression_wires(node.index)
-    else:
-        for variable in expr.iter_vars(node):
-            if isinstance(variable.var, Clbit):
-                yield variable.var
-            elif isinstance(variable.var, ClassicalRegister):
-                yield from variable.var
+    pending = [(node, False)]
+    values: list[int] = []
+    while pending:
+        current, operands_ready = pending.pop()
+        if isinstance(current, expr.Cast):
+            width = _index_bit_width(current.type)
+            if width is None:
+                return None
+            operand = current.operand
+            if (
+                width
+                and not current.implicit
+                and isinstance(operand, expr.Value)
+                and operand.type.kind is types.Float
+            ):
+                value = _integral_float_index(operand.value, width)
+            elif operands_ready:
+                value = _cast_index_value(
+                    values.pop(), width, implicit=current.implicit
+                )
             else:
-                yield variable
+                pending.extend(((current, True), (operand, False)))
+                continue
+        elif isinstance(current, expr.Value):
+            literal = current.value
+            if (
+                current.type.kind is types.Bool
+                and type(literal) in (bool, int)
+                and literal in (0, 1)
+            ):
+                value = int(bool(literal))
+            elif (
+                isinstance(current.type, types.Uint)
+                and type(literal) is int
+                and literal >= 0
+                and literal.bit_length() <= current.type.width
+            ):
+                value = literal
+            else:
+                return None
+        elif isinstance(current, expr.Unary):
+            if current.type != current.operand.type or current.type.kind not in (
+                types.Bool,
+                types.Uint,
+            ):
+                return None
+            if not operands_ready:
+                pending.extend(((current, True), (current.operand, False)))
+                continue
+            width = current.type.width if isinstance(current.type, types.Uint) else None
+            value = _negated_index_value(
+                current.op.name, values.pop(), width, index_bits
+            )
+        elif isinstance(current, expr.Binary):
+            operator_name = current.op.name
+            width = _index_bit_width(current.type)
+            if not _valid_index_binary_types(
+                operator_name,
+                width,
+                _index_bit_width(current.left.type),
+                _index_bit_width(current.right.type),
+            ):
+                return None
+            if not operands_ready:
+                pending.extend(
+                    ((current, True), (current.right, False), (current.left, False))
+                )
+                continue
+            right = values.pop()
+            left = values.pop()
+            value = _binary_index_value(operator_name, left, right, width, index_bits)
+        else:
+            return None
+        if value is None:
+            return None
+        values.append(value)
+    return values[0]
+
+
+def iter_expression_wires(
+    node: expr.Expr, *, narrow_register_indices: bool = True
+) -> Iterator[Clbit | expr.Var]:
+    """Yield classical wires read by an expression in authored order."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, expr.Cast | expr.Unary):
+            pending.append(current.operand)
+        elif isinstance(current, expr.Binary):
+            pending.extend((current.right, current.left))
+        elif isinstance(current, expr.Index):
+            if (
+                narrow_register_indices
+                and isinstance(current.target, expr.Var)
+                and isinstance(current.target.var, ClassicalRegister)
+                and isinstance(current.index.type, types.Uint)
+            ):
+                register = current.target.var
+                index = _constant_index_value(
+                    current.index, (len(register) - 1).bit_length()
+                )
+                if index is not None and index < len(register):
+                    # A constant register index reads the selected bit only.
+                    yield register[index]
+                    continue
+            pending.extend((current.index, current.target))
+        else:
+            for variable in expr.iter_vars(current):
+                if isinstance(variable.var, Clbit):
+                    yield variable.var
+                elif isinstance(variable.var, ClassicalRegister):
+                    yield from variable.var
+                else:
+                    yield variable

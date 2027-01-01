@@ -62,7 +62,7 @@ from typing import Any, Literal
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
-from quport._qiskit_compat import _may_exit_control_scope
+from quport._qiskit_compat import _is_empty_for_loop, _may_exit_control_scope
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.entanglement import (
@@ -85,9 +85,11 @@ _EPR_PER_PROTOCOL: dict[str, int] = {"cat": 1, "teleport": 2}
 
 
 def _uses_quantum_operands(operation: Any) -> bool:
-    """Loop terminators carry qubits for scope, as directives do for ordering."""
+    """Identify instructions that act on their quantum operands at runtime."""
     return not (
-        is_directive(operation) or isinstance(operation, BreakLoopOp | ContinueLoopOp)
+        is_directive(operation)
+        or isinstance(operation, BreakLoopOp | ContinueLoopOp)
+        or _is_empty_for_loop(operation)
     )
 
 

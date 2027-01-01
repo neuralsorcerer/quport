@@ -89,6 +89,82 @@ def test_unused_boolean_declaration_can_load_on_its_own(tmp_path: Path) -> None:
     assert not circuit.data
 
 
+def test_classical_inputs_round_trip_as_runtime_variables(tmp_path: Path) -> None:
+    from quport.pipeline import _translate_to_basis
+
+    original = QuantumCircuit(1)
+    enabled = original.add_input("enabled", types.Bool())
+    mode = original.add_input("mode", types.Uint(3))
+    total = original.add_var(expr.Var.new("total", types.Uint(4)), 0)
+    theta = Parameter("theta")
+    with original.if_test(enabled):
+        with original.if_test(expr.equal(mode, 4)):
+            original.store(total, expr.cast(expr.add(mode, 1), types.Uint(4)))
+            original.rx(theta, 0)
+
+    path = tmp_path / "classical_inputs.qasm"
+    path.write_text(qasm3_text(original), encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("rx", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+
+    for circuit in (original, loaded, compiled, _load_qasm_circuit(path)):
+        variables = {variable.name: variable for variable in circuit.iter_input_vars()}
+        assert {name: var.type for name, var in variables.items()} == {
+            "enabled": types.Bool(),
+            "mode": types.Uint(3),
+        }
+        assert tuple(parameter.name for parameter in circuit.parameters) == ("theta",)
+        (total,) = circuit.iter_declared_vars()
+        outer = circuit.data[1].operation
+        assert outer.condition == variables["enabled"]
+        (branch,) = outer.blocks
+        assert set(branch.iter_captured_vars()) == {total, variables["mode"]}
+        bound = circuit.assign_parameters({"theta": 0.125})
+        for inputs, expected in (
+            ({"enabled": False, "mode": 4}, (0, [])),
+            ({"enabled": True, "mode": 3}, (0, [])),
+            ({"enabled": True, "mode": 4}, (5, [0.125])),
+        ):
+            assert _run_typed_loop(bound, inputs=inputs) == expected
+
+
+@pytest.mark.parametrize(
+    ("declaration", "dtype"), [("bool", types.Bool()), ("uint[65]", types.Uint(65))]
+)
+def test_unused_classical_input_keeps_its_type(
+    tmp_path: Path, declaration: str, dtype: types.Type
+) -> None:
+    path = tmp_path / "unused_classical_input.qasm"
+    path.write_text(f"OPENQASM 3.0; input {declaration} spare;", encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    path.write_text(qasm3_text(loaded), encoding="utf-8")
+
+    for circuit in (loaded, _load_qasm_circuit(path)):
+        (variable,) = circuit.iter_input_vars()
+        assert variable.name == "spare" and variable.type == dtype
+        assert not circuit.data and not circuit.num_declared_vars
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "input uint[0] value;",
+        "input int[3] value;",
+        "output bool value;",
+        "output uint[3] value;",
+        "if (true) { input bool value; }",
+    ],
+)
+def test_unsupported_classical_io_retains_import_error(
+    tmp_path: Path, declaration: str
+) -> None:
+    path = tmp_path / "unsupported_classical_io.qasm"
+    path.write_text(f"OPENQASM 3.0; {declaration}", encoding="utf-8")
+    with pytest.raises(typer.BadParameter, match="Unable to parse OpenQASM 3"):
+        _load_qasm_circuit(path)
+
+
 def test_unused_typed_loop_keeps_an_outer_switch_selector(tmp_path: Path) -> None:
     path = tmp_path / "captured_selector.qasm"
     path.write_text(
@@ -267,6 +343,7 @@ def test_delay_and_box_durations_round_trip_with_lexical_stretches(
     assert qasm3_text(loaded) == source
 
 
+@pytest.mark.parametrize("cast", ["{value}", "int[8]({value})"])
 @pytest.mark.parametrize(
     ("form", "expression", "magnitude", "unit", "divisor_value"),
     [
@@ -276,6 +353,7 @@ def test_delay_and_box_durations_round_trip_with_lexical_stretches(
         ("box", "3ns + (4ns / {divisor})", 7, "s", 1),
         ("delay", "0ns / {divisor}", 0, "s", 1),
         ("delay", "4ns / {divisor}", 4, "s", 3),
+        ("delay", "4ns * (int[8](1.0 / {divisor}) ** int[8](0))", 4, "s", 1),
     ],
 )
 def test_duration_round_trip_when_nonzero_divisor_rounds_to_zero(
@@ -285,13 +363,16 @@ def test_duration_round_trip_when_nonzero_divisor_rounds_to_zero(
     magnitude: int,
     unit: str,
     divisor_value: int,
+    cast: str,
 ) -> None:
     from fractions import Fraction
 
     from quport.pipeline import _translate_to_basis
     from quport.schedule import _constant_duration_value
 
-    divisor = f"((72057594037927936.0 + {divisor_value}.0) - 72057594037927936.0)"
+    divisor = cast.format(
+        value=f"((72057594037927936.0 + {divisor_value}.0) - 72057594037927936.0)"
+    )
     authored_duration = expression.format(divisor=divisor)
     statement = (
         f"delay[{authored_duration}] q;"
@@ -325,6 +406,102 @@ def test_duration_round_trip_when_nonzero_divisor_rounds_to_zero(
         reloaded_exact, rounded, reloaded_unit = value
         assert (reloaded_exact, reloaded_unit) == (exact, unit)
         assert rounded == pytest.approx(float(exact), rel=1e-15, abs=0)
+
+
+@pytest.mark.parametrize(
+    "scalar", ["int[8]({low} - {high})", "-int[8]({high} - {low})"]
+)
+def test_negative_signed_timing_cast_retains_rounding(
+    tmp_path: Path, scalar: str
+) -> None:
+    from fractions import Fraction
+
+    from quport.pipeline import _translate_to_basis
+    from quport.schedule import _constant_duration_value
+
+    written = scalar.format(
+        high="float[64](9007199254740993)", low="float[64](9007199254740992)"
+    )
+    path = tmp_path / "signed_timing_rounding.qasm"
+    path.write_text(
+        f"OPENQASM 3.0; qubit q; delay[2ns + 1ns * {written}] q;",
+        encoding="utf-8",
+    )
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("u", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        duration = circuit.data[0].operation.duration
+        assert isinstance(duration, expr.Expr)
+        assert _constant_duration_value(duration) == (Fraction(1, 10**9), 2e-9, "s")
+
+
+@pytest.mark.parametrize(
+    ("duration", "exact", "rounded"),
+    [
+        ("4dt * uint[1]({positive} > 0)", 4, 0),
+        ("4dt * uint[1]({negative} < 0)", 4, 0),
+        ("4dt * uint[1]({negative} == {positive})", 0, 4),
+        ("4dt / ({positive} + int[8](1))", 2, 4),
+        ("4dt * (int[8](2) + {negative})", 4, 8),
+        ("2dt + 1dt * ({negative} - int[8](1))", 0, 1),
+        ("6dt + 2dt * ({negative} * int[8](3))", 0, 6),
+        ("6dt + 2dt * (int[8](-3) / ({positive} + 1))", 4, 0),
+        ("4dt + 2dt * (int[8](-3) % ({positive} + 1))", 2, 4),
+        ("4dt * ({positive} + uint[3](2))", 12, 8),
+        ("4dt * uint[1]({positive} + int[8](0))", 4, 0),
+        ("4dt + 1dt * ({positive} - int[8](1))", 4, 3),
+        ("4dt * uint[1](({positive} + int[65]({wide})) > int[65]({wide}))", 4, 0),
+        ("4dt * uint[1](-({positive} + int[65]({wide})) < int[65](-{wide}))", 4, 0),
+        ("6dt + 1dt * {crossing}", 7, 5),
+        ("6dt + 1dt * int[8]({delta} - 1.0)", 7, 5),
+        ("6dt + 1dt * int[8](1.5 * ({delta} - 1.0))", 7, 5),
+        ("1dt * uint[1]({crossing} > int[8](0))", 1, 0),
+        ("1dt * uint[1]({crossing} < int[8](0))", 0, 1),
+        ("6dt + 1dt * -{crossing}", 5, 7),
+        ("6dt + 1dt * ({crossing} + int[8](2))", 9, 7),
+        ("6dt + 1dt * ({crossing} * int[8](3))", 9, 3),
+        ("6dt + 1dt * (int[8](3) / {crossing})", 9, 3),
+        ("6dt + 1dt * ({crossing} % int[8](2))", 7, 5),
+        ("1dt * uint[8]({crossing})", 1, 255),
+        ("6dt + 1dt * int[16]({crossing})", 7, 5),
+        ("5dt * (uint[8]({delta}) ** uint[8](3))", 40, 0),
+        ("5dt * (uint[8](19) % (uint[8]({delta}) + uint[8](3)))", 20, 5),
+        ("1dt * (int[8](3.0 * {delta} - 2.0) ** int[8](2))", 16, 4),
+        ("10dt + 1dt * (int[8](3.0 * {delta} - 2.0) ** int[8](3))", 74, 2),
+        (
+            "6dt + 1dt * ((int[65]({wide}) + int[8]({delta})) - int[65]({wide} + 1))",
+            7,
+            5,
+        ),
+    ],
+)
+def test_signed_timing_arithmetic_retains_rounding(
+    tmp_path: Path, duration: str, exact: int, rounded: int
+) -> None:
+    from quport.pipeline import _translate_to_basis
+    from quport.schedule import _constant_duration_value
+
+    high = "float[64](9007199254740993)"
+    low = "float[64](9007199254740992)"
+    # Adding half an ULP rounds back down at the even significand.
+    delta = "((18014398509481984.0 + 2.0) - 18014398509481984.0)"
+    written = duration.format(
+        positive=f"int[8]({high} - {low})",
+        negative=f"int[8]({low} - {high})",
+        wide=1 << 60,
+        delta=delta,
+        crossing=f"(int[8]({delta}) - int[8](1))",
+    )
+    path = tmp_path / "signed_timing_arithmetic.qasm"
+    path.write_text(f"OPENQASM 3.0; qubit q; delay[{written}] q;", encoding="utf-8")
+    loaded = _load_qasm_circuit(path)
+    compiled = _translate_to_basis(loaded, ("u", "cx"), seed=0)
+    path.write_text(qasm3_text(compiled), encoding="utf-8")
+    for circuit in (loaded, compiled, _load_qasm_circuit(path)):
+        delay = circuit.data[0].operation
+        assert isinstance(delay.duration, expr.Expr)
+        assert _constant_duration_value(delay.duration) == (exact, rounded, "dt")
 
 
 @pytest.mark.parametrize(
@@ -409,6 +586,49 @@ def test_wide_timing_float_conversions_retain_exact_and_rounded_results(
         ("(uint[2](3) + 0.5) * 2dt", "dt", 7),
         ("1dt * uint[1](uint[4](3) < 3.5)", "dt", 1),
         ("1dt * uint[1](3.5 < uint[4](3))", "dt", 0),
+        ("1dt * ((3 / 2) + 3)", "dt", 4),
+        ("4dt * ((2 - 3) / 2 + 2)", "dt", 8),
+        ("2dt * (5 % 3)", "dt", 4),
+        ("1dt * ((1 << 5) | 2)", "dt", 34),
+        ("1dt * ((1 << 64) >> 64)", "dt", 1),
+        ("1dt * (uint[4](9) << 1)", "dt", 2),
+        ("1dt * (uint[4](7) << 5)", "dt", 0),
+        ("5dt * (2 ** 3)", "dt", 40),
+        ("5dt * ((-2) ** 4)", "dt", 80),
+        ("5dt * (2 ** 3 ** 2)", "dt", 2560),
+        ("5dt * (uint[8](3) ** uint[8](2))", "dt", 45),
+        ("5dt * (int[8](-3) ** int[8](2))", "dt", 45),
+        ("5dt * (uint[8](3) ** 0)", "dt", 5),
+        ("5dt * (uint[8](17) % 7)", "dt", 15),
+        ("5dt * (uint[8](17) % uint[4](5))", "dt", 10),
+        ("5dt * (pi / pi)", "dt", 5),
+        ("5dt * (τ / π)", "dt", 10),
+        ("5dt * (float[64](euler) / ℇ)", "dt", 5),
+        ("5dt * int[8](pi)", "dt", 15),
+        ("4dt * (int[8](1) + 2)", "dt", 12),
+        ("3dt + 1dt * int[8](-2)", "dt", 1),
+        ("2dt * int[8](int[4](-2) + int[5](7))", "dt", 10),
+        ("6dt + 1dt * int[4](uint[4](12))", "dt", 2),
+        ('5dt + 1dt * int[4]("1101")', "dt", 2),
+        ("2dt * uint[4](int[4](-2))", "dt", 28),
+        ("4dt * (2 + int[8](-3) / 2)", "dt", 4),
+        ("4dt + 1dt * (int[8](-5) % 3)", "dt", 2),
+        ("1dt * uint[1](int[8](-5) == -5.0)", "dt", 1),
+        ("3dt * int[8](2.75)", "dt", 6),
+        ("6dt + 1dt * int[4 + 4](-2.75)", "dt", 4),
+        ("8dt * int(1.75)", "dt", 8),
+        ("3dt * int[8](true)", "dt", 3),
+        ("4dt * (int[4](-1) + uint[3](3))", "dt", 8),
+        (
+            "2dt * (int[65](1152921504606846977) - int[65](1152921504606846976))",
+            "dt",
+            2,
+        ),
+        (
+            "1dt * uint[1](int[65](-1152921504606846977) < int[65](-1152921504606846976))",
+            "dt",
+            1,
+        ),
     ],
 )
 def test_duration_arithmetic_round_trips_across_qiskit_versions(
@@ -450,6 +670,20 @@ def test_duration_arithmetic_round_trips_across_qiskit_versions(
         "4ns / (uint[65](18446744073709551617) - 18446744073709551617)",
         "-(1ns + 1ns)",
         "1ns * (1 - 3)",
+        "1dt * int[0](1)",
+        "1dt * int[4](8)",
+        "1dt * int[4](-9)",
+        "1dt * (-int[4](-8))",
+        "1dt * (int[4](7) + int[4](1))",
+        "4dt / int[4](0)",
+        "1dt * int[4](-1)",
+        '1dt * int[4]("101")',
+        "1dt * (int[8](127) + int[8](float[64](9007199254740993) - 9007199254740992.0))",
+        "5dt * (uint[8](2) ** uint[8](8))",
+        "5dt * (int[8](2) ** int[8](7))",
+        "5dt * ((-3) ** (-2))",
+        "5dt * (2 ** 10000000000000000000)",
+        "5dt * (uint[8](17) % uint[8](0))",
     ],
 )
 def test_duration_recovery_rejects_true_zero_divisors_and_negative_time(
@@ -461,13 +695,15 @@ def test_duration_recovery_rejects_true_zero_divisors_and_negative_time(
         _load_qasm_circuit(path)
 
 
+@pytest.mark.parametrize("cast", ["{value}", "int[8]({value})"])
 def test_stretch_division_round_trips_when_only_binary_divisor_is_zero(
     tmp_path: Path,
+    cast: str,
 ) -> None:
     from quport.pipeline import _translate_to_basis
     from quport.schedule import _constant_duration_value
 
-    divisor = "((9007199254740992.0 + 1.0) - 9007199254740992.0)"
+    divisor = cast.format(value="((9007199254740992.0 + 1.0) - 9007199254740992.0)")
     path = tmp_path / "wide_stretch_divisor.qasm"
     path.write_text(
         "OPENQASM 3.0; stretch gap; qubit q; "
@@ -1430,6 +1666,11 @@ def test_typed_loop_indices_remain_bound_in_assignment_operands(
         ),
         ("uint[2]", "[int[2](-1) + int[3](2):int[2](1) + int[3](2)]", [1, 2, 3]),
         ("uint[2]", "[int[3](-1) + uint[2](2):uint[2](2) + int[3](1)]", [1, 2, 3]),
+        (
+            "int[3]",
+            "[int[4](-5) / int[3](2):int[4](5) % int[3](-2)]",
+            [-2, -1, 0, 1],
+        ),
     ],
 )
 def test_loop_ranges_and_sets_fold_typed_constant_operands(
@@ -1454,9 +1695,15 @@ def test_loop_ranges_and_sets_fold_typed_constant_operands(
         assert "for uint[2]" in source
 
 
-def _run_typed_loop(circuit: QuantumCircuit) -> tuple[int | None, list[float]]:
+def _run_typed_loop(
+    circuit: QuantumCircuit, *, inputs: dict[str, int] | None = None
+) -> tuple[int | None, list[float]]:
     """Execute the classical and angle operations in the test circuits."""
-    state: dict[expr.Var, int] = {}
+    state = (
+        {}
+        if inputs is None
+        else {variable: inputs[variable.name] for variable in circuit.iter_input_vars()}
+    )
     bits = dict.fromkeys(circuit.clbits, 0)
     parameters: dict[Parameter, int] = {}
     angles: list[float] = []
@@ -2115,6 +2362,12 @@ def test_direct_quantum_operands_preserve_sized_indices(
         ("x q[int[3](-1) + uint[2](2)];", [1], []),
         ("x q[uint[2](0) - int[3](1)];", [3], []),
         ("x q[(uint[2](3) + uint[2](2)) * int[4](-2)];", [2], []),
+        ("x q[int[4](-5) / int[3](2)];", [2], []),
+        ("x q[int[4](5) / int[3](-2)];", [2], []),
+        ("x q[int[4](-5) / int[3](-2)];", [2], []),
+        ("x q[int[4](-5) % uint[3](2)];", [3], []),
+        ("x q[int[4](5) % int[3](-2)];", [1], []),
+        (f"x q[int[68](-{2**66+3}) % int[4](4)];", [1], []),
         ("x q[int[3](true)];", [1], []),
         ("x q[int[1](false)];", [0], []),
         ("x q[int[3](uint[2](1) < uint[2](2))];", [1], []),
@@ -2162,6 +2415,7 @@ def test_constant_typed_wire_selectors_round_trip_using_declared_widths(
         "int[3](2) - int[3](1)",
         "int[3](2) - int[2](1)",
         "uint[2](2) - int[3](1)",
+        "int[4](5) % int[3](-2)",
     ],
 )
 def test_typed_control_counts_are_evaluated_before_selecting_operand_roles(
@@ -2696,6 +2950,10 @@ def test_float_to_integer_index_cast_requires_a_finite_in_range_result(
         "int[3](0) + selector",
         "int[3](-1) + uint[3](2)",
         "uint[4](2) + int[3](-1)",
+        "int[3](1) / int[3](0)",
+        "int[3](1) % int[3](0)",
+        "int[3](-4) / int[3](-1)",
+        "int[3](-4) % int[3](-1)",
     ],
 )
 def test_signed_index_arithmetic_checks_each_intermediate_width(

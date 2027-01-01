@@ -14,6 +14,11 @@ from typing import SupportsFloat, SupportsIndex, TypeAlias
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, Operation
 
+from quport._qiskit_compat import (
+    _is_empty_for_loop,
+    _reachable_control_blocks,
+    _scope_until_loop_exit,
+)
 from quport._validation import (
     _coerce_unitless_float,
     _is_integral_index,
@@ -58,6 +63,7 @@ def _mapped_operations(
     circuit: QuantumCircuit,
     *,
     skip_directives: bool = False,
+    skip_inactive: bool = False,
 ) -> Iterator[tuple[Operation, tuple[int, ...], bool]]:
     """Visit operations in program order with operands mapped to the root."""
 
@@ -65,9 +71,12 @@ def _mapped_operations(
         body: QuantumCircuit, outer: Sequence[int], top: bool
     ) -> Iterator[tuple[Operation, tuple[int, ...], bool]]:
         positions = dict(zip(body.qubits, outer))
-        for inst in body.data:
+        instructions = _scope_until_loop_exit(body) if skip_inactive else body.data
+        for inst in instructions:
             operation = inst.operation
-            if skip_directives and getattr(operation, "_directive", False):
+            if (skip_directives and getattr(operation, "_directive", False)) or (
+                skip_inactive and _is_empty_for_loop(operation)
+            ):
                 continue
             yield operation, tuple(positions[qubit] for qubit in inst.qubits), top
 
@@ -80,9 +89,12 @@ def _mapped_operations(
         yield item
         operation, applied, _ = item
         if isinstance(operation, ControlFlowOp):
-            pending.extend(
-                scope(body, applied, False) for body in reversed(operation.blocks)
+            blocks = (
+                _reachable_control_blocks(operation)
+                if skip_inactive
+                else operation.blocks
             )
+            pending.extend(scope(body, applied, False) for body in reversed(blocks))
 
 
 def _interaction_steps(
@@ -94,11 +106,12 @@ def _interaction_steps(
     or the links a control-flow operation's operands share (below).
 
     The gates in a control-flow operation's bodies count on the qubits the
-    block applies them to -- once each, in every branch -- as
+    block applies them to -- once each, in every reachable branch -- as
     :func:`quport.metrics.compute_metrics` counts them, so wrapping gates in a
     ``box`` or a condition does not hide them; the operation itself is no
     interaction. A loop's ``break`` or ``continue`` spans the loop's qubits but
-    couples none.
+    couples none. A zero-iteration loop and the tail of a scope after a
+    guaranteed loop exit contribute no steps.
 
     With ``block_operands``, a top-level control-flow operation also links its
     first operand to each other one: distributed compilation gathers the whole
@@ -108,7 +121,7 @@ def _interaction_steps(
     links are one step, ahead of the body's. A nested operation adds nothing
     more, since it runs wherever its enclosing one is gathered.
     """
-    for operation, applied, top in _mapped_operations(circuit):
+    for operation, applied, top in _mapped_operations(circuit, skip_inactive=True):
         if isinstance(operation, ControlFlowOp):
             if block_operands and top and applied:
                 first = applied[0]
@@ -140,7 +153,9 @@ def extract_twoq_weights(
 
     For each 2-qubit instruction acting on logical qubits (i, j), we increment
     weight[(min(i,j), max(i,j))]. Instructions inside control-flow bodies count
-    too, once each, in every branch, on the qubits the block applies them to.
+    too, once each, in every reachable branch, on the qubits the block applies them
+    to. Zero-iteration loops and tails after a guaranteed loop exit contribute no
+    weight.
     That is what global routing pays for. With ``block_operands``, a top-level
     control-flow operation also links its first operand to each other one,
     since distributed compilation gathers the whole operation on one QPU;

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from threading import Lock
 from typing import cast
 
 import pytest
@@ -476,3 +478,229 @@ def test_a_loop_break_is_not_counted_as_a_gate() -> None:
         metrics = compute_metrics(qc, arch)
         counts.append((metrics.n_1q, metrics.n_2q, metrics.remote_2q))
     assert counts == [(3, 0, 0)] * 3
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_gate_cost_excludes_unreachable_instructions_after_a_loop_exit(
+    jump: str,
+) -> None:
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+    from quport.metrics import count_ops
+
+    arch = _two_qpu_arch()
+
+    def build(tail: bool) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys)
+        circuit.cx(0, 1)
+        with circuit.for_loop(range(2)):
+            circuit.cx(1, 3)
+            getattr(circuit, jump)()
+            if tail:
+                circuit.swap(1, 3)
+                circuit.x(3)
+        circuit.cx(3, 4)
+        return circuit
+
+    plain, padded = build(False), build(True)
+    expected = compute_metrics(plain, arch)
+    actual = compute_metrics(padded, arch)
+    assert (
+        actual
+        == expected
+        == CircuitMetrics(swaps=0, depth=3, size=3, n_1q=0, n_2q=3, remote_2q=1)
+    )
+    model = LatencyModel(twoq=3, epr_gen=7, swap=5)
+    assert estimate_cost(actual, model) == estimate_cost(expected, model)
+    assert count_ops(padded)["swap"] == count_ops(padded)["x"] == 1
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+def test_zero_iteration_loops_do_not_add_gates_or_cost(boxed: bool) -> None:
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+    from quport.metrics import count_ops
+
+    arch = _two_qpu_arch()
+    context = Lock()
+
+    def build(iterations: int | None) -> QuantumCircuit:
+        circuit = QuantumCircuit(arch.n_phys, metadata={"context": context})
+        circuit.cx(0, 1)
+        with circuit.box() if boxed else nullcontext():
+            if boxed:
+                circuit.x(1)
+                circuit.x(3)
+            if iterations is not None:
+                with circuit.for_loop(range(iterations)):
+                    circuit.x(1)
+                    circuit.swap(1, 3)
+                    circuit.cx(3, 1)
+        circuit.cx(3, 4)
+        return circuit
+
+    absent, empty, live = map(build, (None, 0, 1))
+    expected = compute_metrics(absent, arch)
+    actual = compute_metrics(empty, arch)
+    active = compute_metrics(live, arch)
+
+    assert actual == expected
+    assert (actual.depth, actual.size) == ((3, 3) if boxed else (1, 2))
+    model = LatencyModel(twoq=3, epr_gen=7, swap=5)
+    assert estimate_cost(actual, model) == estimate_cost(expected, model)
+    assert active.n_1q == expected.n_1q + 1
+    assert active.n_2q == expected.n_2q + 2
+    assert active.swaps == 1
+    assert active.remote_2q == 2
+    assert count_ops(empty)["for_loop"] == count_ops(empty)["swap"] == 1
+    assert empty.metadata["context"] is context
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "break_loop",
+        "continue_loop",
+        "empty_loop",
+        "exhaustive_if",
+        "exhaustive_switch",
+        "literal_if",
+    ],
+)
+@pytest.mark.parametrize("operands", ["quantum", "classical", "both"])
+def test_inactive_operands_do_not_add_depth(scope: str, operands: str) -> None:
+    from qiskit.circuit.classical import expr
+
+    from quport.config import LatencyModel
+    from quport.cost import estimate_cost
+    from quport.metrics import count_ops
+
+    arch = _two_qpu_arch()
+    context = Lock()
+
+    def circuit(include_inactive: bool) -> QuantumCircuit:
+        qc = QuantumCircuit(arch.n_phys, 2, metadata={"context": context})
+        qc.h(0)
+        qc.h(0)
+        qc.measure(0, 0)
+
+        def inactive_instruction() -> None:
+            if operands == "quantum":
+                qc.x(0)
+            else:
+                qc.measure(0 if operands == "both" else 1, 0)
+
+        if scope == "empty_loop":
+            with qc.box():
+                qc.x(1)
+                if include_inactive:
+                    with qc.for_loop(range(0)):
+                        inactive_instruction()
+        elif scope == "literal_if":
+            with qc.if_test(expr.lift(True)) as otherwise:
+                qc.x(1)
+            if include_inactive:
+                with otherwise:
+                    inactive_instruction()
+        else:
+            with qc.for_loop(range(2)):
+                qc.x(1)
+                if scope == "exhaustive_if":
+                    with qc.if_test((qc.clbits[1], True)) as otherwise:
+                        qc.break_loop()
+                    with otherwise:
+                        qc.continue_loop()
+                elif scope == "exhaustive_switch":
+                    with qc.switch(qc.clbits[1]) as case:
+                        with case(0):
+                            qc.break_loop()
+                        with case(1):
+                            qc.continue_loop()
+                else:
+                    getattr(qc, scope)()
+                if include_inactive:
+                    inactive_instruction()
+        qc.x(1)
+        return qc
+
+    reference, authored = circuit(False), circuit(True)
+    assert (reference.depth(), authored.depth()) == (3, 5)
+    authored_block = authored.data[3]
+    assert (authored.qubits[0] in authored_block.qubits) is (operands != "classical")
+    assert (authored.clbits[0] in authored_block.clbits) is (operands != "quantum")
+    inactive_name = "x" if operands == "quantum" else "measure"
+    assert count_ops(authored)[inactive_name] == count_ops(reference)[inactive_name] + 1
+    actual = compute_metrics(authored, arch)
+    expected = compute_metrics(reference, arch)
+    assert actual == expected == CircuitMetrics(0, 3, 5, 5, 0, 0)
+    model = LatencyModel()
+    assert estimate_cost(actual, model) == estimate_cost(expected, model)
+    assert authored.metadata["context"] is context
+    assert authored.data[3] == authored_block
+
+
+@pytest.mark.parametrize(
+    "preserved", ["gate", "barrier", "unused_formal", "custom_box"]
+)
+def test_depth_retains_other_quantum_operands(preserved: str) -> None:
+    from qiskit.circuit import BoxOp
+
+    class AuthoredBox(BoxOp):
+        pass
+
+    arch = _two_qpu_arch()
+    circuit = QuantumCircuit(arch.n_phys)
+    for _ in range(3):
+        circuit.h(0)
+    body = QuantumCircuit(2)
+    body.x(1)
+    if preserved == "gate":
+        body.x(0)
+    elif preserved == "barrier":
+        body.barrier(0)
+    if preserved != "unused_formal":
+        with body.for_loop(range(0)):
+            body.x(0)
+    operation = (AuthoredBox if preserved == "custom_box" else BoxOp)(body)
+    circuit.append(operation, [0, 1])
+    circuit.x(1)
+
+    assert compute_metrics(circuit, arch).depth == circuit.depth() == 5
+
+
+@pytest.mark.parametrize(
+    "preserved", ["predicate", "indexed_predicate", "unused_formal", "custom_box"]
+)
+def test_depth_retains_other_classical_operands(preserved: str) -> None:
+    from qiskit.circuit import BoxOp
+    from qiskit.circuit.classical import expr
+
+    class AuthoredBox(BoxOp):
+        pass
+
+    arch = _two_qpu_arch()
+    qc = QuantumCircuit(arch.n_phys, 2)
+    qc.h(0)
+    qc.h(0)
+    high = int(preserved in ("indexed_predicate", "unused_formal"))
+    qc.measure(0, high)
+    if preserved in ("predicate", "indexed_predicate"):
+        condition = (
+            expr.index(qc.cregs[0], 0)
+            if preserved == "indexed_predicate"
+            else (qc.clbits[0], True)
+        )
+        with qc.if_test(condition):
+            qc.x(1)
+            with qc.for_loop(range(0)):
+                qc.measure(1, high)
+    else:
+        body = QuantumCircuit(1, 2)
+        body.x(0)
+        with body.for_loop(range(0)):
+            body.measure(0, 0)
+        operation = (AuthoredBox if preserved == "custom_box" else BoxOp)(body)
+        qc.append(operation, [1], qc.clbits)
+    qc.x(1)
+
+    assert compute_metrics(qc, arch).depth == qc.depth() == 5

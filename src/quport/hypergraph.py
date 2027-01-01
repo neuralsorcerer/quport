@@ -61,7 +61,7 @@ from typing import Literal
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
-from quport._qiskit_compat import _may_exit_control_scope
+from quport._qiskit_compat import _is_empty_for_loop, _may_exit_control_scope
 from quport._validation import (
     _is_integral_index,
     float_count,
@@ -367,8 +367,10 @@ def build_distributable_packets(
         if _may_exit_control_scope(operation):
             for root in sorted(open_packets):
                 close(root)
-        if is_directive(operation) or isinstance(
-            operation, BreakLoopOp | ContinueLoopOp
+        if (
+            is_directive(operation)
+            or isinstance(operation, BreakLoopOp | ContinueLoopOp)
+            or _is_empty_for_loop(operation)
         ):
             continue
 

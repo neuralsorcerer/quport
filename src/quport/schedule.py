@@ -42,6 +42,11 @@ from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import SwapGate
 
 from quport._classical import iter_expression_wires
+from quport._qiskit_compat import (
+    _is_empty_for_loop,
+    _reachable_control_blocks,
+    _scope_until_loop_exit,
+)
 from quport._validation import (
     _coerce_unitless_float,
     _is_integral_index,
@@ -294,8 +299,8 @@ _DURATION_UINT_BITWISE = {
 
 def _constant_duration_uint(
     node: expr.Expr, *, clock_period: Fraction | None
-) -> int | None:
-    """Find an unsigned integer agreed on by exact and rounded evaluation."""
+) -> tuple[int, int] | None:
+    """Find the exact and native words when both fit the unsigned type."""
     if not isinstance(node.type, types.Uint):
         return None
     value = _constant_duration_value(node, clock_period=clock_period)
@@ -304,26 +309,46 @@ def _constant_duration_uint(
     exact, rounded, unit = value
     if (
         unit is None
-        and exact == rounded
         and exact.denominator == 1
         and exact >= 0
         and exact.numerator.bit_length() <= node.type.width
+        and rounded is not None
+        and rounded >= 0
+        and (native := int(rounded)) == rounded
+        and native.bit_length() <= node.type.width
     ):
-        return exact.numerator
+        return exact.numerator, native
     return None
+
+
+def _duration_bitwise_word(
+    operation: expr.Binary.Op, left: int, right: int, width: int
+) -> int | None:
+    if operation is expr.Binary.Op.SHIFT_LEFT:
+        bits = left.bit_length()
+        if not left:
+            return 0
+        if bits + right > min(width, max(float_info.max_exp, bits)):
+            # Leave overflow and large expansions to Qiskit.
+            return None
+    result = _DURATION_UINT_BITWISE[operation](left, right)
+    return result if result.bit_length() <= width else None
 
 
 def _constant_duration_bitwise(
     node: expr.Binary | expr.Unary, width: int, *, clock_period: Fraction | None
-) -> int | None:
+) -> tuple[int, int] | None:
     """Evaluate fixed-width bit operations without materializing huge integers."""
     if isinstance(node, expr.Unary):
         if node.operand.type != node.type:
             return None
         operand = _constant_duration_uint(node.operand, clock_period=clock_period)
-        if operand is None or width > max(float_info.max_exp, operand.bit_length()):
+        if operand is None or any(
+            width > max(float_info.max_exp, word.bit_length()) for word in operand
+        ):
             return None
-        return ((1 << width) - 1) ^ operand
+        mask = (1 << width) - 1
+        return mask ^ operand[0], mask ^ operand[1]
 
     if node.left.type != node.type:
         return None
@@ -331,15 +356,13 @@ def _constant_duration_bitwise(
     right = _constant_duration_uint(node.right, clock_period=clock_period)
     if left is None or right is None:
         return None
-    if node.op is expr.Binary.Op.SHIFT_LEFT:
-        bits = left.bit_length()
-        if not left:
-            return 0
-        if bits + right > min(width, max(float_info.max_exp, bits)):
-            # Leave overflow and large expansions to Qiskit.
-            return None
-    result = _DURATION_UINT_BITWISE[node.op](left, right)
-    return result if result.bit_length() <= width else None
+    exact = _duration_bitwise_word(node.op, left[0], right[0], width)
+    if exact is None:
+        return None
+    if left[0] == left[1] and right[0] == right[1]:
+        return exact, exact
+    native = _duration_bitwise_word(node.op, left[1], right[1], width)
+    return None if native is None else (exact, native)
 
 
 class _ExactDurationZeroDivisor(ZeroDivisionError):
@@ -516,22 +539,32 @@ def _constant_duration_value(
             return Fraction(truncated), rounded_integer, None
         if (
             isinstance(node.type, types.Uint)
-            and exact == rounded
             and exact.denominator == 1
             and exact >= 0
             and exact.numerator.bit_length() <= node.type.width
         ):
             # An in-range whole value needs neither truncation nor wrapping.
-            return exact, exact.numerator, None
+            if exact == rounded:
+                return exact, exact.numerator, None
+            if (
+                isinstance(node.operand.type, types.Uint)
+                and rounded is not None
+                and (rounded_integer := int(rounded)) == rounded
+                and rounded_integer >= 0
+                and rounded_integer.bit_length() <= node.type.width
+            ):
+                # A previous Float conversion may have rounded the paths
+                # differently; preserve both words when narrowing fits both.
+                return exact, rounded_integer, None
         return None
     if isinstance(node.type, types.Uint) and (
         (isinstance(node, expr.Unary) and node.op is expr.Unary.Op.BIT_NOT)
         or (isinstance(node, expr.Binary) and node.op in _DURATION_UINT_BITWISE)
     ):
-        integer = _constant_duration_bitwise(
+        words = _constant_duration_bitwise(
             node, node.type.width, clock_period=clock_period
         )
-        return None if integer is None else (Fraction(integer), integer, None)
+        return None if words is None else (Fraction(words[0]), words[1], None)
     if isinstance(node, expr.Unary) and node.op.name == "NEGATE":
         operand = _constant_duration_value(node.operand, clock_period=clock_period)
         if operand is not None:
@@ -733,15 +766,17 @@ def _mixed_duration_clock_totals(duration: expr.Expr) -> dict[str, Fraction] | N
                         if (
                             operand.op is expr.Binary.Op.MUL
                             and not factor
+                            and not _is_proven_duration_zero(scalar)
                             and _constant_duration_value(left) is None
                         ):
-                            # Preserve unresolved timing under a zero multiplier.
+                            # Native arithmetic may leave unresolved timing.
                             return None
                         scaled = (
                             weight * factor
                             if operand.op is expr.Binary.Op.MUL
                             else weight / factor
                         )
+                        # Visit every term even under a proven zero multiplier.
                         pending.append((left, scaled))
                         continue
             value = _constant_duration_value(operand)
@@ -815,9 +850,11 @@ def _is_zero_delay(operation: object) -> bool:
 
 
 def _is_timing_noop(operation: object) -> bool:
-    """Skip zero delays and loop jumps whose operands only identify scope."""
-    return isinstance(operation, BreakLoopOp | ContinueLoopOp) or _is_zero_delay(
-        operation
+    """Recognize operations with no modeled work or timing dependencies."""
+    return (
+        isinstance(operation, BreakLoopOp | ContinueLoopOp)
+        or _is_empty_for_loop(operation)
+        or _is_zero_delay(operation)
     )
 
 
@@ -948,8 +985,10 @@ def _control_references(operation: ControlFlowOp) -> tuple[object, object]:
     return condition, getattr(operation, "target", None)
 
 
-def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, ...]:
-    """Every classical wire an operation reads or writes in its parent scope."""
+def _direct_classical_wires(
+    instruction: CircuitInstruction,
+) -> tuple[_ClassicalWire, ...]:
+    """Read the classical wires of an instruction with no nested scope."""
     operation = instruction.operation
     if isinstance(operation, Store):
         return tuple(
@@ -963,33 +1002,82 @@ def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, .
         )
     if isinstance(operation, BreakLoopOp | ContinueLoopOp):
         return ()
-    if not isinstance(operation, ControlFlowOp):
-        return cast(tuple[Clbit, ...], instruction.clbits)
+    return cast(tuple[Clbit, ...], instruction.clbits)
+
+
+@dataclass(frozen=True)
+class _ClassicalScope:
+    body: QuantumCircuit
+    outer_bits: dict[Clbit, Clbit]
+    captures: tuple[expr.Var, ...]
+
+
+def _classical_scope_items(
+    instruction: CircuitInstruction,
+) -> Iterator[_ClassicalWire | _ClassicalScope]:
+    """Yield direct references and child scopes in their authored order."""
+    operation = instruction.operation
+    if _is_empty_for_loop(operation):
+        # A statically empty loop never reads or writes its body's wires.
+        return
+    if not isinstance(operation, ControlFlowOp) or isinstance(
+        operation, BreakLoopOp | ContinueLoopOp
+    ):
+        yield from _direct_classical_wires(instruction)
+        return
 
     known_control = type(operation) in _KNOWN_CONTROL_FLOW
-    wires: list[_ClassicalWire] = []
     if not known_control:
-        wires.extend(instruction.clbits)
+        yield from instruction.clbits
     for reference in _control_references(operation):
-        wires.extend(_classical_reference_wires(reference))
-    for block in operation.blocks:
+        yield from _classical_reference_wires(reference)
+    for block in _reachable_control_blocks(operation):
         captures = tuple(block.iter_captured_vars())
         if not known_control:
-            wires.extend(captures)
+            yield from captures
         # Qiskit may carry idle formal bits for an entire register. The
         # actual body accesses refer to the outer bits by position.
         if len(block.clbits) != len(instruction.clbits):
-            wires.extend(instruction.clbits)
-        outer_bits = dict(zip(block.clbits, instruction.clbits))
-        for item in block.data:
-            for wire in _classical_wires(item):
-                if isinstance(wire, Clbit):
-                    wires.append(outer_bits.get(wire, wire))
-                elif wire in captures:
-                    # Captures keep their outer identity. Locally declared
-                    # variables do not appear in the parent schedule.
-                    wires.append(wire)
-    return tuple(dict.fromkeys(wires))
+            yield from instruction.clbits
+        yield _ClassicalScope(
+            block, dict(zip(block.clbits, instruction.clbits)), captures
+        )
+
+
+def _classical_wires(instruction: CircuitInstruction) -> tuple[_ClassicalWire, ...]:
+    """Every classical wire an operation reads or writes in its parent scope."""
+    if not isinstance(instruction.operation, ControlFlowOp):
+        return _direct_classical_wires(instruction)
+
+    wires: dict[_ClassicalWire, None] = {}
+    pending: list[
+        tuple[
+            Iterator[_ClassicalWire | _ClassicalScope],
+            dict[_ClassicalWire, None],
+            _ClassicalScope | None,
+        ]
+    ] = [(_classical_scope_items(instruction), wires, None)]
+    while pending:
+        entries, found, scope = pending[-1]
+        item = next(entries, None)
+        if isinstance(item, _ClassicalScope):
+            body = chain.from_iterable(
+                map(_classical_scope_items, _scope_until_loop_exit(item.body))
+            )
+            pending.append((body, {}, item))
+        elif item is not None:
+            found[item] = None
+        else:
+            pending.pop()
+            if scope is not None:
+                outer = pending[-1][1]
+                for wire in found:
+                    if isinstance(wire, Clbit):
+                        outer[scope.outer_bits.get(wire, wire)] = None
+                    elif wire in scope.captures:
+                        # Captures keep their identity; local variables stay local.
+                        outer[wire] = None
+    return tuple(wires)
 
 
 def _dag_timing_arguments(
@@ -998,7 +1086,7 @@ def _dag_timing_arguments(
     parent_vars: set[expr.Var],
     parent_stretches: set[expr.Stretch],
 ) -> tuple[tuple[Clbit, ...], tuple[expr.Var | expr.Stretch, ...]] | None:
-    """Narrow the timing DAG's classical dependencies to actual accesses."""
+    """Resolve the timing DAG's classical dependencies to actual accesses."""
     operation = instruction.operation
     references: tuple[object, ...]
     captures: set[expr.Var] = set()
@@ -1018,12 +1106,18 @@ def _dag_timing_arguments(
         return None
 
     explicit_or_register = set(instruction.clbits)
+    has_expression = False
     for reference in references:
         if isinstance(reference, expr.Expr):
-            for variable in expr.iter_vars(reference):
-                if isinstance(variable.var, ClassicalRegister):
-                    explicit_or_register.update(variable.var)
-    if not explicit_or_register and not captures:
+            has_expression = True
+            explicit_or_register.update(
+                wire
+                for wire in iter_expression_wires(
+                    reference, narrow_register_indices=False
+                )
+                if isinstance(wire, Clbit)
+            )
+    if not (has_expression or explicit_or_register or captures):
         return None
 
     bits: list[Clbit] = []
@@ -1036,7 +1130,13 @@ def _dag_timing_arguments(
         else:
             # Keep Qiskit's dependencies if a wire cannot be located.
             return None
-    if explicit_or_register.difference(bits) or captures.difference(variables):
+    # Older DAG converters walk the expression again using Python recursion.
+    # A timing placeholder already has the resolved wires and needs no AST.
+    if (
+        has_expression
+        or explicit_or_register.difference(bits)
+        or captures.difference(variables)
+    ):
         if not parent_stretches.issuperset(stretch_captures):
             return None
         # Stretches are timing inputs, so retain them while narrowing bit and

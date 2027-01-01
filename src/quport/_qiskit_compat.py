@@ -14,15 +14,17 @@ from math import isfinite
 from numbers import Real
 from sys import float_info
 from traceback import walk_tb
-from typing import TypeGuard
+from typing import TypeGuard, cast
 
 import qiskit
 from qiskit import QuantumCircuit
 from qiskit.circuit import (
+    CASE_DEFAULT,
     AnnotatedOperation,
     BoxOp,
     BreakLoopOp,
     CircuitInstruction,
+    ClassicalRegister,
     Clbit,
     ContinueLoopOp,
     ControlFlowOp,
@@ -30,11 +32,14 @@ from qiskit.circuit import (
     Duration,
     ForLoopOp,
     Gate,
+    IfElseOp,
     Instruction,
+    Operation,
     Parameter,
     ParameterExpression,
     Qubit,
     Store,
+    SwitchCaseOp,
     WhileLoopOp,
 )
 from qiskit.circuit._classical_resource_map import VariableMapper
@@ -100,6 +105,117 @@ def _report_legacy_sabre_scope_failure(
             "inside control-flow blocks. Use Qiskit 2.0.3 or newer to route "
             "this circuit."
         ) from exc
+
+
+def _is_empty_for_loop(operation: object) -> bool:
+    """Recognize a stock loop with no runtime iterations."""
+    return type(operation) is ForLoopOp and not cast(ForLoopOp, operation).params[0]
+
+
+_LOOP_JUMPS = (BreakLoopOp, ContinueLoopOp)
+_LOOP_EXIT_BRANCHES = (IfElseOp, SwitchCaseOp)
+_LOOP_EXIT_ITEMS = (*_LOOP_JUMPS, *_LOOP_EXIT_BRANCHES)
+
+
+def _literal_if_branch(operation: Operation) -> int | None:
+    if type(operation) is not IfElseOp:
+        return None
+    condition = operation.condition
+    if (
+        type(condition) is expr.Value
+        and isinstance(condition.type, types.Bool)
+        and type(value := condition.value) in (bool, int)
+        and value in (0, 1)
+    ):
+        # Qiskit can store a Boolean literal as an integer when packing it.
+        return 0 if value else 1
+    return None
+
+
+def _reachable_control_blocks(operation: ControlFlowOp) -> tuple[QuantumCircuit, ...]:
+    """Return the arms a stock control operation may execute."""
+    blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
+    branch = _literal_if_branch(operation)
+    return blocks if branch is None else blocks[branch : branch + 1]
+
+
+def _exhaustive_branches(operation: Operation) -> tuple[QuantumCircuit, ...]:
+    if type(operation) is IfElseOp:
+        blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
+        if (branch := _literal_if_branch(operation)) is not None:
+            return blocks[branch : branch + 1]
+        return blocks if len(blocks) == 2 else ()
+    if type(operation) is not SwitchCaseOp:
+        return ()
+    blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
+    cases = operation.cases()
+    if CASE_DEFAULT in cases:
+        return blocks
+    target = operation.target
+    if isinstance(target, ClassicalRegister):
+        width = len(target)
+    elif isinstance(target, expr.Expr) and isinstance(target.type, types.Uint):
+        width = target.type.width
+    else:
+        width = 1
+    # Check the number of cases before constructing a value of the target width.
+    count = len(cases)
+    if (
+        count.bit_length() == width + 1
+        and count == 1 << width
+        and min(cases) == 0
+        and max(cases) == count - 1
+    ):
+        return blocks
+    return ()
+
+
+def _branches_always_exit_loop(operation: Operation) -> bool:
+    """Prove a loop jump on every path through nested exhaustive branches."""
+    pending: list[tuple[Operation, tuple[tuple[Operation, ...], ...] | None]] = [
+        (operation, None)
+    ]
+    proofs: dict[int, tuple[Operation, bool]] = {}
+    while pending:
+        current, arms = pending.pop()
+        key = id(current)
+        if key in proofs:
+            continue
+        if arms is not None:
+            exits = all(any(proofs[id(child)][1] for child in arm) for arm in arms)
+        elif type(current) in _LOOP_JUMPS:
+            exits = True
+        elif blocks := _exhaustive_branches(current):
+            arms = tuple(
+                tuple(
+                    child
+                    for inst in block.data
+                    if type(child := inst.operation) in _LOOP_EXIT_ITEMS
+                )
+                for block in blocks
+            )
+            if all(arms):
+                pending.append((current, arms))
+                pending.extend((child, None) for arm in arms for child in arm)
+                continue
+            exits = False
+        else:
+            exits = False
+        # Keep the operation alive while its identity is used as a key.
+        proofs[key] = current, exits
+    return proofs[id(operation)][1]
+
+
+def _scope_until_loop_exit(circuit: QuantumCircuit) -> Iterator[CircuitInstruction]:
+    """Yield instructions through a loop exit that every path takes."""
+    for instruction in circuit.data:
+        yield instruction
+        operation = instruction.operation
+        if type(operation) in _LOOP_JUMPS or (
+            type(operation) in _LOOP_EXIT_BRANCHES
+            and _branches_always_exit_loop(operation)
+        ):
+            return
 
 
 def _may_exit_control_scope(operation: object) -> bool:

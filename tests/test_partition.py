@@ -2623,6 +2623,62 @@ def test_annealing_preserves_acceptance_across_distant_binary_exponents() -> Non
     assert (anneal.accepted, anneal.improved) == (2, 1)
 
 
+def test_annealing_resolves_an_interpolated_temperature_near_acceptance() -> None:
+    from decimal import Context, Decimal
+
+    paths = all_pairs_shortest_paths([[1, 4], [0, 2], [1, 3], [2, 4], [0, 3]])
+    weights = {
+        (0, 1): 8.0,
+        (0, 2): 17.0,
+        (0, 3): 33.0,
+        (0, 4): 37.0,
+        (1, 2): 45.0,
+        (1, 3): 32.0,
+        (1, 4): 4.0,
+        (2, 3): 42.0,
+        (2, 4): 31.0,
+        (3, 4): 45.0,
+    }
+    start = float.fromhex("0x1.affffffffffe8p+398")
+    end = float.fromhex("0x1.f3ffffffffff3p-803")
+    temperature = float.fromhex("0x1.67ffffffffff0p-2")
+    lower = nextafter(temperature, 0.0)
+    upper = nextafter(temperature, float("inf"))
+    product = Fraction(start) ** 2 * Fraction(end)
+    assert ((Fraction(lower) + Fraction(temperature)) / 2) ** 3 < product
+    assert product < ((Fraction(upper) + Fraction(temperature)) / 2) ** 3
+
+    # Seed nine proposes a distance increase of sixteen at the one-third
+    # step. The temperature one ULP below the nearest float rejects it.
+    coefficient = float.fromhex("0x1.a8dfb16f6bd34p-7")
+    draw = float.fromhex("0x1.1bc956bbedbefp-1")
+    cutoff = Fraction(Context(prec=80).ln(Decimal.from_float(draw)))
+    assert -16 * Fraction(coefficient) / Fraction(lower) < cutoff
+    assert -16 * Fraction(coefficient) / Fraction(temperature) > cutoff
+
+    result, diagnostics, anneal = tpccap_sa_partition(
+        5,
+        weights,
+        5,
+        1,
+        0,
+        paths,
+        seed=9,
+        steps=4,
+        temp0=start,
+        temp_end=end,
+        p_swap=1.0,
+        w_dist=coefficient,
+        w_port=0.0,
+        w_cong=0.0,
+        anneal_w_cong=None,
+    )
+
+    assert result.part == [3, 4, 1, 0, 2]
+    assert diagnostics.weighted_cut_distance == 438
+    assert (anneal.accepted, anneal.improved) == (3, 0)
+
+
 @pytest.mark.parametrize(
     ("temperature", "weight", "accepted"),
     [(1e300, 2.7132671777744694e299, 2), (1e308, 2.71326717777452e307, 1)],
