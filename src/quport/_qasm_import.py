@@ -738,13 +738,14 @@ def _single_index_operand(node: ast.IndexExpression) -> ast.Expression | None:
     return None
 
 
-def _single_index_target(node: ast.IndexedIdentifier) -> ast.IndexExpression | None:
+def _assignment_index_target(node: ast.IndexedIdentifier) -> ast.IndexExpression | None:
     target: ast.Expression = node.name
     for index in node.indices:
         target = ast.IndexExpression(target, index)
-    if (
-        isinstance(target, ast.IndexExpression)
-        and _single_index_operand(target) is not None
+    if isinstance(target, ast.IndexExpression) and (
+        _single_index_operand(target) is not None
+        or len(node.indices) == 1
+        and _is_bit_view(target)
     ):
         return target
     return None
@@ -768,7 +769,21 @@ def _has_explicit_cast(node: ast.Expression | ast.RangeDefinition | None) -> boo
     return False
 
 
-def _typed_integer_collection_operands(
+def _needs_integer_proof(node: ast.Expression | ast.RangeDefinition | None) -> bool:
+    if isinstance(node, ast.Cast):
+        return True
+    if isinstance(node, ast.UnaryExpression):
+        return _needs_integer_proof(node.expression)
+    if isinstance(node, ast.BinaryExpression):
+        return (
+            node.op.name in ("/", "%", "**")
+            or _needs_integer_proof(node.lhs)
+            or _needs_integer_proof(node.rhs)
+        )
+    return False
+
+
+def _integer_collection_operands_to_prove(
     node: ast.RangeDefinition | ast.DiscreteSet,
 ) -> Iterable[ast.Expression]:
     operands: Iterable[ast.Expression | None] = (
@@ -779,8 +794,14 @@ def _typed_integer_collection_operands(
     return (
         operand
         for operand in operands
-        if operand is not None and _has_explicit_cast(operand)
+        if operand is not None and _needs_integer_proof(operand)
     )
+
+
+def _modifier_needs_proof(modifier: ast.QuantumGateModifier) -> bool:
+    if modifier.modifier in (ast.GateModifierName.ctrl, ast.GateModifierName.negctrl):
+        return _needs_integer_proof(modifier.argument)
+    return _has_explicit_cast(modifier.argument)
 
 
 def _unsigned_binary_result_fits(value: expr.Expr, width: int) -> bool:
@@ -906,7 +927,9 @@ def _is_integer_collection(node: ast.Expression, context: State) -> bool:
         return node.op.name in ("~", "-") and _is_integer_collection(
             node.expression, context
         )
-    if isinstance(node, ast.BinaryExpression) and node.op.name in _VALUE_BINARIES:
+    if isinstance(node, ast.BinaryExpression) and (
+        node.op.name in _VALUE_BINARIES or node.op.name in ("%", "**")
+    ):
         # Shifts retain the left operand's type. For other operators require
         # integer sources on both sides to keep mixed bit arrays distinct.
         return _is_integer_collection(node.lhs, context) and (
@@ -988,11 +1011,11 @@ def _align_one_bit_arrays(
 
 
 def _classical_identifiers(node: ast.Expression) -> Iterator[str]:
-    """Find loop names in classical expressions the converter can resolve."""
+    """Find names in classical expressions the converter can resolve."""
     if isinstance(node, ast.Identifier):
         yield node.name
     elif isinstance(node, ast.Cast) and (
-        isinstance(node.type, (ast.BitType, ast.BoolType))
+        isinstance(node.type, (ast.BitType, ast.BoolType, ast.FloatType))
         or (
             isinstance(node.type, (ast.IntType, ast.UintType))
             and node.type.size is not None
@@ -1046,7 +1069,7 @@ def _uses_gate_math(node: ast.Expression) -> bool:
 
 
 class _ControlFlowUsage(QASMVisitor):
-    """Find real-time unsigned binders used by classical control."""
+    """Find runtime inputs and loop binders used by classical expressions."""
 
     def __init__(
         self, switch_selectors: dict[int, _SwitchSelector], source: str
@@ -1057,6 +1080,7 @@ class _ControlFlowUsage(QASMVisitor):
         self.capturing: set[int] = set()
         self.conditions: set[int] = set()
         self.compound_conditions: set[int] = set()
+        self.runtime_float_inputs: set[int] = set()
         self.register_view_operands: set[int] = set()
         self.sized_integer_loops = False
         self.direct_switches: dict[int, _SwitchSelector] = {}
@@ -1070,18 +1094,18 @@ class _ControlFlowUsage(QASMVisitor):
         self.measurements = False
         self._lines = source.split("\n")
         self._switch_selectors = switch_selectors
-        self._binders: dict[str, ast.ForInLoop | None] = {}
+        self._binders: dict[str, ast.ForInLoop | ast.IODeclaration | None] = {}
         self._loops: list[ast.ForInLoop] = []
-        self._loop_shadows: list[dict[str, ast.ForInLoop]] = []
+        self._binding_shadows: list[dict[str, ast.ForInLoop | ast.IODeclaration]] = []
 
     def _visit_local(self, statements: Iterable[ast.Statement]) -> None:
-        shadowed: dict[str, ast.ForInLoop] = {}
-        self._loop_shadows.append(shadowed)
+        shadowed: dict[str, ast.ForInLoop | ast.IODeclaration] = {}
+        self._binding_shadows.append(shadowed)
         try:
             for statement in statements:
                 self.visit(statement)
         finally:
-            self._loop_shadows.pop()
+            self._binding_shadows.pop()
             self._binders.update(shadowed)
 
     def visit_ForInLoop(self, node: ast.ForInLoop) -> None:
@@ -1089,8 +1113,8 @@ class _ControlFlowUsage(QASMVisitor):
         self.visit(node.set_declaration)
         if isinstance(
             node.set_declaration, (ast.RangeDefinition, ast.DiscreteSet)
-        ) and any(_typed_integer_collection_operands(node.set_declaration)):
-            # Loop sets and array views share the typed constant resolver.
+        ) and any(_integer_collection_operands_to_prove(node.set_declaration)):
+            # Loop sets and array views share the exact constant resolver.
             self.register_view_operands.add(id(node.set_declaration))
         name = node.identifier.name
         previous = self._binders.get(name)
@@ -1119,22 +1143,23 @@ class _ControlFlowUsage(QASMVisitor):
         ):
             self.register_view_operands.add(id(node.value))
         self.visit(node.value)
-        self._shadow_loop_binding(node.target.name)
+        self._shadow_binding(node.target.name)
 
-    def _shadow_loop_binding(self, name: str) -> None:
+    def _shadow_binding(self, name: str) -> None:
         if (binder := self._binders.get(name)) is not None:
-            self._loop_shadows[-1][name] = binder
+            if self._binding_shadows:
+                self._binding_shadows[-1][name] = binder
             self._binders[name] = None
 
     def visit_Identifier(self, node: ast.Identifier) -> None:
         binder = self._binders.get(node.name)
-        if binder is not None:
+        if isinstance(binder, ast.ForInLoop):
             self.referenced.add(id(binder))
 
     def visit_IndexedIdentifier(self, node: ast.IndexedIdentifier) -> None:
         for index in node.indices:
             operands = index.values if isinstance(index, ast.DiscreteSet) else index
-            if _is_range_index(index) or any(map(_has_explicit_cast, operands)):
+            if _is_range_index(index) or any(map(_needs_integer_proof, operands)):
                 self.register_view_operands.add(id(node))
                 break
         self.generic_visit(node)
@@ -1156,16 +1181,20 @@ class _ControlFlowUsage(QASMVisitor):
         )
         if (
             initialized_bit
-            or isinstance(node.type, (ast.BoolType, ast.StretchType))
+            or isinstance(node.type, (ast.BoolType, ast.FloatType, ast.StretchType))
             or (isinstance(node.type, ast.UintType) and node.type.size is not None)
         ):
             self.classical_storage = True
             if isinstance(node.init_expression, ast.Expression):
-                self._select_loop_bindings(node.init_expression)
+                self._select_bindings(node.init_expression)
         self.generic_visit(node)
-        self._shadow_loop_binding(node.identifier.name)
+        self._shadow_binding(node.identifier.name)
 
     def visit_IODeclaration(self, node: ast.IODeclaration) -> None:
+        if node.io_identifier is ast.IOKeyword.input and isinstance(
+            node.type, ast.FloatType
+        ):
+            self._binders[node.identifier.name] = node
         if node.io_identifier is ast.IOKeyword.input and (
             isinstance(node.type, ast.BoolType)
             or isinstance(node.type, ast.UintType)
@@ -1177,21 +1206,21 @@ class _ControlFlowUsage(QASMVisitor):
     def visit_ClassicalAssignment(self, node: ast.ClassicalAssignment) -> None:
         if node.op is ast.AssignmentOperator["="] or node.op in _COMPOUND_ASSIGNMENTS:
             self.classical_storage = True
-            self._select_loop_bindings(node.rvalue)
-            if (
-                isinstance(node.lvalue, ast.IndexedIdentifier)
-                and (target := _single_index_target(node.lvalue)) is not None
-            ):
-                self._select_loop_bindings(target)
+            self._select_bindings(node.rvalue)
+            target = (
+                node.lvalue
+                if isinstance(node.lvalue, ast.Identifier)
+                else _assignment_index_target(node.lvalue)
+            )
+            if target is not None:
+                self._select_bindings(target)
         self.generic_visit(node)
 
     def visit_QuantumGate(self, node: ast.QuantumGate) -> None:
         self.gate_powers |= any(
             modifier.modifier is ast.GateModifierName.pow for modifier in node.modifiers
         )
-        self.typed_gate_modifiers |= any(
-            _has_explicit_cast(modifier.argument) for modifier in node.modifiers
-        )
+        self.typed_gate_modifiers |= any(map(_modifier_needs_proof, node.modifiers))
         span = node.span
         if (
             span is not None
@@ -1311,16 +1340,19 @@ class _ControlFlowUsage(QASMVisitor):
             condition
         ):
             self.compound_conditions.add(id(condition))
-        if self._select_loop_bindings(condition):
+        if self._select_bindings(condition):
             self.conditions.add(id(condition))
 
-    def _select_loop_bindings(self, expression: ast.Expression) -> bool:
-        found = False
+    def _select_bindings(self, expression: ast.Expression) -> bool:
+        found_loop = False
         for name in _classical_identifiers(expression):
             binder = self._binders.get(name)
-            if binder is None:
+            if isinstance(binder, ast.IODeclaration):
+                self.runtime_float_inputs.add(id(binder))
                 continue
-            found = True
+            if not isinstance(binder, ast.ForInLoop):
+                continue
+            found_loop = True
             identity = id(binder)
             self.typed_loop_uses.add(identity)
             self.referenced.add(identity)
@@ -1328,7 +1360,7 @@ class _ControlFlowUsage(QASMVisitor):
                 if loop is binder:
                     break
                 self.capturing.add(id(loop))
-        return found
+        return found_loop
 
 
 @dataclass(frozen=True)
@@ -1730,17 +1762,17 @@ class _RegisterViewResolver(ValueResolver):
     ) -> None:
         super().__init__(context, strict=strict)
         self._integer_constant = integer_constant
-        self._typed_indices: set[int] = set()
+        self._proof_indices: set[int] = set()
         self.repaired = False
 
     def visit(
         self, node: ast.QASMNode, context: None = None
     ) -> tuple[Any, import_types.Type]:
         if isinstance(node, (ast.RangeDefinition, ast.DiscreteSet)):
-            self._typed_indices.update(
-                map(id, _typed_integer_collection_operands(node))
+            self._proof_indices.update(
+                map(id, _integer_collection_operands_to_prove(node))
             )
-        if isinstance(node, ast.Expression) and id(node) in self._typed_indices:
+        if isinstance(node, ast.Expression) and id(node) in self._proof_indices:
             value, value_type = self._integer_constant(node)
             self.repaired = True
         else:
@@ -1790,9 +1822,8 @@ class _RegisterViewResolver(ValueResolver):
             if len(indexer) == 1 and isinstance(indexer[0], ast.RangeDefinition):
                 range_operand = indexer[0]
             else:
-                # Preserve each typed index's intermediate arithmetic widths.
-                self._typed_indices.update(
-                    id(operand) for operand in indexer if _has_explicit_cast(operand)
+                self._proof_indices.update(
+                    id(operand) for operand in indexer if _needs_integer_proof(operand)
                 )
         if (
             isinstance(
@@ -1842,12 +1873,14 @@ class _SeparatedScalarControl:
     state: int
 
 
-def _untyped_duration_integer(node: ast.Expression) -> int | None:
+def _untyped_integer(
+    node: ast.Expression, *, allow_bitwise: bool = False
+) -> int | None:
     """Evaluate integer arithmetic that has no authored fixed width."""
     if isinstance(node, ast.IntegerLiteral):
         return cast(int, node.value)
     if isinstance(node, ast.UnaryExpression) and node.op.name == "-":
-        operand = _untyped_duration_integer(node.expression)
+        operand = _untyped_integer(node.expression, allow_bitwise=allow_bitwise)
         return None if operand is None else -operand
     if not isinstance(node, ast.BinaryExpression):
         return None
@@ -1855,15 +1888,18 @@ def _untyped_duration_integer(node: ast.Expression) -> int | None:
     operation = _DURATION_INTEGER_BINARIES.get(name)
     if operation is None and name not in ("/", "%", "**"):
         return None
-    left = _untyped_duration_integer(node.lhs)
-    right = _untyped_duration_integer(node.rhs)
+    bitwise = name in _BITWISE_BINARIES or name in ("<<", ">>")
+    if bitwise and not allow_bitwise:
+        return None
+    left = _untyped_integer(node.lhs, allow_bitwise=allow_bitwise)
+    right = _untyped_integer(node.rhs, allow_bitwise=allow_bitwise)
     if left is None or right is None:
         return None
     if name in ("/", "%"):
         return _integer_quotient_or_remainder(name, left, right)
     if name == "**":
-        return _timing_integer_power(left, right)
-    if name in _BITWISE_BINARIES or name in ("<<", ">>"):
+        return _bounded_integer_power(left, right)
+    if bitwise:
         if left < 0 or right < 0:
             return None
         if name == "<<":
@@ -1879,6 +1915,10 @@ def _untyped_duration_integer(node: ast.Expression) -> int | None:
     return operation(left, right)
 
 
+def _untyped_duration_integer(node: ast.Expression) -> int | None:
+    return _untyped_integer(node, allow_bitwise=True)
+
+
 def _integer_quotient_or_remainder(
     name: str, left: int, right: int, *, signed_width: int | None = None
 ) -> int | None:
@@ -1891,7 +1931,7 @@ def _integer_quotient_or_remainder(
     return quotient if name == "/" else left - quotient * right
 
 
-def _timing_integer_power(base: int, exponent: int) -> int | None:
+def _bounded_integer_power(base: int, exponent: int) -> int | None:
     if exponent < 0:
         return None
     if exponent == 0:
@@ -2002,8 +2042,8 @@ def _timing_unsigned_power(
     if values is None:
         return None
     exact, rounded = values
-    result = _timing_integer_power(exact, exponent)
-    native = None if rounded is None else _timing_integer_power(rounded, exponent)
+    result = _bounded_integer_power(exact, exponent)
+    native = None if rounded is None else _bounded_integer_power(rounded, exponent)
     if result is None or (rounded is not None and native is None):
         return None
     bits = max(int(operand.type.width), result.bit_length(), (native or 0).bit_length())
@@ -2321,7 +2361,7 @@ def _signed_timing_binary(
             return None
         result = quotient_or_remainder
     elif name == "**":
-        powered = _timing_integer_power(first.value, second.value)
+        powered = _bounded_integer_power(first.value, second.value)
         if powered is None:
             return None
         result = powered
@@ -2621,6 +2661,7 @@ class _CompatibilityConverter(ConvertVisitor):
         compound_conditions: set[int],
         switches: _ExportedSwitches,
         *,
+        runtime_float_inputs: set[int],
         register_view_operands: set[int],
         classical_backing: ast.ClassicalDeclaration | None,
         unused_legacy_indices: set[int],
@@ -2640,6 +2681,7 @@ class _CompatibilityConverter(ConvertVisitor):
         self._conditions = conditions
         self._compound_conditions = compound_conditions
         self._switches = switches
+        self._runtime_float_inputs = runtime_float_inputs
         self._register_view_operands = register_view_operands
         self._classical_backing = classical_backing
         self._unused_legacy_indices = unused_legacy_indices
@@ -2750,9 +2792,7 @@ class _CompatibilityConverter(ConvertVisitor):
                     from quport.schedule import _constant_duration_value
 
                     try:
-                        value = _constant_duration_value(
-                            compound, check_zero_divisors=True
-                        )
+                        value = _constant_duration_value(compound, validate=True)
                         if (
                             value is None
                             and isinstance(error, ZeroDivisionError)
@@ -3058,7 +3098,7 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> Gate:
         kind = modifier.modifier
         argument = modifier.argument
-        if argument is not None and _has_explicit_cast(argument):
+        if argument is not None and _modifier_needs_proof(modifier):
             if kind is ast.GateModifierName.pow:
                 argument = self._power_operand_without_casts(argument, context)
             else:
@@ -4725,7 +4765,7 @@ class _CompatibilityConverter(ConvertVisitor):
         else:
             try:
                 value, _ = self._resolve_constant_integer_expression(node, context)
-            except ConversionError:
+            except (ConversionError, TypeError):
                 # A cast can make the surrounding operation real arithmetic.
                 # Keep any wholly integer subtree under its original width rules.
                 if isinstance(node, ast.BinaryExpression):
@@ -4756,7 +4796,7 @@ class _CompatibilityConverter(ConvertVisitor):
     ) -> int:
         node = modifier.argument
         assert node is not None
-        if not _has_explicit_cast(node):
+        if not _needs_integer_proof(node):
             native_value: int = self._resolve_constant_int(node, context)
             return native_value
         value, _ = self._resolve_constant_integer_expression(node, context)
@@ -4822,7 +4862,7 @@ class _CompatibilityConverter(ConvertVisitor):
             return None
         name = node.op.name
         operation = _SIGNED_CONSTANT_ARITHMETIC.get(name)
-        if operation is None and name not in ("/", "%"):
+        if operation is None and name not in ("/", "%", "**"):
             return None
         left = self._resolve_signed_constant_arithmetic(
             node.lhs, context, index_proof_bits=index_proof_bits
@@ -4855,13 +4895,15 @@ class _CompatibilityConverter(ConvertVisitor):
             left_value, right_value = (
                 (unsigned, signed[0]) if left is None else (signed[0], unsigned)
             )
-        result = (
-            operation(left_value, right_value)
-            if operation is not None
-            else _integer_quotient_or_remainder(
+        result: int | None
+        if operation is not None:
+            result = operation(left_value, right_value)
+        elif name == "**":
+            result = _bounded_integer_power(left_value, right_value)
+        else:
+            result = _integer_quotient_or_remainder(
                 name, left_value, right_value, signed_width=width
             )
-        )
         if result is None or not _fits_int(result, width):
             return None
         return result, import_types.Int(const=True, size=width)
@@ -5159,8 +5201,14 @@ class _CompatibilityConverter(ConvertVisitor):
         return self._append_measurement(node.measure, node.target, context)
 
     def _runtime_classical_type(
-        self, node: ast.ClassicalType, context: State
-    ) -> tuple[types.Bool | types.Uint, import_types.Bool | import_types.Uint] | None:
+        self, node: ast.ClassicalType, context: State, *, allow_float: bool = True
+    ) -> (
+        tuple[
+            types.Bool | types.Uint | types.Float,
+            import_types.Bool | import_types.Uint | import_types.Float,
+        ]
+        | None
+    ):
         if isinstance(node, ast.BoolType):
             return types.Bool(), import_types.Bool(const=False)
         if isinstance(node, ast.UintType) and node.size is not None:
@@ -5168,12 +5216,25 @@ class _CompatibilityConverter(ConvertVisitor):
             if width <= 0:
                 raise_from_node(node, "an unsigned variable width must be positive")
             return types.Uint(width), import_types.Uint(size=width)
+        if allow_float and isinstance(node, ast.FloatType):
+            if (
+                node.size is not None
+                and self._resolve_constant_int(node.size, context) != 64
+            ):
+                raise_from_node(node, "runtime floating-point storage must use 64 bits")
+            return types.Float(), import_types.Float(size=64)
         return None
 
     def visit_IODeclaration(self, node: ast.IODeclaration, context: State) -> State:
         if (
             node.io_identifier is ast.IOKeyword.input
-            and (runtime_type := self._runtime_classical_type(node.type, context))
+            and (
+                runtime_type := self._runtime_classical_type(
+                    node.type,
+                    context,
+                    allow_float=id(node) in self._runtime_float_inputs,
+                )
+            )
             is not None
         ):
             if context.scope is not Scope.GLOBAL or node.annotations:
@@ -5238,8 +5299,13 @@ class _CompatibilityConverter(ConvertVisitor):
             )
             self.classical_storage_repaired = True
             return declared
-        kind: types.Bool | types.Uint | None
-        source_kind: import_types.Bool | import_types.Uint | import_types.Duration
+        kind: types.Bool | types.Uint | types.Float | None
+        source_kind: (
+            import_types.Bool
+            | import_types.Uint
+            | import_types.Float
+            | import_types.Duration
+        )
         if (
             runtime_type := self._runtime_classical_type(node.type, context)
         ) is not None:
@@ -5304,11 +5370,31 @@ class _CompatibilityConverter(ConvertVisitor):
         target: ast.Expression
         if isinstance(node.lvalue, ast.Identifier):
             target = node.lvalue
-        elif (indexed := _single_index_target(node.lvalue)) is not None:
+        elif (indexed := _assignment_index_target(node.lvalue)) is not None:
             target = indexed
         else:
             raise_from_node(node.lvalue, "an assignment index must select one bit")
-        storage = self._resolve_operand(target, context, writable=True)
+        sliced = False
+        storage: object
+        if isinstance(target, ast.IndexExpression) and _is_bit_view(target):
+            sliced = True
+            if isinstance(target.collection, ast.Identifier):
+                word = self._resolve_operand(target.collection, context)
+                if (
+                    isinstance(word, expr.Var)
+                    and word.standalone
+                    and isinstance(word.type, types.Uint)
+                ):
+                    self._store_uint_slice(
+                        node, target, word, word.type, context, operator
+                    )
+                    self.classical_storage_repaired = True
+                    return context
+            storage = self._writable_bit_view(
+                self._resolve_view_bits(target, context), context
+            )
+        else:
+            storage = self._resolve_operand(target, context, writable=True)
         if not isinstance(storage, (Clbit, ClassicalRegister, expr.Var, expr.Index)):
             raise_from_node(
                 node.lvalue, "an assignment needs writable classical storage"
@@ -5335,10 +5421,76 @@ class _CompatibilityConverter(ConvertVisitor):
             lvalue,
             context,
             operator,
+            sliced=sliced,
         )
         context.circuit.store(lvalue, value)
         self.classical_storage_repaired = True
         return context
+
+    def _store_uint_slice(
+        self,
+        node: ast.ClassicalAssignment,
+        target: ast.IndexExpression,
+        word: expr.Var,
+        kind: types.Uint,
+        context: State,
+        operator: str | None,
+    ) -> None:
+        if word in self._active:
+            raise_from_node(target, "an assignment needs writable classical storage")
+        if operator in _UNSIGNED_ARITHMETIC:
+            raise_from_node(
+                target, "an arithmetic assignment needs an unsigned variable"
+            )
+        positions = self._register_view_resolver(context, strict=True).bit_indices(
+            target, kind.width
+        )
+        if not positions or len(set(positions)) != len(positions):
+            raise_from_node(
+                target, "a sliced assignment must select distinct writable bits"
+            )
+        offset = positions[0]
+        contiguous = all(
+            position == offset + index for index, position in enumerate(positions)
+        )
+        if contiguous:
+            view_type = types.Uint(len(positions))
+            view = expr.cast(expr.shift_right(word, offset), view_type)
+        else:
+            view = self._pack_view_bits(
+                tuple(expr.index(word, index) for index in positions)
+            )
+        value = expr.lift(
+            self._coerce_store_value(
+                node.rvalue,
+                self._resolve_operand(node.rvalue, context),
+                view,
+                context,
+                operator,
+                sliced=True,
+            )
+        )
+        # Clear the destination bits, then place the new values in the same
+        # order. The whole expression reads the word before this single store.
+        if contiguous:
+            ones = expr.bit_not(expr.Value(0, view.type))
+            mask = expr.shift_left(expr.cast(ones, kind), offset)
+            update = expr.shift_left(expr.cast(value, kind), offset)
+        else:
+            one = expr.lift(True)
+            mask = self._pack_positioned_bits(
+                ((position, one) for position in positions), kind
+            )
+            update = self._pack_positioned_bits(
+                (
+                    (position, expr.index(value, index))
+                    for index, position in enumerate(positions)
+                ),
+                kind,
+            )
+        context.circuit.store(
+            word, expr.bit_or(expr.bit_and(word, expr.bit_not(mask)), update)
+        )
 
     @staticmethod
     def _coerce_store_value(
@@ -5347,17 +5499,33 @@ class _CompatibilityConverter(ConvertVisitor):
         lvalue: expr.Expr,
         context: State,
         operator: str | None = None,
+        *,
+        sliced: bool = False,
     ) -> Clbit | ClassicalRegister | expr.Expr | bool | int:
         if (
             (operator is None or operator in _BITWISE_BINARIES)
-            and isinstance(lvalue, expr.Var)
-            and isinstance(lvalue.var, ClassicalRegister)
+            and (
+                sliced
+                or isinstance(lvalue, expr.Var)
+                and isinstance(lvalue.var, ClassicalRegister)
+            )
             and lvalue.type == types.Uint(1)
             and _is_boolean_operand(value)
             and _is_bit_source(node, context, array=True)
         ):
             # The SDK uses Bool for individual reads from integer values.
             value = expr.cast(value, lvalue.type)
+        if sliced:
+            if operator in ("<<", ">>"):
+                if not _is_integer_collection(node, context):
+                    raise_from_node(node, "a sliced shift requires an unsigned count")
+            elif (
+                not _is_bit_source(node, context, array=True)
+                or expr.lift(value).type != lvalue.type
+            ):
+                raise_from_node(
+                    node, "a sliced assignment requires equal-width bit arrays"
+                )
         if operator is not None:
             # Both sides of the update address the same original storage.
             value = _classical_value_binary(operator, lvalue, value)
@@ -5378,6 +5546,8 @@ class _CompatibilityConverter(ConvertVisitor):
             value = expr.cast(value, lvalue.type)
         if isinstance(value, (Clbit, ClassicalRegister, expr.Expr, bool)):
             return value
+        if type(value) is float and isinstance(lvalue.type, types.Float):
+            return expr.lift(value)
         if (
             type(value) is int
             and isinstance(lvalue.type, types.Uint)
@@ -5439,6 +5609,11 @@ class _CompatibilityConverter(ConvertVisitor):
                 raise_from_node(node, "a constant must fit its integer cast width")
             result_type = import_types.Int if signed else import_types.Uint
             return value, result_type(const=True, size=width)
+        if (
+            _needs_integer_proof(node)
+            and (integer := _untyped_integer(node)) is not None
+        ):
+            return integer, import_types.Int(const=True, size=None)
         try:
             value, value_type = self._resolve_generic(node, context, strict=True)
         except IndexError as exc:
@@ -5646,9 +5821,9 @@ class _CompatibilityConverter(ConvertVisitor):
                         signed, "a signed cast must preserve the operand's bit width"
                     )
             return bits
-        if signed is not None:
-            # Bit indexing uses the representation of the signed value.
-            target, _ = self._resolve_signed_cast_bits(signed, context)
+        if (resolved := self._resolve_signed_value(node, context)) is not None:
+            # Bit indexing reads the signed value's two's-complement pattern.
+            target, _ = resolved
             return target
         value = self._resolve_operand(node, context)
         return value if isinstance(value, (ClassicalRegister, expr.Expr)) else None
@@ -5693,14 +5868,32 @@ class _CompatibilityConverter(ConvertVisitor):
             raise_from_node(node, "an integer cast must preserve the bit view's width")
         return self._pack_view_bits(bits)
 
-    @staticmethod
-    def _pack_view_bits(bits: Sequence[Clbit | expr.Expr]) -> expr.Expr:
+    def _writable_bit_view(
+        self, bits: Sequence[Clbit | expr.Expr], context: State
+    ) -> ClassicalRegister | None:
+        """Back an ordered view with its original writable wires."""
+        wires = [bit for bit in bits if isinstance(bit, Clbit)]
+        if not wires or len(wires) != len(bits) or len(wires) != len(set(wires)):
+            return None
+        register = ClassicalRegister(
+            name=self._fresh_local_binding_name(context), bits=wires
+        )
+        context.circuit.add_register(register)
+        return register
+
+    @classmethod
+    def _pack_view_bits(cls, bits: Sequence[Clbit | expr.Expr]) -> expr.Expr:
         # Bit zero of the view is its first selected bit. Pack its bits in
         # that order without introducing an overlapping register.
-        uint = types.Uint(len(bits))
+        return cls._pack_positioned_bits(enumerate(bits), types.Uint(len(bits)))
+
+    @staticmethod
+    def _pack_positioned_bits(
+        bits: Iterable[tuple[int, Clbit | expr.Expr]], kind: types.Uint
+    ) -> expr.Expr:
         terms: deque[expr.Expr] = deque()
-        for position, bit in enumerate(bits):
-            term = expr.cast(bit, uint)
+        for position, bit in bits:
+            term = expr.cast(bit, kind)
             terms.append(expr.shift_left(term, position) if position else term)
         while len(terms) > 1:
             terms.append(expr.bit_or(terms.popleft(), terms.popleft()))
@@ -5833,19 +6026,14 @@ class _CompatibilityConverter(ConvertVisitor):
                             index, context, len(target), fold_constant=True
                         )
                         if type(offset) is not int:
-                            if writable:
-                                wires = [
-                                    bit for bit in target if isinstance(bit, Clbit)
-                                ]
-                                if len(wires) == len(target) == len(set(wires)):
-                                    # A runtime address needs a writable view
-                                    # of the original wires in selection order.
-                                    register = ClassicalRegister(
-                                        name=self._fresh_local_binding_name(context),
-                                        bits=wires,
-                                    )
-                                    context.circuit.add_register(register)
-                                    return expr.index(register, offset)
+                            if (
+                                writable
+                                and (
+                                    register := self._writable_bit_view(target, context)
+                                )
+                                is not None
+                            ):
+                                return expr.index(register, offset)
                             return expr.index(self._pack_view_bits(target), offset)
                         constant_offset = offset
                     if not -len(target) <= constant_offset < len(target):
@@ -5908,6 +6096,44 @@ class _CompatibilityConverter(ConvertVisitor):
                 )
             if operator in _COMPARISONS:
                 return self._resolve_comparison(node, context)
+            if operator in ("%", "**") and all(
+                _is_integer_collection(operand, context)
+                for operand in (node.lhs, node.rhs)
+            ):
+                left_integer, left_type = self._resolve_constant_integer_expression(
+                    node.lhs, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
+                )
+                right_integer, right_type = self._resolve_constant_integer_expression(
+                    node.rhs, context, index_proof_bits=_WIRE_INDEX_PROOF_BITS
+                )
+                if (
+                    isinstance(left_type, import_types.Uint)
+                    and isinstance(right_type, import_types.Uint)
+                    and left_type.size is not None
+                    and right_type.size is not None
+                ):
+                    width = max(left_type.size, right_type.size)
+                    if operator == "%":
+                        if not right_integer:
+                            raise_from_node(
+                                node.rhs,
+                                "an unsigned remainder needs a nonzero divisor",
+                            )
+                        value = left_integer % right_integer
+                    elif width <= _WIRE_INDEX_PROOF_BITS:
+                        # Compute in the promoted unsigned word without ever
+                        # allocating the unreduced power.
+                        value = pow(left_integer, right_integer, 1 << width)
+                    else:
+                        # Above the modular proof's width limit, an exact
+                        # power obtained within the proof bound already fits.
+                        power = _bounded_integer_power(left_integer, right_integer)
+                        if power is None:
+                            raise ConversionError(
+                                "an unsigned power exceeds the constant proof", node
+                            )
+                        value = power
+                    return _unsigned_literal(value, width)
             if operator in _VALUE_BINARIES:
                 left = self._resolve_operand(node.lhs, context)
                 right = self._resolve_operand(node.rhs, context)
@@ -5930,6 +6156,13 @@ class _CompatibilityConverter(ConvertVisitor):
                     return _classical_value_binary(operator, left, right)
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BitType):
             return self._resolve_bit_cast(node, context)
+        if isinstance(node, ast.Cast) and isinstance(node.type, ast.FloatType):
+            size = node.type.size
+            if size is not None and self._resolve_constant_int(size, context) != 64:
+                raise_from_node(node, "a runtime floating-point cast must use 64 bits")
+            return expr.cast(
+                self._resolve_operand(node.argument, context), types.Float()
+            )
         if isinstance(node, ast.Cast) and isinstance(node.type, ast.BoolType):
             if (
                 signed := self._resolve_signed_value(node.argument, context)
@@ -5991,6 +6224,17 @@ class _CompatibilityConverter(ConvertVisitor):
         if any(value is not None for value in signed):
             return self._resolve_signed_comparison(node, signed, context)
         values = [self._resolve_operand(operand, context) for operand in operands]
+        floats = [
+            type(value) is float
+            or (isinstance(value, expr.Expr) and value.type.kind is types.Float)
+            for value in values
+        ]
+        if any(floats):
+            if not all(floats):
+                raise_from_node(
+                    node, "a floating-point comparison needs two Float operands"
+                )
+            return _COMPARISONS[node.op.name](*values)
         if not all(
             isinstance(value, (expr.Expr, Clbit, ClassicalRegister, int))
             for value in values
@@ -6236,6 +6480,7 @@ def load_compatible_qasm3(
         conditions,
         compound_conditions,
         switches,
+        runtime_float_inputs=collector.runtime_float_inputs,
         register_view_operands=collector.register_view_operands,
         classical_backing=classical_backing,
         unused_legacy_indices=unused_legacy_indices,

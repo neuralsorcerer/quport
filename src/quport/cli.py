@@ -493,6 +493,14 @@ def _load_qasm_circuit(
         may_have_gate_power = (
             "@" in source and re.search(r"\bpow\b", source) is not None
         )
+        may_have_integer_operands = (
+            re.search(
+                r"(?:\[[^;\]]*|\b(?:ctrl|negctrl)\b[^;]*)"
+                r"(?:(?<![/*])/(?![/*])|%|\*\*)",
+                source,
+            )
+            is not None
+        )
 
         def parse_compatible(*, required_comparisons: bool) -> QuantumCircuit | None:
             may_have_control = required_comparisons and (
@@ -507,6 +515,7 @@ def _load_qasm_circuit(
                 and not may_have_wire_ranges
                 and not may_have_discrete_view
                 and not may_have_gate_power
+                and not may_have_integer_operands
                 and (not required_comparisons or "=" not in source)
                 and re.search(
                     r"\b(?:bool|box|delay|gate|let|for|int|stretch)\b", source
@@ -522,13 +531,16 @@ def _load_qasm_circuit(
                 source, required_comparisons=required_comparisons
             )
 
-        has_compatible_modifier = may_have_gate_power or (
-            "gphase" in source and "@" in source
+        parse_compatible_first = (
+            may_have_integer_operands
+            or may_have_gate_power
+            or ("gphase" in source and "@" in source)
         )
         # Some Qiskit versions pass a zero-wire fractional phase to the
         # native unitary decomposer. Matrix powers of symbolic gates also
-        # need the compatibility converter before the native parser.
-        if has_compatible_modifier:
+        # need the compatibility converter before the native parser. The
+        # native integer quotient can also select a different wire or arity.
+        if parse_compatible_first:
             if (compatible := parse_compatible(required_comparisons=True)) is not None:
                 return compatible
 
@@ -621,7 +633,7 @@ def _load_qasm_circuit(
                 or timing_overflow
             ):
                 raise
-            if not has_compatible_modifier:
+            if not parse_compatible_first:
                 if (
                     compatible := parse_compatible(required_comparisons=True)
                 ) is not None:

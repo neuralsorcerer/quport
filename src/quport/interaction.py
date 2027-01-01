@@ -15,7 +15,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ControlFlowOp, Operation
 
 from quport._qiskit_compat import (
-    _is_empty_for_loop,
+    _is_inactive_control,
     _reachable_control_blocks,
     _scope_until_loop_exit,
 )
@@ -75,7 +75,7 @@ def _mapped_operations(
         for inst in instructions:
             operation = inst.operation
             if (skip_directives and getattr(operation, "_directive", False)) or (
-                skip_inactive and _is_empty_for_loop(operation)
+                skip_inactive and _is_inactive_control(operation)
             ):
                 continue
             yield operation, tuple(positions[qubit] for qubit in inst.qubits), top
@@ -110,7 +110,7 @@ def _interaction_steps(
     :func:`quport.metrics.compute_metrics` counts them, so wrapping gates in a
     ``box`` or a condition does not hide them; the operation itself is no
     interaction. A loop's ``break`` or ``continue`` spans the loop's qubits but
-    couples none. A zero-iteration loop and the tail of a scope after a
+    couples none. Control flow with no reachable body and tails after a
     guaranteed loop exit contribute no steps.
 
     With ``block_operands``, a top-level control-flow operation also links its

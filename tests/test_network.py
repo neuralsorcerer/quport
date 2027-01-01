@@ -618,7 +618,7 @@ def test_network_weights_still_accept_signed_zero() -> None:
     weights = {(0, 1): zero}
     assert compute_traffic_matrix(weights, [0, 1], 2) == [[0.0, 0.0], [0.0, 0.0]]
     assert compute_boundary_counts(weights, [0, 1], 2) == [0, 0]
-    assert route_link_loads([[0.0, zero], [zero, 0.0]], paths) == {}
+    assert route_link_loads([[zero, zero], [zero, zero]], paths) == {}
     assert congestion_metrics(weights).max_load == 0.0
 
 
@@ -909,6 +909,18 @@ def test_route_link_loads_rejects_negative_traffic() -> None:
     sp = all_pairs_shortest_paths([[1], [0]])
     with pytest.raises(ValueError, match="non-negative"):
         route_link_loads(traffic, sp)
+
+
+@pytest.mark.parametrize("mode", ["single_path", "ecmp"])
+@pytest.mark.parametrize("diagonal", [-5e-13, Decimal("-1e-400")])
+def test_route_link_loads_rejects_negative_diagonal_within_zero_tolerance(
+    mode: Literal["single_path", "ecmp"], diagonal: float | Decimal
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0]])
+    with pytest.raises(ValueError, match="traffic matrix must be non-negative"):
+        route_link_loads([[diagonal, 1.0], [1.0, 0.0]], paths, mode)
+
+    assert route_link_loads([[5e-13, 1.0], [1.0, 0.0]], paths, mode) == {(0, 1): 1.0}
 
 
 def test_route_link_loads_rejects_disconnected_paths() -> None:

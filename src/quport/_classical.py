@@ -7,6 +7,7 @@
 import operator
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from math import isfinite
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import ClassicalRegister, Clbit, Parameter
@@ -23,9 +24,11 @@ _INDEX_ARITHMETIC_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "MUL": operator.mul,
     "DIV": operator.floordiv,
 }
-_INDEX_BOOLEAN_OPERATORS: dict[str, Callable[[int, int], int]] = {
+_INDEX_LOGIC_OPERATORS: dict[str, Callable[[int, int], int]] = {
     "LOGIC_AND": operator.and_,
     "LOGIC_OR": operator.or_,
+}
+_INDEX_COMPARISONS: dict[str, Callable[[int | float, int | float], bool]] = {
     "EQUAL": operator.eq,
     "NOT_EQUAL": operator.ne,
     "LESS": operator.lt,
@@ -130,24 +133,42 @@ def _cast_index_value(value: int | None, width: int, *, implicit: bool) -> int |
     return None if implicit else value & ((1 << width) - 1)
 
 
-def _integral_float_index(value: object, width: int) -> int | None:
-    """Prove a Float literal converts losslessly to a given unsigned width."""
+def _finite_float_literal(value: object) -> float | None:
+    """Read a finite binary64 literal without rounding its stored payload."""
     if isinstance(value, float):
         binary = float.__float__(value)
-        if not binary.is_integer():
-            return None
-        index = int(binary)
     elif type(value) is int:
         # An explicitly Float-typed Qiskit literal can store an integer.
         try:
-            if float(value) != value:
-                return None
+            binary = float(value)
         except OverflowError:
             return None
-        index = value
+        if binary != value:
+            return None
     else:
         return None
+    return binary if isfinite(binary) else None
+
+
+def _float_literal_value(node: expr.Expr) -> float | None:
+    if isinstance(node, expr.Value) and node.type.kind is types.Float:
+        return _finite_float_literal(node.value)
+    return None
+
+
+def _cast_float_index(value: float, width: int) -> int | None:
+    if not width:
+        return int(bool(value))
+    index = int(value)
     return index if index >= 0 and index.bit_length() <= width else None
+
+
+def _integral_float_index(value: object, width: int) -> int | None:
+    """Prove a Float literal converts losslessly to a given unsigned width."""
+    binary = _finite_float_literal(value)
+    if binary is None or not binary.is_integer():
+        return None
+    return _cast_float_index(binary, width)
 
 
 def _valid_index_binary_types(
@@ -158,9 +179,9 @@ def _valid_index_binary_types(
         return False
     if operator_name in _SHIFT_OPERATORS:
         return result == left > 0 and right > 0
-    if operator_name in ("LOGIC_AND", "LOGIC_OR"):
+    if operator_name in _INDEX_LOGIC_OPERATORS:
         return result == left == right == 0
-    if operator_name in _INDEX_BOOLEAN_OPERATORS:
+    if operator_name in _INDEX_COMPARISONS:
         return (
             result == 0
             and left == right
@@ -177,8 +198,10 @@ def _binary_index_value(
 ) -> int | None:
     if (bitwise := _INDEX_BITWISE_OPERATORS.get(operator_name)) is not None:
         return bitwise(left, right)
-    if (boolean := _INDEX_BOOLEAN_OPERATORS.get(operator_name)) is not None:
-        return int(boolean(left, right))
+    if (logic := _INDEX_LOGIC_OPERATORS.get(operator_name)) is not None:
+        return logic(left, right)
+    if (compare := _INDEX_COMPARISONS.get(operator_name)) is not None:
+        return int(compare(left, right))
     if not width:
         return None
     if operator_name in _SHIFT_OPERATORS:
@@ -199,8 +222,10 @@ def _binary_index_value(
     return value & ((1 << width) - 1)
 
 
-def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
-    """Recover literal indices through typed Boolean and unsigned operations."""
+def _constant_index_value(
+    node: expr.Expr, index_bits: int, *, fold_float_selectors: bool = False
+) -> int | None:
+    """Recover literal indices and Boolean selectors through typed operations."""
     pending = [(node, False)]
     values: list[int] = []
     while pending:
@@ -210,13 +235,17 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
             if width is None:
                 return None
             operand = current.operand
-            if (
-                width
-                and not current.implicit
-                and isinstance(operand, expr.Value)
-                and operand.type.kind is types.Float
-            ):
-                value = _integral_float_index(operand.value, width)
+            if not current.implicit and operand.type.kind is types.Float:
+                if fold_float_selectors:
+                    literal = _float_literal_value(operand)
+                    if literal is None:
+                        return None
+                    value = _cast_float_index(literal, width)
+                elif width and isinstance(operand, expr.Value):
+                    # Register access records only use lossless Float casts.
+                    value = _integral_float_index(operand.value, width)
+                else:
+                    return None
             elif operands_ready:
                 value = _cast_index_value(
                     values.pop(), width, implicit=current.implicit
@@ -241,6 +270,24 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
                 value = literal
             else:
                 return None
+        elif isinstance(current, expr.Index):
+            width = _index_bit_width(current.target.type)
+            if (
+                current.type.kind is not types.Bool
+                or not width
+                or not _index_bit_width(current.index.type)
+            ):
+                return None
+            if not operands_ready:
+                pending.extend(
+                    ((current, True), (current.index, False), (current.target, False))
+                )
+                continue
+            offset = values.pop()
+            word = values.pop()
+            if not 0 <= offset < width:
+                return None
+            value = (word >> offset) & 1
         elif isinstance(current, expr.Unary):
             if current.type != current.operand.type or current.type.kind not in (
                 types.Bool,
@@ -257,6 +304,19 @@ def _constant_index_value(node: expr.Expr, index_bits: int) -> int | None:
         elif isinstance(current, expr.Binary):
             operator_name = current.op.name
             width = _index_bit_width(current.type)
+            if (
+                fold_float_selectors
+                and width == 0
+                and current.left.type.kind is types.Float
+                and current.right.type.kind is types.Float
+                and (compare := _INDEX_COMPARISONS.get(operator_name)) is not None
+            ):
+                float_left = _float_literal_value(current.left)
+                float_right = _float_literal_value(current.right)
+                if float_left is None or float_right is None:
+                    return None
+                values.append(int(compare(float_left, float_right)))
+                continue
             if not _valid_index_binary_types(
                 operator_name,
                 width,

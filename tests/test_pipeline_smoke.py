@@ -1303,6 +1303,83 @@ def test_global_routing_allows_an_early_exit_on_both_isolated_qubits() -> None:
     assert body.count_ops() == {"x": 2, "break_loop": 1}
 
 
+@pytest.mark.parametrize("entry", ["baseline", "map"])
+@pytest.mark.parametrize(
+    "kind",
+    ["if_else", "computed_if", "switch_case", "for_loop", "while_loop", "loop_tail"],
+)
+def test_global_routing_prunes_dead_gates_across_disconnected_qpus(
+    entry: str, kind: str
+) -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp
+    from qiskit.circuit.classical import expr
+
+    from quport.metrics import count_ops
+    from quport.pipeline import transpile_baseline
+
+    qc = QuantumCircuit(2)
+    qc.x(0)
+    if kind in ("if_else", "computed_if"):
+        condition = expr.equal(0, 1) if kind == "computed_if" else expr.lift(False)
+        with qc.if_test(condition) as otherwise:
+            qc.cx(0, 1)
+        with otherwise:
+            qc.x(1)
+    elif kind == "switch_case":
+        with qc.switch(expr.lift(2)) as case:
+            with case(1):
+                qc.cx(0, 1)
+            with case(case.DEFAULT):
+                qc.x(1)
+    elif kind == "while_loop":
+        with qc.while_loop(expr.lift(False)):
+            qc.cx(0, 1)
+    else:
+        with qc.for_loop(range(int(kind == "loop_tail"))):
+            if kind == "loop_tail":
+                with qc.if_test(expr.lift(True)):
+                    qc.continue_loop()
+            qc.cx(0, 1)
+
+    compile_circuit = transpile_baseline if entry == "baseline" else map_and_transpile
+    cfg = _disconnected_cfg(compute_qubits_per_qpu=1, optimization_level=0)
+    result = compile_circuit(qc, cfg, seed=0)
+    (control,) = [
+        item.operation
+        for item in result.mapped_circuit.data
+        if isinstance(item.operation, ControlFlowOp)
+    ]
+    assert control.name == qc.data[1].operation.name
+    assert count_ops(qc)["cx"] == 1
+    assert count_ops(result.mapped_circuit)["cx"] == 0
+    assert result.metrics.n_2q == 0
+    assert result.metrics.n_1q == 1 + int(
+        kind in ("if_else", "computed_if", "switch_case")
+    )
+
+
+def test_global_routing_pruning_respects_custom_control_flow() -> None:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.classical import expr
+
+    from quport.pipeline import _prune_unreachable_routing_work
+
+    class CopyingIf(IfElseOp):
+        @property
+        def blocks(self) -> tuple[QuantumCircuit, ...]:
+            return tuple(block.copy() for block in super().blocks)
+
+    body = QuantumCircuit(2)
+    body.cx(0, 1)
+    qc = QuantumCircuit(2)
+    qc.append(CopyingIf(expr.lift(True), body), qc.qubits, copy=False)
+
+    assert type(qc.data[0].operation) is CopyingIf
+    assert _prune_unreachable_routing_work(qc) is qc
+
+
 def test_global_routing_explains_a_box_qiskit_panics_on() -> None:
     """Qiskit's SABRE router panics, rather than raising, on a box whose gates
     span disconnected QPUs, and the Rust panic reached the caller as is."""

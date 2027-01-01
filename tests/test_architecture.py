@@ -4,6 +4,8 @@
 # This source code is licensed under the Apache-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from collections.abc import Iterator, Sequence
+
 import pytest
 
 pytest.importorskip("qiskit")
@@ -548,6 +550,57 @@ def test_interconnect_edges_are_unique_and_match_the_qpu_graph(
 
     global_edges = list(arch.build_coupling_map().get_edges())
     assert len(global_edges) == len(set(global_edges))
+
+
+@pytest.mark.parametrize("hook", ["candidates", "availability"])
+def test_custom_link_hooks_keep_network_paths_on_physical_interconnect(
+    hook: str,
+) -> None:
+    from qiskit import QuantumCircuit
+
+    from quport.config import LatencyModel
+    from quport.schedule import estimate_topology_schedule_plan
+
+    links = ((0, 1), (1, 2))
+
+    class CustomCandidates(MultiQPUArchitecture):
+        def _interconnect_links(self) -> Iterator[tuple[int, int, int | None]]:
+            for first, second in links:
+                yield first, second, None
+
+    class CustomAvailability(MultiQPUArchitecture):
+        def _available_interconnect_links(
+            self, comms: Sequence[Sequence[int]]
+        ) -> Iterator[tuple[int, int, int | None]]:
+            for first, second, port in super()._available_interconnect_links(comms):
+                if (first, second) in links:
+                    yield first, second, port
+
+    architecture = CustomCandidates if hook == "candidates" else CustomAvailability
+    arch = architecture(
+        MultiQPUConfig(
+            n_qpus=4,
+            compute_qubits_per_qpu=1,
+            comm_qubits_per_qpu=1,
+            inter_topology="switch",
+        )
+    )
+    assert _qpu_comm_edge_pairs(arch) == set(links)
+    assert arch.qpu_graph() == [[1], [0, 2], [1], []]
+    paths = arch.qpu_shortest_paths()
+    assert paths.path(0, 2) == [0, 1, 2]
+    assert paths.path(0, 3) == []
+
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2 * arch.block)
+    circuit.cx(0, 3 * arch.block)
+    plan = estimate_topology_schedule_plan(circuit, arch, LatencyModel())
+    routed, disconnected = (
+        round_ for layer in plan.layers for round_ in layer.remote_rounds
+    )
+    assert routed.link_utilization == (((0, 1), 1), ((1, 2), 1))
+    assert disconnected.unschedulable_ops == 1
+    assert disconnected.link_utilization == ()
 
 
 @pytest.mark.parametrize(

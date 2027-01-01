@@ -43,7 +43,7 @@ from qiskit.circuit.library import SwapGate
 
 from quport._classical import iter_expression_wires
 from quport._qiskit_compat import (
-    _is_empty_for_loop,
+    _is_inactive_control,
     _reachable_control_blocks,
     _scope_until_loop_exit,
 )
@@ -299,8 +299,8 @@ _DURATION_UINT_BITWISE = {
 
 def _constant_duration_uint(
     node: expr.Expr, *, clock_period: Fraction | None
-) -> tuple[int, int] | None:
-    """Find the exact and native words when both fit the unsigned type."""
+) -> tuple[int, int | None] | None:
+    """Find a valid exact word and any available valid native word."""
     if not isinstance(node.type, types.Uint):
         return None
     value = _constant_duration_value(node, clock_period=clock_period)
@@ -308,17 +308,21 @@ def _constant_duration_uint(
         return None
     exact, rounded, unit = value
     if (
-        unit is None
-        and exact.denominator == 1
-        and exact >= 0
-        and exact.numerator.bit_length() <= node.type.width
-        and rounded is not None
+        unit is not None
+        or exact.denominator != 1
+        or exact < 0
+        or exact.numerator.bit_length() > node.type.width
+    ):
+        return None
+    native_word = None
+    if (
+        rounded is not None
         and rounded >= 0
         and (native := int(rounded)) == rounded
         and native.bit_length() <= node.type.width
     ):
-        return exact.numerator, native
-    return None
+        native_word = native
+    return exact.numerator, native_word
 
 
 def _duration_bitwise_word(
@@ -337,18 +341,23 @@ def _duration_bitwise_word(
 
 def _constant_duration_bitwise(
     node: expr.Binary | expr.Unary, width: int, *, clock_period: Fraction | None
-) -> tuple[int, int] | None:
+) -> tuple[int, int | None] | None:
     """Evaluate fixed-width bit operations without materializing huge integers."""
     if isinstance(node, expr.Unary):
         if node.operand.type != node.type:
             return None
         operand = _constant_duration_uint(node.operand, clock_period=clock_period)
-        if operand is None or any(
-            width > max(float_info.max_exp, word.bit_length()) for word in operand
+        if operand is None:
+            return None
+        exact_word, native_word = operand
+        if any(
+            width > max(float_info.max_exp, word.bit_length())
+            for word in (exact_word, native_word)
+            if word is not None
         ):
             return None
         mask = (1 << width) - 1
-        return mask ^ operand[0], mask ^ operand[1]
+        return mask ^ exact_word, None if native_word is None else mask ^ native_word
 
     if node.left.type != node.type:
         return None
@@ -359,6 +368,9 @@ def _constant_duration_bitwise(
     exact = _duration_bitwise_word(node.op, left[0], right[0], width)
     if exact is None:
         return None
+    if left[1] is None or right[1] is None:
+        # A rounded-zero divisor may leave only the exact operand available.
+        return exact, None
     if left[0] == left[1] and right[0] == right[1]:
         return exact, exact
     native = _duration_bitwise_word(node.op, left[1], right[1], width)
@@ -367,6 +379,10 @@ def _constant_duration_bitwise(
 
 class _ExactDurationZeroDivisor(ZeroDivisionError):
     """A duration expression divides by zero even before rounding."""
+
+
+class _ExactDurationIndexError(ValueError):
+    """A duration expression reads a bit outside its exact word width."""
 
 
 _DurationValue: TypeAlias = tuple[Fraction, int | float | None, str | None]
@@ -388,10 +404,10 @@ def _short_circuits_duration_logic(
     return False
 
 
-def _require_nonzero_duration_divisors(
+def _validate_exact_duration_expression(
     node: expr.Expr, *, clock_period: Fraction | None
 ) -> None:
-    """Validate scalar and duration divisors independently of the numerator."""
+    """Diagnose proven zero divisors and invalid bit offsets before native timing."""
     pending = [node]
     while pending:
         current = pending.pop()
@@ -440,13 +456,27 @@ def _require_nonzero_duration_divisors(
         elif isinstance(current, expr.Cast | expr.Unary):
             pending.append(current.operand)
         elif isinstance(current, expr.Index):
+            target_type = current.target.type
+            if isinstance(target_type, types.Uint) and current.type.kind is types.Bool:
+                try:
+                    index = _constant_duration_uint(
+                        current.index, clock_period=clock_period
+                    )
+                except _ExactDurationZeroDivisor:
+                    raise
+                except (ArithmeticError, ValueError, RecursionError):
+                    index = None
+                if index is not None and index[0] >= target_type.width:
+                    raise _ExactDurationIndexError(
+                        f"an out-of-range bit index for uint[{target_type.width}]"
+                    )
             pending.extend((current.target, current.index))
 
 
 def _constant_duration_value(
     node: expr.Expr,
     *,
-    check_zero_divisors: bool = False,
+    validate: bool = False,
     clock_period: Fraction | None = None,
 ) -> _DurationValue | None:
     """Evaluate a constant exactly and track its unit and native calculation.
@@ -456,8 +486,8 @@ def _constant_duration_value(
     exact arithmetic when their native inputs are unavailable. With a calibrated
     clock period in seconds, both clock units are evaluated in device ticks.
     """
-    if check_zero_divisors:
-        _require_nonzero_duration_divisors(node, clock_period=clock_period)
+    if validate:
+        _validate_exact_duration_expression(node, clock_period=clock_period)
     if isinstance(node, expr.Value):
         value = node.value
         if node.type.kind is types.Bool:
@@ -557,6 +587,26 @@ def _constant_duration_value(
                 # differently; preserve both words when narrowing fits both.
                 return exact, rounded_integer, None
         return None
+    if isinstance(node, expr.Index):
+        target_type = node.target.type
+        if not isinstance(target_type, types.Uint) or node.type.kind is not types.Bool:
+            return None
+        words = _constant_duration_uint(node.target, clock_period=clock_period)
+        positions = _constant_duration_uint(node.index, clock_period=clock_period)
+        if words is None or positions is None or positions[0] >= target_type.width:
+            return None
+        # A Float cast can round either the word or its index. Extract the
+        # corresponding bit when that evaluation has a valid word and offset.
+        exact_bit = (words[0] >> positions[0]) & 1
+        native_word, native_offset = words[1], positions[1]
+        native_bit = (
+            (native_word >> native_offset) & 1
+            if native_word is not None
+            and native_offset is not None
+            and native_offset < target_type.width
+            else None
+        )
+        return Fraction(exact_bit), native_bit, None
     if isinstance(node.type, types.Uint) and (
         (isinstance(node, expr.Unary) and node.op is expr.Unary.Op.BIT_NOT)
         or (isinstance(node, expr.Binary) and node.op in _DURATION_UINT_BITWISE)
@@ -633,6 +683,17 @@ def _constant_duration_value(
     left_exact, left_rounded, left_unit = left
     right_exact, right_rounded, right_unit = right
     if left_unit is not None and right_unit is not None and left_unit != right_unit:
+        if (
+            node.op is expr.Binary.Op.DIV
+            and node.type.kind is types.Float
+            and right_exact != 0
+            and _is_proven_duration_zero(left)
+        ):
+            # Converting the clocks cannot change a zero numerator or make
+            # an exact nonzero divisor zero. Preserve any native rounding
+            # failure in the operands.
+            native_zero = 0 if left_rounded is not None and right_rounded else None
+            return left_exact, native_zero, None
         if node.type.kind is types.Duration and node.op in (
             expr.Binary.Op.ADD,
             expr.Binary.Op.SUB,
@@ -741,6 +802,13 @@ def _mixed_duration_clock_totals(duration: expr.Expr) -> dict[str, Fraction] | N
     try:
         while pending:
             operand, weight = pending.pop()
+            if (
+                isinstance(operand, expr.Unary)
+                and operand.op.name == "NEGATE"
+                and operand.type.kind is types.Duration
+            ):
+                pending.append((operand.operand, -weight))
+                continue
             if isinstance(operand, expr.Binary):
                 left, right = operand.left, operand.right
                 if operand.op is expr.Binary.Op.ADD:
@@ -853,7 +921,7 @@ def _is_timing_noop(operation: object) -> bool:
     """Recognize operations with no modeled work or timing dependencies."""
     return (
         isinstance(operation, BreakLoopOp | ContinueLoopOp)
-        or _is_empty_for_loop(operation)
+        or _is_inactive_control(operation)
         or _is_zero_delay(operation)
     )
 
@@ -1017,8 +1085,8 @@ def _classical_scope_items(
 ) -> Iterator[_ClassicalWire | _ClassicalScope]:
     """Yield direct references and child scopes in their authored order."""
     operation = instruction.operation
-    if _is_empty_for_loop(operation):
-        # A statically empty loop never reads or writes its body's wires.
+    if _is_inactive_control(operation):
+        # A statically inactive block never reads or writes its body's wires.
         return
     if not isinstance(operation, ControlFlowOp) or isinstance(
         operation, BreakLoopOp | ContinueLoopOp

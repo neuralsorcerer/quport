@@ -521,10 +521,8 @@ def static_temporal_partition(
 ) -> TemporalPartition:
     """Hold one assignment for every window, i.e. today's static placement.
 
-    Entries are checked before they are converted, as every other placement
-    input in QuPort is: ``int()`` alone would quietly turn ``0.7`` into QPU 0
-    and ``True`` into QPU 1, and the cost would then describe a placement the
-    caller never gave.
+    QPU labels must be non-negative integers. Windows must be contiguous and
+    start at instruction zero.
     """
     labels = []
     entries = _ordered_placement_entries(
@@ -533,13 +531,15 @@ def static_temporal_partition(
     for index, qpu in enumerate(entries):
         if not _is_integral_index(qpu):
             raise ValueError(f"part[{index}] must be an integer QPU index")
-        labels.append(int(qpu))
+        label = int(qpu)
+        if label < 0:
+            raise ValueError(f"part[{index}] must be non-negative")
+        labels.append(label)
     assignment = tuple(labels)
     window_list = tuple(
         _ordered_placement_entries(windows, "windows must be a sequence")
     )
-    if not window_list:
-        raise ValueError("windows must not be empty")
+    _window_lookup(window_list)
     return TemporalPartition(
         windows=window_list,
         assignments=(assignment,) * len(window_list),

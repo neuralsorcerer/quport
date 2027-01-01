@@ -741,7 +741,10 @@ def route_link_loads(
     def iter_routed_pairs() -> Iterator[tuple[int, int, float]]:
         for a in range(n):
             row_a = traffic_matrix[a]
-            diag = coerce_traffic(row_a[a])
+            diagonal = row_a[a]
+            diag = coerce_traffic(diagonal)
+            if _is_negative_number(diagonal, diag):
+                raise ValueError("traffic matrix must be non-negative")
             if not math.isclose(diag, 0.0, rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError("traffic matrix diagonal must be zero")
             for b in range(a + 1, n):

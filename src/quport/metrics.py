@@ -31,7 +31,7 @@ from qiskit.circuit.classical import expr
 
 from quport._classical import iter_expression_wires
 from quport._qiskit_compat import (
-    _is_empty_for_loop,
+    _is_inactive_control,
     _reachable_control_blocks,
     _scope_until_loop_exit,
 )
@@ -105,7 +105,7 @@ def _depth_operands(
             pending.pop()
             continue
         operation = item.operation
-        if reachable_only and _is_empty_for_loop(operation):
+        if reachable_only and _is_inactive_control(operation):
             continue
         found.update(positions.get(bit, bit) for bit in _depth_references(item))
         if roots <= found:
@@ -147,7 +147,7 @@ def _metric_depth_view(qc: QuantumCircuit) -> QuantumCircuit:
     updates: dict[int, CircuitInstruction | None] = {}
     extra_bits: list[_DepthBit] = []
     for index, item in enumerate(qc.data):
-        if _is_empty_for_loop(item.operation):
+        if _is_inactive_control(item.operation):
             updates[index] = None
             continue
         operands = item.qubits + item.clbits
@@ -189,7 +189,7 @@ def compute_metrics(qc: QuantumCircuit, arch: MultiQPUArchitecture) -> CircuitMe
     applies them to -- once each, in every reachable branch -- rather than the block
     itself, so wrapping gates in a ``box`` or a condition does not hide them.
     A scope's tail after a guaranteed loop exit contributes no gates.
-    Zero-iteration loops contribute neither gates nor top-level depth or size.
+    Top-level controls that cannot execute a block add no depth or size.
     Operands used only by inactive scope instructions add no depth dependency.
     """
     active = _metric_depth_view(qc)

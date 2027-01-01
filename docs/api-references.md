@@ -142,6 +142,11 @@ End-to-end global mapping flow:
 5. run Qiskit transpilation on the global coupling map;
 6. compute metrics and cost.
 
+When the initial placement puts a gate across disconnected coupling-map
+components, global routing removes provably unreachable work inside stock
+control flow before invoking Qiskit. It preserves the control structure and
+reports reachable gates that still need a path between components.
+
 Supported strategies: `balanced`, `cluster`, `ebit`, `tpccap`, `tpccap_sa`.
 
 `temporal_decay` selects the interaction weighting for the topology-aware
@@ -258,6 +263,10 @@ number of ticks is rejected even if intermediate rounding hides its sign.
 When a nonzero divisor rounds to zero in binary64 or an intermediate result
 overflows, compilation uses exact arithmetic to establish the duration, using
 the target's clock when needed.
+A provably zero duration divided by a known nonzero duration in a different
+clock needs no calibration. The resulting zero delay adds no schedule time.
+Negating a mixed-clock sum preserves both of its clock components for
+cancellation before timing conversion.
 When the native timing pass cannot evaluate a constant typed expression,
 calibrated compilation converts its exact duration directly to whole ticks.
 Recovered top-level delays round once using the effective clock supplied by the
@@ -270,6 +279,8 @@ OpenQASM reload recovers the written integer when parser rounding would move a
 valid device-tick literal out of that range.
 In timing expressions, an unsigned cast of a floating-point value truncates
 toward zero when the result fits. A Boolean cast tests for a nonzero value.
+Bitwise operations preserve the exact unsigned value when binary64 arithmetic
+fails before the cast.
 OpenQASM export preserves the exact result when it can express the duration as
 a literal or equivalent arithmetic.
 In a duration expression, a Boolean operand that is decisive under both
@@ -292,8 +303,11 @@ With the optional OpenQASM 3 parser installed, CLI import supports comparisons,
 Boolean predicates, and explicit unsigned casts involving loop indices declared
 as `uint[width]`.
 Declarations such as `input bool enabled;` and `input uint[3] mode;` load as
-runtime variables. Nested scopes capture those inputs, and float and angle
-inputs remain bindable gate parameters.
+runtime variables. A `float[64]` input used by a supported classical comparison,
+initializer, or assignment also loads as a runtime variable. Local `float[64]`
+declarations and assignments retain their typed expressions, including nested
+casts. Nested scopes capture runtime inputs. Float and angle inputs used only
+as gate arguments remain bindable gate parameters.
 When the SDK uses a parameter for an unused unsigned index, its verified width
 survives compilation and export to OpenQASM and the bundle manifest. Reassembly
 checks the recorded width and iteration values against the imported declaration.
@@ -347,6 +361,11 @@ For `int[width]` and `uint[width]` loop declarations, the loader checks that
 every value the loop reaches fits the declared type, including when the body
 does not read the index.
 An in-range literal index can select a bit from a typed unsigned expression.
+A bit read from a constant unsigned expression can supply a wire selector or
+a gate modifier count when cast to an integer. The bit and its index must be
+provable at compile time.
+Bit reads and slices of a signed constant expression use its evaluated
+two's-complement representation. Read indices can be runtime unsigned values.
 A bit read from an integer variable or expression can initialize or be assigned
 to a one-bit `bit[1]` register, including when the index is evaluated at runtime.
 Widened indexed reads and switch selectors keep their declared widths when
@@ -359,15 +378,27 @@ A constant index into a reordered slice reads just its selected source bit.
 A lossless unsigned cast of a constant index also reads only the selected bit.
 A runtime index into a slice or a discrete selection of distinct classical bits
 can serve as a single-bit assignment target. It uses the selection's written order.
+A static slice or discrete selection of distinct classical bits can also receive
+an equal-width bit array with `=`, `&=`, `|=`, or `^=`. It also supports `<<=`
+and `>>=` with an unsigned shift count. Each update uses one store. Overlapping
+reads use the original values, and writes follow the selected destination order.
+These assignments can also update a static selection of distinct bits in an
+unsigned variable. The single store preserves the unselected bits of the word.
 An alias declared with `let` can name a single classical bit selected by a
 constant index, including from a reordered view. Measurements and controls
 through the alias use that bit in its original register.
 Measurement targets and classical views also accept fixed indices and range
 endpoints written as sized integer casts, such as `c[uint[2](2)]`.
+Wire selectors, static loop values, and control counts accept provable untyped
+integer quotients, remainders, and bounded nonnegative powers.
 An index may add, subtract, multiply, divide, or take the remainder of sized
-signed constants. The wider signed width applies, and every result must fit.
-Division truncates toward zero, and the remainder uses the same quotient.
-Both operations require a nonzero divisor and a representable quotient.
+signed constants. Integer division truncates toward zero, and the remainder
+uses that quotient. Both require a nonzero divisor. For sized signed operands,
+every intermediate result, including the quotient, must fit the wider width.
+Remainder also supports explicitly sized unsigned constant operands. Its result
+keeps the wider operand's width, and the divisor must be nonzero.
+Sized constant integers also support bounded nonnegative powers. An unsigned
+result wraps at the wider operand's width. A signed result must fit that width.
 Constant signed negation also requires its result to fit. Gates, resets, and
 explicit barrier operands must select at least one qubit. An operandless barrier applies
 to its current scope. A measurement between two empty views adds no operations.
@@ -482,7 +513,9 @@ also preserve supported denominator constraints.
 OpenQASM export keeps the sign of literal power bases, including signed zero.
 When a legacy loop index is multiplied directly by an integer-valued float,
 export keeps its floating-point spelling so large indices retain the authored
-rounding.
+rounding. Live replay of a flat legacy loop with a single literal multiplier
+checks both the multiplier's value and whether it was written as an integer
+or a float.
 For supported phases, export can recover grouping and exact coefficients
 from the phase snapshot after a caller edits a substitution map.
 Gate calls bind arguments in declaration order. A formal parameter can share
@@ -835,7 +868,13 @@ Field meanings:
   name and its `angles`. It records finite numeric values and portable affine
   expressions with exact coefficients, scoped loop variables, and named inputs.
   For a verified product of one input and a literal multiplier, the record
-  also verifies the product's evaluation shape.
+  also verifies the product's evaluation shape. When a supported multiplier
+  acts on the enclosing legacy loop index, `literal_scale_kind` records whether
+  the multiplier is integral or floating-point. This check also covers gates
+  inside nested control blocks when the loop index and multiplier can produce
+  an integer outside binary64's consecutive-integer range. For a supported
+  large floating-point coefficient, the exact binary64 value is checked against
+  the emitted gate argument. Older records can omit the kind field.
   Other arguments use `null`.
   Supported fully bound custom gates add a `definition_sha256` digest of
   their portable definitions, including bound angles and internal operand order.
@@ -972,6 +1011,11 @@ constant duration expressions with compatible units whose value is zero,
 including supported constant unsigned bit operations and casts of constant
 comparisons, Boolean expressions, and numeric values. The zero check accounts
 for both exact arithmetic and binary64 rounding when a cast can round.
+A constant bit index into an unsigned expression uses the selected bit in each
+evaluation. When the exact word and offset are valid and the native evaluation
+fails or rounds the offset out of range, the exact bit determines the duration.
+Compilation reports a provably out-of-range offset even if the rounded offset
+would fit.
 Constant unsigned arithmetic retains an intermediate integer that fits its
 declared width even when it exceeds the binary64 range. If
 binary64 evaluation fails because a nonzero divisor rounds to zero or an
@@ -1260,6 +1304,8 @@ squared link loads. The published diagnostics remain floating-point values.
 Large integer objective coefficients retain their precision when comparing
 candidate placements. All weight contributions to the same logical pair count
 when input indices normalize to the same qubits.
+Shortest-path distances and next hops must be square tables of ordered integer
+rows. NumPy matrices and NumPy rows are accepted.
 If a full placement has a cut above the floating-point range, the balanced and
 topology-aware partitioners may use successive capacity-preserving swaps to reach
 a reportable cut. If swaps stall, the balanced partitioner can move a qubit into
@@ -1335,6 +1381,8 @@ Prices letting qubits move between QPUs mid-circuit, in the same e-bit model.
 A zero-cost stationary placement eliminates the need for a multi-window search.
 The optimizer skips full scoring when a candidate's migration charge alone
 reaches the incumbent cost.
+`static_temporal_partition` validates the window geometry and requires
+nonnegative integer QPU labels before constructing the plan.
 
 - `TemporalWindow(start, stop)` is a half-open instruction range; windows must be
   contiguous and the first must start at 0. `split_windows` cuts the stream into
@@ -1416,7 +1464,8 @@ remote operation once its marker leads on every QPU in `markers`. Classical bits
 across the programs, and the order of their accesses across QPUs is taken from
 `mapped`. An instruction that reads or writes a classical bit waits for every
 earlier access to that bit, including accesses through control-flow conditions
-and switch targets. Statically empty loop bodies contribute no runtime accesses.
+and switch targets. Empty loops, unselected arms of constant branches, and
+tails after guaranteed loop exits contribute no runtime accesses.
 Top-level stores to existing classical bits or registers and control blocks
 without quantum operands run once in QPU 0's program. Stores in a control block
 with quantum operands stay with its local program or remote manifest event.
@@ -1447,7 +1496,12 @@ measurements, each emitted measurement counts as a separate write to its bit.
 This includes nested loops, boxes, and custom definitions whose classical
 effects are entirely known measurements. A retained loop or box is one ordered
 access on each bit it uses, with its measurement count checked against the
-mapped circuit.
+mapped circuit. Reassembly also checks the measurement count of a provably
+selected constant branch, including when the local program flattens that branch.
+A `break` counts the measurements before it in the first iteration. A
+`continue` in a static `for` counts the preceding writes once per iteration.
+This also covers jumps reached through provably selected `if` and `switch`
+arms. Each nested loop handles its own jumps.
 An unrolled flat loop can also contain retained `if`/`else` reads, including
 reads interleaved with measurements, when the branches contain straight-line
 operations with no classical accesses. Reassembly checks the order of reads
@@ -1535,9 +1589,18 @@ Ancillas are recycled between blocks, so the emitted width follows the number
 of concurrently live blocks.
 A delay on a root with live cat copies synchronizes the root and its copies
 before and after the delay, unless the duration is provably zero.
+A `for` with an empty iteration set and a `while` with a provably false
+predicate leave cat copies in place and consume no schedule time.
 Cat copies end before a possible `break` or `continue` in the body being
-expanded. A conditional exit spans the protocol circuit's qubits and classical
-bits to preserve the order of cleanup, gates, and stores during compilation.
+expanded. If a Boolean or unsigned selector can be evaluated exactly, an
+`if` or `switch` can end a copy only for an exit in the selected arm. This
+includes comparisons between finite floating-point literals and explicit
+casts of those literals to Boolean or to an unsigned type that can represent
+the value after truncation toward zero. An unmatched selector or an empty
+selected arm with zero global phase leaves copies in place and consumes no
+schedule time. A conditional exit spans the
+protocol circuit's qubits and classical bits to preserve the order of cleanup,
+gates, and stores during compilation.
 This ordering also applies to local circuits that need no protocol ancillas. A
 cross-QPU operation that can exit that loop counts as unschedulable because it
 can skip the return trip for teleported operands.
@@ -1663,11 +1726,12 @@ Physical operands of counted instructions must fit within the architecture.
 physical operands. Instructions inside control-flow bodies are counted on the
 qubits the block applies them to, once each and in every reachable branch.
 Zero-iteration loops, tails after guaranteed loop exits, and unselected arms of
-literal Boolean `if` statements contribute no gate counts or gate-level interaction
-weight. Qiskit computes `depth` and `size` with top-level zero-iteration loops
-omitted. Qubits and classical bits used only in inactive instructions contribute
-no depth dependency. Other formal operands and predicates use Qiskit's depth
-accounting.
+`if` and `switch` with provable constant selectors contribute no gate counts or
+gate-level interaction weight. For `depth` and `size`, QuPort omits top-level
+control instructions with no runtime work, including those that select an empty
+arm with zero global phase. Qubits and classical bits used only in inactive
+instructions contribute no depth dependency. Other formal
+operands and predicates use Qiskit's depth accounting.
 `count_ops` tallies the authored instructions inside control-flow bodies as well
 as the blocks.
 

@@ -41,7 +41,9 @@ from quport.network import (
     QpuEdge,
     QpuShortestPaths,
     RoutingTables,
+    _as_nonstring_sequence,
     _route_exact_link_pairs,
+    _validate_square_rows,
     accumulate_boundary_counts,
     accumulate_traffic,
     compute_boundary_counts,
@@ -334,11 +336,14 @@ def heavy_edge_clustering_partition(
     clusters.sort(key=len, reverse=True)
 
     part = [-1] * n
-    load = [0] * n_qpus
+    # First-fit opens the lowest unused QPU, so n logical qubits can never
+    # reach a label at or above n, even when some clusters are split.
+    available_qpus = min(n_qpus, n)
+    load = [0] * available_qpus
 
     for cluster in clusters:
         placed = False
-        for q in range(n_qpus):
+        for q in range(available_qpus):
             if load[q] + len(cluster) <= capacity:
                 for x in cluster:
                     part[x] = q
@@ -349,9 +354,9 @@ def heavy_edge_clustering_partition(
             # Place individually
             q_cursor = 0
             for x in cluster:
-                while q_cursor < n_qpus and load[q_cursor] >= capacity:
+                while q_cursor < available_qpus and load[q_cursor] >= capacity:
                     q_cursor += 1
-                if q_cursor >= n_qpus:
+                if q_cursor >= available_qpus:
                     raise RuntimeError("Insufficient capacity")
                 part[x] = q_cursor
                 load[q_cursor] += 1
@@ -553,8 +558,9 @@ def refine_local_moves(
     """Greedily relocate vertices when their cut decreases.
 
     Each listed arc contributes to the cut when its endpoints lie on different
-    QPUs. Its weight affects moves of either endpoint. Self-loops contribute
-    no affinity. The starting placement must fit and agree with its QPU loads.
+    QPUs. Weights are finite real numbers and may be negative. Each weight
+    affects moves of either endpoint. Self-loops contribute no affinity. The
+    starting placement must fit and agree with its QPU loads.
     The pass budget is a nonnegative integer, and zero keeps the placement.
     For a shared list or overlapping NumPy views, the placement receives the
     refined assignments and the returned QPU loads use a separate list. Arrays
@@ -587,8 +593,9 @@ def refine_local_moves(
             other = _partition_integer(neighbor, label="neighbor")
             if vertex >= n or other >= n:
                 raise ValueError("nbrs contains an out-of-range logical index")
+            value = _coerce_finite_number(weight, label="neighbor weight")
             if vertex != other:
-                weighted_edges.append((vertex, other, _coerce_binary_weight(weight)))
+                weighted_edges.append((vertex, other, value))
     _, edges = _distance_weight_units(weighted_edges)
     exact_nbrs = _build_weighted_adjacency(n, edges)
     shared = part is loads or _refinement_arrays_share_storage(part, loads)
@@ -1187,13 +1194,26 @@ def _normalize_shortest_paths(
     """Validate shortest-path tables and use the router's unreachable distance."""
     if not isinstance(sp, QpuShortestPaths):
         raise ValueError("sp must be a QpuShortestPaths")
-    if len(sp.dist) != n_qpus or len(sp.next_hop) != n_qpus:
-        raise ValueError("shortest-path dimensions do not match n_qpus")
 
+    def checked_rows(table: object, label: str) -> list[Sequence[object]]:
+        # Retain NumPy scalars so even unit-bearing entries are validated.
+        if isinstance(table, np.ndarray) and table.ndim == 2:
+            table = list(table)
+        rows = _as_nonstring_sequence(table, label=label)
+        return _validate_square_rows(
+            [
+                list(row) if isinstance(row, np.ndarray) and row.ndim == 1 else row
+                for row in rows
+            ],
+            n_qpus,
+            label=label,
+            dimensions_error="shortest-path dimensions do not match n_qpus",
+        )
+
+    distance_rows = checked_rows(sp.dist, "shortest-path distance")
+    next_hop_rows = checked_rows(sp.next_hop, "shortest-path next_hop")
     distances: list[list[int]] = []
-    for row in sp.dist:
-        if len(row) != n_qpus:
-            raise ValueError("shortest-path dimensions do not match n_qpus")
+    for row in distance_rows:
         normalized: list[int] = []
         for distance in row:
             if not _is_integral_index(distance):
@@ -1215,13 +1235,13 @@ def _normalize_shortest_paths(
                     "shortest-path distances between distinct QPUs must be positive"
                 )
 
-    for i, row in enumerate(sp.next_hop):
-        if len(row) != n_qpus:
-            raise ValueError("shortest-path dimensions do not match n_qpus")
-        for j, value in enumerate(row):
-            if not _is_integral_index(value):
+    next_hops: list[list[int]] = []
+    for i, row in enumerate(next_hop_rows):
+        normalized_hops = []
+        for j, raw_hop in enumerate(row):
+            if not _is_integral_index(raw_hop):
                 raise ValueError("shortest-path next_hop must contain integers")
-            hop = int(value)
+            hop = int(raw_hop)
             if hop < -1 or hop >= n_qpus:
                 raise ValueError("shortest-path next_hop contains invalid indices")
             if i == j and hop not in (-1, i):
@@ -1238,8 +1258,10 @@ def _normalize_shortest_paths(
                     )
                 if not consistent:
                     raise ValueError("shortest-path next_hop must agree with distances")
+            normalized_hops.append(hop)
+        next_hops.append(normalized_hops)
 
-    normalized_paths = QpuShortestPaths(distances, sp.next_hop, sp.adj)
+    normalized_paths = QpuShortestPaths(distances, next_hops, sp.adj)
     if check_routes:
         # A next hop can agree with its declared distance while the matrix
         # still hides a shorter path or falsely disconnects part of the graph.

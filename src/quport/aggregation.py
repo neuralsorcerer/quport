@@ -62,7 +62,7 @@ from typing import Any, Literal
 from qiskit import QuantumCircuit
 from qiskit.circuit import BreakLoopOp, ContinueLoopOp
 
-from quport._qiskit_compat import _is_empty_for_loop, _may_exit_control_scope
+from quport._qiskit_compat import _is_inactive_control, _may_exit_control_scope
 from quport._validation import _is_integral_index
 from quport.architecture import MultiQPUArchitecture, _physical_count
 from quport.entanglement import (
@@ -89,7 +89,7 @@ def _uses_quantum_operands(operation: Any) -> bool:
     return not (
         is_directive(operation)
         or isinstance(operation, BreakLoopOp | ContinueLoopOp)
-        or _is_empty_for_loop(operation)
+        or _is_inactive_control(operation)
     )
 
 

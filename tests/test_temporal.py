@@ -702,6 +702,27 @@ def test_static_partition_copies_placements_and_windows_in_one_pass() -> None:
     assert partition == TemporalPartition(windows, ((0, 1), (0, 1)))
 
 
+def test_static_partition_rejects_negative_qpu_labels() -> None:
+    with pytest.raises(ValueError, match=r"part\[1\] must be non-negative"):
+        static_temporal_partition([0, -1], (TemporalWindow(0, 1),))
+
+
+@pytest.mark.parametrize(
+    ("windows", "message"),
+    [
+        ((TemporalWindow(1, 2),), "start at instruction 0"),
+        ((TemporalWindow(0, 1), TemporalWindow(2, 3)), "contiguous"),
+        ((TemporalWindow(0, 2), TemporalWindow(1, 3)), "contiguous"),
+        ((TemporalWindow(0, 1), (1, 2)), "TemporalWindow instances"),
+    ],
+)
+def test_static_partition_rejects_invalid_window_geometry(
+    windows: object, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        static_temporal_partition((0, 1), cast(Any, windows))
+
+
 @pytest.mark.parametrize(
     "part", ["", b"\x00\x01", bytearray((0, 1)), {0: 0, 1: 0, 2: 1}, {0, 1}, None]
 )

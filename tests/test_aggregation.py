@@ -76,8 +76,12 @@ def test_loop_body_terminator_needs_no_entanglement(
 
 
 @pytest.mark.parametrize("remote_body", [False, True])
-def test_zero_iteration_loop_preserves_cat_copy_and_schedule(remote_body: bool) -> None:
-    from qiskit.circuit import ForLoopOp
+@pytest.mark.parametrize("loop_kind", ["for", "while", "computed-while"])
+def test_zero_iteration_loop_preserves_cat_copy_and_schedule(
+    remote_body: bool, loop_kind: str
+) -> None:
+    from qiskit.circuit import ForLoopOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
 
     from quport.config import LatencyModel
     from quport.protocol import build_telegate_circuit
@@ -93,7 +97,14 @@ def test_zero_iteration_loop_preserves_cat_copy_and_schedule(remote_body: bool) 
     arch = _arch(compute=1, comm=1)
     circuit = QuantumCircuit(arch.n_phys)
     circuit.cx(0, 2)
-    with circuit.for_loop(range(0)):
+    if loop_kind == "for":
+        loop = circuit.for_loop(range(0))
+    else:
+        condition = (
+            expr.logic_not(True) if loop_kind == "computed-while" else expr.lift(False)
+        )
+        loop = circuit.while_loop(condition)
+    with loop:
         if remote_body:
             circuit.cx(0, 2)
         else:
@@ -110,8 +121,9 @@ def test_zero_iteration_loop_preserves_cat_copy_and_schedule(remote_body: bool) 
 
     emitted = build_telegate_circuit(circuit, arch, plan)
     assert emitted.epr_pairs == 1 and emitted.unschedulable_gates == 0
+    loop_type = ForLoopOp if loop_kind == "for" else WhileLoopOp
     (retained,) = [
-        item for item in emitted.circuit.data if isinstance(item.operation, ForLoopOp)
+        item for item in emitted.circuit.data if isinstance(item.operation, loop_type)
     ]
     assert retained.operation == circuit.data[1].operation
     assert [emitted.circuit.find_bit(qubit).index for qubit in retained.qubits] == (
@@ -129,6 +141,194 @@ def test_zero_iteration_loop_preserves_cat_copy_and_schedule(remote_body: bool) 
     summary = estimate_entanglement_schedule(circuit, arch, model, plan=plan)
     assert summary.makespan == 7.0 and summary.epr_pairs == 1
     assert audit_entanglement_schedule(summary, circuit, arch, model, plan=plan) == ()
+
+
+@pytest.mark.parametrize("kind", ["if", "switch"])
+@pytest.mark.parametrize("selector_kind", ["literal", "computed", "indexed"])
+@pytest.mark.parametrize("empty_arm", [False, True])
+def test_an_unselected_constant_branch_preserves_remote_plan(
+    kind: str, selector_kind: str, empty_arm: bool
+) -> None:
+    from qiskit.circuit import CASE_DEFAULT, IfElseOp, SwitchCaseOp
+    from qiskit.circuit.classical import expr, types
+
+    from quport.config import LatencyModel
+    from quport.interaction import extract_temporal_twoq_weights, extract_twoq_weights
+    from quport.metrics import compute_metrics, count_ops
+    from quport.protocol import build_telegate_circuit
+    from quport.schedule import (
+        audit_entanglement_schedule,
+        audit_topology_schedule_plan,
+        estimate_entanglement_schedule,
+        estimate_parallel_makespan,
+        estimate_parallel_makespan_layered,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = _arch(compute=1, comm=1)
+    circuit = QuantumCircuit(arch.n_phys)
+    circuit.cx(0, 2)
+    remote = QuantumCircuit(2)
+    remote.swap(0, 1)
+    if kind == "if":
+        if selector_kind == "computed":
+            condition = expr.logic_not(not empty_arm)
+        elif selector_kind == "indexed":
+            word = expr.Value(42 + int(empty_arm), types.Uint(8))
+            condition = expr.index(word, 0)
+        else:
+            condition = expr.lift(empty_arm)
+        arms = (QuantumCircuit(2), remote) if empty_arm else (remote,)
+        branch = IfElseOp(condition, *arms)
+    else:
+        if selector_kind == "computed":
+            selector = expr.shift_left(3, 1)
+        elif selector_kind == "indexed":
+            selector = expr.index(expr.Value(42, types.Uint(8)), 1)
+        else:
+            selector = expr.lift(2)
+        cases = [(0, remote)]
+        if empty_arm:
+            cases.append((CASE_DEFAULT, QuantumCircuit(2)))
+        branch = SwitchCaseOp(selector, cases)
+    circuit.append(branch, [0, 2])
+    circuit.cx(0, 2)
+
+    plain = QuantumCircuit(arch.n_phys)
+    plain.cx(0, 2)
+    plain.cx(0, 2)
+    assert compute_metrics(circuit, arch) == compute_metrics(plain, arch)
+    assert count_ops(circuit)["swap"] == 1
+    assert extract_twoq_weights(circuit, block_operands=True) == {(0, 2): 2}
+    assert extract_temporal_twoq_weights(circuit, 0.5, block_operands=True) == {
+        (0, 2): 1.5
+    }
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.remote_gates == 2 and plan.epr_pairs == 1
+    assert [block.gate_indices for block in plan.blocks] == [(0, 2)]
+    packets = build_distributable_packets(circuit)
+    assert ebit_cost(packets, [0, 0, 1, 1], 2) == 1
+    assert packets.unpackable_gates == ()
+    emitted = build_telegate_circuit(circuit, arch, plan)
+    assert emitted.epr_pairs == 1 and emitted.unschedulable_gates == 0
+    (branch,) = [
+        item
+        for item in emitted.circuit.data
+        if item.operation.name == circuit.data[1].operation.name
+    ]
+    assert branch.operation == circuit.data[1].operation
+
+    model = LatencyModel(oneq=1.0, twoq=2.0, epr_gen=3.0)
+    for estimate in (estimate_parallel_makespan, estimate_parallel_makespan_layered):
+        assert estimate(circuit, arch, model) == estimate(plain, arch, model)
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert (
+        topology.summary == estimate_topology_schedule_plan(plain, arch, model).summary
+    )
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model, plan=plan)
+    assert (
+        summary.makespan == estimate_entanglement_schedule(plain, arch, model).makespan
+    )
+    assert audit_entanglement_schedule(summary, circuit, arch, model, plan=plan) == ()
+
+
+@pytest.mark.parametrize(
+    ("selector_kind", "value", "possible_swap"),
+    [
+        ("bool-cast", -0.0, False),
+        ("bool-cast", -0.5, True),
+        ("compare", 0.25, False),
+        ("compare", 0.75, True),
+        ("uint-cast", -0.75, False),
+        ("uint-cast", 0.75, False),
+        ("uint-cast", 1.75, True),
+        ("uint-cast", 2.75, False),
+        ("runtime-compare", 0.5, True),
+    ],
+)
+def test_float_control_selectors_in_remote_plans(
+    selector_kind: str, value: float, possible_swap: bool
+) -> None:
+    from qiskit.circuit.classical import expr, types
+
+    from quport.config import LatencyModel
+    from quport.interaction import extract_twoq_weights
+    from quport.metrics import compute_metrics
+    from quport.protocol import build_telegate_circuit
+    from quport.schedule import (
+        estimate_entanglement_schedule,
+        estimate_topology_schedule_plan,
+    )
+
+    arch = _arch(compute=1, comm=1)
+    operand: float | expr.Var = value
+    circuit = QuantumCircuit(arch.n_phys)
+    if selector_kind == "runtime-compare":
+        operand = circuit.add_input("angle", types.Float())
+    circuit.cx(0, 2)
+    if selector_kind == "uint-cast":
+        with circuit.switch(expr.cast(operand, types.Uint(2))) as case:
+            with case(1):
+                circuit.swap(0, 2)
+    else:
+        condition = (
+            expr.cast(operand, types.Bool())
+            if selector_kind == "bool-cast"
+            else expr.greater(operand, 0.5)
+        )
+        with circuit.if_test(condition):
+            circuit.swap(0, 2)
+    circuit.cx(0, 2)
+
+    pairs = 4 if possible_swap else 1
+    remote_ops = 3 if possible_swap else 2
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.epr_pairs == pairs
+    packets = build_distributable_packets(circuit)
+    assert ebit_cost(packets, [0, 0, 1, 1], 2) == pairs
+    program = build_telegate_circuit(circuit, arch, plan)
+    assert program.epr_pairs == pairs and program.unschedulable_gates == 0
+    model = LatencyModel(oneq=1.0, twoq=2.0, epr_gen=3.0)
+    assert (
+        estimate_entanglement_schedule(circuit, arch, model, plan=plan).epr_pairs
+        == pairs
+    )
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert topology.summary.remote_ops == remote_ops
+    assert compute_metrics(circuit, arch).swaps == int(possible_swap)
+    assert extract_twoq_weights(circuit) == {(0, 2): remote_ops}
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_a_phase_only_or_runtime_branch_keeps_remote_work(dynamic: bool) -> None:
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.classical import expr
+
+    from quport.protocol import build_telegate_circuit
+
+    arch = _arch(compute=1, comm=1)
+    circuit = QuantumCircuit(arch.n_phys, 1)
+    circuit.cx(0, 2)
+    active = QuantumCircuit(2, global_phase=0 if dynamic else 0.25)
+    other = QuantumCircuit(2)
+    other.swap(0, 1)
+    condition = expr.lift(circuit.clbits[0] if dynamic else True)
+    circuit.append(IfElseOp(condition, active, other), [0, 2])
+    circuit.cx(0, 2)
+
+    plan = aggregate_remote_operations(circuit, arch)
+    assert plan.remote_gates == 3 and plan.epr_pairs == 4
+    program = build_telegate_circuit(circuit, arch, plan)
+    assert program.epr_pairs == 4
+    (retained,) = [
+        item.operation
+        for item in program.circuit.data
+        if isinstance(item.operation, IfElseOp)
+    ]
+    assert retained.blocks[0].global_phase == active.global_phase
+    assert retained.blocks[1].count_ops() == {"swap": 1}
 
 
 def test_deeply_nested_local_boxes_do_not_split_remote_gates() -> None:

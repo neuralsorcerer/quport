@@ -29,7 +29,7 @@ from itertools import accumulate, groupby, islice
 from keyword import iskeyword
 from pathlib import Path
 from sys import float_info
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import numpy as np
 from qiskit import QuantumCircuit, QuantumRegister, transpile
@@ -142,9 +142,14 @@ from quport._qasm_binding import (
 )
 from quport._qiskit_compat import (
     _assign_parameters_copy,
+    _constant_boolean,
+    _constant_branch_blocks,
     _detach_parameterized_blocks,
+    _is_inactive_control,
     _may_exit_control_scope,
+    _reachable_control_blocks,
     _report_legacy_sabre_scope_failure,
+    _scope_until_loop_exit,
     _transpile_preserving_delay_precision,
     _transpile_preserving_unused_uint_declarations,
     _wide_si_duration,
@@ -1616,6 +1621,19 @@ def _phase_numeric_literal(node: ast.expr) -> int | float | None:
     return None
 
 
+def _literal_parameter_scale(
+    expression: ast.expr | None, parameter_name: str
+) -> int | float | None:
+    if not isinstance(expression, ast.BinOp) or not isinstance(expression.op, ast.Mult):
+        return None
+    symbol, literal = expression.left, expression.right
+    if not isinstance(symbol, ast.Name):
+        symbol, literal = literal, symbol
+    if isinstance(symbol, ast.Name) and symbol.id == parameter_name:
+        return _phase_numeric_literal(literal)
+    return None
+
+
 def _phase_positive_power_base(value: object) -> bool:
     """Check a literal base that stays real for every real exponent."""
     if type(value) is int:
@@ -2296,20 +2314,11 @@ def _qasm_gate_argument_text(
         (parameter,) = parameters
         if any(parameter.uuid == index.uuid for index in loop_indices):
             node = _phase_replay_expression(value, legacy=False, allow_snapshot=False)
-            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-                symbol, literal = node.left, node.right
-                if not isinstance(symbol, ast.Name):
-                    symbol, literal = literal, symbol
-                coefficient = _phase_numeric_literal(literal)
-                if (
-                    isinstance(symbol, ast.Name)
-                    and symbol.id == parameter.name
-                    and isinstance(coefficient, float)
-                    and coefficient.is_integer()
-                ):
-                    # The accelerated display drops the decimal point. An
-                    # integer product can bind differently for large indices.
-                    return f"{coefficient!r}*{symbol.id}"
+            coefficient = _literal_parameter_scale(node, parameter.name)
+            if isinstance(coefficient, float) and coefficient.is_integer():
+                # The accelerated display drops the decimal point. An
+                # integer product can bind differently for large indices.
+                return f"{coefficient!r}*{parameter.name}"
     source = str(value)
     if _QASM_GATE_MATH_SYNTAX.search(source):
         source = _QASM_PHASE_INTEGER_TOKEN.sub(_qasm_phase_real_literal, source)
@@ -5043,7 +5052,7 @@ def reassemble_distributed_program(
             ]
             if isinstance(operation, Measure):
                 local_measurements[qpu, clbit_indices[0]] += 1
-            elif _has_store(operation, executed_only=True):
+            elif _has_store(operation, reachable_only=True):
                 local_stores.add((qpu, index))
                 if not clbit_indices:
                     if qubits:
@@ -5218,7 +5227,7 @@ def reassemble_distributed_program(
         ordinal = ordinal_at.get(position)
         operation = instruction.operation
         if not accesses:
-            if ordinal is not None or not _has_store(operation, executed_only=True):
+            if ordinal is not None or not _has_store(operation, reachable_only=True):
                 continue
             physical = [mapped_at[qubit] for qubit in instruction.qubits]
             qpu = arch.qpu_of_phys(physical[0]) if physical else _QPU_WITHOUT_QUBITS
@@ -5339,7 +5348,7 @@ def reassemble_distributed_program(
                 primitive = {}
             routed = data.get(qpu, [])
             pending_local = unmatched.get(qpu, {})
-            if _has_store(operation, executed_only=True):
+            if _has_store(operation, reachable_only=True):
                 head = pending_local.get(accesses[0])
                 if (
                     not head
@@ -5680,7 +5689,7 @@ def _classical_accesses(
     instruction: CircuitInstruction,
     *,
     include_idle: bool = True,
-    skip_empty_loops: bool = False,
+    reachable_only: bool = False,
 ) -> tuple[Clbit, ...]:
     """Include classical reads and writes absent from explicit operands."""
     clbits: tuple[Clbit, ...] = instruction.clbits
@@ -5695,11 +5704,7 @@ def _classical_accesses(
                 )
             )
         )
-    if (
-        skip_empty_loops
-        and isinstance(operation, ForLoopOp)
-        and not operation.params[0]
-    ):
+    if reachable_only and _is_inactive_control(operation):
         return ()
     if isinstance(operation, IfElseOp | WhileLoopOp):
         condition = operation.condition
@@ -5730,16 +5735,20 @@ def _classical_accesses(
     # must find the same accesses on both sides of a round trip. Block bits
     # are scoped independently and refer to the outer wires by position.
     used = dict.fromkeys(reads)
-    for block in operation.blocks:
+    blocks = (
+        _reachable_control_blocks(operation) if reachable_only else operation.blocks
+    )
+    for block in blocks:
         outside = dict(zip(block.clbits, clbits, strict=True))
-        items = (
-            _without_dead_loop_leaves(block)
-            if isinstance(operation, ForLoopOp | WhileLoopOp)
-            else block.data
-        )
+        if reachable_only:
+            items: Iterable[CircuitInstruction] = _scope_until_loop_exit(block)
+        elif isinstance(operation, ForLoopOp | WhileLoopOp):
+            items = _without_dead_loop_leaves(block)
+        else:
+            items = block.data
         for item in items:
             for bit in _classical_accesses(
-                item, include_idle=False, skip_empty_loops=skip_empty_loops
+                item, include_idle=False, reachable_only=reachable_only
             ):
                 used[outside.get(bit, bit)] = None
     return tuple(bit for bit in clbits if bit in used) + tuple(
@@ -5748,8 +5757,8 @@ def _classical_accesses(
 
 
 def _executed_classical_accesses(instruction: CircuitInstruction) -> tuple[Clbit, ...]:
-    """Use potential runtime accesses for ordering, excluding empty loops."""
-    return _classical_accesses(instruction, include_idle=False, skip_empty_loops=True)
+    """Use potential runtime accesses for ordering."""
+    return _classical_accesses(instruction, include_idle=False, reachable_only=True)
 
 
 def _typed_loop_index(operation: object) -> expr.Var | None:
@@ -5777,6 +5786,14 @@ def _loop_values(
         return (last,)
     # The exclusive stop can differ between ranges with the same values.
     return {"start": values.start, "last": last, "step": values.step}
+
+
+def _loop_index_bound(values: range | tuple[int, ...]) -> int | None:
+    if isinstance(values, range):
+        return max(abs(values.start), abs(values[-1])) if values else 0
+    if all(isinstance(value, (int, np.integer)) for value in values):
+        return max((abs(int(value)) for value in values), default=0)
+    return None
 
 
 def _has_symbolic_phase_denominator(phase: ParameterExpression) -> bool:
@@ -6155,6 +6172,20 @@ def _constant_index_value(record: object, index_bits: int) -> int | None:
             width,
             implicit=record["implicit"],
         )
+    elif (
+        width == 0
+        and record.keys() == fields | {"target", "index"}
+        and record["kind"] == "index"
+    ):
+        target, index = record["target"], record["index"]
+        target_width = _record_index_width(target)
+        if not target_width or not _record_index_width(index):
+            return None
+        offset = _constant_index_value(index, index_bits)
+        if offset is None or not 0 <= offset < target_width:
+            return None
+        word = _constant_index_value(target, index_bits)
+        return None if word is None else (word >> offset) & 1
     elif (
         record.keys() == fields | {"operator", "operand"} and record["kind"] == "unary"
     ):
@@ -6812,6 +6843,25 @@ def _control_gate_angle(argument: object) -> float | None:
     return 0.0 if angle == 0.0 else angle
 
 
+def _loop_scale_kind(
+    coefficient: int | float, *, direct: bool, index_bound: int | None
+) -> str | None:
+    if isinstance(coefficient, int) and not -(2**63) <= coefficient < 2**63:
+        return None
+    if not direct:
+        integer = int(coefficient)
+        # A nested integral scale can round differently when the exact
+        # integer product is outside binary64's contiguous integer range.
+        if (
+            index_bound is None
+            or coefficient != integer
+            or not -(2**63) <= integer < 2**63
+            or abs(integer) * index_bound <= 2**53
+        ):
+            return None
+    return type(coefficient).__name__
+
+
 def _control_body_gate(
     operation: Any,
     phase_names: Callable[[], Mapping[Parameter, str]] | None,
@@ -6820,6 +6870,8 @@ def _control_body_gate(
     *,
     instruction: CircuitInstruction | None = None,
     parameterless: bool = False,
+    loop_index: Parameter | None = None,
+    loop_index_bounds: Mapping[Parameter, int | None] | None = None,
 ) -> dict[str, Any] | None:
     """Record a portable gate's name and angles or its closed definition."""
     if instruction is not None and (
@@ -6906,8 +6958,13 @@ def _control_body_gate(
             and phase_names is not None
             and (written_gate is None or isinstance(written_angle, Mapping))
         ):
+            coefficient = _literal_gate_scale(argument)
             angle = _control_affine_angle(
-                argument, phase_names, indices, portable=written_gate is None
+                argument,
+                phase_names,
+                indices,
+                portable=written_gate is None,
+                loop_scale=coefficient if isinstance(coefficient, float) else None,
             )
             if (
                 angle is not None
@@ -6916,11 +6973,23 @@ def _control_body_gate(
                     or isinstance(written_angle, Mapping)
                     and "literal_scale" in written_angle
                 )
-                and _has_literal_gate_scale(argument)
+                and coefficient is not None
             ):
                 # Matching affine coefficients cannot establish the rounding
                 # of intermediate operations in a more complicated expression.
                 angle["literal_scale"] = True
+                if loop_index_bounds is not None and (
+                    not isinstance(written_angle, Mapping)
+                    or "literal_scale_kind" in written_angle
+                ):
+                    (parameter,) = argument.parameters
+                    kind = _loop_scale_kind(
+                        coefficient,
+                        direct=parameter == loop_index,
+                        index_bound=loop_index_bounds.get(parameter),
+                    )
+                    if kind is not None:
+                        angle["literal_scale_kind"] = kind
         angles.append(angle)
     return {"gate": operation.name, "angles": angles}
 
@@ -8092,29 +8161,25 @@ def _generated_phase_expression(
 def _generated_phase_multiplier(
     expression: ast.expr, parameter: Parameter
 ) -> float | None:
-    if not isinstance(expression, ast.BinOp) or not isinstance(expression.op, ast.Mult):
-        return None
-    symbol, literal = expression.left, expression.right
-    if not isinstance(symbol, ast.Name):
-        symbol, literal = literal, symbol
-    if not isinstance(
-        symbol, ast.Name
-    ) or symbol.id != _generated_phase_parameter_token(parameter):
-        return None
-    coefficient = _phase_numeric_literal(literal)
+    coefficient = _literal_parameter_scale(
+        expression, _generated_phase_parameter_token(parameter)
+    )
     multiplier = finite_phase_angle(coefficient)
     return multiplier if multiplier is not None and multiplier == coefficient else None
 
 
-def _has_literal_gate_scale(argument: ParameterExpression) -> bool:
+def _literal_gate_scale(argument: ParameterExpression) -> int | float | None:
     parameters = argument.parameters
     if len(parameters) != 1:
-        return False
+        return None
     (parameter,) = parameters
-    expression = _generated_phase_expression(argument)
-    return expression is not None and _generated_phase_multiplier(
-        expression, parameter
-    ) not in (None, 0, 1)
+    coefficient = _literal_parameter_scale(
+        _generated_phase_expression(argument),
+        _generated_phase_parameter_token(parameter),
+    )
+    if coefficient in (0, 1) or finite_phase_angle(coefficient) != coefficient:
+        return None
+    return coefficient
 
 
 def _portable_generated_phase_expression(
@@ -8636,6 +8701,7 @@ def _control_record(
     trim_padding: bool = False,
     phase_names: Callable[[], Mapping[Parameter, str]] | None = None,
     phase_indices: tuple[Parameter | None, ...] = (),
+    loop_index_bounds: Mapping[Parameter, int | None] | None = None,
     phase_upgrades: _VerifiedPhaseUpgrades | None = None,
     phase_path: tuple[int, ...] = (),
     live_stage_names: Mapping[Parameter, str] | None = None,
@@ -8738,6 +8804,7 @@ def _control_record(
             if classical_slots is not None
             else sorted(classical_args)
         )
+    loop_gate_index: Parameter | None = None
     if isinstance(operation, IfElseOp | WhileLoopOp):
         control["condition"] = _classical_condition_record(
             operation.condition, positions, indices, local_scopes
@@ -8767,10 +8834,17 @@ def _control_record(
             control["box_duration"] = timing
     elif isinstance(operation, ForLoopOp):
         values, index, body = operation.params
-        phase_indices = (
-            *phase_indices,
-            index if isinstance(index, Parameter) else None,
-        )
+        loop_gate_index = index if isinstance(index, Parameter) else None
+        phase_indices = (*phase_indices, loop_gate_index)
+        if (
+            loop_gate_index is not None
+            and phase_names is not None
+            and record_body_gates
+        ):
+            loop_index_bounds = {
+                **(loop_index_bounds or {}),
+                loop_gate_index: _loop_index_bound(values),
+            }
         if isinstance(index, expr.Var):
             control["loop_index"] = _loop_index_record(index)
             indices = (*indices, index)
@@ -8793,6 +8867,12 @@ def _control_record(
     phase_segments: list[dict[str, Any]] = []
     deferred_phases: list[dict[str, Any]] = []
     blocks = operation.blocks
+    reachable = None
+    if classical_effects_only:
+        if _is_inactive_control(operation):
+            return None
+        if type(operation) in (IfElseOp, SwitchCaseOp):
+            reachable = {id(block) for block in _reachable_control_blocks(operation)}
     exact_phases = phase_aware and (
         written_control is None or written_control.get("phase_encoding") == 2
     )
@@ -8831,6 +8911,8 @@ def _control_record(
         (offset for block, offset in written_children if block == 0), default=-1
     )
     for block_index, block in enumerate(blocks):
+        if reachable is not None and id(block) not in reachable:
+            continue
         block_vars = (
             tuple(block.iter_declared_vars()) if block.num_declared_vars else ()
         )
@@ -8859,7 +8941,8 @@ def _control_record(
                 ):
                     phase_bindings[0].append((block.global_phase, "header"))
         offset = 0
-        for raw_offset, instruction in enumerate(block.data):
+        items = _scope_until_loop_exit(block) if classical_effects_only else block.data
+        for raw_offset, instruction in enumerate(items):
             if phase_aware and _is_qasm_scalar_gate(instruction.operation):
                 try:
                     addends = tuple(scalar_terms(instruction.operation))
@@ -8944,6 +9027,7 @@ def _control_record(
                 record_body_gates=record_body_gates,
                 phase_names=phase_names,
                 phase_indices=phase_indices,
+                loop_index_bounds=loop_index_bounds,
                 phase_upgrades=phase_upgrades,
                 phase_path=child_path,
                 live_stage_names=live_stage_names,
@@ -8989,6 +9073,8 @@ def _control_record(
                         phase_indices,
                         unitary_claim if unitary_claim is not None else written_gate,
                         instruction=instruction,
+                        loop_index=loop_gate_index,
+                        loop_index_bounds=loop_index_bounds,
                     )
                     if unitary_claim is not None and gate is not None:
                         assert live_unitaries is not None
@@ -10062,12 +10148,28 @@ def _control_affine_angle(
     indices: tuple[Parameter | None, ...],
     *,
     portable: bool,
+    loop_scale: float | None = None,
 ) -> dict[str, Any] | None:
     """Record affine angles whose coefficients survive gate export exactly."""
     try:
         scoped = _scoped_qasm_expression(angle, phase_names, indices)
         if scoped is None:
             return None
+        if loop_scale is not None and loop_scale.is_integer() and indices:
+            (parameter,) = angle.parameters
+            if parameter in indices:
+                label = _phase_parameter_label(parameter, phase_names, indices)
+                assert label is not None
+                # A shortened decimal can be displayed as an inexact integer.
+                # Verify the real literal used by the lexical gate writer.
+                source = _qasm_gate_argument_text(
+                    scoped, wire=True, loop_indices=(parameter,)
+                )
+                emitted_scale = _literal_parameter_scale(
+                    ast.parse(source, mode="eval").body, label
+                )
+                if isinstance(emitted_scale, float) and emitted_scale == loop_scale:
+                    return {"affine": [(label, int(loop_scale), 1)]}
         exact = ast.parse(_qasm_phase_text(scoped), mode="eval").body
         coefficients = _qasm_phase_coefficients(exact, allow_reciprocals=False)
         if coefficients is None or any(
@@ -10263,21 +10365,42 @@ def _has_typed_loop(operation: object) -> bool:
     )
 
 
-def _has_store(operation: object, *, executed_only: bool = False) -> bool:
+def _has_store(
+    operation: object, *, executed_only: bool = False, reachable_only: bool = False
+) -> bool:
+    """Find authored stores or the stores that can participate in replay queues.
+
+    The authored validation mode omits empty for loops and ordinary terminal
+    leaves. The replay mode follows provable branch selection and exits.
+    """
+    if isinstance(operation, Store):
+        return True
+    if not isinstance(operation, ControlFlowOp):
+        return False
+    if reachable_only and _is_inactive_control(operation):
+        return False
     if isinstance(operation, ForLoopOp) and executed_only and not operation.params[0]:
         return False
-    return isinstance(operation, Store) or (
-        isinstance(operation, ControlFlowOp)
-        and any(
-            _has_store(instruction.operation, executed_only=executed_only)
-            for block in operation.blocks
-            for instruction in (
-                _without_dead_loop_leaves(block)
-                if executed_only and isinstance(operation, ForLoopOp | WhileLoopOp)
-                else block.data
-            )
-        )
+    blocks = (
+        _reachable_control_blocks(operation) if reachable_only else operation.blocks
     )
+    for block in blocks:
+        if reachable_only:
+            items: Iterable[CircuitInstruction] = _scope_until_loop_exit(block)
+        elif executed_only and isinstance(operation, ForLoopOp | WhileLoopOp):
+            items = _without_dead_loop_leaves(block)
+        else:
+            items = block.data
+        if any(
+            _has_store(
+                instruction.operation,
+                executed_only=executed_only,
+                reachable_only=reachable_only,
+            )
+            for instruction in items
+        ):
+            return True
+    return False
 
 
 def _qasm_clbit_declarations(circuit: QuantumCircuit) -> dict[Clbit, int]:
@@ -11622,10 +11745,10 @@ def _live_control_stage_names(
     return names, {parameter: parameter.name for parameter in target}
 
 
-def _bare_loop_gate_index(
+def _flat_loop_gate_signature(
     body: QuantumCircuit, *, allow_dummy_phase: bool = False
-) -> Parameter | None:
-    """Identify a sole index used directly as a stock gate argument."""
+) -> tuple[Parameter, list[tuple[int, int, int | str]]] | None:
+    """Prove flat stock gates with a bare index or a single literal product."""
     if (
         body.num_clbits
         or body.num_vars
@@ -11647,24 +11770,34 @@ def _bare_loop_gate_index(
             return None
     elif _control_gate_angle(phase) is None:
         return None
-    for item in body.data:
+    scales: list[tuple[int, int, int | str]] = []
+    for offset, item in enumerate(body.data):
         operation = item.operation
         if (
             not item.is_standard_gate()
             or not is_standard_gate(operation)
             or operation.name not in _QASM_BODY_GATES
-            or any(
-                (
-                    argument != index
-                    if isinstance(argument, Parameter)
-                    else isinstance(argument, ParameterExpression)
-                    or _control_gate_angle(argument) is None
-                )
-                for argument in operation.params
-            )
         ):
             return None
-    return index
+        for position, argument in enumerate(operation.params):
+            if isinstance(argument, Parameter):
+                if argument != index:
+                    return None
+            elif isinstance(argument, ParameterExpression):
+                if argument.parameters != {index}:
+                    return None
+                coefficient = _literal_gate_scale(argument)
+                if coefficient is None:
+                    return None
+                # The affine record alone identifies 3 and 3.0. Preserve
+                # the actual literal kind because large loop indices differ.
+                literal = (
+                    coefficient.hex() if isinstance(coefficient, float) else coefficient
+                )
+                scales.append((offset, position, literal))
+            elif _control_gate_angle(argument) is None:
+                return None
+    return index, scales
 
 
 def _live_control_parameters_match(
@@ -11705,11 +11838,22 @@ def _live_control_parameters_match(
         and declared.get("kind") == "loop_parameter"
         and declared.get("used") is True
         and isinstance(index := operation.params[1], Parameter)
-        and _bare_loop_gate_index(operation.blocks[0], allow_dummy_phase=True) == index
+        and (
+            actual_loop := _flat_loop_gate_signature(
+                operation.blocks[0], allow_dummy_phase=True
+            )
+        )
+        is not None
+        and actual_loop[0] == index
+        and (source_loop := _flat_loop_gate_signature(blocks[0])) is not None
     ):
         # The live body retains the original parameter identity, while the
         # mapped circuit's OpenQASM import creates a fresh lexical binder.
-        source_index = _bare_loop_gate_index(blocks[0])
+        source_index, source_scales = source_loop
+        if source_scales != actual_loop[1]:
+            return False
+    if not compare_structure and not unitary_claims:
+        return None
     # Staged symbolic bodies must not interpret a loop index as a free input.
     names = (
         ({}, {})
@@ -12177,13 +12321,18 @@ def _check_manifest_describes(
         isinstance(value, QuantumCircuit) and _has_loop_control(value)
         for value in named_params
     )
+    has_live_body = any(isinstance(value, QuantumCircuit) for value in named_params)
     unitary_claims = (
         _control_unitary_claims(declared_control)
-        if can_check_live_body
-        and any(isinstance(value, QuantumCircuit) for value in named_params)
+        if can_check_live_body and has_live_body
         else {}
     )
-    if can_check_live_body and (compare_live_structure or unitary_claims):
+    if can_check_live_body and (
+        compare_live_structure
+        or unitary_claims
+        or has_live_body
+        and type(source.operation) is ForLoopOp
+    ):
         assert isinstance(source.operation, ControlFlowOp)
         assert wires is not None and positions is not None
         if classical_args is None:
@@ -12735,15 +12884,48 @@ def _structured_measurement_counts(
     clbits: Sequence[Clbit],
     positions: Mapping[Clbit, int],
 ) -> Counter[int] | None:
-    """Count executed writes through static loops, boxes and definitions."""
+    """Count executed writes through statically known control and definitions."""
+    flow = _structured_measurement_flow(operation, clbits, positions)
+    if flow is None:
+        return None
+    measurements, jump = flow
+    return measurements if jump is None else None
+
+
+def _structured_measurement_flow(
+    operation: object,
+    clbits: Sequence[Clbit],
+    positions: Mapping[Clbit, int],
+) -> tuple[Counter[int], BreakLoopOp | ContinueLoopOp | None] | None:
+    """Track writes and any jump to the enclosing loop along a known path."""
+    if type(operation) in (BreakLoopOp, ContinueLoopOp):
+        return Counter(), cast(BreakLoopOp | ContinueLoopOp, operation)
+    if _is_inactive_control(operation):
+        return Counter(), None
     iterations = (
         _for_loop_iterations(operation) if isinstance(operation, ForLoopOp) else 1
     )
     if not iterations:
-        return Counter()
-    if isinstance(operation, (ForLoopOp, BoxOp)):
+        return Counter(), None
+    is_for = type(operation) is ForLoopOp
+    is_constant_while = (
+        type(operation) is WhileLoopOp
+        and _constant_boolean(cast(WhileLoopOp, operation).condition) is True
+    )
+    is_constant_branch = False
+    if isinstance(operation, (ForLoopOp, BoxOp)) or is_constant_while:
+        assert isinstance(operation, ControlFlowOp)
         (body,) = operation.blocks
         check_operands = False
+    elif isinstance(operation, (IfElseOp, SwitchCaseOp)):
+        selected = _constant_branch_blocks(operation)
+        if selected is None:
+            return None
+        if not selected:
+            return Counter(), None
+        (body,) = selected
+        check_operands = False
+        is_constant_branch = True
     else:
         if not clbits or isinstance(
             operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
@@ -12759,23 +12941,39 @@ def _structured_measurement_counts(
         for local, outer in zip(body.clbits, clbits, strict=True)
     }
     measurements: Counter[int] = Counter()
+    jump = None
     for item in body.data:
         if isinstance(item.operation, Measure):
             measurements[outside[item.clbits[0]]] += 1
         elif item.clbits or isinstance(
             item.operation, (ControlFlowOp, BreakLoopOp, ContinueLoopOp, Store)
         ):
-            nested = _structured_measurement_counts(
-                item.operation, item.clbits, outside
-            )
-            if nested is None:
+            flow = _structured_measurement_flow(item.operation, item.clbits, outside)
+            if flow is None:
                 return None
+            nested, jump = flow
             measurements.update(nested)
+            if jump is not None:
+                break
+    if is_for:
+        if isinstance(jump, BreakLoopOp):
+            iterations = 1
+        jump = None
+    elif is_constant_while:
+        if not isinstance(jump, BreakLoopOp):
+            # A constant condition alone cannot bound the iteration count.
+            return None
+        jump = None
+    elif jump is not None and not is_constant_branch:
+        return None
     # An opaque instruction occupies even its idle formal classical operands
     # in the access queues. Match it by write counts only when all are written.
     if check_operands and measurements.keys() != set(outside.values()):
         return None
-    return Counter({bit: count * iterations for bit, count in measurements.items()})
+    return (
+        Counter({bit: count * iterations for bit, count in measurements.items()}),
+        jump,
+    )
 
 
 _OrderedClassicalEvent: TypeAlias = tuple[str, object]
@@ -13258,9 +13456,9 @@ def _routed_structured_accesses(
 ) -> tuple[list[int], Counter[int]] | None:
     """Match emitted access events and count primitive measurements."""
     operation = instruction.operation
-    if isinstance(operation, (IfElseOp, SwitchCaseOp, WhileLoopOp)):
-        return _routed_ordered_scope_accesses(instruction, positions, routed, unmatched)
-    if not isinstance(operation, (ForLoopOp, BoxOp)):
+    if not isinstance(
+        operation, (BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp)
+    ):
         return None
     measurements = _structured_measurement_counts(
         operation, instruction.clbits, positions
@@ -13272,24 +13470,37 @@ def _routed_structured_accesses(
             )
         return _routed_ordered_scope_accesses(instruction, positions, routed, unmatched)
 
-    if isinstance(operation, BoxOp):
-        # A box can be rewritten internally, but it remains a single event
-        # across its classical wires. It cannot borrow a neighboring write.
-        queues = [unmatched.get(bit) for bit in measurements]
-        first = queues[0]
+    queues = [unmatched.get(bit) for bit in measurements]
+    first = queues[0]
+    candidate = (
+        routed[first[0]]
+        if first and all(queue and queue[0] == first[0] for queue in queues)
+        else None
+    )
+    is_box = isinstance(operation, BoxOp)
+    retains_scope = candidate is not None and (
+        (is_box and isinstance(candidate.operation, BoxOp))
+        or (
+            type(operation) in (IfElseOp, SwitchCaseOp, WhileLoopOp)
+            and type(candidate.operation) is type(operation)
+        )
+    )
+    if is_box or retains_scope:
+        # The retained scope remains one access event across its classical
+        # wires. Check its measurements together.
         actual = None
-        if first and all(queue and queue[0] == first[0] for queue in queues):
-            item = routed[first[0]]
-            if isinstance(item.operation, BoxOp):
-                actual = _structured_measurement_counts(
-                    item.operation, item.clbits, positions
-                )
+        if candidate is not None and retains_scope:
+            actual = _structured_measurement_counts(
+                candidate.operation, candidate.clbits, positions
+            )
         if actual is None or measurements - actual:
             raise _MissingLocalMeasurement(
-                "a routed local box is missing a mapped measurement"
+                f"a routed local {operation.name} is missing a mapped measurement"
             )
         if actual != measurements:
-            raise ValueError("a routed local box has an unexpected measurement")
+            raise ValueError(
+                f"a routed local {operation.name} has an unexpected measurement"
+            )
         for queue in queues:
             assert queue
             queue.popleft()
@@ -13300,21 +13511,20 @@ def _routed_structured_accesses(
     accesses = []
     primitive: Counter[int] = Counter()
     inner_counts: dict[int, Counter[int] | None] = {}
-    heads = [unmatched.get(bit) for bit in measurements]
-    first = heads[0]
-    if first and all(queue and queue[0] == first[0] for queue in heads):
-        item = routed[first[0]]
-        paired = item.operation
-        if isinstance(paired, ForLoopOp) and (
-            _for_loop_iterations(paired) == _for_loop_iterations(operation)
-        ):
-            inner_counts[first[0]] = _structured_measurement_counts(
-                paired, item.clbits, positions
-            )
-            # Pair entire retained occurrences only. An unrolled source may
-            # emit several shorter loops or individual measurement events.
-            if inner_counts[first[0]] == measurements:
-                _check_retained_loop_indices(operation, paired)
+    if (
+        candidate is not None
+        and isinstance(operation, ForLoopOp)
+        and isinstance(paired := candidate.operation, ForLoopOp)
+        and _for_loop_iterations(paired) == _for_loop_iterations(operation)
+    ):
+        assert first
+        inner_counts[first[0]] = _structured_measurement_counts(
+            paired, candidate.clbits, positions
+        )
+        # Pair entire retained occurrences only. An unrolled source may
+        # emit several shorter loops or individual measurement events.
+        if inner_counts[first[0]] == measurements:
+            _check_retained_loop_indices(operation, paired)
     for bit, remaining in measurements.items():
         queue = unmatched.get(bit)
         while remaining and queue:
@@ -13336,9 +13546,13 @@ def _routed_structured_accesses(
             accesses.append(bit)
             remaining -= count
         if remaining:
+            scope = (
+                "an unrolled local for loop"
+                if isinstance(operation, ForLoopOp)
+                else f"a routed local {operation.name}"
+            )
             raise _MissingLocalMeasurement(
-                f"an unrolled local for loop is missing a mapped measurement "
-                f"into classical bit {bit}"
+                f"{scope} is missing a mapped measurement into classical bit {bit}"
             )
     return accesses, primitive
 

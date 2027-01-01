@@ -904,6 +904,343 @@ def test_bitwise_duration_checks_both_paths_after_float_rounding(
     assert audit_entanglement_schedule(result, circuit, arch, model) == ()
 
 
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [("and", 0), ("or", 3), ("xor", 3), ("not", 14), ("left", 4), ("right", 0)],
+)
+def test_bitwise_duration_recovers_when_a_divisor_rounds_to_zero(
+    tmp_path: Path, operation: str, expected: int
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.schedule import _constant_duration_value
+
+    width = types.Uint(4)
+    large = float(2**53)
+    divisor = expr.sub(expr.add(large, 1.0), large)
+    word = expr.cast(expr.div(1.0, divisor), width)
+    two = expr.Value(2, width)
+    coefficient = {
+        "and": expr.bit_and(word, two),
+        "or": expr.bit_or(word, two),
+        "xor": expr.bit_xor(two, word),
+        "not": expr.bit_not(word),
+        "left": expr.shift_left(two, word),
+        "right": expr.shift_right(word, two),
+    }[operation]
+    assert _constant_duration_value(coefficient) == (Fraction(expected), None, None)
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(cfg)
+    model = LatencyModel(oneq=20.0)
+    mapped = QuantumCircuit(1)
+    mapped.delay(expr.mul(Duration.ns(4), coefficient), 0)
+    expected_makespan = model.oneq if expected else 0.0
+    for estimate in _all_estimators():
+        assert estimate(mapped, arch, model).makespan == expected_makespan  # type: ignore[operator]
+
+    pytest.importorskip("qiskit_qasm3_import")
+    compiled = compile_distributed(mapped, cfg, model, seed=0)
+    assert compiled.schedule_plan.summary.makespan == expected_makespan
+    path = tmp_path / "bitwise-delay.qasm"
+    path.write_text(qasm3_text(compiled.physical_circuit), encoding="utf-8")
+    (restored,) = _load_qasm_circuit(path).data
+    assert (restored.operation.duration, restored.operation.unit) == (
+        4 * expected,
+        "ns",
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "bits"),
+    [
+        ("zero", (0, 0)),
+        ("one", (1, 1)),
+        ("computed", (0, 0)),
+        ("rounded-word", (0, 1)),
+        ("rounded-index", (1, 0)),
+        ("rounded-outside-clear", (0, None)),
+        ("rounded-outside-set", (1, None)),
+        ("rounded-index-divisor", (0, None)),
+        ("rounded-word-divisor", (1, None)),
+        ("outside", None),
+    ],
+)
+def test_indexed_uint_bits_keep_exact_and_native_delay_timing(
+    tmp_path: Path, case: str, bits: tuple[int, int | None] | None
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.schedule import _constant_duration_value
+
+    word: expr.Expr = expr.Value(42, types.Uint(8))
+    index: expr.Expr = expr.Value(int(case == "one"), types.Uint(4))
+    if case == "computed":
+        two = expr.Value(2, types.Uint(4))
+        index = expr.add(two, two)
+    elif case == "rounded-word":
+        uint = types.Uint(64)
+        stored = expr.cast(expr.Value(2**53 + 1, uint), types.Float())
+        word = expr.bit_xor(expr.cast(stored, uint), expr.Value(1, uint))
+    elif case == "rounded-index":
+        large = float(2**53)
+        index = expr.cast(expr.sub(expr.add(large, 1.0), large), types.Uint(4))
+    elif case in ("rounded-outside-clear", "rounded-outside-set"):
+        large = float(2**53)
+        index = expr.cast(expr.sub(expr.add(large, 7.0), large), types.Uint(4))
+        if case == "rounded-outside-set":
+            word = expr.Value(170, types.Uint(8))
+    elif case in ("rounded-index-divisor", "rounded-word-divisor"):
+        large = float(2**53)
+        divisor = expr.sub(expr.add(large, 1.0), large)
+        if case == "rounded-index-divisor":
+            index = expr.cast(expr.div(0.0, divisor), types.Uint(4))
+        else:
+            word = expr.cast(expr.div(1.0, divisor), types.Uint(8))
+    elif case == "outside":
+        index = expr.Value(8, types.Uint(4))
+    bit = expr.index(word, index)
+    coefficient = expr.cast(bit, types.Float())
+    delay = expr.mul(Duration.ns(4), coefficient)
+    assert _constant_duration_value(bit) == (
+        (Fraction(bits[0]), bits[1], None) if bits is not None else None
+    )
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(cfg)
+    model = LatencyModel(oneq=20.0)
+    mapped = QuantumCircuit(1)
+    mapped.delay(delay, 0)
+    zero = bits is not None and bits[0] == 0 and bits[1] in (0, None)
+    expected = 0.0 if zero else model.oneq
+    for estimate in _all_estimators():
+        assert estimate(mapped, arch, model).makespan == expected  # type: ignore[operator]
+    topology = estimate_topology_schedule_plan(mapped, arch, model)
+    assert audit_topology_schedule_plan(topology, arch, model, mapped) == ()
+    entanglement = estimate_entanglement_schedule(mapped, arch, model)
+    assert audit_entanglement_schedule(entanglement, mapped, arch, model) == ()
+
+    if bits is not None and bits[1] in (None, bits[0]):
+        from qiskit.transpiler.exceptions import TranspilerError
+
+        from quport.cli import _load_qasm_circuit
+        from quport.compiler import compile_distributed
+        from quport.distributed import qasm3_text
+
+        pytest.importorskip("qiskit_qasm3_import")
+        compiled = compile_distributed(mapped, cfg, model, seed=0)
+        assert compiled.schedule_plan == topology
+        destination = tmp_path / "indexed-delay.qasm"
+        destination.write_text(qasm3_text(compiled.physical_circuit), encoding="utf-8")
+        restored = _load_qasm_circuit(destination).data[0].operation
+        assert (restored.duration, restored.unit) == (4 * bits[0], "ns")
+        if case == "zero":
+            invalid = QuantumCircuit(1)
+            invalid.delay(expr.div(Duration.ns(4), coefficient), 0)
+            with pytest.raises(TranspilerError, match="exact zero divisor"):
+                compile_distributed(invalid, cfg, model, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("numerator_unit", "denominator_unit"), [("dt", "ns"), ("ns", "dt")]
+)
+@pytest.mark.parametrize(("numerator", "denominator"), [(0, 3), (3, 2), (0, 0)])
+def test_mixed_clock_duration_ratios_require_a_clock_only_when_nonzero(
+    tmp_path: Path,
+    numerator_unit: str,
+    denominator_unit: str,
+    numerator: int,
+    denominator: int,
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(cfg)
+    model = LatencyModel(oneq=2.0)
+    left = expr.lift(getattr(Duration, numerator_unit)(numerator))
+    right = expr.lift(getattr(Duration, denominator_unit)(denominator))
+    ratio = expr.Binary(expr.Binary.Op.DIV, left, right, types.Float())
+    circuit = QuantumCircuit(1)
+    circuit.delay(expr.mul(Duration.ns(4), ratio), 0)
+    circuit.x(0)
+    proven_zero = numerator == 0 and denominator != 0
+    expected = 2.0 if proven_zero else 4.0
+    for estimate in _all_estimators():
+        assert estimate(circuit, arch, model).makespan == expected  # type: ignore[operator]
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
+
+    if proven_zero:
+        pytest.importorskip("qiskit_qasm3_import")
+        compiled = compile_distributed(circuit, cfg, model, seed=0)
+        assert compiled.schedule_plan == topology
+        destination = tmp_path / "mixed-clock-ratio.qasm"
+        destination.write_text(qasm3_text(compiled.physical_circuit), encoding="utf-8")
+        restored = _load_qasm_circuit(destination).data[0].operation
+        assert (restored.duration, restored.unit) == (0, "ns")
+    else:
+        message = "exact zero divisor" if denominator == 0 else "SI units and dt unit"
+        with pytest.raises(TranspilerError, match=message):
+            compile_distributed(circuit, cfg, model, seed=0)
+
+
+@pytest.mark.parametrize("residual", [0, 1])
+def test_negated_mixed_clock_duration_cancels_before_timing(
+    tmp_path: Path, residual: int
+) -> None:
+    from fractions import Fraction
+
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.cli import _load_qasm_circuit
+    from quport.compiler import compile_distributed
+    from quport.distributed import qasm3_text
+    from quport.schedule import _mixed_duration_clock_totals
+
+    mixed = expr.add(Duration.dt(2), Duration.ns(3))
+    negate = getattr(expr.Unary.Op, "NEGATE", None)
+    negative = (
+        expr.Unary(negate, mixed, types.Duration())
+        if negate is not None
+        else expr.sub(Duration.dt(0), mixed)
+    )
+    duration = expr.add(expr.add(mixed, negative), Duration.dt(residual))
+    assert _mixed_duration_clock_totals(duration) == {"dt": Fraction(residual), "s": 0}
+
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    arch = MultiQPUArchitecture(cfg)
+    model = LatencyModel(oneq=2.0)
+    circuit = QuantumCircuit(1)
+    circuit.delay(duration, 0)
+    circuit.x(0)
+    expected = 4.0 if residual else 2.0
+    for estimate in _all_estimators():
+        assert estimate(circuit, arch, model).makespan == expected  # type: ignore[operator]
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
+
+    pytest.importorskip("qiskit_qasm3_import")
+    compiled = compile_distributed(circuit, cfg, model, seed=0)
+    assert compiled.schedule_plan == topology
+    path = tmp_path / "negated-mixed-duration.qasm"
+    path.write_text(qasm3_text(compiled.physical_circuit), encoding="utf-8")
+    reloaded = _load_qasm_circuit(path)
+    assert estimate_parallel_makespan(reloaded, arch, model).makespan == expected
+
+
+@pytest.mark.parametrize("part", ["word", "offset"])
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf")])
+def test_nonfinite_literals_inside_timing_indices_are_diagnosed(
+    part: str, nonfinite: float
+) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from quport.compiler import compile_distributed
+
+    uint = types.Uint(8)
+    bad = expr.cast(nonfinite, uint)
+    word = bad if part == "word" else expr.Value(42, uint)
+    offset = bad if part == "offset" else expr.Value(0, uint)
+    coefficient = expr.cast(expr.index(word, offset), types.Float())
+    circuit = QuantumCircuit(1)
+    circuit.delay(expr.mul(Duration.ns(4), coefficient), 0)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+
+    with pytest.raises(TranspilerError, match="finite duration literals"):
+        compile_distributed(circuit, cfg, LatencyModel(), seed=0)
+
+
+@pytest.mark.parametrize("case", ["literal", "rounds_in_range", "calibrated"])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_timing_rejects_a_provably_out_of_range_bit_index(
+    case: str, boxed: bool
+) -> None:
+    from qiskit.circuit import BoxOp, Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr, types
+    from qiskit.transpiler import Target, TranspilerError
+
+    from quport.compiler import compile_distributed
+    from quport.distributed import _route_keeping_order
+
+    width = 8
+    offset: expr.Expr = expr.Value(width, types.Uint(4))
+    if case == "rounds_in_range":
+        width = 1
+        large = float(2**53)
+        offset = expr.cast(expr.sub(expr.add(large, 1.0), large), types.Uint(4))
+    elif case == "calibrated":
+        ratio = expr.Binary(
+            expr.Binary.Op.DIV,
+            expr.lift(Duration.s(width)),
+            expr.lift(Duration.dt(1)),
+            types.Float(),
+        )
+        offset = expr.cast(ratio, types.Uint(4))
+    word = expr.Value(1, types.Uint(width))
+    coefficient = expr.cast(expr.index(word, offset), types.Float())
+    circuit = QuantumCircuit(1)
+    duration = expr.mul(Duration.ns(4), coefficient)
+    if boxed:
+        circuit.append(BoxOp(QuantumCircuit(1), duration=duration, unit="expr"), [0])
+    else:
+        circuit.delay(duration, 0)
+
+    with pytest.raises(
+        TranspilerError, match=rf"out-of-range bit index for uint\[{width}\]"
+    ):
+        if case == "calibrated":
+            target = Target(num_qubits=1, dt=1.0)
+            target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+            target.add_instruction(BoxOp, name="box")
+            _route_keeping_order(circuit, target=target, optimization_level=0)
+        else:
+            cfg = MultiQPUConfig(
+                n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0
+            )
+            compile_distributed(circuit, cfg, LatencyModel(), seed=0)
+
+
+@pytest.mark.parametrize("decisive", [False, True])
+def test_timing_bit_index_validation_respects_short_circuiting(decisive: bool) -> None:
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr, types
+
+    from quport.compiler import compile_distributed
+
+    bit = expr.index(expr.Value(1, types.Uint(8)), 8)
+    operation = expr.logic_or if decisive else expr.logic_and
+    coefficient = expr.cast(operation(decisive, bit), types.Float())
+    circuit = QuantumCircuit(1)
+    circuit.delay(expr.mul(Duration.ns(4), coefficient), 0)
+    cfg = MultiQPUConfig(n_qpus=1, compute_qubits_per_qpu=1, comm_qubits_per_qpu=0)
+    model = LatencyModel(oneq=20.0)
+
+    compiled = compile_distributed(circuit, cfg, model, seed=0)
+    assert compiled.schedule_plan.summary.makespan == (model.oneq if decisive else 0)
+
+
 @pytest.mark.parametrize("predicate", ["clock_dependent", "native_rounding"])
 def test_mixed_clock_comparisons_keep_delays_that_are_not_proven_zero(
     predicate: str,
@@ -2207,7 +2544,7 @@ def test_exact_zero_divisor_validation_does_not_depend_on_its_numerator(
         duration = expr.div(expr.add(Duration.ns(1), Duration.dt(1)), zero)
     assert _constant_duration_value(duration) is None
     with pytest.raises(_ExactDurationZeroDivisor):
-        _constant_duration_value(duration, check_zero_divisors=True)
+        _constant_duration_value(duration, validate=True)
 
 
 def test_topology_estimator_rejects_boolean_comm_ports() -> None:
@@ -5230,8 +5567,71 @@ def test_schedule_skips_loop_tails_only_after_an_exhaustive_exit(
         (None, False, 12.0),
     ],
 )
-def test_literal_if_classical_dependencies_come_from_the_selected_arm(
-    literal: bool | None, reads_in_true_arm: bool, expected: float
+@pytest.mark.parametrize("kind", ["if", "switch"])
+@pytest.mark.parametrize("selector_kind", ["literal", "computed", "indexed"])
+def test_constant_branch_classical_dependencies_come_from_the_selected_arm(
+    literal: bool | None,
+    reads_in_true_arm: bool,
+    expected: float,
+    kind: str,
+    selector_kind: str,
+) -> None:
+    from qiskit.circuit.classical import expr, types
+
+    arch = MultiQPUArchitecture(
+        MultiQPUConfig(n_qpus=2, compute_qubits_per_qpu=1, comm_qubits_per_qpu=1)
+    )
+    model = LatencyModel(oneq=1.0)
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    for _ in range(5):
+        circuit.x(0)
+    circuit.measure(0, 0)
+
+    target = arch.block_of_qpu(1).compute[0]
+    if selector_kind == "indexed":
+        word, offset = (
+            (circuit.cregs[0], 1)
+            if literal is None
+            else (expr.Value(42 + int(literal), types.Uint(8)), 0)
+        )
+        condition = expr.index(word, offset)
+    else:
+        condition = expr.lift(circuit.clbits[1] if literal is None else literal)
+    if selector_kind == "computed":
+        condition = expr.logic_not(expr.logic_not(condition))
+
+    def arm(is_true: bool) -> None:
+        if reads_in_true_arm == is_true:
+            circuit.store(circuit.clbits[1], circuit.clbits[0])
+        circuit.x(target)
+
+    if kind == "if":
+        with circuit.if_test(condition) as otherwise:
+            arm(True)
+        with otherwise:
+            arm(False)
+    else:
+        with circuit.switch(condition) as case:
+            with case(1):
+                arm(True)
+            with case(case.DEFAULT):
+                arm(False)
+    for _ in range(5):
+        circuit.x(target)
+
+    assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
+    assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
+    trace = estimate_topology_schedule_plan(circuit, arch, model)
+    assert trace.summary.makespan == expected
+    assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
+    summary = estimate_entanglement_schedule(circuit, arch, model)
+    assert summary.makespan == expected
+    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+
+
+@pytest.mark.parametrize(("literal", "expected"), [(False, 6.0), (None, 12.0)])
+def test_zero_iteration_while_has_no_classical_timing_dependencies(
+    literal: bool | None, expected: float
 ) -> None:
     from qiskit.circuit.classical import expr
 
@@ -5245,26 +5645,23 @@ def test_literal_if_classical_dependencies_come_from_the_selected_arm(
     circuit.measure(0, 0)
 
     target = arch.block_of_qpu(1).compute[0]
-    condition = (circuit.clbits[1], 1) if literal is None else expr.lift(literal)
-    with circuit.if_test(condition) as otherwise:
-        if reads_in_true_arm:
-            circuit.store(circuit.clbits[1], circuit.clbits[0])
+    predicate = expr.lift(circuit.clbits[1] if literal is None else literal)
+    with circuit.box():
         circuit.x(target)
-    with otherwise:
-        if not reads_in_true_arm:
+        with circuit.while_loop(predicate):
             circuit.store(circuit.clbits[1], circuit.clbits[0])
-        circuit.x(target)
+            circuit.break_loop()
     for _ in range(5):
         circuit.x(target)
 
     assert estimate_parallel_makespan(circuit, arch, model).makespan == expected
     assert estimate_parallel_makespan_layered(circuit, arch, model).makespan == expected
-    trace = estimate_topology_schedule_plan(circuit, arch, model)
-    assert trace.summary.makespan == expected
-    assert audit_topology_schedule_plan(trace, arch, model, circuit) == ()
-    summary = estimate_entanglement_schedule(circuit, arch, model)
-    assert summary.makespan == expected
-    assert audit_entanglement_schedule(summary, circuit, arch, model) == ()
+    topology = estimate_topology_schedule_plan(circuit, arch, model)
+    assert topology.summary.makespan == expected
+    assert audit_topology_schedule_plan(topology, arch, model, circuit) == ()
+    entanglement = estimate_entanglement_schedule(circuit, arch, model)
+    assert entanglement.makespan == expected
+    assert audit_entanglement_schedule(entanglement, circuit, arch, model) == ()
 
 
 def _feedforward_through(kind: str, arch: MultiQPUArchitecture) -> QuantumCircuit:

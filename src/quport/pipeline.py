@@ -28,6 +28,7 @@ from qiskit import QuantumCircuit, QuantumRegister, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
     Barrier,
+    BoxOp,
     BreakLoopOp,
     ContinueLoopOp,
     ControlFlowOp,
@@ -36,12 +37,14 @@ from qiskit.circuit import (
     Delay,
     ForLoopOp,
     Gate,
+    IfElseOp,
     Instruction,
     InverseModifier,
     Parameter,
     ParameterExpression,
     PowerModifier,
     Store,
+    SwitchCaseOp,
     WhileLoopOp,
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
@@ -114,10 +117,13 @@ from quport._phase import (
     split_numeric_phase,
 )
 from quport._qiskit_compat import (
+    _is_inactive_control,
     _is_rust_panic,
     _legacy_mcx_synthesis,
     _may_exit_control_scope,
+    _reachable_control_blocks,
     _rename_shadowing_scope_identifiers,
+    _scope_until_loop_exit,
     _transpile_preserving_delay_precision,
     _transpile_preserving_unused_uint_declarations,
     _widen_control_scope_exit,
@@ -5570,6 +5576,11 @@ def _route_globally(
             )
         return mapped
 
+    if _unreachable_interaction(qc, initial_layout, arch, coupling) is not None:
+        # Native routing visits every authored block. Remove work that cannot
+        # execute before asking it to route on disconnected components.
+        qc = _prune_unreachable_routing_work(qc)
+
     # Qiskit's routing stage can swap two final measurements into one bit.
     held, order_label = _hold_measurement_order(qc)
     cause: BaseException | None
@@ -5609,6 +5620,41 @@ def _route_globally(
         "inter_topology); compile_distributed schedules such operations "
         "as unschedulable instead"
     ) from cause
+
+
+def _prune_unreachable_routing_work(circuit: QuantumCircuit) -> QuantumCircuit:
+    """Clear dead instructions while preserving control headers."""
+    instructions = []
+    changed = False
+    for item in _scope_until_loop_exit(circuit):
+        operation = item.operation
+        if type(operation) in (BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp):
+            stock = cast(ControlFlowOp, operation)
+            blocks = stock.blocks
+            if type(stock) in (IfElseOp, SwitchCaseOp):
+                reachable = _reachable_control_blocks(stock)
+            else:
+                reachable = () if _is_inactive_control(stock) else blocks
+            reachable_ids = {id(block) for block in reachable}
+            updated = []
+            for block in blocks:
+                if id(block) in reachable_ids:
+                    updated.append(_prune_unreachable_routing_work(block))
+                else:
+                    updated.append(block.copy_empty_like() if block.data else block)
+            if any(old is not new for old, new in zip(blocks, updated, strict=True)):
+                replacement = stock.replace_blocks(updated)
+                replacement.label = stock.label
+                if isinstance(stock, ForLoopOp):
+                    _carry_unused_uint_loop_declaration(stock, replacement)
+                item = item.replace(operation=replacement)
+                changed = True
+        instructions.append(item)
+    if not changed and len(instructions) == len(circuit.data):
+        return circuit
+    out = circuit.copy_empty_like()
+    out.data = instructions
+    return out
 
 
 def _unreachable_interaction(

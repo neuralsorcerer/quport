@@ -454,6 +454,47 @@ def test_metrics_count_the_gates_inside_control_flow() -> None:
     assert count_ops(boxed)["if_else"] == 1
 
 
+@pytest.mark.parametrize(
+    ("selector", "counts"),
+    [(0, (0, 0, 1)), (2, (1, 0, 3)), (3, (0, 1, 2)), (None, (1, 1, 3))],
+)
+@pytest.mark.parametrize("computed", [False, True])
+def test_constant_switch_selects_work_and_loop_exits(
+    selector: int | None, counts: tuple[int, int, int], computed: bool
+) -> None:
+    from qiskit.circuit.classical import expr, types
+
+    from quport.interaction import extract_twoq_weights
+    from quport.metrics import count_ops
+
+    arch = _two_qpu_arch()
+    target = arch.block_of_qpu(1).compute[0]
+    circuit = QuantumCircuit(arch.n_phys, 2)
+    selector_expr = (
+        expr.lift(circuit.cregs[0])
+        if selector is None
+        else expr.Value((selector - int(computed)) % 4, types.Uint(2))
+    )
+    if computed:
+        selector_expr = expr.add(selector_expr, expr.Value(1, types.Uint(2)))
+    with circuit.for_loop(range(1)):
+        circuit.cx(0, target)
+        with circuit.switch(selector_expr) as case:
+            with case(0):
+                circuit.break_loop()
+            with case(1, 2):
+                circuit.swap(0, target)
+            with case(case.DEFAULT):
+                circuit.x(target)
+        circuit.cz(0, target)
+
+    metrics = compute_metrics(circuit, arch)
+    assert (metrics.swaps, metrics.n_1q, metrics.n_2q) == counts
+    assert metrics.remote_2q == counts[-1]
+    assert extract_twoq_weights(circuit) == {(0, target): counts[-1]}
+    assert count_ops(circuit)["swap"] == count_ops(circuit)["cz"] == 1
+
+
 def test_a_loop_break_is_not_counted_as_a_gate() -> None:
     """``break_loop`` spans the loop's qubits; it was counted as a remote 2q gate."""
     from qiskit import QuantumCircuit
@@ -516,7 +557,12 @@ def test_gate_cost_excludes_unreachable_instructions_after_a_loop_exit(
 
 
 @pytest.mark.parametrize("boxed", [False, True])
-def test_zero_iteration_loops_do_not_add_gates_or_cost(boxed: bool) -> None:
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+def test_zero_iteration_loops_do_not_add_gates_or_cost(
+    boxed: bool, loop_kind: str
+) -> None:
+    from qiskit.circuit.classical import expr
+
     from quport.config import LatencyModel
     from quport.cost import estimate_cost
     from quport.metrics import count_ops
@@ -532,10 +578,17 @@ def test_zero_iteration_loops_do_not_add_gates_or_cost(boxed: bool) -> None:
                 circuit.x(1)
                 circuit.x(3)
             if iterations is not None:
-                with circuit.for_loop(range(iterations)):
+                loop = (
+                    circuit.for_loop(range(iterations))
+                    if loop_kind == "for"
+                    else circuit.while_loop(expr.lift(bool(iterations)))
+                )
+                with loop:
                     circuit.x(1)
                     circuit.swap(1, 3)
                     circuit.cx(3, 1)
+                    if loop_kind == "while":
+                        circuit.break_loop()
         circuit.cx(3, 4)
         return circuit
 
@@ -552,7 +605,7 @@ def test_zero_iteration_loops_do_not_add_gates_or_cost(boxed: bool) -> None:
     assert active.n_2q == expected.n_2q + 2
     assert active.swaps == 1
     assert active.remote_2q == 2
-    assert count_ops(empty)["for_loop"] == count_ops(empty)["swap"] == 1
+    assert count_ops(empty)[f"{loop_kind}_loop"] == count_ops(empty)["swap"] == 1
     assert empty.metadata["context"] is context
 
 
@@ -562,6 +615,7 @@ def test_zero_iteration_loops_do_not_add_gates_or_cost(boxed: bool) -> None:
         "break_loop",
         "continue_loop",
         "empty_loop",
+        "false_while",
         "exhaustive_if",
         "exhaustive_switch",
         "literal_if",
@@ -590,11 +644,16 @@ def test_inactive_operands_do_not_add_depth(scope: str, operands: str) -> None:
             else:
                 qc.measure(0 if operands == "both" else 1, 0)
 
-        if scope == "empty_loop":
+        if scope in ("empty_loop", "false_while"):
             with qc.box():
                 qc.x(1)
                 if include_inactive:
-                    with qc.for_loop(range(0)):
+                    loop = (
+                        qc.for_loop(range(0))
+                        if scope == "empty_loop"
+                        else qc.while_loop(expr.lift(False))
+                    )
+                    with loop:
                         inactive_instruction()
         elif scope == "literal_if":
             with qc.if_test(expr.lift(True)) as otherwise:

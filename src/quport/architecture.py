@@ -463,7 +463,13 @@ class MultiQPUArchitecture:
 
     def qpu_graph(self) -> list[list[int]]:
         """Return the inter-QPU adjacency list (undirected)."""
-        if self._uses_default_mapping():
+        if (
+            self._uses_default_mapping()
+            and getattr(self._interconnect_links, "__func__", None)
+            is MultiQPUArchitecture._interconnect_links
+            and getattr(self._available_interconnect_links, "__func__", None)
+            is MultiQPUArchitecture._available_interconnect_links
+        ):
             return build_qpu_graph(self.cfg)
         neighbors: list[set[int]] = [set() for _ in range(self.cfg.n_qpus)]
         comms = self._communication_positions()

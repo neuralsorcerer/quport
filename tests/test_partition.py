@@ -166,6 +166,14 @@ def test_heavy_edge_partition_capacity_covers_all_qubits_uses_single_qpu() -> No
     assert part == [0, 0, 0, 0, 0]
 
 
+def test_heavy_edge_partition_does_not_allocate_unused_qpus() -> None:
+    part = heavy_edge_clustering_partition(
+        n=3, weights={(0, 2): 7.0}, n_qpus=10**100, capacity=2
+    )
+
+    assert part == [0, 1, 0]
+
+
 def test_heavy_edge_partition_equal_weights_is_order_independent() -> None:
     # Equal-weight edge ordering should not depend on mapping insertion order.
     weights_a = OrderedDict(
@@ -1356,6 +1364,67 @@ def test_tpccap_sa_partition_rejects_shortest_path_dimension_mismatch() -> None:
         )
 
 
+@pytest.mark.parametrize("variant", ["tpccap", "tpccap_sa"])
+@pytest.mark.parametrize("field", ["distance", "next_hop"])
+@pytest.mark.parametrize(
+    ("payload", "as_row", "message"),
+    [
+        (None, False, "must be a sequence of rows"),
+        (0, True, "rows must be sequences"),
+        ({0: 20, 1: 30}, True, "rows must be sequences"),
+    ],
+)
+def test_tpccap_rejects_malformed_shortest_path_tables(
+    variant: str, field: str, payload: object, as_row: bool, message: str
+) -> None:
+    distances = [[0, 1], [1, 0]]
+    next_hops = [[0, 1], [0, 1]]
+    valid = distances if field == "distance" else next_hops
+    malformed = [payload, valid[1]] if as_row else payload
+    paths = QpuShortestPaths(
+        dist=malformed if field == "distance" else distances,
+        next_hop=malformed if field == "next_hop" else next_hops,
+    )
+
+    with pytest.raises(ValueError, match=f"shortest-path {field} {message}"):
+        _run_tpccap_variant(
+            variant,
+            n=2,
+            weights={(0, 1): 1.0},
+            n_qpus=2,
+            capacity=1,
+            comm_ports_per_qpu=1,
+            sp=paths,
+        )
+
+
+@pytest.mark.parametrize("mode", ["ecmp", "single_path"])
+@pytest.mark.parametrize("array_rows", [False, True])
+def test_tpccap_preserves_numpy_shortest_path_matrices(
+    mode: str, array_rows: bool
+) -> None:
+    paths = all_pairs_shortest_paths([[1], [0, 2], [1]])
+    distances, hops = np.array(paths.dist), np.array(paths.next_hop)
+    array_paths = QpuShortestPaths(
+        dist=list(distances) if array_rows else distances,
+        next_hop=list(hops) if array_rows else hops,
+        adj=paths.adj,
+    )
+    options = dict(
+        n=3,
+        weights={(0, 1): 2.0, (1, 2): 1.0},
+        n_qpus=3,
+        capacity=1,
+        comm_ports_per_qpu=1,
+        seed=0,
+        congestion_routing=mode,
+    )
+
+    assert tpccap_partition(sp=array_paths, **options) == tpccap_partition(
+        sp=paths, **options
+    )
+
+
 def test_tpccap_partition_rejects_invalid_next_hop_values() -> None:
     sp = QpuShortestPaths(
         dist=[[0, 1], [1, 0]],
@@ -2162,6 +2231,31 @@ def test_refinement_rejects_inconsistent_geometry_before_moving(
 
     assert part == original_part
     assert loads == original_loads
+
+
+@pytest.mark.parametrize("neighbor", [0, 1])
+@pytest.mark.parametrize(
+    ("weight", "message"),
+    [
+        (True, "must be numeric, not boolean"),
+        (np.bool_(True), "must be numeric, not boolean"),
+        (float("inf"), "must be finite"),
+        (float("nan"), "must be finite"),
+        (10**400, "must be numeric"),
+        (1 + 2j, "must be numeric"),
+    ],
+)
+def test_refinement_rejects_invalid_arc_weights_before_moving(
+    neighbor: int, weight: Any, message: str
+) -> None:
+    from quport.partition import refine_local_moves
+
+    part, loads = [0, 1], [1, 1]
+    with pytest.raises(ValueError, match=f"neighbor weight {message}"):
+        refine_local_moves(part, loads, [[(neighbor, weight)], []], capacity=2, seed=0)
+
+    assert part == [0, 1]
+    assert loads == [1, 1]
 
 
 def test_refinement_keeps_the_sign_of_a_small_cut_change() -> None:

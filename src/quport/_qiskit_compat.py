@@ -49,6 +49,7 @@ from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.utils.units import apply_prefix
 
 from ._classical import (
+    _constant_index_value,
     _DeclaredUnusedUintIndex,
     _unused_uint_loop_declaration,
     _UnusedUintDeclaration,
@@ -107,43 +108,84 @@ def _report_legacy_sabre_scope_failure(
         ) from exc
 
 
-def _is_empty_for_loop(operation: object) -> bool:
-    """Recognize a stock loop with no runtime iterations."""
-    return type(operation) is ForLoopOp and not cast(ForLoopOp, operation).params[0]
-
-
 _LOOP_JUMPS = (BreakLoopOp, ContinueLoopOp)
 _LOOP_EXIT_BRANCHES = (IfElseOp, SwitchCaseOp)
 _LOOP_EXIT_ITEMS = (*_LOOP_JUMPS, *_LOOP_EXIT_BRANCHES)
 
 
-def _literal_if_branch(operation: Operation) -> int | None:
-    if type(operation) is not IfElseOp:
+def _constant_boolean(condition: object) -> bool | None:
+    if isinstance(condition, expr.Expr) and isinstance(condition.type, types.Bool):
+        value = _constant_index_value(
+            condition, index_bits=0, fold_float_selectors=True
+        )
+        if value is not None:
+            return bool(value)
+    return None
+
+
+def _constant_switch_blocks(
+    operation: SwitchCaseOp,
+) -> tuple[QuantumCircuit, ...] | None:
+    """Select the arm for a proven constant, including an unmatched case."""
+    target = operation.target
+    if not isinstance(target, expr.Expr):
         return None
-    condition = operation.condition
-    if (
-        type(condition) is expr.Value
-        and isinstance(condition.type, types.Bool)
-        and type(value := condition.value) in (bool, int)
-        and value in (0, 1)
-    ):
-        # Qiskit can store a Boolean literal as an integer when packing it.
-        return 0 if value else 1
+    value = _constant_index_value(target, index_bits=0, fold_float_selectors=True)
+    if value is None:
+        return None
+    cases = operation.cases()
+    block = cases.get(value, cases.get(CASE_DEFAULT))
+    return () if block is None else (block,)
+
+
+def _constant_branch_blocks(
+    operation: Operation,
+) -> tuple[QuantumCircuit, ...] | None:
+    """Return the selected arms when a stock branch has a proven selector."""
+    if type(operation) is IfElseOp:
+        value = _constant_boolean(operation.condition)
+        if value is not None:
+            branch = 0 if value else 1
+            blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
+            return blocks[branch : branch + 1]
+    if type(operation) is SwitchCaseOp:
+        return _constant_switch_blocks(operation)
     return None
 
 
 def _reachable_control_blocks(operation: ControlFlowOp) -> tuple[QuantumCircuit, ...]:
     """Return the arms a stock control operation may execute."""
-    blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
-    branch = _literal_if_branch(operation)
-    return blocks if branch is None else blocks[branch : branch + 1]
+    selected = _constant_branch_blocks(operation)
+    return (
+        cast(tuple[QuantumCircuit, ...], operation.blocks)
+        if selected is None
+        else selected
+    )
+
+
+def _is_inactive_control(operation: object) -> bool:
+    """Recognize stock control flow with no runtime work or dependencies."""
+    if type(operation) is ForLoopOp:
+        return not cast(ForLoopOp, operation).params[0]
+    if type(operation) is WhileLoopOp:
+        return _constant_boolean(cast(WhileLoopOp, operation).condition) is False
+    if type(operation) in _LOOP_EXIT_BRANCHES:
+        blocks = _constant_branch_blocks(cast(ControlFlowOp, operation))
+        return blocks is not None and all(
+            not block.data
+            and isinstance(phase := block.global_phase, Real)
+            and phase == 0
+            for block in blocks
+        )
+    return False
 
 
 def _exhaustive_branches(operation: Operation) -> tuple[QuantumCircuit, ...]:
+    selected = _constant_branch_blocks(operation)
+    if selected is not None:
+        return selected
     if type(operation) is IfElseOp:
         blocks = cast(tuple[QuantumCircuit, ...], operation.blocks)
-        if (branch := _literal_if_branch(operation)) is not None:
-            return blocks[branch : branch + 1]
         return blocks if len(blocks) == 2 else ()
     if type(operation) is not SwitchCaseOp:
         return ()
@@ -235,7 +277,7 @@ def _may_exit_control_scope(operation: object) -> bool:
         ):
             pending.append(
                 instruction.operation
-                for block in current.blocks
+                for block in _reachable_control_blocks(current)
                 for instruction in block.data
             )
     return False
@@ -690,15 +732,21 @@ def _recover_calibrated_duration(
         _EvalDurationImpl,
     )
 
-    from .schedule import _constant_duration_value, _ExactDurationZeroDivisor
+    from .schedule import (
+        _constant_duration_value,
+        _ExactDurationIndexError,
+        _ExactDurationZeroDivisor,
+    )
 
     clock_period = Fraction(dt)
     try:
         value = _constant_duration_value(
-            duration, check_zero_divisors=True, clock_period=clock_period
+            duration, validate=True, clock_period=clock_period
         )
     except _ExactDurationZeroDivisor as error:
         raise TranspilerError(f"{label} has an exact zero divisor.") from error
+    except _ExactDurationIndexError as error:
+        raise TranspilerError(f"{label} has {error}.") from error
     except (ArithmeticError, ValueError, RecursionError):
         return None
     if value is None or _duration_has_stretch(duration):
@@ -750,6 +798,8 @@ def _check_constant_duration(
             literal = pending.pop()
             if isinstance(literal, expr.Binary):
                 pending.extend((literal.left, literal.right))
+            elif isinstance(literal, expr.Index):
+                pending.extend((literal.target, literal.index))
             elif isinstance(literal, expr.Cast | expr.Unary):
                 pending.append(literal.operand)
             elif isinstance(literal, expr.Value):
@@ -762,12 +812,18 @@ def _check_constant_duration(
         raise TranspilerError(f"{label} has a negative duration.")
     if not isinstance(duration, expr.Expr):
         return None
-    from .schedule import _constant_duration_value, _ExactDurationZeroDivisor
+    from .schedule import (
+        _constant_duration_value,
+        _ExactDurationIndexError,
+        _ExactDurationZeroDivisor,
+    )
 
     try:
-        value = _constant_duration_value(duration, check_zero_divisors=True)
+        value = _constant_duration_value(duration, validate=True)
     except _ExactDurationZeroDivisor as error:
         raise TranspilerError(f"{label} has an exact zero divisor.") from error
+    except _ExactDurationIndexError as error:
+        raise TranspilerError(f"{label} has {error}.") from error
     except (ArithmeticError, ValueError, RecursionError):
         return None
     if value is not None and value[0] < 0:

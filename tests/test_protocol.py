@@ -2440,6 +2440,132 @@ def test_protocol_releases_a_cat_copy_before_leaving_a_loop(exit_name: str) -> N
         build_telegate_circuit(mapped, arch, spanning)
 
 
+@pytest.mark.parametrize("exit_name", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize(
+    ("predicate", "exit_in_else", "can_exit"),
+    [
+        (False, False, False),
+        (True, False, True),
+        (True, True, False),
+        (False, True, True),
+        (None, False, True),
+        (None, True, True),
+    ],
+)
+@pytest.mark.parametrize("computed", [False, True])
+def test_protocol_only_releases_cat_copies_for_reachable_loop_exits(
+    exit_name: str,
+    predicate: bool | None,
+    exit_in_else: bool,
+    can_exit: bool,
+    computed: bool,
+) -> None:
+    import numpy as np
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, IfElseOp
+    from qiskit.circuit.classical import expr
+    from qiskit.quantum_info import Statevector
+
+    from quport.config import LatencyModel
+    from quport.hypergraph import build_distributable_packets, ebit_cost
+    from quport.schedule import estimate_entanglement_schedule
+
+    arch = _arch(compute=1)
+    target = arch.block
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.cx(0, target)
+    empty = QuantumCircuit(0)
+    leaving = QuantumCircuit(0)
+    exit_type = BreakLoopOp if exit_name == "break_loop" else ContinueLoopOp
+    leaving.append(exit_type(0, 0), [])
+    arms = (empty, leaving) if exit_in_else else (leaving, empty)
+    condition = expr.lift(mapped.clbits[0] if predicate is None else predicate)
+    if computed:
+        condition = expr.logic_not(expr.logic_not(condition))
+    mapped.append(IfElseOp(condition, *arms), [])
+    mapped.cz(0, target)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    expected_blocks = [(0,), (2,)] if can_exit else [(0, 2)]
+    assert [block.gate_indices for block in plan.blocks] == expected_blocks
+    assert plan.epr_pairs == len(expected_blocks)
+    packets = build_distributable_packets(mapped)
+    owners = [arch.qpu_of_phys(i) for i in range(arch.n_phys)]
+    assert ebit_cost(packets, owners, arch.cfg.n_qpus) == plan.epr_pairs
+    summary = estimate_entanglement_schedule(mapped, arch, LatencyModel(), plan=plan)
+    assert summary.epr_pairs == plan.epr_pairs
+    program = build_telegate_circuit(mapped, arch, plan)
+    assert (program.epr_pairs, program.unschedulable_gates) == (plan.epr_pairs, 0)
+
+    if not can_exit:
+        # The selected arm is empty. Resolve it for Statevector so the test
+        # checks both remote gates and the return of the shared ancilla to zero.
+        actual = program.circuit.copy_empty_like()
+        actual.h(0)
+        actual.ry(0.33, target)
+        expected = actual.copy()
+        expected.cx(0, target)
+        expected.cz(0, target)
+        for item in program.circuit.data:
+            if not isinstance(item.operation, IfElseOp):
+                actual.append(item)
+        np.testing.assert_allclose(
+            Statevector(actual).data, Statevector(expected).data, rtol=0, atol=1e-15
+        )
+
+
+@pytest.mark.parametrize("can_exit", [False, True])
+def test_protocol_can_teleport_a_literal_branch_with_no_reachable_loop_exit(
+    can_exit: bool,
+) -> None:
+    from qiskit.circuit import BreakLoopOp, IfElseOp
+    from qiskit.circuit.classical import expr
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys)
+    leaving = QuantumCircuit(2)
+    leaving.append(BreakLoopOp(2, 0), leaving.qubits)
+    working = QuantumCircuit(2)
+    working.swap(0, 1)
+    mapped.append(IfElseOp(expr.lift(can_exit), leaving, working), [0, arch.block])
+
+    plan = aggregate_remote_operations(mapped, arch)
+    assert plan.unschedulable_gates == int(can_exit)
+    assert [block.protocol for block in plan.blocks] == (
+        [] if can_exit else ["teleport"]
+    )
+    program = build_telegate_circuit(mapped, arch, plan)
+    assert program.unschedulable_gates == int(can_exit)
+    assert program.epr_pairs == (0 if can_exit else 2)
+
+
+@pytest.mark.parametrize("selector", [False, True, None])
+def test_protocol_only_releases_cat_copies_for_reachable_switch_exits(
+    selector: bool | None,
+) -> None:
+    from qiskit.circuit import CASE_DEFAULT, BreakLoopOp, SwitchCaseOp
+    from qiskit.circuit.classical import expr
+
+    arch = _arch(compute=1)
+    mapped = QuantumCircuit(arch.n_phys, 1)
+    mapped.cx(0, arch.block)
+    leaving = QuantumCircuit(0)
+    leaving.append(BreakLoopOp(0, 0), [])
+    condition = mapped.clbits[0] if selector is None else expr.lift(selector)
+    mapped.append(
+        SwitchCaseOp(condition, [(0, QuantumCircuit(0)), (CASE_DEFAULT, leaving)]), []
+    )
+    mapped.cx(0, arch.block)
+
+    plan = aggregate_remote_operations(mapped, arch)
+    expected = [(0, 2)] if selector is False else [(0,), (2,)]
+    assert [block.gate_indices for block in plan.blocks] == expected
+    assert (
+        plan.epr_pairs
+        == build_telegate_circuit(mapped, arch, plan).epr_pairs
+        == len(expected)
+    )
+
+
 @pytest.mark.parametrize(
     ("branch_width", "nested"), [(0, False), (1, False), (1, True)]
 )

@@ -672,9 +672,12 @@ def test_interaction_steps_skip_the_tail_after_a_direct_loop_exit(
 
 @pytest.mark.parametrize("boxed", [False, True])
 @pytest.mark.parametrize("block_operands", [False, True])
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
 def test_zero_iteration_loops_add_no_interaction_steps(
-    boxed: bool, block_operands: bool
+    boxed: bool, block_operands: bool, loop_kind: str
 ) -> None:
+    from qiskit.circuit.classical import expr
+
     def weights(
         iterations: int | None,
     ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], float]]:
@@ -684,9 +687,16 @@ def test_zero_iteration_loops_add_no_interaction_steps(
             if boxed:
                 circuit.cx(0, 2)
             if iterations is not None:
-                with circuit.for_loop(range(iterations)):
+                loop = (
+                    circuit.for_loop(range(iterations))
+                    if loop_kind == "for"
+                    else circuit.while_loop(expr.lift(bool(iterations)))
+                )
+                with loop:
                     circuit.cz(0, 2)
                     circuit.swap(0, 2)
+                    if loop_kind == "while":
+                        circuit.break_loop()
         circuit.cx(2, 3)
         return (
             extract_twoq_weights(circuit, block_operands=block_operands),
@@ -760,7 +770,12 @@ def test_interaction_weights_follow_a_literal_boolean_arm(
     assert extract_temporal_twoq_weights(circuit, decay=0.5)[(2, 3)] == after_loop
 
 
-def test_empty_for_loop_does_not_change_the_distributed_partition() -> None:
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+def test_zero_iteration_loop_does_not_change_the_distributed_partition(
+    loop_kind: str,
+) -> None:
+    from qiskit.circuit.classical import expr
+
     from quport.compiler import compile_distributed
     from quport.config import MultiQPUConfig
 
@@ -768,7 +783,7 @@ def test_empty_for_loop_does_not_change_the_distributed_partition() -> None:
         n_qpus=2,
         compute_qubits_per_qpu=1,
         comm_qubits_per_qpu=1,
-        basis_gates=("rz", "sx", "x", "cx", "swap", "for_loop"),
+        basis_gates=("rz", "sx", "x", "cx", "swap", "for_loop", "while_loop"),
         optimization_level=0,
     )
     plain = QuantumCircuit(4)
@@ -776,7 +791,12 @@ def test_empty_for_loop_does_not_change_the_distributed_partition() -> None:
     plain.cx(2, 3)
     looped = QuantumCircuit(4)
     looped.cx(0, 1)
-    with looped.for_loop(range(0)):
+    loop = (
+        looped.for_loop(range(0))
+        if loop_kind == "for"
+        else looped.while_loop(expr.lift(False))
+    )
+    with loop:
         for _ in range(5):
             looped.cx(0, 2)
             looped.swap(1, 3)
